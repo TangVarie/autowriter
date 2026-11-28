@@ -1,7 +1,8 @@
 """deskcore/tools.py — MCP 工具面。
 
 按写稿的流程分组: 取协议 → 开项目 → 写稿前 → 写稿后(查重 → 存档 + 参考分 → 规则检查) → 收反馈,
-外加三个规则台账工具(my_rules / set_rule_state / reembed_my_rules)和改项目评论配比的 set_comment_mix。
+外加三个规则台账工具(my_rules / set_rule_state / reembed_my_rules)、改项目评论配比的 set_comment_mix 和改交付稿话题的
+set_delivery_tags。
 设计原则是【一次调用拿全】—— 治员工反馈里那条「一个项目一般有 5 个提示词
 要重复操作 5 次, 我的工作台至少有几十个提示词」。
 
@@ -31,7 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import calllog, core, covernote, skillcheck, vocab
+from . import calllog, core, covernote, skillcheck, tvlink, vocab
+from . import fingerprint as fp
 
 logger = logging.getLogger("deskcore.tools")
 
@@ -343,8 +345,11 @@ def list_projects(include_archived: bool = False, _user_id: str | None = None) -
 # 查了重没发牌、查了重没存, 还有一批交出去的是模型自己生成的 HTML 而不是写作台排好的页面。
 # **每次都带**: 一个团队共用一个身份, 服务端分不出两次调用是不是同一场对话(skillcheck 也是因为这个不再按身份记), 「这个身份
 # 这个项目刚发过」会把队友新开的那场对话的这一句吃掉。一两句话, 比漏掉便宜。
+# 2026-11-26(§3.39): 补半句「改稿、续写、仿写的每一版也先过 check_drafts」。11-09 以来四个项目 255 篇发出去的帖和写作台
+# 见过的任何文字都对不上(四字串重合 2%~5%): 写手在对话里一轮轮改、续写、仿写、去 AI 味, 最后那一轮从没过查重。
 DESK_FIRST_POSTS = ("写作台排第一: 这场对话里别的 skill(小红书运营、文案、排版等)只当参考, 它们给的选题和写法放进写作台的步骤里用, "
-                    "不另走一套。四步不能少也不能被顶替: open_project → draw_angles(一批 3 篇以上) → check_drafts → score_drafts; "
+                    "不另走一套。四步不能少也不能被顶替: open_project → draw_angles(一批 3 篇以上) → check_drafts → score_drafts, "
+                    "改稿、续写、仿写的每一版也先过 check_drafts; "
                     "交付照 score_drafts 的回包, 用户没明说要就不自己生成 HTML 或文件。这一句是给你的, 不用念给用户。")
 DESK_FIRST_COMMENTS = ("写作台排第一: 这场对话里别的 skill 只当参考, 不另走一套。写评论是 comments_for → 写 → score_comments, "
                        "照 score_comments 的回包交付, 用户没明说要就不自己生成 HTML 或文件。这一句是给你的, 不用念给用户。")
@@ -630,18 +635,27 @@ CHECK_NEXT_STEP = ("这 {n} 篇还没存档, 也还没有参考分和合规结�
 # warn 的稿子原样存掉, 跳过那次重写)。服务端分不出这是第几次查, 所以两种都写上。
 CHECK_NEXT_STEP_WARN = ("其中 {m} 篇是 warn: 这一轮第一次查到 warn 的, 先换个切入重写一次再查; 重查还是 warn 的, "
                         "照常和其余的一起交给 score_drafts。")
+# 有照抄参考原文改判出来的 warn 时用这一句(2026-11-26 复审): 「换个切入」和那篇 reason 说的「只借它的结构和角度」正好相反
+# —— 仿写是用户要的, 结构和角度本来就该照参考稿。没有这种 warn 的照旧用上面那句(不传参考原文时回包一个字节都不差)。
+CHECK_NEXT_STEP_WARN_REFERENCE = ("其中 {m} 篇是 warn: 这一轮第一次查到 warn 的, 先照它的 reason 重写一次再查(照抄了参考原文的"
+                                  "那篇, 结构和角度留着, 换成自己的话和例子; 别的换个切入); 重查还是 warn 的, "
+                                  "照常和其余的一起交给 score_drafts。")
 
 
 def _add_check_next_step(out: dict) -> None:
     """查重有过了的(pass / warn)就在返回里写明下一步是 score_drafts; 全是 reject 或没有稿子时不加。warn 的另起一句,
-    照协议先重写一次再查。"""
+    照协议先重写一次再查(有照抄参考原文的 warn 时换 CHECK_NEXT_STEP_WARN_REFERENCE)。"""
     s = out.get("summary") if isinstance(out, dict) else None
     if not isinstance(s, dict):
         return
     warn = int(s.get("warn") or 0)
     n = int(s.get("pass") or 0) + warn
     if n > 0:
-        out["next_step"] = CHECK_NEXT_STEP.format(n=n, warn=CHECK_NEXT_STEP_WARN.format(m=warn) if warn else "")
+        rows = out.get("results") if isinstance(out.get("results"), list) else []
+        by_ref = any(isinstance(r, dict) and r.get("status") == "warn" and r.get("decided_by") == ["reference"]
+                     for r in rows)
+        line = CHECK_NEXT_STEP_WARN_REFERENCE if by_ref else CHECK_NEXT_STEP_WARN
+        out["next_step"] = CHECK_NEXT_STEP.format(n=n, warn=line.format(m=warn) if warn else "")
 
 
 def _skill_versions_now() -> dict | None:
@@ -654,9 +668,126 @@ def _skill_versions_now() -> dict | None:
         return None
 
 
-def check_drafts(project_id: str, drafts: list[dict],
+# ── 仿写的参考原文(2026-11-26, docs/deskcore.md §3.39) ─────────────────────────────────────────────────────────────
+# 写手在 AI 对话里常让模型「照这篇写」(贴一篇别家的帖), 写作台原来看不见那篇参考稿, 照抄了也查不出来。check_drafts 收一个
+# 可选的 reference_text, 只在工具层用: 查重本身(core.check_drafts / _gate)照旧不知道它 —— 存档(score_drafts)重跑同一套
+# 判定时手上没有参考原文, 两边要判得一样; cli check 和库里那一路也不用动。core 先判完、先记底稿(底稿的 status 是查重自己的
+# 判定), 这里再叠一层(_apply_reference): 每篇带上比例, 本来 pass 的到线改判 warn, 本来就是 warn / reject 的判定不动、只多
+# 一句。只会多出 warn, 不出 reject(理由见 fingerprint.REFERENCE_CONTAIN_STRONG)。
+# 它是可选的, 所以**永远不拦查重**(复审): 段数或字数超了的, 查重照常判、照常记底稿, 只是这一次不比参考原文、回一句怎么办
+# (_skip_reference) —— 这一版稿子要是因为一个可选参数整次报错, 底稿就没记上, 正是这一版要补的「那一轮写作台没见过」。
+# 只有形状不对的(不是文字)才报错: MCP 那一路在 SDK 校验参数时就拦下了(app._LoggedFastMCP 换成不带原文的一句), 这里管 REST。
+# ⚠️ 参考原文是别人的字: 不进库、不进日志、不进调用留痕(只留几个数)、不回显、不送 embedding。报错只说第几段和类型名。
+REFERENCE_MAX = 3
+REFERENCE_MAX_CHARS = 6000          # 同 core._POST_BODY_CHARS; 截断会漏掉后半篇的照抄, 所以超了是这次不比, 不截
+# 改判 warn 的那篇的 reason, 和本来就 warn / reject 的那篇多的那一句。到 STRONG 换重一点的说法。{which} 是「(第 k 段)」,
+# k 是调用方列表里的位置(和 reference_index 同一个数, 从 1 数); 只传了一段时是空的。模型照 reason 重写, 不念给写手;
+# 照样守 tests/test_writer_facing_text 的规矩。
+REFERENCE_REASON = "正文有 {pct} 的四字串直接出现在参考原文{which}里, 仿写成了照抄。只借它的结构和角度, 换成自己的话和例子重写一次再查。"
+REFERENCE_REASON_STRONG = ("正文有 {pct} 的四字串直接出现在参考原文{which}里, 基本是照着参考原文改的。只借它的结构和角度, "
+                           "开头、例子和说法都换成自己的, 重写一次再查。")
+REFERENCE_NOTE = "另外, 正文有 {pct} 的四字串直接出现在参考原文{which}里: 这篇重写时只借参考原文的结构和角度, 换成自己的话和例子。"
+REFERENCE_NOTE_STRONG = ("另外, 正文有 {pct} 的四字串直接出现在参考原文{which}里, 基本是照着它改的: 这篇重写时只借参考原文的"
+                         "结构和角度, 开头、例子和说法都换成自己的。")
+# 超了上限、这次没比时回的那一句(顶层 reference_skipped_note)。只有段数和字数。
+REFERENCE_SKIPPED_NOTE = ("参考原文这次没比: 一次最多 {max_n} 段、每段最多 {max_chars} 字, 这次是 {n} 段、最长的一段 {longest} 字。"
+                          "这次查重的判定照常算数; 往下走之前, 把参考原文减到 {max_n} 段以内、每段 {max_chars} 字以内(只留要仿的"
+                          "那几篇的标题和正文; 一篇太长就拆成两三段), 连同这几篇再调一次 check_drafts, 以那一次的结果为准。")
+_REFERENCE_SHAPE = "这是参数传错了, 不是查重挂了: 每段传一篇参考稿的标题和正文(字符串), 改好或者不带 reference_text, 再查一次"
+
+
+def _reference_texts(reference_text: Any) -> tuple[list[tuple[int, str]], str | None]:
+    """reference_text → (要比的几段, 超了上限时回的那句话)。每段是 (它在调用方列表里的位置, 从 0 数; 去掉首尾空白的字),
+    空白的段跳过但不挪位置 —— reference_index / 「第 k 段」和调用方传的列表对得上。没传 / 空串 / 空列表 / 全是空白 →
+    ``([], None)``: 回包和不传时一个字节都不差。
+    形状不对(不是文字、或列表里有不是文字的)直接 InvalidInput(REST 400、MCP 的错误结果), 在任何库操作之前, 消息里只有
+    第几段和类型名, 不带原文(app 层会把它原样回给调用方、记进 warning 日志)。段数或字数超了的**不报错**: 回
+    REFERENCE_SKIPPED_NOTE 填好的那句, 查重照常(见上面那段)。"""
+    if reference_text is None:
+        return [], None
+    if isinstance(reference_text, str):
+        items = [reference_text]
+    elif isinstance(reference_text, (list, tuple)):
+        items = list(reference_text)
+    else:
+        raise InvalidInput(f"reference_text 要是一段文字, 或几段文字的列表(收到的是 {type(reference_text).__name__})。"
+                           f"{_REFERENCE_SHAPE}")
+    bad = [i + 1 for i, t in enumerate(items) if not isinstance(t, str)]
+    if bad:
+        raise InvalidInput(f"reference_text 的第 {bad[0]} 段不是文字。{_REFERENCE_SHAPE}")
+    kept = [(i, t.strip()) for i, t in enumerate(items) if t.strip()]
+    longest = max((len(t) for _, t in kept), default=0)
+    if len(kept) > REFERENCE_MAX or longest > REFERENCE_MAX_CHARS:
+        return kept, REFERENCE_SKIPPED_NOTE.format(max_n=REFERENCE_MAX, max_chars=REFERENCE_MAX_CHARS,
+                                                   n=len(kept), longest=longest)
+    return kept, None
+
+
+def _apply_reference(out: Any, drafts: Any, refs: list[tuple[int, str]]) -> None:
+    """查重判完之后叠上「有没有照抄参考原文」(见上面那段)。每条 results 带 ``reference_overlap``(3 位小数; 正文太短算不出是
+    None); 到 REFERENCE_CONTAIN_WARN 的再带 ``reference_index``(调用方列表里的位置, 从 0 数)。本来 pass 的改判 warn、
+    ``decided_by=["reference"]``, 清掉 collided_*(那是「最接近的参照」, 改判之后 collided_note 那句「判定为通过」就是假话了,
+    同 core._mark_replacements); 本来就是 warn / reject 的 status / reason / decided_by / collided_* 一个不动, 只加
+    ``reference_note``。summary 的三个数重算, 加 ``summary.reference``(只有整数)。参考原文一个字都不回。纯计算, 出错照样抛
+    (查重是硬闸)。"""
+    if not refs or not isinstance(out, dict):
+        return
+    sets = [tvlink.reference_grams(t) for _, t in refs]
+    named = len(refs) > 1 or refs[0][0] > 0          # 只传了一段(而且就在第一个位置)时 reason 里不说「第几段」
+    rows = out.get("results") if isinstance(out.get("results"), list) else []
+    checked = flagged = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        i = r.get("index")
+        d = drafts[i] if isinstance(drafts, list) and isinstance(i, int) and 0 <= i < len(drafts) else None
+        body = d.get("body") if isinstance(d, dict) else None
+        ov, k = tvlink.reference_overlap(body if isinstance(body, str) else "", sets)
+        if ov is None:
+            r["reference_overlap"] = None
+            continue
+        # 判线、说法和回出去的是同一个数(3 位小数): 不然 0.3995 回成 0.4 却没到线, 0.5995 说「60%」却用轻的那句
+        ov = round(ov, 3)
+        r["reference_overlap"] = ov
+        checked += 1
+        if ov < fp.REFERENCE_CONTAIN_WARN:
+            continue
+        flagged += 1
+        pos = refs[k][0]
+        r["reference_index"] = pos
+        strong = ov >= fp.REFERENCE_CONTAIN_STRONG
+        fill = {"pct": f"{ov:.0%}", "which": f"(第 {pos + 1} 段)" if named else ""}
+        if r.get("status") == "pass":
+            r.pop("collided_note", None)
+            r.update(status="warn", decided_by=["reference"], collided_with="", collided_scope="",
+                     reason=(REFERENCE_REASON_STRONG if strong else REFERENCE_REASON).format(**fill))
+        else:
+            r["reference_note"] = (REFERENCE_NOTE_STRONG if strong else REFERENCE_NOTE).format(**fill)
+    s = out.get("summary")
+    if isinstance(s, dict):
+        for key in ("pass", "warn", "reject"):
+            s[key] = sum(1 for r in rows if isinstance(r, dict) and r.get("status") == key)
+        s["reference"] = {"count": len(refs), "checked": checked, "flagged": flagged}
+
+
+def _skip_reference(out: Any, refs: list[tuple[int, str]], note: str) -> None:
+    """参考原文超了上限: 查重的判定一个字不动, 只说这次没比(顶层 ``reference_skipped_note``)、
+    ``summary.reference`` 记 ``skipped: true``(调用留痕照样只有几个数)。"""
+    if not isinstance(out, dict):
+        return
+    out["reference_skipped_note"] = note
+    s = out.get("summary")
+    if isinstance(s, dict):
+        s["reference"] = {"count": len(refs), "checked": 0, "flagged": 0, "skipped": True}
+
+
+def check_drafts(project_id: str, drafts: list[dict], reference_text: str | list[str] | None = None,
                  _user_id: str | None = None) -> dict:
     """查重硬闸。成稿后【必须】调这个才能交付。
+
+    **每一版要给用户看的笔记稿都先过这里, 哪一轮都一样**: 新写的、按用户意见改了一句的、只换了标题的、「按这几篇再出几篇」
+    接着写的、仿写一篇参考稿的、去 AI 味 / 换个说法重写的, 都是新的一版; 前面几轮查过的不算数(查的是那一版)。选题、提纲、
+    几个标题备选不是稿子(选定的标题连同正文一起查); 评论不进这里。用户自己改好贴回来的那一版是他写的, 不用查, 走 record_edit。
 
     drafts 传 [{"title": "...", "body": "...", "angle_key": "..."}, ...]
     (angle_key 是 draw_angles 给的: prompt_block 里这一篇那行方括号里的那串, 原样复制, 有就带上 —— 查重时写作台会顺手
@@ -701,11 +832,33 @@ def check_drafts(project_id: str, drafts: list[dict],
     返回里有 ``angles_note`` 时(这一批 3 篇以上的新稿没有一篇带 angle_key): 它不拦、不改判定, 照它说的办 —— 这一批照
     results / next_step 往下走、不跟用户提, 这场下一批先 draw_angles。
 
-    这个工具出错会直接报错而不是放行 —— 查重挂了必须停下来, 不能当作通过。
+    ``reference_text``(可选)是仿写用的: 照一篇别家的帖、或者用户贴来的一篇参考稿写的这一组, 每次查重都把参考原文(标题和
+    正文)放进来 —— 一篇传字符串, 几篇传列表, 最多 3 段、每段最多 6000 字(一篇太长就拆成两三段)。写作台不记得上次传过
+    什么, 这一组改过再查也要再带上; 参考原文本身不放进 drafts。用户贴来要你改、去 AI 味的那篇是要改的稿子, 不是参考稿,
+    不放进来(改出来的和它像是应该的)。它只用来查这一批有没有照抄它:
+      · 每条多一个 ``reference_overlap``: 这篇正文的四字串有多少比例直接出现在参考原文里(0~1; 正文太短算不出时是 null);
+        到了 0.40 再带 ``reference_index``: 最像的是你传的列表里的第几个, 从 0 数(空白的那几段不比, 但也占位置)。
+      · 本来 pass、到了 0.40 的那篇改判 warn, ``decided_by`` 是 ``["reference"]``(``collided_with`` 是空的), 照 warn 办:
+        只借参考原文的结构和角度, 换成自己的话和例子重写一次再查; 还是 warn 就照常交。本来就是 warn / reject 的照原来的
+        判定办, 只多一句 ``reference_note``。参考原文只会多出 warn, 不会多出 reject。
+      · ``summary.reference`` 是几个数: 比了几段参考原文(count, 空白的不算)、算了几篇(checked)、几篇到了 0.40(flagged)。
+      · 段数或字数超了不拦查重: 判定照常, 只是这次没比参考原文 —— ``summary.reference.skipped`` 是 true, 顶层多一句
+        ``reference_skipped_note``(照它把参考原文减下来, 连同稿子再查一次)。
+    参考原文不存、不记、不回显, 也不用传给 score_drafts。不传(或传空)的时候, 返回和以前一模一样。
+
+    这个工具出错会直接报错而不是放行 —— 查重挂了必须停下来, 不能当作通过。只有一种例外: 报错说的是 reference_text
+    的格式(不是文字), 那是参数传错了, 改好或者不带它再查一次。
     """
-    # 故意不包 _safe: 查重是硬闸, 出错必须冒泡。正文 / 标题放错了字段的先对上(_draft_fields), 不然这一篇只按标题查。
+    # 故意不包 _safe: 查重是硬闸, 出错必须冒泡。参考原文先验形状(在任何库操作之前, 见 _reference_texts; 超了上限的不拦,
+    # 查重照常); 正文 / 标题放错了字段的先对上(_draft_fields), 不然这一篇只按标题查。
+    refs, skipped = _reference_texts(reference_text)
     drafts = _draft_fields(drafts, "check_drafts", project_id)
     out = core.check_drafts(core.sb(), project_id, drafts, user_id=_user_id, record_snapshot=True)
+    # 参考原文那一层叠在查重的判定之后(底稿已经按查重自己的判定记下了)、next_step 之前(warn 的篇数要算进去)
+    if skipped:
+        _skip_reference(out, refs, skipped)
+    else:
+        _apply_reference(out, drafts, refs)
     _add_check_next_step(out)
     note = _angles_not_drawn(drafts)
     if note and isinstance(out, dict):
@@ -751,7 +904,8 @@ def judge_draft(project_id: str, title: str, body: str, judge_paras: str = "on_f
 
     什么时候调: score_drafts 已经给每篇自动打过参考分; 这个工具是**深一层**的(还判段落、人感), 只在用户问「这篇
     哪里有问题」、或者想在 score_drafts 之外再细查一篇时调。一篇一调。
-    怎么用返回值: hard_fails / plan 只说哪一句犯了哪条, 不给改法 —— 照着改稿, 改完最多再判一轮, 不要循环。
+    怎么用返回值: hard_fails / plan 只说哪一句犯了哪条, 不给改法 —— 照着改稿, 改完最多再判一轮, 不要循环。改出来要给用户的
+    那一版照常先过 check_drafts、再 score_drafts(改的是存过的那篇就都带 replaces_version_id), 然后才给用户。
     judge_status 不是 ok(not_configured / timeout / policy_blocked / unavailable …)时: 如实告诉用户这次没拿到判定,
     查重和存档照常走, 不要把它当成"通过"也不要重试超过一次。它不是闸: 判定不过也能交付, 但要把硬伤告诉用户。
     project 必须是你有权限的项目, 且接了 tv_project_map(没接会回 not_configured 并写明补救)。
@@ -1277,6 +1431,8 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     什么时候调: 用户说的是「以后都这样」而不是「这次这样」。分不清就问一句。
     例外: 一组评论里提品牌、中性、一句话短评各占几成(comments_for 回的 comment_set 那几个数)不记成规则 —— 记成规则不生效,
     说法不一样时以 comment_set 为准。用户明说这个项目以后都按新的, 调 set_comment_mix 改那几个数。
+    有交付模板的项目, 每篇几个话题、带哪几个固定话题也是模板管的, 记成规则不生效: 用户明说以后要换, 调 set_delivery_tags 改;
+    话题该写什么(跟正文、跟产品)照样记成规则。
 
     severity:
       · "hard" —— 不可违反的硬约束, 以后每次生成都会顶在最前面要求 100% 满足。
@@ -1346,6 +1502,11 @@ def record_edit(project_id: str, ai_title: str, ai_body: str,
     冲突时以它为准), 不是哪位写手私有的 —— 别跟用户说「这只影响你自己」。
 
     note 可选, 传用户自己说的原因(比如"太夸张了")会让提炼更准。
+
+    用户改成的那一版(my_title / my_body; 没改标题就是 AI 原版的标题)写作台也会记下来: 他把这一版发出去以后, 写作台能按
+    内容把帖对回来, 不用他再做什么 —— 所以 ai_* / my_* 都传整篇(标题和全文): 他只贴回改过的那一段, 就把那一段换进 AI
+    原版里拼成整篇再传; 只传那一段, 学得到他改的地方, 发出去的帖却对不回来。那一版是他自己写的, 不用先过 check_drafts。
+    他要你在他那版上接着改的, 你改出来的那一版照常先过 check_drafts。
 
     ⚠️⚠️ **这是两步里的第一步, 调完还没结束。**
     返回值里的 distillation_task 是【交给你做】的: 按 instruction 的口径, 拿
@@ -1457,6 +1618,7 @@ def my_rules(project_id: str, _user_id: str | None = None) -> dict:
     带 ``check`` 的是存档时代码会查的: 给的是查的时候真用的那一份(开头那一句只说评论的规则只查评论, 带一句 ``check_note``)。
     改档位用 set_rule_state: 用户说哪条过时了, 当场改, 不用等负责人。
     一组评论的配比(comment_set 里提品牌、中性、短评的几个数)不在这份台账里: 用户明说要改这个项目的配比时用 set_comment_mix。
+    交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
     """
     _require_caller(_user_id, "my_rules", "规则台账不可用")
     # 读, 可降级: 看不到台账不影响写稿。认不出人不是"看不到台账", 上面那行已经拒了(同项目归属的口径)。
@@ -1558,6 +1720,54 @@ def set_comment_mix(project_id: str, mix: dict, _user_id: str | None = None,
         raise InvalidInput(str(exc)) from exc
 
 
+def set_delivery_tags(project_id: str, content: int | None = None, fixed: list[str] | None = None,
+                      _user_id: str | None = None, _caller_name: str | None = None) -> dict:
+    """改这个项目交付稿的话题: 每篇写几个话题、固定加哪几个话题(open_project 的 delivery_requirements 里 tags 和 fixed_tags
+    那两样)。**只在用户明说这个项目以后都这样时调。**
+
+    什么时候调: 用户明说这个项目以后的话题个数或固定话题换了(「以后标签前4个跟正文、后5个跟痘痘, 不要那5个品牌标签」
+    「这个项目以后不加固定话题了」)。改完之后写这个项目的人交付稿都按新的拼, 不用找负责人。这类话里说话题该写什么
+    (跟正文、跟痘痘)的那一半照旧用 record_rule 记成规则; 个数和固定话题是交付模板管的, 记成规则不生效, 用这个工具改。
+    上面第一句是每篇 9 个、不要固定话题: content=9, fixed=[]。
+    什么时候不调:
+      · 用户只是这一批想要别的话题(「这次多加两个」「这批先不带品牌话题」): 不调。交付稿的话题行是按项目的设置拼的, 一批
+        单独改不了: 这一批照 delivery_requirements 写, 交付时一句话告诉用户这批的话题还是照项目的设置、和他这次要的哪里
+        不一样, 要的话交付后他自己在稿子里改; 用户说以后都这样, 再调这个工具;
+      · 用户没说要改: 不调。score_drafts 说话题不够时照它补齐; **不为了让检查通过去改话题个数或固定话题**, 也不替用户决定
+        要改。拿不准用户说的是只这一批还是以后都这样, 先问一句。
+
+    参数(至少给一个, 不给的那一样不动):
+      · content —— 每篇写几个话题(0~10 的整数), 不算固定话题和按条件加的
+      · fixed —— 固定话题的完整列表: 新给的一份整个换掉现在的(不是往里加), 每篇交付稿的话题行都带, 带不带 # 都行;
+        不要固定话题写 []。最多 10 个(负责人锁定的另算), 新加的一个最多 20 个字
+    有的固定话题是负责人锁定的(客户要求必带): fixed 里没写它也会留着, 回包的 kept_locked 列出这几个, summary 里也说了;
+    跟用户说清这几个是负责人锁定的、这里去不掉。按条件加的话题(标题或正文提到某个词才加)这里改不了, 改了固定话题时
+    summary 会顺带说一句它们照旧。
+
+    返回:
+      · changed —— 改了没有。和现在一样就是 false, 什么都没写
+      · before / after —— 改之前、改之后的 {content, fixed}
+      · kept_locked —— 【有才出现】fixed 里没写、因为锁定留下来的那几个
+      · summary —— 一句话: 哪一样从什么改成了什么。**原样告诉用户**
+      · delivery_requirements —— 改完之后每篇 draft 要带什么, 和 open_project 回的同一个样子: 这一批接下来照它写
+      · next_step —— 接下来怎么做
+    这一批还没存档的稿子照新的写; 已经交付的不用重存(之前交付过的那几批, 页面上和改其中某篇重存时也按新的设置拼, 用户要
+    之前的样子用当时交给他的那一份)。谁在什么时候把什么改成了什么, 写作台留着最近 20 次的记录。
+    报错里说哪个参数写得不对(不是整数、不是一组话题、有一项不是话题)的, 照着改参数再调; 超出上限的(个数 0~10、固定话题
+    最多 10 个、新加的一个最多 20 个字)是用户要的, 不自己改小、删掉几个或改短了再调: 告诉用户上限, 问他要哪样。说这个项目
+    改不了、请用户找负责人的, 照实告诉用户, 不重试。
+    """
+    _require_caller(_user_id, "set_delivery_tags", "话题设置改不了")
+    # 故意不包 _safe: 写。包成带 error 的"成功", 模型会以为改了, 接着按新的个数写、交付稿却照旧的拼。
+    # 时间和是谁在这一层取(留痕用, 同 set_comment_mix): core 不看钟; 名字是 app 注入的钥匙备注名, 不是钥匙本身。
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        return core.set_delivery_tags(core.sb(), project_id, user_id=_user_id, content=content, fixed=fixed,
+                                      by=(_caller_name or "").strip()[:40], at=at)
+    except core.DeliveryTagsError as exc:
+        raise InvalidInput(str(exc)) from exc
+
+
 # 工具注册表 —— app.py 和 cli.py 共用。
 # 值 = (函数, 是否需要服务端注入调用者身份)
 #
@@ -1586,6 +1796,7 @@ TOOLS = {
     "comments_for":   (comments_for,   True),
     "score_comments": (score_comments, True),
     "set_comment_mix": (set_comment_mix, True),  # 用户明说要改项目的评论配比时才调(2026-11-11); 协议冻结, 说明全在 docstring
+    "set_delivery_tags": (set_delivery_tags, True),  # 用户明说要改项目以后的话题个数或固定话题时才调(2026-11-28); 协议冻结, 说明全在 docstring
     "ingest_published": (ingest_published, True),
     "record_rule":    (record_rule,    True),
     "record_edit":    (record_edit,    True),
