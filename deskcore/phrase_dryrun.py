@@ -27,23 +27,44 @@
      结果只会是命中更少、更难过闸, 不会把读数抬高; 要改成算, 得连句子统计口径和分层一起改。
   5. **候选说法。** 只算整段都是「稿里多出来的」那几个字(跨到发布帖里还留着的字上的碎片不算); 同一处删改的重叠碎片
      只留排在最前的一个; 跟调用方给的品牌 / 产品叫法(``exclude_terms``)连着重合两个字以上的不要。
+
+W-62 ① 跑数之前补的三条(口径版本 ``DRYRUN_REV`` = 2, 摘要里回显 ``dryrun_rev``):
+  6. **品类多时的多重比较。** 每个品类都拿单侧 95% 当线时, 品类一多总有几个碰巧过线: 10 个品类、各品类其实都没效果时,
+     至少两个品类误过线、整体误放行约 9%。现在按 Bonferroni 分: 够格比较的品类有 m 个, 每个的放行线取净抬升的
+     ``LIFT_CI_ALPHA / m`` 分位, 整体误放行不超过 ``LIFT_CI_ALPHA``; 还是要 ``MIN_CATEGORIES_FOR_GO`` 个品类过线。
+     摘要的 thresholds 里回显方法、m 和每个品类实际用的分位。
+  7. **算力有上限。** 发布版被切碎(每片 ≤4 字)又改了字时, 原来兜底找窗口要把每个起点、每个长度都拼一遍再对齐,
+     一篇约 1 分钟。现在只在这句的四字串出现过的那一带找, 去掉不可能被挑中的窗口(挑出来的那段跟原来完全一样), 只给
+     带说法的句子找; 一对里剩下的还超 ``FALLBACK_MAX_STEPS`` / ``FALLBACK_MAX_CELLS`` 的句子不找了, 记
+     ``phrase_word_unaligned``(只少一个诊断数, 放行看的删改口径不受影响)。稿或帖去标点后超过 ``MAX_PAIR_CHARS`` 字的对
+     不核验, 记 ``skipped_too_long``。
+  8. **脏数据跳过并计数。** 品类代号缺、空或不是字符串的对记 ``skipped_no_category``(原来归进「未分类」, 会被当成一个
+     品类去过线); ``lag_days`` 给了但不是数的对记 ``skipped_bad_lag_days``(原来当成没给)。不报错, 也不归进别的品类。
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import re
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from difflib import SequenceMatcher
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from . import fingerprint as fp
 from . import tvlink
 
 DIFF_REV = tvlink.DIFF_REV
+# 本模块读数的口径版本(摘要里的 dryrun_rev; 跟 tvlink 的 diff_rev 是两回事): 同样的输入读数会变, 就 +1。
+# 1 (11-24, aw#180): 合进来的那版, 摘要里还没有这个字段。
+# 2 (11-28, W-62 ①): 品类多时放行线按 Bonferroni 收紧(α / 够格的品类数); 品类代号缺或空、lag_days 不是数的对跳过并计数
+#   (原来分别归进「未分类」、当成没给 lag_days); 稿或帖太长的对跳过并计数; 改过、兜底对齐超了算力上限的命中句不算进
+#   「说法不见了」, 单独计数。
+DRYRUN_REV = 2
 SHORT_MAX_CHARS = 14
 MEDIUM_MAX_CHARS = 35
 
@@ -53,7 +74,9 @@ MIN_STRATUM_CONTROL_DRAFTS = 3    # ……而且要来自至少这么多篇稿
 MIN_HIT_DRAFTS = 5                # 对上的层里有命中的稿至少这么多篇(按篇, 不按句)
 MIN_MATCHED_COVERAGE = 0.80       # 命中句里落在对上的层的比例
 MIN_LIFT_CI_LOW = 0.0             # 净抬升区间的下界要高过这个数
-LIFT_CI_ALPHA = 0.05              # 区间取 [5%, 95%] 分位; 下界就是单侧 95%
+LIFT_CI_ALPHA = 0.05              # 整体误放行的上限。放行线: 够格的品类有 m 个, 各取 α/m 分位(Bonferroni);
+                                  # 描述用的区间仍取 [α, 1−α] 分位
+MULTIPLE_COMPARISON = "bonferroni"
 BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_SEED = 166              # 固定种子: 同样的输入, 读数可复现
 MIN_CATEGORIES_FOR_GO = 2         # 至少这么多个品类过线才算整体过闸
@@ -65,8 +88,16 @@ CONTEXT_GRAM = 4                  # 判「这几个字在发布帖里还留着�
 DEDUP_OVERLAP_SHARE = 0.5         # 超过这个比例的稿里, 和排在前面的说法出自同一处(位置重叠) → 同一处删改的碎片
 EXCLUDE_OVERLAP_CHARS = 2         # 跟品牌 / 产品叫法连着重合这么多个字就不要
 
+# ── 算力上限(W-62: 发布版被切碎又改了字时, 原来一篇要算约 1 分钟) ──────────────────────────────────────────────
+MAX_PAIR_CHARS = 3000             # 稿或帖去标点后超过这么多字, 这一对不核验, 记 skipped_too_long(整篇对齐随字数平方涨)
+FALLBACK_MAX_STEPS = 500_000      # 一对里所有句子的兜底找窗口, 合起来最多试这么多个(起点, 终点)……
+FALLBACK_MAX_CELLS = 50_000_000   # ……要算重合的窗口, 句长 × 窗口字数合起来最多这么多(SequenceMatcher 的活儿大致跟它成正比)。
+                                  # 超了的那句不找了(targets_too_long), 只少一个诊断数; 放行看的删改口径不受影响。
+                                  # 两个上限一起把一对的兜底压在本地 1 秒上下(合成的最坏情形), 正常长度的帖碰不到
+
 DEFAULT_TIME_KEY = "publish_time"  # 切时间窗看的字段: TV 笔记的发布时间(tvlink.Note.publish_time)
 CHANGED_OUTCOMES = frozenset({"removed", "edited"})
+_GRAM = 4                         # tvlink.grams 的长度
 _TERM_SEP = re.compile(r"[\s\-_·/|（）()【】\[\]+&、，,]+")
 
 
@@ -82,6 +113,8 @@ class CandidateSet:
     source: str = "manual"                       # selected: select_candidate_phrases 挑的; manual: 人给的清单
     selection_pairs: int = 0
     selected_through: datetime | None = None     # 挑词那批里最晚的发布时间
+    skipped_negative_lag: int = 0                # 挑词那批里 lag_days < 0、没用的对
+    skipped_bad_lag_days: int = 0                # 挑词那批里 lag_days 给了但不是数、没用的对
     draft_keys: frozenset[str] = field(default=frozenset(), repr=False)
     published_keys: frozenset[str] = field(default=frozenset(), repr=False)
 
@@ -105,14 +138,33 @@ def _norm_phrases(phrases: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted({p for raw in phrases if (p := fp.normalize(raw))}))
 
 
-def _negative_lag(pair: Mapping[str, Any]) -> bool:
+def _lag_status(pair: Mapping[str, Any]) -> str:
+    """``lag_days`` 属哪种: ``ok``(没给, 或是个不小于 0 的数) / ``negative``(写作台那版晚于发布, DIFF_REV=2 不算) /
+    ``bad``(给了但不是一个有限的数: 空串、文字、NaN、True/False 这种)。数字写成字符串(「3」)照数算。"""
     lag = pair.get("lag_days")
     if lag is None:
-        return False
+        return "ok"
+    if isinstance(lag, bool):
+        return "bad"
     try:
-        return float(lag) < 0
-    except (TypeError, ValueError):
-        return False
+        val = float(lag.strip() if isinstance(lag, str) else lag)
+    except (TypeError, ValueError, OverflowError):
+        return "bad"
+    if not math.isfinite(val):
+        return "bad"
+    return "negative" if val < 0 else "ok"
+
+
+def _category_code(pair: Mapping[str, Any]) -> str | None:
+    """品类代号(去掉首尾空白)。缺、空、全是空白、或者不是字符串 → None: 这一对跳过并计数, 不归进任何一个品类。"""
+    raw = pair.get("category")
+    if not isinstance(raw, str):
+        return None
+    return raw.strip() or None
+
+
+def _norm_len(text: Any) -> int:
+    return len(fp.normalize(tvlink.strip_hashtags(str(text or ""))))
 
 
 def _text_key(text: Any) -> str:
@@ -358,9 +410,17 @@ def select_candidate_phrases(
     """在挑词那批(``split_pairs_by_time(...).select``)上挑候选说法, 并记下这批的来历。
 
     返回的 ``CandidateSet`` 带着这批每一对的稿 / 帖指纹和最晚发布时间; 拿它去 ``evaluate_phrase_edits`` 时,
-    核验那批碰到这批的会被拒绝。其余参数原样传给 ``extract_candidate_phrases``。``lag_days < 0`` 的对不用。
+    核验那批碰到这批的会被拒绝。其余参数原样传给 ``extract_candidate_phrases``。``lag_days < 0`` 的对、``lag_days`` 给了
+    但不是数的对不用, 各记一个数(``skipped_negative_lag`` / ``skipped_bad_lag_days``)。
     """
-    rows = [p for p in select_pairs if not _negative_lag(p)]
+    rows: list[Mapping[str, Any]] = []
+    lag_skips: Counter[str] = Counter()
+    for p in select_pairs:
+        status = _lag_status(p)
+        if status == "ok":
+            rows.append(p)
+        else:
+            lag_skips[status] += 1
     details = extract_candidate_phrases(
         [str(p.get("draft_body") or "") for p in rows],
         [str(p.get("published_body") or "") for p in rows],
@@ -375,6 +435,8 @@ def select_candidate_phrases(
         selected_through=max(times) if times else None,
         draft_keys=frozenset(k for p in rows if (k := _text_key(p.get("draft_body")))),
         published_keys=frozenset(k for p in rows if (k := _text_key(p.get("published_body")))),
+        skipped_negative_lag=lag_skips["negative"],
+        skipped_bad_lag_days=lag_skips["bad"],
     )
 
 
@@ -607,7 +669,121 @@ def _punct_only_flags(d_norms: list[str], clean_pub: str) -> list[bool]:
     return flags
 
 
-def classify_draft_sentences(draft_body: str, published_body: str) -> list[dict[str, Any]]:
+class _FallbackIndex:
+    """兜底找窗口用: 发布帖全部标点片段(去标点)按序接成一串, 记下每片的起点、每个字落在哪一片、每个四字串出现在哪;
+    外加这一对还剩多少算力(``FALLBACK_MAX_STEPS`` / ``FALLBACK_MAX_CELLS``, 一对里各句共用)。"""
+
+    __slots__ = ("joined", "offsets", "frag_at", "gram_pos", "steps_left", "cells_left")
+
+    def __init__(self, texts: list[str]) -> None:
+        self.steps_left = FALLBACK_MAX_STEPS
+        self.cells_left = FALLBACK_MAX_CELLS
+        self.joined = "".join(texts)
+        self.offsets = [0]
+        self.frag_at: list[int] = []
+        for j, t in enumerate(texts):
+            self.offsets.append(self.offsets[-1] + len(t))
+            self.frag_at.extend([j] * len(t))
+        self.gram_pos: dict[str, list[int]] = {}
+        s = self.joined
+        for i in range(len(s) - _GRAM + 1):
+            self.gram_pos.setdefault(s[i : i + _GRAM], []).append(i)
+
+
+def _block_chars(a: str, b: str) -> int:
+    """``a`` 和 ``b`` 按序对齐(SequenceMatcher)后, 两字以上的重合块一共几个字。"""
+    return sum(blk.size for blk in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks() if blk.size >= 2)
+
+
+def _dead_edges(ns: str, index: _FallbackIndex, lo: int, hi: int) -> tuple[dict[int, bool], dict[int, bool]]:
+    """第 lo..hi 片各自当窗口最左 / 最右那片时是不是「死边」: 左死边看这片里面的两字串和它末字接下一片首字,
+    右死边看上一片末字接它首字和这片里面的两字串; 一个都不在 ``ns`` 的两字串里就是死的。"""
+    offsets, text = index.offsets, index.joined
+    bigrams = {ns[i : i + 2] for i in range(len(ns) - 1)}
+    base = max(0, offsets[lo] - 1)
+    live = [text[i : i + 2] in bigrams for i in range(base, min(len(text) - 1, offsets[hi + 1]))]
+
+    def _any_live(i1: int, i2: int) -> bool:   # text[i:i+2], i 在 [i1, i2) 里
+        return any(live[max(i1, base) - base : max(i2, base) - base])
+
+    left = {j: not _any_live(offsets[j], offsets[j + 1]) for j in range(lo, hi + 1)}
+    right = {j: not _any_live(offsets[j] - 1, offsets[j + 1] - 1) for j in range(lo, hi + 1)}
+    return left, right
+
+
+def _fallback_window(ns: str, g: set[str], index: _FallbackIndex, blocked: list[bool]) -> tuple[str, ...] | None:
+    """整句被切成 ≤4 字的碎片、没有一片单独够 ``SENT_ALIGN`` 时的兜底: 在不被别句强归属的连续片段(最多
+    ``max(12, 句长)`` 片)里, 挑四字串过 ``SENT_ALIGN``、两字以上重合块的字数最多、一样多时片数最少、再一样取最靠前
+    的那段。这一对剩下的算力(``FALLBACK_MAX_STEPS`` 个窗口、``FALLBACK_MAX_CELLS`` 字对)不够把这句找完时不找了,
+    回 None(调用方记「太长, 跳过」): 要么整句照原样找完, 要么一个窗口都不算, 不会只找一半。
+
+    下面几处只是少算, 挑出来的那段和逐个起点、逐个长度全拼一遍完全一样:
+      - 起点只看这句的四字串在帖里出现过的那一带: 一个四字串都不含的窗口过不了 ``SENT_ALIGN``。
+      - 四字串随窗口往右长一片就补一片, 不每次重切。
+      - 窗口的字数(到句长封顶)是重合字数的上限; 上限都比不过已有的那段时不算。
+      - 窗口最左(最右)那片连同跨进相邻片的那两个字, 一个两字串都不在这句里(「死边」): 两字以上的重合块碰不到它,
+        去掉它重合字数不变、片数更少, 这个窗口不可能被挑中。只在去掉后还剩 ≥2 片时这样跳(<2 片的窗口本来就不看)。
+    """
+    n_pub = len(blocked)
+    if not g or n_pub < 2:
+        return ()
+    occ = sorted((p, gm) for gm in g for p in index.gram_pos.get(gm, ()))
+    if not occ:
+        return ()
+    max_win = min(n_pub, max(12, len(ns)))
+    offsets, frag_at, text = index.offsets, index.frag_at, index.joined
+    # 窗口 [s, e] 含 p 处那个四字串: s ≤ 它首字那片, e ≥ 它末字那片, 且 e − s < max_win。
+    starts: set[int] = set()
+    for p, _ in occ:
+        starts.update(range(max(0, frag_at[p + _GRAM - 1] - max_win + 1), frag_at[p] + 1))
+    left_dead, right_dead = _dead_edges(ns, index, min(starts), min(n_pub, max(starts) + max_win) - 1)
+
+    occ_pos = [p for p, _ in occ]
+    windows: list[tuple[int, int]] = []
+    cells = 0
+    for start in sorted(starts):
+        if blocked[start]:
+            continue
+        found: set[str] = set()
+        k = bisect_left(occ_pos, offsets[start])
+        for end in range(start, min(n_pub, start + max_win)):
+            if blocked[end]:
+                break
+            index.steps_left -= 1
+            if index.steps_left < 0:
+                return None
+            limit = offsets[end + 1] - _GRAM
+            while k < len(occ) and occ[k][0] <= limit:
+                found.add(occ[k][1])
+                k += 1
+            win_len = end - start + 1
+            if win_len < 2 or not (len(found) / len(g) >= tvlink.SENT_ALIGN):
+                continue
+            if win_len >= 3 and (left_dead[start] or right_dead[end]):
+                continue
+            windows.append((start, end))
+            cells += len(ns) * (offsets[end + 1] - offsets[start])
+            if cells > index.cells_left:
+                return None
+    index.cells_left -= cells
+
+    best_window: tuple[str, ...] = ()
+    best_score: tuple[int, int] = (-1, 0)
+    for start, end in windows:
+        win_len = end - start + 1
+        if (min(len(ns), offsets[end + 1] - offsets[start]), -win_len) <= best_score:
+            continue
+        joined = text[offsets[start] : offsets[end + 1]]
+        score = (_block_chars(ns, joined), -win_len)
+        if score > best_score:
+            best_score = score
+            best_window = (joined,)
+    return best_window
+
+
+def classify_draft_sentences(
+    draft_body: str, published_body: str, *, want_targets: Callable[[str], bool] | None = None
+) -> list[dict[str, Any]]:
     """把一篇稿子的每一句判成 unchanged / punct_only / removed / edited。
 
     切句、「还在不在」都按 tvlink (DIFF_REV=2) 口径。``punct_only`` 是本模块多出来的一档: 只合了句、拆了句或换了
@@ -619,6 +795,12 @@ def classify_draft_sentences(draft_body: str, published_body: str) -> list[dict[
       - 多句合并成一句时按各原句在发布句里的位置切分归属区段，防止合并后另一句保留的词掩盖本句删词；
       - 紧邻且方向一致的短片段（≤4 字、无法构成多个四字串）归回原句；
       - 相邻归属片段按原序合并为连续片段，避免标点正好拆在候选词中间时误判为删词。
+      - 整句被切成 ≤4 字的碎片时走兜底(``_fallback_window``)。
+
+    ``want_targets``: 给了就只给它说要的句子(参数是去了标点的句子)找 ``target_norms``, 别的改过的句子 ``target_norms``
+    是 None —— ``evaluate_phrase_edits`` 只要带说法的句子。判 outcome 不受影响。兜底找窗口超了这一对的算力上限
+    (``FALLBACK_MAX_STEPS`` / ``FALLBACK_MAX_CELLS``)的句子 ``target_norms`` 也是 None, ``targets_too_long`` 为 True。
+    整篇对齐的活儿随字数平方涨, 这里不设上限: 调用方先挡掉太长的稿(``evaluate_phrase_edits`` 按 ``MAX_PAIR_CHARS``)。
 
     ⚠️ 返回的 ``norm_sentence`` / ``target_norms`` 就是稿和帖的原文(去了标点): 只在内存里用, 不打印、不落日志、不进仓。
     """
@@ -690,14 +872,17 @@ def classify_draft_sentences(draft_body: str, published_body: str) -> list[dict[
         if len({d_norms[k] for k in strong_owners[j]}) > 1:
             merged_slices[j] = _partition_merged_fragment(pn, q, strong_owners[j], d_norms, d_grams)
 
+    fallback: _FallbackIndex | None = None
     out: list[dict[str, Any]] = []
     for idx, sent in enumerate(dsents):
         ns = d_norms[idx]
         g = d_grams[idx]
         stratum = (sentence_position(idx, n_draft), length_bucket(len(ns)))
+        target_norms: tuple[str, ...] | None
+        targets_too_long = False
         if not tvlink._kept(sent, pg):
             outcome = "removed"
-            target_norms: tuple[str, ...] = ()
+            target_norms = ()
         elif ns in exact_pub:
             outcome = "unchanged"
             target_norms = (ns,)
@@ -706,7 +891,9 @@ def classify_draft_sentences(draft_body: str, published_body: str) -> list[dict[
             target_norms = (ns,)
         else:
             outcome = "edited"
-            if pub_frags:
+            if want_targets is not None and not want_targets(ns):
+                target_norms = None
+            elif pub_frags:
                 matched: set[int] = set()
                 spans: dict[int, tuple[int, int]] = {}
                 for j in range(n_pub):
@@ -773,39 +960,13 @@ def classify_draft_sentences(draft_body: str, published_body: str) -> list[dict[
                     ]
                     target_norms = _join_contiguous_runs(selected, owner_texts)
                 else:
-                    # Fallback when a sentence was split into tiny (<=4-char) pieces so no
-                    # individual fragment met SENT_ALIGN: among contiguous runs of fragments not
-                    # strongly owned by a different draft sentence, pick the qualifying window
-                    # maximizing order-preserving matched characters (>=2-char blocks) and
-                    # breaking ties by shortest length so trailing unrelated fragments are not
-                    # pulled in.
-                    best_window: tuple[str, ...] = ()
-                    best_score: tuple[int, int] = (-1, 0)
-                    max_win = min(n_pub, max(12, len(ns)))
-                    for start in range(n_pub):
-                        if any(d_norms[o] != ns for o in strong_owners[start]):
-                            continue
-                        parts: list[str] = []
-                        for end in range(start, min(n_pub, start + max_win)):
-                            if any(d_norms[o] != ns for o in strong_owners[end]):
-                                break
-                            parts.append(pub_frags[end][0])
-                            win_len = end - start + 1
-                            if win_len < 2:
-                                continue
-                            joined = "".join(parts)
-                            if not tvlink._kept(sent, tvlink.grams(joined)):
-                                continue
-                            matched_len = sum(
-                                blk.size
-                                for blk in SequenceMatcher(None, ns, joined, autojunk=False).get_matching_blocks()
-                                if blk.size >= 2
-                            )
-                            score = (matched_len, -win_len)
-                            if score > best_score:
-                                best_score = score
-                                best_window = (joined,)
-                    target_norms = best_window
+                    # 兜底: 整句被切成 ≤4 字的碎片, 没有一片单独够 SENT_ALIGN。在不被别句强归属的连续片段里, 找按序
+                    # 重合字数(≥2 字的块)最多、一样多时最短的那段(见 _fallback_window)。
+                    if fallback is None:
+                        fallback = _FallbackIndex([pn for pn, _ in pub_frags])
+                    blocked = [any(d_norms[o] != ns for o in strong_owners[j]) for j in range(n_pub)]
+                    target_norms = _fallback_window(ns, g, fallback, blocked)
+                    targets_too_long = target_norms is None
             else:
                 target_norms = ()
         out.append(
@@ -815,6 +976,7 @@ def classify_draft_sentences(draft_body: str, published_body: str) -> list[dict[
                 "norm_sentence": ns,
                 "outcome": outcome,
                 "target_norms": target_norms,
+                "targets_too_long": targets_too_long,
             }
         )
     return out
@@ -829,6 +991,7 @@ def _new_bucket() -> dict[str, Any]:
         "phrase_punct_only": 0,
         "phrase_word_removed": 0,
         "phrase_word_kept_on_edit": 0,
+        "phrase_word_unaligned": 0,
         "non_phrase_sentences": 0,
         "non_phrase_changed": 0,
         "non_phrase_punct_only": 0,
@@ -857,10 +1020,8 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
 
 
-def _cluster_bootstrap(
-    clusters: list[list[list[int]]], *, resamples: int, alpha: float, seed: int
-) -> tuple[float, float] | None:
-    """按篇整篇重抽样: 每次有放回地抽同样多篇稿, 篇里的句子一起进出, 算一次同层净抬升。回 (alpha, 1−alpha) 分位。
+def _cluster_bootstrap(clusters: list[list[list[int]]], *, resamples: int, seed: int) -> list[float] | None:
+    """按篇整篇重抽样: 每次有放回地抽同样多篇稿, 篇里的句子一起进出, 算一次同层净抬升。回排好序的各次净抬升。
 
     一篇稿里的几句是同一个人改的, 按句子独立抽会把样本量算多; 只有一篇稿时没有区间。"""
     n = len(clusters)
@@ -885,7 +1046,13 @@ def _cluster_bootstrap(
     if len(stats) * 2 < resamples:
         return None
     stats.sort()
-    return _quantile(stats, alpha), _quantile(stats, 1.0 - alpha)
+    return stats
+
+
+def _per_category_alpha(family_alpha: float, compared: int) -> float | None:
+    """多重比较(Bonferroni): 够格比较的品类有 ``compared`` 个, 每个品类的放行线取 ``family_alpha / compared`` 分位。
+    任何一个品类误过线的机会合起来不超过 ``family_alpha``。没有够格的品类时没有线。"""
+    return family_alpha / compared if compared > 0 else None
 
 
 def _r4(v: float | None) -> float | None:
@@ -910,31 +1077,46 @@ def evaluate_phrase_edits(
     """在核验那批上按品类做分层对照干跑, 返回**纯计数、比例与区间**的摘要(不含任何原句、标题、正文或候选说法原文)。
 
     ``pairs``: 核验那批(``split_pairs_by_time(...).verify``), 每项含 ``category``(品类代号) / ``draft_body`` /
-    ``published_body`` / ``time_key`` 指的发布时间; ``lag_days < 0`` 的对跳过(DIFF_REV=2)。
+    ``published_body`` / ``time_key`` 指的发布时间, 可选 ``lag_days``。下面这几种对跳过, 各记一个数, 不报错、不归进别的品类
+    (一对只记第一条原因, 按这个顺序): ``lag_days < 0``(DIFF_REV=2) → ``skipped_negative_lag``; ``lag_days`` 给了但不是数
+    → ``skipped_bad_lag_days``; 品类代号缺、空或不是字符串 → ``skipped_no_category``; 稿或帖去标点后超过 ``MAX_PAIR_CHARS``
+    字 → ``skipped_too_long``。
     ``candidates``: ``select_candidate_phrases`` 在挑词那批上挑的, 或 ``CandidateSet.manual`` 的人工清单。
-    核验那批里有挑词用过的稿或帖, 或者(挑词那批有时间时)有没有时间、不晚于挑词那批的对: 抛 ``SplitViolation``。
+    核验那批(跳过之后剩下的)里有挑词用过的稿或帖, 或者(挑词那批有时间时)有没有时间、不晚于挑词那批的对: 抛 ``SplitViolation``。
 
-    放行只看 ``sentence_changed_lift``(带说法的句子被删或内容被改的比例 − 同层对照的同一比例), 要同时满足:
-    对上的层里有命中的稿 ≥ ``min_hit_drafts`` 篇、匹配覆盖率 ≥ ``min_matched_coverage``、按篇重抽样的净抬升区间下界
-    > ``min_lift_ci_low``。``word_removal_lift`` 一类「说法本身不见了」的数只作诊断。
+    放行只看 ``sentence_changed_lift``(带说法的句子被删或内容被改的比例 − 同层对照的同一比例)。一个品类先要够格:
+    对上的层里有命中的稿 ≥ ``min_hit_drafts`` 篇、匹配覆盖率 ≥ ``min_matched_coverage``、算得出按篇重抽样的区间; 够格的
+    品类有 m 个, 每个的放行线是净抬升的 ``ci_alpha / m`` 分位(``gate_ci_low``)高过 ``min_lift_ci_low``(Bonferroni)。
+    这样各品类其实都没效果时, 有任何一个品类误过线的机会合起来也不超过 ``ci_alpha``, 整体过闸(≥ ``min_categories_for_go``
+    个品类过线)的误放行只会更低。原来每个品类都拿 ``ci_alpha`` 当线, 10 个品类里至少两个误过线约 9%。够格只看命中句的
+    篇数和覆盖, 不看句子改没改, 所以按够格的品类数来分 ``ci_alpha`` 不抬高误放行。``lift_ci_low`` / ``lift_ci_high`` 仍是
+    [``ci_alpha``, 1 − ``ci_alpha``] 分位, 只作描述。``word_removal_lift`` 一类「说法本身不见了」的数只作诊断。
     """
     if not isinstance(candidates, CandidateSet):
         raise TypeError(
             "candidates 要是 CandidateSet: 从数据里挑的走 select_candidate_phrases, 人给的清单用 CandidateSet.manual"
         )
-    rows: list[Mapping[str, Any]] = []
-    skipped_negative_lag = 0
+    rows: list[tuple[str, Mapping[str, Any]]] = []
+    skipped = Counter({"negative_lag": 0, "bad_lag_days": 0, "no_category": 0, "too_long": 0})
     for pair in pairs:
-        if _negative_lag(pair):
-            skipped_negative_lag += 1
+        lag = _lag_status(pair)
+        cat = _category_code(pair)
+        if lag == "negative":
+            skipped["negative_lag"] += 1
+        elif lag == "bad":
+            skipped["bad_lag_days"] += 1
+        elif cat is None:
+            skipped["no_category"] += 1
+        elif max(_norm_len(pair.get("draft_body")), _norm_len(pair.get("published_body"))) > MAX_PAIR_CHARS:
+            skipped["too_long"] += 1
         else:
-            rows.append(pair)
+            rows.append((cat, pair))
 
     # 两种角色合起来比: 核验那批的稿用了挑词那批的帖(或者反过来)也算重叠。
     selection_keys = candidates.draft_keys | candidates.published_keys
     reused = sum(
         1
-        for p in rows
+        for _, p in rows
         if _text_key(p.get("draft_body")) in selection_keys
         or _text_key(p.get("published_body")) in selection_keys
     )
@@ -944,7 +1126,7 @@ def evaluate_phrase_edits(
         )
     if candidates.selected_through is not None:
         not_later = sum(
-            1 for p in rows if (t := _pair_time(p, time_key)) is None or t <= candidates.selected_through
+            1 for _, p in rows if (t := _pair_time(p, time_key)) is None or t <= candidates.selected_through
         )
         if not_later:
             raise SplitViolation(
@@ -960,12 +1142,15 @@ def evaluate_phrase_edits(
     phrases = _norm_phrases(candidates.phrases)
     by_cat: dict[str, dict[str, Any]] = {}
 
-    for pair in rows:
-        cat = str(pair.get("category") or "未分类").strip() or "未分类"
+    def _has_phrase(ns: str) -> bool:
+        return any(np in ns for np in phrases)
+
+    for cat, pair in rows:
         b = by_cat.setdefault(cat, _new_bucket())
         b["pairs"] += 1
         draft = str(pair.get("draft_body") or "")
-        classified = classify_draft_sentences(draft, str(pair.get("published_body") or ""))
+        # 只有带说法的句子要看「说法还在不在」, 别的句子不找发布帖里对应的片段(找了也不用)。
+        classified = classify_draft_sentences(draft, str(pair.get("published_body") or ""), want_targets=_has_phrase)
         if not classified:
             continue
         tallies = b["clusters"].setdefault(_text_key(draft), {})
@@ -984,7 +1169,9 @@ def evaluate_phrase_edits(
                 if changed:
                     b["phrase_sentence_changed"] += 1
                     t[1] += 1
-                    if not all(any(np in frag for frag in item["target_norms"]) for np in matched):
+                    if item["targets_too_long"]:
+                        b["phrase_word_unaligned"] += 1
+                    elif not all(any(np in frag for frag in item["target_norms"]) for np in matched):
                         b["phrase_word_removed"] += 1
                         t[2] += 1
                     else:
@@ -999,7 +1186,7 @@ def evaluate_phrase_edits(
                     t[4] += 1
 
     categories_out: dict[str, dict[str, Any]] = {}
-    passing_categories = 0
+    gate_inputs: dict[str, list[float] | None] = {}
     for cat in sorted(by_cat):
         b = by_cat[cat]
         strata: dict[tuple[str, str], list[int]] = {}
@@ -1031,21 +1218,20 @@ def evaluate_phrase_edits(
 
         changed_res = _lift(matched_tot, 1)
         word_res = _lift(matched_tot, 2)
-        ci = (
-            _cluster_bootstrap(clusters, resamples=int(resamples), alpha=eff_alpha, seed=int(seed))
+        boot = (
+            _cluster_bootstrap(clusters, resamples=int(resamples), seed=int(seed))
             if changed_res is not None
             else None
         )
         coverage = (matched_hits / hits) if hits else None
-        passed = bool(
+        # 够格只看命中句的篇数、覆盖和区间算不算得出 —— 都不看句子改没改。
+        eligible = bool(
             matched_hit_drafts >= eff_min_hit_drafts
             and coverage is not None
             and coverage >= eff_min_cov
-            and ci is not None
-            and ci[0] > min_lift_ci_low
+            and boot is not None
         )
-        if passed:
-            passing_categories += 1
+        gate_inputs[cat] = boot if eligible else None
 
         categories_out[cat] = {
             "pairs": b["pairs"],
@@ -1068,27 +1254,47 @@ def evaluate_phrase_edits(
             "matched_sentence_changed_rate": _r4(sum(a[1] for a in matched_tot) / matched_hits if matched_hits else None),
             "stratum_baseline_changed_rate": _r4(changed_res[1] if changed_res else None),
             "sentence_changed_lift": _r4(changed_res[0] if changed_res else None),
-            "lift_ci_low": _r4(ci[0] if ci else None),
-            "lift_ci_high": _r4(ci[1] if ci else None),
-            # 诊断: 「说法本身不见了」, 不用来放行(见模块说明第 4 条)
+            "lift_ci_low": _r4(_quantile(boot, eff_alpha) if boot else None),
+            "lift_ci_high": _r4(_quantile(boot, 1.0 - eff_alpha) if boot else None),
+            # 诊断: 「说法本身不见了」, 不用来放行(见模块说明第 4 条)。改过但对齐超了算力上限的命中句(phrase_word_unaligned)
+            # 两边都不算: 有它时 phrase_removed_rate 偏低。
             "phrase_word_removed": b["phrase_word_removed"],
             "phrase_word_kept_on_edit": b["phrase_word_kept_on_edit"],
+            "phrase_word_unaligned": b["phrase_word_unaligned"],
             "phrase_removed_rate": _r4(b["phrase_word_removed"] / hits if hits else None),
             "matched_phrase_removed_rate": _r4(sum(a[2] for a in matched_tot) / matched_hits if matched_hits else None),
             "word_removal_lift": _r4(word_res[0] if word_res else None),
-            "passed_category_gate": passed,
+            "gate_eligible": eligible,
         }
 
+    compared = sum(1 for boot in gate_inputs.values() if boot is not None)
+    alpha_each = _per_category_alpha(eff_alpha, compared)
+    passing_categories = 0
+    for cat, row in categories_out.items():
+        boot = gate_inputs[cat]
+        gate_low = _quantile(boot, alpha_each) if boot is not None and alpha_each is not None else None
+        passed = gate_low is not None and gate_low > min_lift_ci_low
+        passing_categories += passed
+        row["gate_ci_low"] = _r4(gate_low)
+        row["passed_category_gate"] = passed
+
     return {
+        "dryrun_rev": DRYRUN_REV,
         "diff_rev": DIFF_REV,
         "gate_metric": "sentence_changed_lift",
         "candidate_source": candidates.source,
         "selection_pairs": candidates.selection_pairs,
+        "selection_skipped_negative_lag": candidates.skipped_negative_lag,
+        "selection_skipped_bad_lag_days": candidates.skipped_bad_lag_days,
         "phrase_count": len(phrases),
         "total_pairs": sum(c["pairs"] for c in categories_out.values()),
-        "skipped_negative_lag": skipped_negative_lag,
+        "skipped_negative_lag": skipped["negative_lag"],
+        "skipped_bad_lag_days": skipped["bad_lag_days"],
+        "skipped_no_category": skipped["no_category"],
+        "skipped_too_long": skipped["too_long"],
         "total_sentences": sum(c["total_sentences"] for c in categories_out.values()),
         "total_phrase_hits": sum(c["phrase_hits"] for c in categories_out.values()),
+        "total_phrase_word_unaligned": sum(c["phrase_word_unaligned"] for c in categories_out.values()),
         "thresholds": {
             "min_stratum_controls": eff_min_controls,
             "min_stratum_control_drafts": eff_min_control_drafts,
@@ -1096,8 +1302,14 @@ def evaluate_phrase_edits(
             "min_matched_coverage": eff_min_cov,
             "min_lift_ci_low": min_lift_ci_low,
             "ci_alpha": eff_alpha,
+            "multiple_comparison": MULTIPLE_COMPARISON,
+            "compared_categories": compared,
+            "ci_alpha_per_category": alpha_each,
             "resamples": int(resamples),
             "min_categories_for_go": eff_min_cats,
+            "max_pair_chars": MAX_PAIR_CHARS,
+            "fallback_max_steps": FALLBACK_MAX_STEPS,
+            "fallback_max_cells": FALLBACK_MAX_CELLS,
         },
         "passing_categories": passing_categories,
         "gate_passed": passing_categories >= eff_min_cats,
