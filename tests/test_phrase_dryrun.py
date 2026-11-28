@@ -3,6 +3,8 @@
 aw#179 review 之后补的几条统计口径各有一条测试钉住:
 挑词 / 核验两批不重叠(F1)、每层对照各自够数(F2)、按篇重抽样的区间(F3)、只动标点不算改(漏掉的第 2 条)、
 候选说法去重叠碎片和品牌 / 产品叫法(漏掉的第 1 条)、模块不接线(F5)。
+W-62 ① 跑数之前补的三条(品类多时的多重比较、切碎又改字时的速度、脏品类和 lag_days)在文件末尾, 每条都带一个
+「把修的那处改回去, 测试就红」的变异检查。
 """
 
 from __future__ import annotations
@@ -10,7 +12,10 @@ from __future__ import annotations
 import ast
 import json
 import random
+import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import pytest
@@ -841,3 +846,412 @@ def test_phrase_dryrun_has_no_llm_or_db_imports():
                 assert alias.name.split(".")[0] not in forbidden
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in forbidden
+
+
+# ── W-62 ①: 品类多时的多重比较 ─────────────────────────────────────────────────────────────
+
+def _category_with_effect(cat: str, n_drafts: int, n_changed: int) -> list[dict]:
+    """每篇一句带说法的中段句、一句不带说法的中段对照句; 前 n_changed 篇的带说法句被整句重写, 对照句一句没改。
+    按篇重抽样时净抬升 = 抽到的篇里被改的比例, 抽不到被改的篇时是 0: 机会 (1 − n_changed / n_drafts) ^ n_drafts。"""
+    rows = []
+    for i in range(n_drafts):
+        hit = f"老实讲第{i}篇的中段日常记录句子写完"
+        hit_pub = f"整句换成了别的写法第{i}篇中段那句" if i < n_changed else hit
+        ctrl = f"不含说法的中段日常记录句子第{i}篇写完"
+        head, tail = f"开场写一句普通的合成开头第{i}篇。", "结尾写一句普通收束。"
+        rows.append({
+            "category": cat,
+            "draft_body": f"{head}{hit}。{ctrl}。{tail}",
+            "published_body": f"{head}{hit_pub}。{ctrl}。{tail}",
+        })
+    return rows
+
+
+def _borderline_categories(n_cats: int) -> list[dict]:
+    # 10 篇里 3 篇被改: 抽不到被改的篇的机会 0.7^10 ≈ 2.8%, 落在单侧 5% 和 5% / 10 之间
+    return [row for c in range(n_cats) for row in _category_with_effect(f"CAT_{c}", 10, 3)]
+
+
+def test_many_borderline_categories_do_not_pass_after_bonferroni():
+    """10 个品类各自都「勉强过线」(单侧 5% 的下界 > 0): 原来的单品类线让 10 个都过、整体放行; 按 Bonferroni 每个
+    取 5% / 10 的分位, 一个都不过。摘要的 thresholds 里回显方法、参与比较的品类数和每个品类用的分位。"""
+    res = pd.evaluate_phrase_edits(_borderline_categories(10), _manual("老实讲"))
+    th = res["thresholds"]
+    assert th["multiple_comparison"] == "bonferroni"
+    assert th["compared_categories"] == 10
+    assert th["ci_alpha"] == pd.LIFT_CI_ALPHA
+    assert th["ci_alpha_per_category"] == pytest.approx(pd.LIFT_CI_ALPHA / 10)
+    assert th["min_categories_for_go"] == pd.MIN_CATEGORIES_FOR_GO == 2
+    assert res["dryrun_rev"] == pd.DRYRUN_REV == 2
+    for c in res["categories"].values():
+        assert c["gate_eligible"] is True
+        assert c["sentence_changed_lift"] == 0.3
+        assert c["lift_ci_low"] > 0.0             # 描述用的区间照旧: 单看一个品类是过线的
+        assert c["gate_ci_low"] == 0.0            # 放行用的线: α / 10 分位
+        assert c["passed_category_gate"] is False
+    assert res["passing_categories"] == 0
+    assert res["gate_passed"] is False
+
+
+def test_bonferroni_mutation_is_caught(monkeypatch):
+    """变异检查: 把每个品类的线改回不分(α / m → α), 上一条的 10 个勉强过线的品类就全过、整体放行。"""
+    monkeypatch.setattr(pd, "_per_category_alpha", lambda family_alpha, compared: family_alpha)
+    res = pd.evaluate_phrase_edits(_borderline_categories(10), _manual("老实讲"))
+    assert res["passing_categories"] == 10
+    assert res["gate_passed"] is True
+
+
+def test_strong_categories_still_pass_among_many():
+    """两个品类效果明显(10 篇里 8 篇被改), 另外 8 个勉强过线: 按 10 个品类分了线, 明显的两个照样过、整体放行。
+    没有命中的品类不参与比较(够格只看命中和覆盖, 不看改没改), 不把线压得更低。"""
+    pairs = _category_with_effect("CAT_S1", 10, 8) + _category_with_effect("CAT_S2", 10, 8) + _borderline_categories(8)
+    for c in range(3):   # 没有带说法的句子的品类
+        pairs += [{"category": f"CAT_EMPTY{c}", "draft_body": r["draft_body"].replace("老实讲", "这一次"),
+                   "published_body": r["published_body"].replace("老实讲", "这一次")}
+                  for r in _category_with_effect("X", 6, 0)]
+    res = pd.evaluate_phrase_edits(pairs, _manual("老实讲"))
+    assert res["thresholds"]["compared_categories"] == 10
+    assert res["categories"]["CAT_EMPTY0"]["gate_eligible"] is False
+    assert res["categories"]["CAT_EMPTY0"]["gate_ci_low"] is None
+    assert [k for k, c in res["categories"].items() if c["passed_category_gate"]] == ["CAT_S1", "CAT_S2"]
+    assert res["gate_passed"] is True
+
+
+def test_single_category_line_is_unchanged():
+    """只有一个品类够格时 m = 1, 线就是原来的单侧 5%: gate_ci_low 等于 lift_ci_low。"""
+    res = pd.evaluate_phrase_edits(_category_with_effect("CAT_A", 10, 3), _manual("老实讲"), min_categories_for_go=1)
+    c = res["categories"]["CAT_A"]
+    assert res["thresholds"]["compared_categories"] == 1
+    assert res["thresholds"]["ci_alpha_per_category"] == pd.LIFT_CI_ALPHA
+    assert c["gate_ci_low"] == c["lift_ci_low"] > 0.0
+    assert c["passed_category_gate"] is True and res["gate_passed"] is True
+
+
+# ── W-62 ①: 切碎又改字时的速度 ─────────────────────────────────────────────────────────────
+
+def _chopped_post(seed: int, n_sent: int, lo: int, hi: int, *, phrase: str = "", reword: float = 0.15,
+                  phrase_every: int = 1, pool: str = _POOL):
+    """长句(只用逗号连着, 不断句)的合成稿; 发布版每句改掉约 15% 的字(换、加、删各三分之一), 再每 1~4 个字切一刀。
+    给了 ``phrase`` 时第 0、``phrase_every``、2 × ``phrase_every`` …… 句插进去(默认每句都插)。字从 ``pool`` 里随机挑。"""
+    rng = random.Random(seed)
+    sents = []
+    for i in range(n_sent):
+        s = "".join(rng.choice(pool) for _ in range(rng.randint(lo, hi)))
+        if phrase and i % phrase_every == 0:
+            pos = rng.randint(0, len(s))
+            s = s[:pos] + phrase + s[pos:]
+        sents.append(s)
+    out = []
+    for s in sents:
+        for ch in s:
+            r = rng.random()
+            if r < reword / 3:
+                out.append(rng.choice(pool))
+            elif r < 2 * reword / 3:
+                out.append(ch + rng.choice(pool))
+            elif r >= reword:
+                out.append(ch)
+    pub = "".join(out)
+    pieces, i = [], 0
+    while i < len(pub):
+        k = rng.randint(1, 4)
+        pieces.append(pub[i:i + k])
+        i += k
+    draft = "。".join("，".join(s[j:j + 15] for j in range(0, len(s), 15)) for s in sents) + "。"
+    return draft, "～".join(pieces) + "。"
+
+
+# 切碎又改字的两篇, 每句都带说法: (种子, 句数, 句长下限, 句长上限, 改过的句数)。
+# many: 16 句、去标点约 1950 字, 不设上限时要试约 81 万个窗口(吃 FALLBACK_MAX_STEPS);
+# long: 6 句 150~200 字的长句、约 1090 字, 要算约 6900 万字对(吃 FALLBACK_MAX_CELLS; 上一版 5000 万时跳一句)。
+_CHOPPED_POSTS = {"many": (1, 16, 80, 160, 10), "long": (3, 6, 150, 200, 5)}
+
+
+def _run_chopped_post(name: str) -> tuple[float, list[dict], dict]:
+    """回 (判句花的秒数, 判句结果, 品类摘要)。"""
+    seed, n_sent, lo, hi, _ = _CHOPPED_POSTS[name]
+    draft, pub = _chopped_post(seed, n_sent, lo, hi, phrase="合成口头禅")
+    assert len(pd.fp.normalize(draft)) <= pd.MAX_PAIR_CHARS
+    t0 = time.perf_counter()
+    out = pd.classify_draft_sentences(draft, pub)
+    elapsed = time.perf_counter() - t0
+    res = pd.evaluate_phrase_edits(
+        [{"category": "CAT_A", "draft_body": draft, "published_body": pub}], _manual("合成口头禅"),
+        min_categories_for_go=1, resamples=50,
+    )
+    return elapsed, out, res["categories"]["CAT_A"]
+
+
+@pytest.mark.parametrize("name", sorted(_CHOPPED_POSTS))
+def test_long_chopped_and_reworded_post_is_fast(name):
+    """发布版每 1~4 字切一刀又改了一成多的字: 原来兜底要把每个起点、每个长度都拼一遍, many 那篇本地约 50 秒; 现在两篇
+    本地都在 0.5 秒以内, 这里给 2 秒(CI 机器慢)。改过的句子都要在算力上限以内找到对应片段、一句都不跳: 快是因为剪枝,
+    不是因为上限把活儿跳了(下一条把上限缩到十分之一, 这里就红)。"""
+    n_sent, n_edited = _CHOPPED_POSTS[name][1], _CHOPPED_POSTS[name][4]
+    elapsed, out, c = _run_chopped_post(name)
+    assert elapsed < 2.0, f"切碎又改字的长帖花了 {elapsed:.2f} 秒"
+    assert len(out) == n_sent and {x["outcome"] for x in out} <= {"edited", "removed"}
+    edited = [x for x in out if x["outcome"] == "edited"]
+    assert len(edited) == n_edited
+    assert not any(x["targets_too_long"] for x in out)
+    assert all(x["target_norms"] for x in edited)
+    assert c["phrase_hits"] == c["phrase_sentence_changed"] == n_sent
+    assert c["phrase_word_unaligned"] == 0
+    assert c["phrase_word_removed"] + c["phrase_word_kept_on_edit"] == n_sent
+
+
+@pytest.mark.parametrize(
+    "name, budget, factor",
+    [("many", "FALLBACK_MAX_STEPS", 10), ("many", "FALLBACK_MAX_CELLS", 10), ("long", "FALLBACK_MAX_CELLS", 10),
+     ("long", "FALLBACK_MAX_CELLS", 3)],
+)
+def test_long_post_budget_mutation_is_caught(monkeypatch, name, budget, factor):
+    """变异检查: 把那篇吃的那个算力上限缩小, 它就有改过的句子跳过不找(targets_too_long), 摘要里 phrase_word_unaligned
+    不是 0 —— 上一条要求一句都不跳, 所以它会红。窗口数缩到十分之一、字对缩到三分之一, 正好是上一版的 50 万 / 5000 万。"""
+    monkeypatch.setattr(pd, budget, getattr(pd, budget) // factor)
+    _, out, c = _run_chopped_post(name)
+    n_sent = _CHOPPED_POSTS[name][1]
+    assert any(x["targets_too_long"] for x in out)
+    assert c["phrase_word_unaligned"] > 0
+    assert c["phrase_word_removed"] + c["phrase_word_kept_on_edit"] + c["phrase_word_unaligned"] == n_sent
+
+
+def _count_block_calls(monkeypatch) -> list[int]:
+    calls = [0]
+    real = pd._block_chars
+
+    def counting(a, b):
+        calls[0] += 1
+        return real(a, b)
+
+    monkeypatch.setattr(pd, "_block_chars", counting)
+    return calls
+
+
+def test_fallback_pruning_keeps_results_and_is_load_bearing(monkeypatch):
+    """兜底找窗口少算的那几处不改结果: 把「死边」剪枝关掉(变异)、算力上限放到很大, 每句判法和对应片段一模一样;
+    但要算重合的窗口多出好几倍 —— 剪枝是真在干活的那一处。"""
+    draft, pub = _chopped_post(1, 6, 40, 80)
+    calls = _count_block_calls(monkeypatch)
+    pruned = pd.classify_draft_sentences(draft, pub)
+    pruned_calls = calls[0]
+    assert not any(x["targets_too_long"] for x in pruned)
+    assert sum(1 for x in pruned if x["outcome"] == "edited" and x["target_norms"]) >= 3
+
+    monkeypatch.setattr(pd, "FALLBACK_MAX_STEPS", 10**9)
+    monkeypatch.setattr(pd, "FALLBACK_MAX_CELLS", 10**12)
+    monkeypatch.setattr(pd, "_dead_edges", lambda ns, index, lo, hi: ({j: False for j in range(lo, hi + 1)},) * 2)
+    calls[0] = 0
+    unpruned = pd.classify_draft_sentences(draft, pub)
+    assert unpruned == pruned
+    assert calls[0] >= 5 * pruned_calls
+
+
+def _exhaustive_fallback(published_body: str, calls: list[int]):
+    """参照: 合进来那版(4b4abed)的兜底原样搬过来 —— 每个起点、每个长度都拼一遍, 四字串过 SENT_ALIGN 的窗口里挑两字以上
+    重合块字数最多、一样多时片数最少、再一样取最靠前的那段。片段从发布帖自己切, 不用 _FallbackIndex; 重合直接用
+    SequenceMatcher 算, 不用 _block_chars: 被比的那边哪处写错, 这边都不跟着错。``calls`` 记 [调用次数, 找到窗口的次数]。"""
+    frags = [n for raw in pd.tvlink._SENT_SPLIT.split(pd.tvlink.strip_hashtags(published_body)) if (n := pd.fp.normalize(raw))]
+
+    def ref(ns, g, index, blocked):
+        assert len(blocked) == len(frags)
+        calls[0] += 1
+        n_pub = len(frags)
+        best_window: tuple[str, ...] = ()
+        best_score = (-1, 0)
+        max_win = min(n_pub, max(12, len(ns)))
+        for start in range(n_pub):
+            if blocked[start]:
+                continue
+            parts: list[str] = []
+            for end in range(start, min(n_pub, start + max_win)):
+                if blocked[end]:
+                    break
+                parts.append(frags[end])
+                win_len = end - start + 1
+                if win_len < 2:
+                    continue
+                joined = "".join(parts)
+                if not pd.tvlink._kept(ns, pd.tvlink.grams(joined)):
+                    continue
+                blocks = SequenceMatcher(None, ns, joined, autojunk=False).get_matching_blocks()
+                score = (sum(b.size for b in blocks if b.size >= 2), -win_len)
+                if score > best_score:
+                    best_score = score
+                    best_window = (joined,)
+        calls[1] += bool(best_window)
+        return best_window
+
+    return ref
+
+
+# 兜底等价性用的小字表: 两三个字时跨片的两字串(死边)、重合一样多的平局和窗口伸出去半个四字串都常碰到。
+_EQUIV_POOLS = ("ab", "abc", _POOL[:8], _POOL[:24])
+
+
+def test_fallback_window_matches_exhaustive_search(monkeypatch):
+    """``_fallback_window`` 说它挑出来的那段和逐个起点、逐个长度全拼一遍完全一样。随机拼 200 对短稿(1~4 句、每句 6~16 字,
+    发布版改四成字再每 1~4 字切一刀), 算力上限放到很大, 每对的判句结果要和把兜底换成上面那个参照时一模一样。
+    上面那条只拿一篇、只关掉死边比自己, 四字串只算整个落在窗口里的、上限比不过就不算、左死边算不算跨进下一片的那两个字,
+    这几处改一个字它都照样过; 这里本地各有 10~40 多对对不上(平局取最靠前、窗口片数上限 12 改一个字也有几对)。"""
+    monkeypatch.setattr(pd, "FALLBACK_MAX_STEPS", 10**12)
+    monkeypatch.setattr(pd, "FALLBACK_MAX_CELLS", 10**15)
+    calls = [0, 0]
+    diffs = []
+    for seed in range(200):
+        rng = random.Random(seed)
+        pool = rng.choice(_EQUIV_POOLS)
+        draft, pub = _chopped_post(seed, rng.randint(1, 4), 6, 16, reword=0.4, pool=pool)
+        got = pd.classify_draft_sentences(draft, pub)
+        assert not any(x["targets_too_long"] for x in got)
+        with monkeypatch.context() as m:
+            m.setattr(pd, "_fallback_window", _exhaustive_fallback(pub, calls))
+            want = pd.classify_draft_sentences(draft, pub)
+        if got != want:
+            diffs.append((seed, pool))
+    assert not diffs, f"{len(diffs)} 对和逐个全拼的结果不一样, 前几对的种子: {diffs[:5]}"
+    # 生成的样本要真走到兜底、真挑出窗口, 不然上面那条是空过
+    assert calls[0] >= 150 and calls[1] >= 150, calls
+
+
+def test_only_phrase_sentences_get_targets():
+    """``want_targets`` 只决定给哪几句找对应片段: 判法不变, 没要的改过的句子 target_norms 是 None。"""
+    draft, pub = _chopped_post(2, 6, 30, 50)
+    full = pd.classify_draft_sentences(draft, pub)
+    edited = [x["index"] for x in full if x["outcome"] == "edited"]
+    assert len(edited) >= 2
+    wanted = full[edited[0]]["norm_sentence"]
+    some = pd.classify_draft_sentences(draft, pub, want_targets=lambda ns: ns == wanted)
+    assert [x["outcome"] for x in some] == [x["outcome"] for x in full]
+    assert some[edited[0]] == full[edited[0]] and full[edited[0]]["target_norms"]
+    assert all(some[i]["target_norms"] is None and full[i]["target_norms"] for i in edited[1:])
+
+
+def test_fallback_budget_skips_alignment_but_not_the_gate(monkeypatch):
+    """一对的兜底算力用完(变异出一个很小的上限): 那几句不找对应片段, 记 targets_too_long / phrase_word_unaligned;
+    放行看的删改口径(命中句改没改、净抬升、过不过线)和算力够时一模一样。"""
+    pairs = []
+    for i in range(8):
+        draft, pub = _chopped_post(10 + i, 5, 30, 50, phrase="合成口头禅")
+        pairs.append({"category": "CAT_A", "draft_body": draft, "published_body": pub})
+    full = pd.evaluate_phrase_edits(pairs, _manual("合成口头禅"), min_categories_for_go=1, resamples=200)
+    assert full["total_phrase_word_unaligned"] == 0
+
+    monkeypatch.setattr(pd, "FALLBACK_MAX_CELLS", 1)
+    out = pd.classify_draft_sentences(pairs[0]["draft_body"], pairs[0]["published_body"])
+    assert any(x["targets_too_long"] and x["target_norms"] is None for x in out)
+    tight = pd.evaluate_phrase_edits(pairs, _manual("合成口头禅"), min_categories_for_go=1, resamples=200)
+    a, b = full["categories"]["CAT_A"], tight["categories"]["CAT_A"]
+    assert b["phrase_word_unaligned"] > 0 and tight["total_phrase_word_unaligned"] == b["phrase_word_unaligned"]
+    for key in ("phrase_hits", "phrase_sentence_changed", "sentence_changed_lift", "lift_ci_low", "gate_ci_low",
+                "passed_category_gate", "non_phrase_changed"):
+        assert a[key] == b[key]
+    assert b["phrase_word_removed"] + b["phrase_word_kept_on_edit"] + b["phrase_word_unaligned"] == b["phrase_sentence_changed"]
+
+
+def test_unaligned_hits_in_matched_strata_are_reported(monkeypatch):
+    """没对齐的命中句还在命中句数里、却不算「说法不见了」, 会压低 matched_phrase_removed_rate 和 word_removal_lift。
+    落在对上的层里的那部分单独回显(matched_phrase_word_unaligned), 读诊断数的人看得出要不要打折。"""
+    pairs = []
+    for i in range(8):
+        draft, pub = _chopped_post(20 + i, 6, 30, 50, phrase="合成口头禅", phrase_every=2)
+        pairs.append({"category": "CAT_A", "draft_body": draft, "published_body": pub})
+    kw = dict(min_stratum_controls=1, min_stratum_control_drafts=1, min_categories_for_go=1, resamples=200)
+    full = pd.evaluate_phrase_edits(pairs, _manual("合成口头禅"), **kw)["categories"]["CAT_A"]
+    assert full["matched_strata"] >= 1 and full["matched_phrase_hits"] > 0
+    assert full["phrase_word_unaligned"] == full["matched_phrase_word_unaligned"] == 0
+    assert full["matched_phrase_removed_rate"] > 0
+
+    monkeypatch.setattr(pd, "FALLBACK_MAX_CELLS", 1)
+    tight = pd.evaluate_phrase_edits(pairs, _manual("合成口头禅"), **kw)["categories"]["CAT_A"]
+    assert 0 < tight["matched_phrase_word_unaligned"] <= tight["phrase_word_unaligned"]
+    assert tight["matched_phrase_removed_rate"] < full["matched_phrase_removed_rate"]
+    assert tight["word_removal_lift"] < full["word_removal_lift"]
+    assert tight["sentence_changed_lift"] == full["sentence_changed_lift"]
+
+
+def test_too_long_pairs_are_skipped_and_counted(monkeypatch):
+    """稿或帖去标点后超过 MAX_PAIR_CHARS 字: 这一对不核验, 记 skipped_too_long, 不进任何品类。"""
+    short = {"category": "CAT_A", "draft_body": "开场写一句普通的合成开头。中段写一句普通的合成句子。",
+             "published_body": "开场写一句普通的合成开头。中段写一句普通的合成句子。"}
+    long_pub = dict(short, published_body=short["published_body"] + "补一句很长的合成正文" * 5)
+    long_draft = dict(short, category="CAT_B", draft_body=short["draft_body"] + "补一句很长的合成正文" * 5)
+    monkeypatch.setattr(pd, "MAX_PAIR_CHARS", 40)
+    res = pd.evaluate_phrase_edits([short, long_pub, long_draft], _manual("老实讲"))
+    assert res["skipped_too_long"] == 2
+    assert res["total_pairs"] == 1 and list(res["categories"]) == ["CAT_A"]
+    assert res["thresholds"]["max_pair_chars"] == 40
+
+
+# ── W-62 ①: 脏品类和 lag_days ─────────────────────────────────────────────────────────────
+
+_NO_CATEGORY = [{}, {"category": None}, {"category": ""}, {"category": "   "}, {"category": 7}, {"category": ["CAT_A"]}]
+
+
+def test_missing_or_empty_category_is_skipped_and_counted():
+    """品类代号缺、空、全是空白或不是字符串: 跳过并计数, 不报错, 也不归进「未分类」这种看着像品类的桶。"""
+    base = _category_with_effect("CAT_A", 1, 0)[0]
+    pairs = [dict({k: v for k, v in base.items() if k != "category"}, **extra) for extra in _NO_CATEGORY]
+    pairs.append(base)
+    res = pd.evaluate_phrase_edits(pairs, _manual("老实讲"))
+    assert res["skipped_no_category"] == len(_NO_CATEGORY)
+    assert list(res["categories"]) == ["CAT_A"]
+    assert res["total_pairs"] == 1
+    # 首尾空白只是格式: 去掉后是同一个品类
+    res2 = pd.evaluate_phrase_edits([dict(base, category="  CAT_A ")], _manual("老实讲"))
+    assert list(res2["categories"]) == ["CAT_A"] and res2["skipped_no_category"] == 0
+
+
+def test_missing_category_mutation_is_caught(monkeypatch):
+    """变异检查: 缺品类的对照原来那样归进「未分类」, 它就成了第二个过线的品类, 整体放行; 现在只有一个品类, 不放行。"""
+    pairs = _category_with_effect("CAT_A", 10, 8)
+    pairs += [{k: v for k, v in r.items() if k != "category"} for r in _category_with_effect("X", 10, 8)]
+    res = pd.evaluate_phrase_edits(pairs, _manual("老实讲"))
+    assert res["skipped_no_category"] == 10
+    assert res["passing_categories"] == 1 and res["gate_passed"] is False
+
+    monkeypatch.setattr(pd, "_category_code", lambda pair: str(pair.get("category") or "未分类").strip() or "未分类")
+    mutated = pd.evaluate_phrase_edits(pairs, _manual("老实讲"))
+    assert mutated["passing_categories"] == 2 and mutated["gate_passed"] is True
+
+
+_BAD_LAGS = ["abc", "", "  ", float("nan"), float("inf"), True, [1], {"d": 1}]
+_OK_LAGS = [None, 0, 3, 2.5, "4", " 1 ", Decimal("1.5")]
+
+
+def test_non_numeric_lag_days_is_skipped_and_counted():
+    """lag_days 给了但不是一个有限的数: 跳过并计数(原来当成没给, 照样进核验); 数字写成字符串照数算, 没给照常用。"""
+    base = _category_with_effect("CAT_A", 1, 0)[0]
+    pairs = [dict(base, lag_days=v) for v in _BAD_LAGS + _OK_LAGS + ["-1", -2]]
+    pairs.append({k: v for k, v in base.items()})          # 没有 lag_days 这个键
+    res = pd.evaluate_phrase_edits(pairs, _manual("老实讲"))
+    assert res["skipped_bad_lag_days"] == len(_BAD_LAGS)
+    assert res["skipped_negative_lag"] == 2
+    assert res["total_pairs"] == len(_OK_LAGS) + 1
+
+
+def test_non_numeric_lag_days_mutation_is_caught(monkeypatch):
+    """变异检查: 把「不是数」改回原来的「当成没给」, 那几对就又进了核验。"""
+    base = _category_with_effect("CAT_A", 1, 0)[0]
+    pairs = [dict(base, lag_days=v) for v in _BAD_LAGS]
+    assert pd.evaluate_phrase_edits(pairs, _manual("老实讲"))["total_pairs"] == 0
+
+    real = pd._lag_status
+    monkeypatch.setattr(pd, "_lag_status", lambda pair: "ok" if real(pair) == "bad" else real(pair))
+    assert pd.evaluate_phrase_edits(pairs, _manual("老实讲"))["total_pairs"] == len(_BAD_LAGS)
+
+
+def test_selection_skips_bad_lag_days_and_reports_counts():
+    """挑词那批也一样: lag_days < 0 和不是数的对不用, 各记一个数, 核验摘要里回显。"""
+    select = [
+        {"draft_body": f"挑词批的合成稿子第{i}篇写了一段日常记录。", "published_body": f"挑词批的合成帖子第{i}篇。",
+         "publish_time": T0 + timedelta(days=i), "lag_days": lag}
+        for i, lag in enumerate([1, "abc", -3, None, float("nan")])
+    ]
+    cands = pd.select_candidate_phrases(select, min_draft_docs=1)
+    assert cands.selection_pairs == 2
+    assert (cands.skipped_negative_lag, cands.skipped_bad_lag_days) == (1, 2)
+    later = {"category": "CAT_A", "draft_body": "核验批的合成稿子写了一段全新的日常记录。",
+             "published_body": "核验批的合成帖子发了一段全新的日常记录。", "publish_time": T0 + timedelta(days=30)}
+    res = pd.evaluate_phrase_edits([later], cands)
+    assert (res["selection_skipped_negative_lag"], res["selection_skipped_bad_lag_days"]) == (1, 2)
