@@ -15,6 +15,7 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import pytest
@@ -929,13 +930,13 @@ def test_single_category_line_is_unchanged():
 # ── W-62 ①: 切碎又改字时的速度 ─────────────────────────────────────────────────────────────
 
 def _chopped_post(seed: int, n_sent: int, lo: int, hi: int, *, phrase: str = "", reword: float = 0.15,
-                  phrase_every: int = 1):
+                  phrase_every: int = 1, pool: str = _POOL):
     """长句(只用逗号连着, 不断句)的合成稿; 发布版每句改掉约 15% 的字(换、加、删各三分之一), 再每 1~4 个字切一刀。
-    给了 ``phrase`` 时第 0、``phrase_every``、2 × ``phrase_every`` …… 句插进去(默认每句都插)。"""
+    给了 ``phrase`` 时第 0、``phrase_every``、2 × ``phrase_every`` …… 句插进去(默认每句都插)。字从 ``pool`` 里随机挑。"""
     rng = random.Random(seed)
     sents = []
     for i in range(n_sent):
-        s = "".join(rng.choice(_POOL) for _ in range(rng.randint(lo, hi)))
+        s = "".join(rng.choice(pool) for _ in range(rng.randint(lo, hi)))
         if phrase and i % phrase_every == 0:
             pos = rng.randint(0, len(s))
             s = s[:pos] + phrase + s[pos:]
@@ -945,9 +946,9 @@ def _chopped_post(seed: int, n_sent: int, lo: int, hi: int, *, phrase: str = "",
         for ch in s:
             r = rng.random()
             if r < reword / 3:
-                out.append(rng.choice(_POOL))
+                out.append(rng.choice(pool))
             elif r < 2 * reword / 3:
-                out.append(ch + rng.choice(_POOL))
+                out.append(ch + rng.choice(pool))
             elif r >= reword:
                 out.append(ch)
     pub = "".join(out)
@@ -1044,6 +1045,73 @@ def test_fallback_pruning_keeps_results_and_is_load_bearing(monkeypatch):
     unpruned = pd.classify_draft_sentences(draft, pub)
     assert unpruned == pruned
     assert calls[0] >= 5 * pruned_calls
+
+
+def _exhaustive_fallback(published_body: str, calls: list[int]):
+    """参照: 合进来那版(4b4abed)的兜底原样搬过来 —— 每个起点、每个长度都拼一遍, 四字串过 SENT_ALIGN 的窗口里挑两字以上
+    重合块字数最多、一样多时片数最少、再一样取最靠前的那段。片段从发布帖自己切, 不用 _FallbackIndex; 重合直接用
+    SequenceMatcher 算, 不用 _block_chars: 被比的那边哪处写错, 这边都不跟着错。``calls`` 记 [调用次数, 找到窗口的次数]。"""
+    frags = [n for raw in pd.tvlink._SENT_SPLIT.split(pd.tvlink.strip_hashtags(published_body)) if (n := pd.fp.normalize(raw))]
+
+    def ref(ns, g, index, blocked):
+        assert len(blocked) == len(frags)
+        calls[0] += 1
+        n_pub = len(frags)
+        best_window: tuple[str, ...] = ()
+        best_score = (-1, 0)
+        max_win = min(n_pub, max(12, len(ns)))
+        for start in range(n_pub):
+            if blocked[start]:
+                continue
+            parts: list[str] = []
+            for end in range(start, min(n_pub, start + max_win)):
+                if blocked[end]:
+                    break
+                parts.append(frags[end])
+                win_len = end - start + 1
+                if win_len < 2:
+                    continue
+                joined = "".join(parts)
+                if not pd.tvlink._kept(ns, pd.tvlink.grams(joined)):
+                    continue
+                blocks = SequenceMatcher(None, ns, joined, autojunk=False).get_matching_blocks()
+                score = (sum(b.size for b in blocks if b.size >= 2), -win_len)
+                if score > best_score:
+                    best_score = score
+                    best_window = (joined,)
+        calls[1] += bool(best_window)
+        return best_window
+
+    return ref
+
+
+# 兜底等价性用的小字表: 两三个字时跨片的两字串(死边)、重合一样多的平局和窗口伸出去半个四字串都常碰到。
+_EQUIV_POOLS = ("ab", "abc", _POOL[:8], _POOL[:24])
+
+
+def test_fallback_window_matches_exhaustive_search(monkeypatch):
+    """``_fallback_window`` 说它挑出来的那段和逐个起点、逐个长度全拼一遍完全一样。随机拼 200 对短稿(1~4 句、每句 6~16 字,
+    发布版改四成字再每 1~4 字切一刀), 算力上限放到很大, 每对的判句结果要和把兜底换成上面那个参照时一模一样。
+    上面那条只拿一篇、只关掉死边比自己, 四字串只算整个落在窗口里的、上限比不过就不算、左死边算不算跨进下一片的那两个字,
+    这几处改一个字它都照样过; 这里本地各有 10~40 多对对不上(平局取最靠前、窗口片数上限 12 改一个字也有几对)。"""
+    monkeypatch.setattr(pd, "FALLBACK_MAX_STEPS", 10**12)
+    monkeypatch.setattr(pd, "FALLBACK_MAX_CELLS", 10**15)
+    calls = [0, 0]
+    diffs = []
+    for seed in range(200):
+        rng = random.Random(seed)
+        pool = rng.choice(_EQUIV_POOLS)
+        draft, pub = _chopped_post(seed, rng.randint(1, 4), 6, 16, reword=0.4, pool=pool)
+        got = pd.classify_draft_sentences(draft, pub)
+        assert not any(x["targets_too_long"] for x in got)
+        with monkeypatch.context() as m:
+            m.setattr(pd, "_fallback_window", _exhaustive_fallback(pub, calls))
+            want = pd.classify_draft_sentences(draft, pub)
+        if got != want:
+            diffs.append((seed, pool))
+    assert not diffs, f"{len(diffs)} 对和逐个全拼的结果不一样, 前几对的种子: {diffs[:5]}"
+    # 生成的样本要真走到兜底、真挑出窗口, 不然上面那条是空过
+    assert calls[0] >= 150 and calls[1] >= 150, calls
 
 
 def test_only_phrase_sentences_get_targets():
