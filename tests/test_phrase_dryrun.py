@@ -928,13 +928,15 @@ def test_single_category_line_is_unchanged():
 
 # ── W-62 ①: 切碎又改字时的速度 ─────────────────────────────────────────────────────────────
 
-def _chopped_post(seed: int, n_sent: int, lo: int, hi: int, *, phrase: str = "", reword: float = 0.15):
-    """长句(只用逗号连着, 不断句)的合成稿; 发布版每句改掉约 15% 的字(换、加、删各三分之一), 再每 1~4 个字切一刀。"""
+def _chopped_post(seed: int, n_sent: int, lo: int, hi: int, *, phrase: str = "", reword: float = 0.15,
+                  phrase_every: int = 1):
+    """长句(只用逗号连着, 不断句)的合成稿; 发布版每句改掉约 15% 的字(换、加、删各三分之一), 再每 1~4 个字切一刀。
+    给了 ``phrase`` 时第 0、``phrase_every``、2 × ``phrase_every`` …… 句插进去(默认每句都插)。"""
     rng = random.Random(seed)
     sents = []
-    for _ in range(n_sent):
+    for i in range(n_sent):
         s = "".join(rng.choice(_POOL) for _ in range(rng.randint(lo, hi)))
-        if phrase:
+        if phrase and i % phrase_every == 0:
             pos = rng.randint(0, len(s))
             s = s[:pos] + phrase + s[pos:]
         sents.append(s)
@@ -958,23 +960,59 @@ def _chopped_post(seed: int, n_sent: int, lo: int, hi: int, *, phrase: str = "",
     return draft, "～".join(pieces) + "。"
 
 
-def test_long_chopped_and_reworded_post_is_fast():
-    """16 句长句、去标点约 1950 字, 发布版每 1~4 字切一刀又改了一成多的字: 原来兜底要把每个起点、每个长度都拼一遍,
-    这一篇本地约 50 秒; 现在本地约 0.2 秒, 这里给 2 秒(CI 机器慢)。每句都带说法, 每句都要找对应片段。"""
-    draft, pub = _chopped_post(1, 16, 80, 160, phrase="合成口头禅")
+# 切碎又改字的两篇, 每句都带说法: (种子, 句数, 句长下限, 句长上限, 改过的句数)。
+# many: 16 句、去标点约 1950 字, 不设上限时要试约 81 万个窗口(吃 FALLBACK_MAX_STEPS);
+# long: 6 句 150~200 字的长句、约 1090 字, 要算约 6900 万字对(吃 FALLBACK_MAX_CELLS; 上一版 5000 万时跳一句)。
+_CHOPPED_POSTS = {"many": (1, 16, 80, 160, 10), "long": (3, 6, 150, 200, 5)}
+
+
+def _run_chopped_post(name: str) -> tuple[float, list[dict], dict]:
+    """回 (判句花的秒数, 判句结果, 品类摘要)。"""
+    seed, n_sent, lo, hi, _ = _CHOPPED_POSTS[name]
+    draft, pub = _chopped_post(seed, n_sent, lo, hi, phrase="合成口头禅")
     assert len(pd.fp.normalize(draft)) <= pd.MAX_PAIR_CHARS
     t0 = time.perf_counter()
     out = pd.classify_draft_sentences(draft, pub)
+    elapsed = time.perf_counter() - t0
     res = pd.evaluate_phrase_edits(
         [{"category": "CAT_A", "draft_body": draft, "published_body": pub}], _manual("合成口头禅"),
         min_categories_for_go=1, resamples=50,
     )
-    elapsed = time.perf_counter() - t0
+    return elapsed, out, res["categories"]["CAT_A"]
+
+
+@pytest.mark.parametrize("name", sorted(_CHOPPED_POSTS))
+def test_long_chopped_and_reworded_post_is_fast(name):
+    """发布版每 1~4 字切一刀又改了一成多的字: 原来兜底要把每个起点、每个长度都拼一遍, many 那篇本地约 50 秒; 现在两篇
+    本地都在 0.5 秒以内, 这里给 2 秒(CI 机器慢)。改过的句子都要在算力上限以内找到对应片段、一句都不跳: 快是因为剪枝,
+    不是因为上限把活儿跳了(下一条把上限缩到十分之一, 这里就红)。"""
+    n_sent, n_edited = _CHOPPED_POSTS[name][1], _CHOPPED_POSTS[name][4]
+    elapsed, out, c = _run_chopped_post(name)
     assert elapsed < 2.0, f"切碎又改字的长帖花了 {elapsed:.2f} 秒"
-    assert len(out) == 16 and {x["outcome"] for x in out} <= {"edited", "removed"}
-    c = res["categories"]["CAT_A"]
-    assert c["phrase_hits"] == 16
-    assert c["phrase_word_removed"] + c["phrase_word_kept_on_edit"] + c["phrase_word_unaligned"] == c["phrase_sentence_changed"]
+    assert len(out) == n_sent and {x["outcome"] for x in out} <= {"edited", "removed"}
+    edited = [x for x in out if x["outcome"] == "edited"]
+    assert len(edited) == n_edited
+    assert not any(x["targets_too_long"] for x in out)
+    assert all(x["target_norms"] for x in edited)
+    assert c["phrase_hits"] == c["phrase_sentence_changed"] == n_sent
+    assert c["phrase_word_unaligned"] == 0
+    assert c["phrase_word_removed"] + c["phrase_word_kept_on_edit"] == n_sent
+
+
+@pytest.mark.parametrize(
+    "name, budget, factor",
+    [("many", "FALLBACK_MAX_STEPS", 10), ("many", "FALLBACK_MAX_CELLS", 10), ("long", "FALLBACK_MAX_CELLS", 10),
+     ("long", "FALLBACK_MAX_CELLS", 3)],
+)
+def test_long_post_budget_mutation_is_caught(monkeypatch, name, budget, factor):
+    """变异检查: 把那篇吃的那个算力上限缩小, 它就有改过的句子跳过不找(targets_too_long), 摘要里 phrase_word_unaligned
+    不是 0 —— 上一条要求一句都不跳, 所以它会红。窗口数缩到十分之一、字对缩到三分之一, 正好是上一版的 50 万 / 5000 万。"""
+    monkeypatch.setattr(pd, budget, getattr(pd, budget) // factor)
+    _, out, c = _run_chopped_post(name)
+    n_sent = _CHOPPED_POSTS[name][1]
+    assert any(x["targets_too_long"] for x in out)
+    assert c["phrase_word_unaligned"] > 0
+    assert c["phrase_word_removed"] + c["phrase_word_kept_on_edit"] + c["phrase_word_unaligned"] == n_sent
 
 
 def _count_block_calls(monkeypatch) -> list[int]:
@@ -1041,6 +1079,27 @@ def test_fallback_budget_skips_alignment_but_not_the_gate(monkeypatch):
                 "passed_category_gate", "non_phrase_changed"):
         assert a[key] == b[key]
     assert b["phrase_word_removed"] + b["phrase_word_kept_on_edit"] + b["phrase_word_unaligned"] == b["phrase_sentence_changed"]
+
+
+def test_unaligned_hits_in_matched_strata_are_reported(monkeypatch):
+    """没对齐的命中句还在命中句数里、却不算「说法不见了」, 会压低 matched_phrase_removed_rate 和 word_removal_lift。
+    落在对上的层里的那部分单独回显(matched_phrase_word_unaligned), 读诊断数的人看得出要不要打折。"""
+    pairs = []
+    for i in range(8):
+        draft, pub = _chopped_post(20 + i, 6, 30, 50, phrase="合成口头禅", phrase_every=2)
+        pairs.append({"category": "CAT_A", "draft_body": draft, "published_body": pub})
+    kw = dict(min_stratum_controls=1, min_stratum_control_drafts=1, min_categories_for_go=1, resamples=200)
+    full = pd.evaluate_phrase_edits(pairs, _manual("合成口头禅"), **kw)["categories"]["CAT_A"]
+    assert full["matched_strata"] >= 1 and full["matched_phrase_hits"] > 0
+    assert full["phrase_word_unaligned"] == full["matched_phrase_word_unaligned"] == 0
+    assert full["matched_phrase_removed_rate"] > 0
+
+    monkeypatch.setattr(pd, "FALLBACK_MAX_CELLS", 1)
+    tight = pd.evaluate_phrase_edits(pairs, _manual("合成口头禅"), **kw)["categories"]["CAT_A"]
+    assert 0 < tight["matched_phrase_word_unaligned"] <= tight["phrase_word_unaligned"]
+    assert tight["matched_phrase_removed_rate"] < full["matched_phrase_removed_rate"]
+    assert tight["word_removal_lift"] < full["word_removal_lift"]
+    assert tight["sentence_changed_lift"] == full["sentence_changed_lift"]
 
 
 def test_too_long_pairs_are_skipped_and_counted(monkeypatch):

@@ -36,7 +36,10 @@ W-62 ① 跑数之前补的三条(口径版本 ``DRYRUN_REV`` = 2, 摘要里回�
   7. **算力有上限。** 发布版被切碎(每片 ≤4 字)又改了字时, 原来兜底找窗口要把每个起点、每个长度都拼一遍再对齐,
      一篇约 1 分钟。现在只在这句的四字串出现过的那一带找, 去掉不可能被挑中的窗口(挑出来的那段跟原来完全一样), 只给
      带说法的句子找; 一对里剩下的还超 ``FALLBACK_MAX_STEPS`` / ``FALLBACK_MAX_CELLS`` 的句子不找了, 记
-     ``phrase_word_unaligned``(只少一个诊断数, 放行看的删改口径不受影响)。稿或帖去标点后超过 ``MAX_PAIR_CHARS`` 字的对
+     ``phrase_word_unaligned``。放行看的删改口径不受影响, 但「说法不见了」那几个诊断数(``phrase_removed_rate``、
+     ``matched_phrase_removed_rate``、``word_removal_lift``)会偏低, 而且偏在后面的句子上(算力按句序花); 摘要里
+     ``phrase_word_unaligned`` / ``matched_phrase_word_unaligned`` 不是 0 时, 这几个数要打折看。上限按量过的数定:
+     合成的切碎帖里句长 200 字以内的一句都不跳(见 ``FALLBACK_MAX_STEPS`` 那里的注释)。稿或帖去标点后超过 ``MAX_PAIR_CHARS`` 字的对
      不核验, 记 ``skipped_too_long``。
   8. **脏数据跳过并计数。** 品类代号缺、空或不是字符串的对记 ``skipped_no_category``(原来归进「未分类」, 会被当成一个
      品类去过线); ``lag_days`` 给了但不是数的对记 ``skipped_bad_lag_days``(原来当成没给)。不报错, 也不归进别的品类。
@@ -63,7 +66,7 @@ DIFF_REV = tvlink.DIFF_REV
 # 1 (11-24, aw#180): 合进来的那版, 摘要里还没有这个字段。
 # 2 (11-28, W-62 ①): 品类多时放行线按 Bonferroni 收紧(α / 够格的品类数); 品类代号缺或空、lag_days 不是数的对跳过并计数
 #   (原来分别归进「未分类」、当成没给 lag_days); 稿或帖太长的对跳过并计数; 改过、兜底对齐超了算力上限的命中句不算进
-#   「说法不见了」, 单独计数。
+#   「说法不见了」, 单独计数(phrase_word_unaligned, 落在对上的层里的另记 matched_phrase_word_unaligned)。
 DRYRUN_REV = 2
 SHORT_MAX_CHARS = 14
 MEDIUM_MAX_CHARS = 35
@@ -90,10 +93,18 @@ EXCLUDE_OVERLAP_CHARS = 2         # 跟品牌 / 产品叫法连着重合这么�
 
 # ── 算力上限(W-62: 发布版被切碎又改了字时, 原来一篇要算约 1 分钟) ──────────────────────────────────────────────
 MAX_PAIR_CHARS = 3000             # 稿或帖去标点后超过这么多字, 这一对不核验, 记 skipped_too_long(整篇对齐随字数平方涨)
-FALLBACK_MAX_STEPS = 500_000      # 一对里所有句子的兜底找窗口, 合起来最多试这么多个(起点, 终点)……
-FALLBACK_MAX_CELLS = 50_000_000   # ……要算重合的窗口, 句长 × 窗口字数合起来最多这么多(SequenceMatcher 的活儿大致跟它成正比)。
-                                  # 超了的那句不找了(targets_too_long), 只少一个诊断数; 放行看的删改口径不受影响。
-                                  # 两个上限一起把一对的兜底压在本地 1 秒上下(合成的最坏情形), 正常长度的帖碰不到
+FALLBACK_MAX_STEPS = 5_000_000    # 一对里所有句子的兜底找窗口, 合起来最多试这么多个(起点, 终点)(本地一个约 0.2 微秒)……
+FALLBACK_MAX_CELLS = 150_000_000  # ……要算重合的窗口, 句长 × 窗口字数合起来最多这么多(SequenceMatcher 的活儿大致跟它成正比,
+                                  # 本地每一百万约 4 毫秒)。超了的那句不找了(targets_too_long), 放行看的删改口径不受影响,
+                                  # 「说法不见了」的诊断数偏低(见模块说明第 7 条)。
+                                  # 量过的数(合成稿, 每句都带说法, 发布版每 1~4 字切一刀又改掉一成多的字, 每种句长 10 篇,
+                                  # 都在 MAX_PAIR_CHARS 以内; 时间是本地的):
+                                  #   · 句长 30~200 字、一篇 1000~2900 字: 不设上限时最多要 227 万个窗口、6900 万字对。
+                                  #     两个上限都按这个留了两倍多的余量, 一句都不跳, 一对最慢 0.8 秒。
+                                  #     上一版的 50 万 / 5000 万太紧: 句长 80~160 字的 16 句帖, 改过的 121 句跳了 64 句。
+                                  #   · 句长 200~350 字(一整段不断句): 要到 5.1 亿字对, 改过的 100 句跳 39 句, 一对最慢 1.3 秒。
+                                  #   · 每句几乎一样、帖按一个字切的极端情形: 跳一半上下, 一对最慢约 2 秒。
+                                  # 两个上限一对里各句共用、按句序花, 先找的句子先用, 跳掉的多半是后面的句子(中段、结尾)。
 
 DEFAULT_TIME_KEY = "publish_time"  # 切时间窗看的字段: TV 笔记的发布时间(tvlink.Note.publish_time)
 CHANGED_OUTCOMES = frozenset({"removed", "edited"})
@@ -995,7 +1006,7 @@ def _new_bucket() -> dict[str, Any]:
         "non_phrase_sentences": 0,
         "non_phrase_changed": 0,
         "non_phrase_punct_only": 0,
-        # 稿的指纹 → {分层键: [命中句, 命中句被删改, 命中句里说法不见了, 对照句, 对照句被删改]}
+        # 稿的指纹 → {分层键: [命中句, 命中句被删改, 命中句里说法不见了, 对照句, 对照句被删改, 命中句改过但没对齐]}
         "clusters": {},
     }
 
@@ -1159,7 +1170,7 @@ def evaluate_phrase_edits(
             ns = item["norm_sentence"]
             outcome = item["outcome"]
             changed = outcome in CHANGED_OUTCOMES
-            t = tallies.setdefault(item["stratum"], [0, 0, 0, 0, 0])
+            t = tallies.setdefault(item["stratum"], [0, 0, 0, 0, 0, 0])
             matched = [np for np in phrases if np in ns]
             if matched:
                 b["phrase_hits"] += 1
@@ -1171,6 +1182,7 @@ def evaluate_phrase_edits(
                     t[1] += 1
                     if item["targets_too_long"]:
                         b["phrase_word_unaligned"] += 1
+                        t[5] += 1
                     elif not all(any(np in frag for frag in item["target_norms"]) for np in matched):
                         b["phrase_word_removed"] += 1
                         t[2] += 1
@@ -1193,8 +1205,8 @@ def evaluate_phrase_edits(
         control_drafts: Counter[tuple[str, str]] = Counter()
         for tallies in b["clusters"].values():
             for s, t in tallies.items():
-                acc = strata.setdefault(s, [0, 0, 0, 0, 0])
-                for i in range(5):
+                acc = strata.setdefault(s, [0, 0, 0, 0, 0, 0])
+                for i in range(6):
                     acc[i] += t[i]
                 if t[3]:
                     control_drafts[s] += 1
@@ -1211,7 +1223,7 @@ def evaluate_phrase_edits(
         matched_controls = sum(a[3] for a in matched_tot)
         clusters = []
         for tallies in b["clusters"].values():
-            vec = [tallies.get(s, [0, 0, 0, 0, 0]) for s in matched_strata]
+            vec = [tallies.get(s, [0, 0, 0, 0, 0, 0]) for s in matched_strata]
             if any(any(t) for t in vec):
                 clusters.append(vec)
         matched_hit_drafts = sum(1 for vec in clusters if any(t[0] for t in vec))
@@ -1257,11 +1269,14 @@ def evaluate_phrase_edits(
             "lift_ci_low": _r4(_quantile(boot, eff_alpha) if boot else None),
             "lift_ci_high": _r4(_quantile(boot, 1.0 - eff_alpha) if boot else None),
             # 诊断: 「说法本身不见了」, 不用来放行(见模块说明第 4 条)。改过但对齐超了算力上限的命中句(phrase_word_unaligned)
-            # 两边都不算: 有它时 phrase_removed_rate 偏低。
+            # 不算「不见了」, 却还在命中句数里: 有它时 phrase_removed_rate 偏低; 落在对上的层里的那部分
+            # (matched_phrase_word_unaligned)同样压低 matched_phrase_removed_rate 和 word_removal_lift。算力按句序花,
+            # 没对齐的多半是后面的句子(中段、结尾), 所以压低的程度还跟层有关。这两个数不是 0 时, 这几个诊断数要打折看。
             "phrase_word_removed": b["phrase_word_removed"],
             "phrase_word_kept_on_edit": b["phrase_word_kept_on_edit"],
             "phrase_word_unaligned": b["phrase_word_unaligned"],
             "phrase_removed_rate": _r4(b["phrase_word_removed"] / hits if hits else None),
+            "matched_phrase_word_unaligned": sum(a[5] for a in matched_tot),
             "matched_phrase_removed_rate": _r4(sum(a[2] for a in matched_tot) / matched_hits if matched_hits else None),
             "word_removal_lift": _r4(word_res[0] if word_res else None),
             "gate_eligible": eligible,
