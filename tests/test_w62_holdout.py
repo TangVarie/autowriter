@@ -11,7 +11,8 @@
     谁也不取消谁、给的那一方照样拿到卡;
   · 双号那天选卡已经回来了(并到一次跑完的上)也照样换成空的那一份;
   · 跨北京 0 点的 12 小时里两组都有(不只看最后两次) → mixed; 双号那天接着单号那一场补借(carry)的, 规律条数照旧取大的;
-    重启过 → null; 底稿转正的 batch 带着 holdout;
+    重启过、之后没再借 → null; 之后又借过、重启丢掉的那一段伸进另一组的日子 → mixed(同一天的不标); 底稿转正的 batch
+    带着 holdout; 单号那天真的超时、到点时已过 0 点, 照样 WARNING;
   · 卡和规律的版本只跟内容走(馆员每次现写的批注、投流那句、外部卡天天变的数不算); 规则版本跟规则原文走, 原文不进库;
   · 飞轮分臂一点不动(W-31 的纠正 / 核对不了在双号那天照旧)。
 
@@ -412,6 +413,27 @@ def test_the_group_is_fixed_at_the_start_even_if_the_wait_crosses_beijing_midnig
     assert core.lesson_exposure(PID, ME)["holdout"] == {"rev": 1, "group": "give", "day": "2026-12-07"}
 
 
+def test_a_give_day_timeout_that_lands_after_beijing_midnight_still_warns(monkeypatch, caplog):
+    """单号那天 23:59:58 开的项目, 选卡真的慢、到点的时候已经过了北京 0 点: 「借卡超过等待上限」那一行照样是 WARNING ——
+    日志级别看调用开头定的组, 不在到点时重算(重算的话单号那天真的慢会被记成 debug, 看不见, 复审)。"""
+    _cover_reads(monkeypatch)
+    fake = _librarian(monkeypatch, wait=True)                # 一直不放行: 这一次一定到点
+    monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 0.5)
+    now = _clock(monkeypatch, GIVE_LAST)
+
+    def midnight():
+        fake.started.wait(3)                                  # 组已经定了、选卡已经起了, 才过 0 点
+        now[0] = WITHHOLD_FIRST
+    threading.Thread(target=midnight, daemon=True).start()
+    with caplog.at_level(logging.DEBUG, logger="deskcore.core"):
+        brief = _open(_client())
+    assert now[0] == WITHHOLD_FIRST, "到点的时候已经是双号那天了"
+    assert brief["lessons_status"]["status"] == lib.BORROW_TIMEOUT
+    assert brief["lessons_status"]["detail"] == core.BORROW_TIMEOUT_NOTE
+    assert any("exceeded" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert not any("exceeded" in r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG)
+
+
 def test_the_group_is_fixed_at_the_start_even_if_beijing_midnight_passes_before_the_hand_over(monkeypatch):
     """反过来: 双号那天 23:59:58 起的调用, 定完组以后才过 0 点 —— 交出去的还是空的那一份, 记的还是双号那天。"""
     _cover_reads(monkeypatch)
@@ -739,6 +761,62 @@ def test_a_restart_makes_the_exposure_unknown(monkeypatch):
     monkeypatch.setattr(core, "_lesson_exposure", {})              # 进程重启过: 内存里的记录没了
     _, params, _ = _commit(c)
     assert params["lesson_exposure"] is None, "null = 不知道, 不是「没给」, 也不补标成哪一组"
+
+
+RESTART = datetime(2026, 12, 7, 15, 5, tzinfo=timezone.utc)                  # 北京 12-07 23:05(单号那天晚上部署)
+
+
+@pytest.mark.parametrize("switch", [None, "off"])
+def test_a_restart_inside_the_window_marks_a_later_borrow_of_the_other_group_mixed(monkeypatch, switch):
+    """单号那天 22:30 开的项目拿到卡和规律; 23:05 部署重启(进程内存没了); 过了北京 0 点同一场带着臂补借(双号那天, 空的)
+    再存档: 记下的只有重启后那一次, 可模型手里还有重启前拿到的卡和规律 —— 标 mixed, 不当成干净的双号那组(复审)。
+    开关关着时前后都是 off, 不标。"""
+    if switch:
+        monkeypatch.setenv(core.W62_HOLDOUT_ENV, switch)
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    now = _clock(monkeypatch, datetime(2026, 12, 7, 14, 30, tzinfo=timezone.utc))     # 北京 12-07 22:30 单号
+    c = _client()
+    brief = _open(c)
+    assert brief["lessons"] and brief["validated_patterns"]
+    _reset_memory(monkeypatch)                                                          # 重启: 内存里的记录都没了
+    monkeypatch.setattr(core, "_ARMS_SINCE", RESTART)
+    now[0] = datetime(2026, 12, 7, 16, 20, tzinfo=timezone.utc)                         # 北京 12-08 00:20 双号
+    out = _borrow(c, flywheel_arm=brief["flywheel_arm"], draft_topic="另一个示例选题")
+    now[0] = datetime(2026, 12, 7, 16, 40, tzinfo=timezone.utc)
+    _, params, _ = _commit(c)
+    exp = params["lesson_exposure"]
+    assert exp["borrows"] == 1, "记下的只有重启后那一次"
+    if switch:
+        assert out["lessons"], "开关关着天天给"
+        assert exp["holdout"] == {"rev": 1, "group": "off", "day": "2026-12-08"}
+    else:
+        assert out["lessons"] == [] and exp["cards"] == []
+        assert exp["holdout"] == {"rev": 1, "group": "withhold", "day": "2026-12-08", "mixed": True}
+
+
+def _z(day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("commit, restart, mixed", [
+    (_z(8, 7), _z(8, 5, 30), False),        # 北京 12-08 15:00 存档、13:30 重启: 丢掉的 03:00~13:30 都在 12-08
+    (_z(8, 7), _z(7, 20), False),           # 北京 04:00 重启: 丢掉的 03:00~04:00 也在 12-08
+    (_z(8, 2), _z(8, 1), True),             # 北京 12-08 10:00 存档、09:00 重启: 丢掉的那一段从 12-07 22:00 起
+    (_z(8, 2), _z(7, 15, 5), True),         # 北京 12-07 23:05 重启(部署): 丢掉的 22:00~23:05 在单号那天
+    (_z(8, 2), _z(7, 13), False),           # 北京 12-07 21:00 重启: 在 12 小时的窗口之前, 窗口里的都在内存里
+])
+def test_only_a_restart_whose_lost_part_reaches_the_other_group_marks_mixed(monkeypatch, commit, restart, mixed):
+    """双号那天开项目、存档; 进程在存档之前某个时刻重启过。丢掉的那一段 = 存档前 12 小时到重启那一刻: 整段落在双号那天的
+    不标; 伸进单号那天的标 mixed(那一段可能借过卡); 重启在 12 小时之前的什么都没丢。"""
+    _librarian(monkeypatch)
+    _clock(monkeypatch, commit)
+    monkeypatch.setattr(core, "_ARMS_SINCE", restart)
+    c = _client()
+    _open(c)
+    _, params, _ = _commit(c)
+    holdout = params["lesson_exposure"]["holdout"]
+    assert (holdout["group"], holdout.get("mixed") is True) == ("withhold", mixed), holdout
 
 
 def test_the_snapshot_and_the_promoted_batch_carry_the_holdout(monkeypatch):

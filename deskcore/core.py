@@ -11242,7 +11242,8 @@ def _lessons_meta(project_id, user_id) -> dict:
 #
 # W-62 ②(2026-11-30, D-188): 每一条另记借卡那一刻的组和北京日期(learned_group)、每张卡 / 每条规律内容的短哈希, open_project
 # 那一条再记这一场规则的版本。都还在 lesson_exposure 这一个键里(不加顶层键、不加迁移), 底稿那一列、转正的 batch 跟着带:
-#   · ``holdout``: {rev, group, day} —— 最近一次借卡的组和北京日期; 12 小时里两组都有才多一个 ``mixed: true``;
+#   · ``holdout``: {rev, group, day} —— 最近一次借卡的组和北京日期; 12 小时里两组都有才多一个 ``mixed: true``(进程在这
+#     12 小时里重启过、重启之前那一段落在另一组的日子里, 也标: 那一段的记录丢了, 可能有, 见 _groups_lost_in_restart);
 #   · ``card_v`` / ``pattern_v``: 和 ``cards`` / ``patterns`` 一一对上(同顺序、同截断), 见 _card_version / _pattern_version;
 #     同一张卡借过两次, 取最近那次的;
 #   · ``rules``: 12 小时里最近那次 open_project 的 {v, n, ids, calib}(_rules_version); 那次没算出来、或者 12 小时里没开过
@@ -11371,6 +11372,23 @@ def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None =
         logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s): %s", project_id, type(exc).__name__)
 
 
+def _groups_lost_in_restart(now: datetime) -> set[str]:
+    """进程起来还不到 _ARM_REPORT_TTL 时, 这一批的 12 小时里起来之前那一段的借卡记录随重启丢了(W-62 复审): 那一段借没借过、
+    借了几次服务端不知道。那一段落在哪几个北京日, 回那几天各是哪一组 —— 调用方把它们算进 12 小时里的组, 和重启后记下的
+    组不一样就标 mixed。不这样的话, 单号那天晚上开的一场跨过一次重启、过了 0 点在双号那天补借, 这一批就只剩重启后那一次,
+    记成干净的双号那组(模型手里其实还有重启前拿到的卡和规律)。同 W-31 的 _arm_maybe_issued_before_restart 一个思路。
+    组按现在的开关算: 改开关的那次重启(上线、撤)前后组的意思不一样, 那天照「部署那天」剔掉(§3.42)。纯函数, 不读写库。"""
+    start, end = now - _ARM_REPORT_TTL, min(_ARMS_SINCE, now)
+    if end <= start:
+        return set()
+    groups: set[str] = set()
+    day, last = start.astimezone(_CN_TZ).date(), end.astimezone(_CN_TZ).date()
+    while day <= last:
+        groups.add(learned_group(now=datetime(day.year, day.month, day.day, 12, tzinfo=_CN_TZ)))
+        day += timedelta(days=1)
+    return groups
+
+
 def lesson_exposure(project_id, user_id) -> dict | None:
     """这个 (项目, 身份) 近 12 小时拿到过的卡和规律(见上面那段)。没有记录(没借过 / 进程重启过)回 None = 不知道。
 
@@ -11408,8 +11426,10 @@ def lesson_exposure(project_id, user_id) -> dict | None:
         out["pattern_v"] = [pattern_v.get(k) for k in out["patterns"]]
         if recs[-1].group is not None:
             holdout = {"rev": W62_REV, "group": recs[-1].group, "day": recs[-1].day}
-            if len({r.group for r in recs if r.group is not None}) > 1:
-                holdout["mixed"] = True                 # 12 小时里两组都有(跨了北京 0 点 / 共用身份的几场): 分析时剔掉
+            groups = {r.group for r in recs if r.group is not None} | _groups_lost_in_restart(now)
+            if len(groups) > 1:
+                # 12 小时里两组都有(跨了北京 0 点 / 共用身份的几场), 或者可能有(重启丢掉的那一段落在另一组的日子里): 分析时剔掉
+                holdout["mixed"] = True
             out["holdout"] = holdout
         rules = next((r.rules for r in reversed(recs) if r.rules is not None), None)
         if rules:                                       # 最近那次 open_project 算出来了才有; {} = 那次没算出来, 不拿更早的顶

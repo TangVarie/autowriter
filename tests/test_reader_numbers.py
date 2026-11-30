@@ -5,9 +5,10 @@
   · 读者 = source 是 linkcheck_records、不是脚本铺的、没截断、不是贴主; 我们铺的 = source 为空、不是贴主; 这个写作台项目
     对着的几个 TV 项目合在一起算, 别的 TV 项目不算; 每种每个 TV 项目最多读 MAX_ROWS 行;
   · 先读笔记 id, 再按 100 个一批 in_("note_id", …) 读评论, 服务端只按 source 筛, 不用嵌入查询;
-  · 缓存: 第一次 comments_for 是冷的(没有那一句, 记 cold), 第二次给; 双号那天不给但数照记; 读者不到 100 条或者没对上
+  · 缓存: 第一次 comments_for 是冷的(没有那一句, 记 cold), 第二次给; 2 小时内不重建, 过了 2 小时旧的照给、同时重建;
+    TV 读不到时 72 小时内的旧数照给, 过了就是 cold; 双号那天不给但数照记; 读者不到 100 条或者没对上
     TV 项目都不给; 我们铺的不到 100 条只说读者那一半; 开关关着不读、记 off; 慢的构建不拖 comments_for;
-  · 那一句里的数和留痕里记的一样; score_comments 记这一组的计数, 都是整数。
+  · 那一句里的数和留痕里记的一样; score_comments 记交上来这一组的计数(前面判过的不算), 都是整数。
 
 【被禁止的形态】(STEP 12 的 6-11, 还有 5 里 comments_for 那一半和 12):
   6. 那一句跑进 style / comment_rules / hard_rules / slots / comment_set / existing_comments, 或 style 在哪一组变了样;
@@ -171,7 +172,10 @@ def test_the_median_rounds_half_up_and_blank_texts_do_not_count():
 
 @pytest.mark.parametrize("text, emoji", [("测试…", False), ("测试☀", True), ("测试⬆", True), ("测试" + chr(0xFE0F), True),
                                          ("测试🫠", True), ("测试[假贴纸R]", True), ("测试[这个括号里超过八个字了啊]", False),
-                                         ("测试★", True), ("测试。", False)])
+                                         ("测试★", True), ("测试。", False),
+                                         # U+1F000 那一段的低端: 麻将 / 扑克、带圈字母和汉字(🀄 🆗 🈶)也算
+                                         ("测试" + chr(0x1F004), True), ("测试" + chr(0x1F197), True),
+                                         ("测试" + chr(0x1F236), True), ("测试" + chr(0x1EFFF), False)])
 def test_which_characters_count_as_emoji(text, emoji):
     assert readernums.shape([text])["emoji"] == (100 if emoji else 0)
 
@@ -390,6 +394,68 @@ def test_a_slow_build_does_not_hold_comments_for():
         priors._POOL[0].wait_idle(5)
 
 
+def _priors_clock(monkeypatch) -> list:
+    """priors 缓存的钟(conftest 的就地线程池写缓存时也用它): 改 ``t[0]`` 就是过了多久。"""
+    t = [1_000_000.0]
+    monkeypatch.setattr(priors, "_NOW", [lambda: t[0]])
+    return t
+
+
+def _more_readers(c, k: int) -> None:
+    c._tv.rows["comments"] += [_row(f"fxlate-{i:04d}", NOTE["note_id"], MARK + "后来的读者评论", source=store.TV_READER_SOURCE)
+                               for i in range(k)]
+
+
+def test_the_numbers_are_fresh_for_two_hours_then_served_stale_and_rebuilt_by_that_call(monkeypatch):
+    """2 小时内新鲜: 不重建, 读者多了也还是那一份。过了 2 小时(72 小时以内): 这一次照给旧的那一份(不等), 同时投递重建;
+    下一次就是新的数(复审: 只在缓存空着时才建, 或者过了 2 小时就当没有, 都会让写手看到的数变样)。"""
+    t = _priors_clock(monkeypatch)
+    c, _ = _client()
+    _warm(c)
+    first: dict = {}
+    _call(c, first)
+    n = first["w62"]["r_n"]
+    _more_readers(c, 50)
+    t[0] += 3600                                        # 1 小时: 还新鲜
+    for _ in range(2):
+        sink: dict = {}
+        _call(c, sink)
+        assert (sink["w62"]["rs"], sink["w62"]["r_n"]) == ("given", n), "新鲜的不重建"
+    t[0] += 2 * 3600                                    # 建好之后 3 小时: 旧了, 但还能用
+    stale: dict = {}
+    out = _call(c, stale)
+    assert (stale["w62"]["rs"], stale["w62"]["r_n"]) == ("given", n) and HEAD in out["next_step"], "旧的照给, 不等"
+    fresh: dict = {}
+    _call(c, fresh)
+    assert (fresh["w62"]["rs"], fresh["w62"]["r_n"]) == ("given", n + 50), "上一次读到旧的时候就投递了重建"
+
+
+def test_a_stale_value_outlives_failed_rebuilds_up_to_seventy_two_hours(monkeypatch):
+    """TV 读不到的时候: 72 小时以内的旧数照给(每次都试着重建, 都失败); 过了 72 小时就是 cold, 没有那一句。"""
+    t = _priors_clock(monkeypatch)
+    c, _ = _client()
+    _warm(c)
+    first: dict = {}
+    _call(c, first)
+    n = first["w62"]["r_n"]
+
+    def broken(*_a, **_kw):
+        raise RuntimeError("示例读库失败")
+    monkeypatch.setattr(store, "tv_comment_texts", broken)
+    t[0] += 10 * 3600
+    for _ in range(2):
+        sink: dict = {}
+        out = _call(c, sink)
+        assert (sink["w62"]["rs"], sink["w62"]["r_n"]) == ("given", n) and HEAD in out["next_step"]
+    t[0] += 61 * 3600                                   # 建好之后 71 小时: 还在 72 小时以内
+    sink = {}
+    assert HEAD in _call(c, sink)["next_step"] and sink["w62"]["rs"] == "given"
+    t[0] += 2 * 3600                                    # 73 小时
+    sink = {}
+    out = _call(c, sink)
+    assert sink["w62"] == {"g": "give", "rs": "cold", "v": 1} and HEAD not in out["next_step"]
+
+
 # ══════════════════════════════════════════════════════════════════════
 # score_comments: 这一组的计数, 都是整数
 # ══════════════════════════════════════════════════════════════════════
@@ -402,7 +468,11 @@ def test_score_comments_records_int_counts_of_the_submitted_set(monkeypatch, wir
     reply["fn"] = _judge([_view("提问") for _ in texts])
     c, _ = _client()
     sink: dict = {}
-    calllog.collecting(sink, core.score_comments, c, user_id=ME, link=LINK, comments=[{"text": t} for t in texts])
+    # 前面判过的(只用来查重)带着表情和问号、也更长: 不算进这一组的数(复审)
+    earlier = ["之前判过的一条示例评论很长很长很长😀？", "之前判过的另一条示例评论[假表情R]?"]
+    calllog.collecting(sink, core.score_comments, c, user_id=ME, link=LINK, comments=[{"text": t} for t in texts],
+                       earlier_comments=earlier)
+    assert sink["earlier"] == 2, "前面判过的确实带进去了"
     assert sink["w62"] == {"g": group, "v": 1, "n": 3, "len_med": 3, "len_sum": 9, "emoji": 2, "ask": 1}
     assert all(type(v) is int for k, v in sink["w62"].items() if k != "g")
     assert not _reader_calls(c), "判评论不读读者评论"

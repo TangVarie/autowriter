@@ -12,7 +12,8 @@
 样本很小(11-12: 38 次借卡), 所以只给计数, 不给比率。
 
 W-62(2026-11-30, D-188, docs/deskcore.md §3.42): 批次多分两类 —— ``withheld``(北京日双号、没给卡和规律的)和 ``mixed``(12 小时里
-两组都有的), 都不算进「一张卡都没拿到」; 另有 ``w62()`` / ``format_w62()``: 按北京日一天一行的「W-62 两组」, 只有计数。
+两组都有的, 或者重启丢掉的那一段落在另一组的日子里、可能有的), 都不算进「一张卡都没拿到」; 另有 ``w62()`` /
+``format_w62()``: 按北京日一天一行的「W-62 两组」, 只有计数。
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ def report(batches, *, versions: dict | None = None, adoption: dict | None = Non
     ``batches_published`` = 看到这张卡的批次里至少发出去一篇的; ``posts`` = 这些批次发出去的篇数(一版对上的一篇笔记算
     一篇); ``hits`` = 其中 tier 是爆 / 大爆的篇数。读不到的那一层的数是 None, 不是 0。
 
-    W-62: ``withheld`` = 北京日双号那组、没混的批次, ``mixed`` = 12 小时里两组都有的批次(都在 ``known`` 里面)。
+    W-62: ``withheld`` = 北京日双号那组、没混的批次, ``mixed`` = 12 小时里两组都有(或者重启过、可能有)的批次(都在 ``known`` 里面)。
     ``no_cards`` 和「一张卡都没拿到的批次」那一行只算单号那组、开关关着的和 W-62 之前的: 双号那组本来就不给卡, 混了的
     分不清, 算进去就把「没拿到」冲成了「没给」。"""
     by_version = (adoption or {}).get("by_version") if adoption is not None else None
