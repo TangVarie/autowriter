@@ -4,7 +4,8 @@
   · 纯计算: 只用标准库 + deskcore.fingerprint + deskcore.tvlink。不连库、不写库、不调模型、不联网。
   · 不给写手任何东西: 没有 CLI 入口, 没接进 tools.py / open_project / comments_for / app / 定时任务。
     接线(W-62 后面几步)另开 PR。
-  · 以后写的跑数脚本只许打印 ``evaluate_phrase_edits`` 返回的摘要(计数、比例、区间、品类代号、口径版本、过线标记)。
+  · 跑数脚本(``scripts/phrase_dryrun_run.py``, 11-30 加: 工程手动跑、只读、不在本包里、本仓谁都不引用它)只许打印
+    ``evaluate_phrase_edits`` 返回的摘要(计数、比例、区间、品类代号、口径版本、过线标记)和它自己取数、切批的计数。
     稿和帖的原文只留在内存里。``extract_candidate_phrases`` / ``select_candidate_phrases`` 挑出来的说法、
     ``classify_draft_sentences`` 返回的句子, 都是客户稿和帖里的原文: 不打印、不落日志、不进仓。
     品类只传代号(CAT_A 这种), 不传项目名、品牌名。
