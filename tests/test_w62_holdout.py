@@ -1116,6 +1116,28 @@ def _tool_replies(monkeypatch, c) -> tuple[dict, dict]:
             tools.borrow_lessons(PID, draft_topic=TOPIC["draft_topic"], _user_id=ME))
 
 
+@pytest.mark.parametrize("when, want", [(T_GIVE, "give"), (T_WITHHOLD, "withhold"), (None, "off")])
+def test_check_rules_records_its_group_at_call_time(monkeypatch, when, want):
+    """Codex on aw#187 (1): check_rules 也记调用那一刻的组(同一个 _learned_group_now), 周报拿它认那一天是哪一组。
+    只进留痕(只有组名), 不进回包; 组在调用一开头定 —— 参数不对、早早报错的那一次也记了。"""
+    if when is None:
+        monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    _at(monkeypatch, when or T_WITHHOLD)
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, _client(), PID, ["fxver-a"], user_id=ME)
+    assert sink["w62"] == {"g": want} and calllog._clean(sink["w62"]) == sink["w62"]
+    text = _text(out)
+    for word in FORBIDDEN_WORDS:
+        assert word not in text, word
+    row = calllog.build({"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 5, "result": out, "outcome": "ok"})
+    assert row["meta"]["w62"] == {"g": want} and isinstance(row["meta"]["rules"], dict)
+    bad: dict = {}
+    with pytest.raises(core.RuleCheckInputError):
+        calllog.collecting(bad, core.check_rules, _client(), PID, [], user_id=ME)
+    assert bad["w62"] == {"g": want}
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 和 aw#186 那一句(借卡说清为什么没有外部参考卡, TV D-189)放在一起
 # ══════════════════════════════════════════════════════════════════════

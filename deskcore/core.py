@@ -10369,6 +10369,10 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     CHECK_RULES_MAX_UNSURE_RULES 条)。_recheck_digest 读的 ``counts`` / ``summary`` / ``violations[].rule_id`` 都还在。
     """
     started = time.monotonic()
+    # W-62(D-188; Codex on aw#187): 这一次调用落在哪一组, 调用这一刻定一次(同 comments_for / score_comments, 同一个
+    # _learned_group_now), 记进这一次的调用留痕。周报拿它当「这一天是哪一组」的凭据: 原来 check_rules 不记组, 一个项目
+    # 那天只查了规则(没借卡、没写评论)时认不出组, 必须改的条数全算到「没有记录」那一栏
+    calllog.note(w62={"g": _learned_group_now()[0]})
     project = assert_project_access(client, project_id, user_id=user_id)
     ids, rest = _check_rules_ids(version_ids)
     canon = {raw: str(uuid.UUID(raw)) for raw in ids if _is_uuid(raw)}

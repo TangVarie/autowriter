@@ -1505,3 +1505,39 @@ def test_tool_doc_and_note_describe_the_slimmer_reply():
     assert "``unsure``:" not in doc and "``unjudged`` 列着" not in doc and "最多列 5 条" not in doc
     assert "unsure_rules" in core.CHECK_RULES_NOTE and "counts.unjudged" in core.CHECK_RULES_NOTE
     assert f"最多 {core.CHECK_RULES_MAX_UNSURE_RULES} 条" in core.CHECK_RULES_NOTE
+
+
+# ══════════════════════════════════════════════════════════════════════
+# W-62(D-188; Codex on aw#187): check_rules 记调用那一刻的组, 周报拿它认那一天
+# ══════════════════════════════════════════════════════════════════════
+
+def test_check_rules_records_its_group_and_the_readout_puts_its_must_fix_under_that_day(wired, monkeypatch):
+    """一个项目 12-08(北京, 双号)只查了规则: 留痕里有调用那一刻的组, 周报那天认得出是不给的那组, 必须改记在那一栏 ——
+    原来 check_rules 不记组, 那天没有别的凭据, 必须改全算到「没有记录」。从真的 check_rules 回包、calllog 真写出来的那一行、
+    store 真读回来的那一行一路走到周报。"""
+    from datetime import datetime, timezone
+
+    from deskcore import calllog, exposurereport, store
+    from tests.fakes import FakeClient
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)          # 生产的默认(开); conftest 默认关
+    when = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)              # 北京 12-08 10:00
+    monkeypatch.setattr(core, "_utcnow", lambda: when)
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, full_client(), PROJ, [V1, V2], user_id=ME)
+    assert out["summary"]["must_fix"] == 2
+    assert sink["w62"] == {"g": "withhold"}
+    assert "w62" not in json.dumps(out, ensure_ascii=False), "组只进留痕, 不进回包"
+    row = calllog.build({"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 5, "result": out, "outcome": "ok"})
+    assert row["meta"]["w62"] == {"g": "withhold"} and row["meta"]["rules"]["must_fix"] == 2
+    assert calllog.VERSION == 1
+    sb = FakeClient(rows={"batch_metrics": [{"id": "m-1", "project_id": PROJ, "created_at": when.isoformat(),
+                                             "meta": {**row["meta"], "mode": "tool_call"}}]})
+    calls, truncated = store.report_tool_calls(sb, "2026-12-07T16:00:00+00:00", "2026-12-08T16:00:00+00:00",
+                                               exposurereport.W62_TOOLS)
+    assert truncated is False and len(calls) == 1
+    rep = exposurereport.w62([], {}, {}, calls, "2026-12-08", "2026-12-08")
+    (day,) = rep["days"]
+    assert day["group"] == "withhold" and day["check_rules"] == {"calls": 1, "must_fix": 2}
+    assert rep["totals"]["check_rules"]["withhold"] == {"calls": 1, "must_fix": 2}
+    assert rep["totals"]["check_rules"]["none"] == {"calls": 0, "must_fix": 0}

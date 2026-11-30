@@ -1026,7 +1026,8 @@ def _lesson_exposure(sb, args) -> int:
     W-62(2026-11-30, docs/deskcore.md §3.43): 末尾多一段「W-62 两组」(JSON 是 ``rep["w62"]``): 再读两样, 都只读、只有数 ——
     这几版发出去以后人改了多少(tv_edit_diffs 的计数列)和 check_rules / comments_for / score_comments 的调用留痕(从窗口
     开头往前多读 12 小时, 给评论按帖归组); 再查一下窗口里判过评论的那几篇帖在窗口之前判过没有(每篇帖只取第一次, 更早判过的
-    整篇不进)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。"""
+    整篇不进)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。调用留痕翻页读到窗口读完; 超过
+    store.REPORT_TOOL_CALL_CEILING 行时印一句没读全, 靠调用算的那几层标「不全」(Codex on aw#187)。"""
     from . import exposurereport, store
     since, until = getattr(args, "since", None), getattr(args, "until", None)
     try:
@@ -1062,18 +1063,29 @@ def _lesson_exposure(sb, args) -> int:
     edits = store.report_edit_diffs(sb, w62_vids) if versions is not None else None
     if versions is not None and edits is None:
         print("lesson-exposure: tv_edit_diffs 读不到, W-62 两组里「人改了多少」这次不算")
-    calls = store.report_tool_calls(sb, win["calls_since_ts"], win["until_ts"], exposurereport.W62_TOOLS, args.project)
+    ceiling = store.REPORT_TOOL_CALL_CEILING
+    got = store.report_tool_calls(sb, win["calls_since_ts"], win["until_ts"], exposurereport.W62_TOOLS, args.project,
+                                  ceiling=ceiling)
+    calls, calls_truncated = (None, False) if got is None else got
     if calls is None:
         print("lesson-exposure: 调用留痕读不到, W-62 两组里 check_rules / comments_for / score_comments 这次不算")
-    # 每篇帖只取第一次 score_comments: 上面只往前多读了 12 小时, 窗口里判过的那几篇再查一下更早有没有判过
+    elif calls_truncated:
+        # 翻到安全上限还没读完(Codex on aw#187): 不拿最早那一段当读全, 靠调用算的那几层这次都标「不全」
+        print(f"lesson-exposure: 调用留痕超过 {ceiling} 行的安全上限, 没读全; W-62 两组里 check_rules / "
+              "comments_for / score_comments 和「双号那天给了读者数」这次标「不全」、不算。把窗口改小(--since / --until)"
+              "或者加 --project 再跑")
+    # 每篇帖只取第一次 score_comments: 上面只往前多读了 12 小时, 窗口里判过的那几篇再查一下更早有没有判过(没读全就不查了)
+    full = calls is not None and not calls_truncated
     scored = sorted({c["meta"]["comments"]["post8"] for c in calls or ()
                      if c.get("tool") == "score_comments" and isinstance((c.get("meta") or {}).get("comments"), dict)
-                     and isinstance(c["meta"]["comments"].get("post8"), str)})
-    scored_before = store.report_scored_posts_before(sb, scored, win["since_ts"], args.project) if calls is not None else set()
+                     and isinstance(c["meta"]["comments"].get("post8"), str)}) if full else []
+    scored_before = (store.report_scored_posts_before(sb, scored, win["since_ts"], args.project, ceiling=ceiling)
+                     if full else set())
     if scored_before is None:
-        print("lesson-exposure: 更早的 score_comments 留痕读不到, W-62 两组里「每篇帖第一次」这次不算")
+        print("lesson-exposure: 更早的 score_comments 留痕读不到(或超过安全上限没读全), W-62 两组里「每篇帖第一次」这次不算")
     rep["w62"] = exposurereport.w62(batches, versions, edits, calls, win["since"], win["until"],
-                                    adoption=adoption, notes=notes, scored_before=scored_before)
+                                    adoption=adoption, notes=notes, scored_before=scored_before,
+                                    calls_truncated=calls_truncated)
     if args.json:
         _print(rep)
     else:

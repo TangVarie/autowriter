@@ -136,7 +136,9 @@ def format_report(rep: dict) -> str:
 # 只有计数, 不给比率、不给 p 值 —— 怎么比是 §3.43 先登记好的, 只在那两个窗口里比, 每周只看数。
 #   · 批次按建的那一刻落在哪个北京日; 组看 lesson_exposure.holdout(借卡那一刻定的), 不按建的那天的单双号重算;
 #   · 人改了多少(tv_edit_diffs, 只认当前口径 DIFF_REV)、发出去 / 起量, 都记到那一版所在批次的组;
-#   · check_rules 的必须改按调用的那个北京日记, 归到那天的组;
+#   · check_rules 的必须改按调用的那个北京日记, 归到那天的组。check_rules 自己也记调用那一刻的组(留痕的 w62.g, 同
+#     comments_for / score_comments), 和别的调用一样算「那天是哪一组」的凭据 —— 一个项目那天只查了规则(没借卡、没写评论)
+#     也认得出组, 不会全算到「没有记录」(Codex on aw#187; 这之前记的 check_rules 行没有 w62, 那天别的凭据也没有就还是没有记录);
 #   · score_comments 每篇帖只取第一次(那篇在窗口之前判过的整篇不进, 往前查到最早, 见 store.report_scored_posts_before),
 #     按同一篇帖(post8)前 12 小时里最近那次 comments_for 的组归; 没有就按它自己那一次记的组(标 own);
 #   · 读不到的那一层是 None, 不是 0。
@@ -253,7 +255,8 @@ def _stratum(d: date) -> str:
 
 def _day_group(d: date, seen: dict) -> str:
     """这一天的组: 那天记下的组里有 give / withhold → 按单双号(``give`` / ``withhold``); 只有 off → ``off``;
-    什么都没记下(没上线 / 没人用) → ``none``。"""
+    什么都没记下(没上线 / 没人用) → ``none``。记下的组: 批次的 holdout(借卡那天)和那天每一次 check_rules / comments_for /
+    score_comments 调用留痕里的 w62.g。"""
     if seen.get("give") or seen.get("withhold"):
         return "give" if d.day % 2 else "withhold"
     return "off" if seen.get("off") else "none"
@@ -300,15 +303,21 @@ def _day_acc() -> dict:
             "check_rules": {"calls": 0, "must_fix": 0}, "cf_posts": {s: set() for s in RS_STATES}, "score": {}}
 
 
-def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=None, scored_before=frozenset()) -> dict:
+def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=None, scored_before=frozenset(),
+        calls_truncated: bool = False) -> dict:
     """W-62 两组的周报, 纯函数, 只有计数。
 
     ``batches``: store.report_exposure_batches 的行(要 created_at / exposure / flywheel_arm / project_id);
     ``versions``: {batch_id: [version_id…]}(None = 读不到); ``edits``: store.report_edit_diffs(None = 读不到);
-    ``calls``: store.report_tool_calls(check_rules / comments_for / score_comments, 从 ``since`` 往前多读 12 小时; None = 读不到);
+    ``calls``: store.report_tool_calls 回的 rows(check_rules / comments_for / score_comments, 从 ``since`` 往前多读 12 小时;
+    None = 读不到);
     ``since`` / ``until``: 北京日(两头都含); ``adoption`` / ``notes``: 同 ``report``, 只给发出去 / 起量那两列(不传 = 读不到)。
     ``scored_before``: 在窗口开头之前就判过评论的那几篇帖(store.report_scored_posts_before; None = 读不到, 那一列是 None):
     ``calls`` 只往前多读 12 小时, 窗口里看到的那一次不一定是那篇的第一次 —— 这几篇整篇不进。
+    ``calls_truncated``: ``calls`` 没读全(store.report_tool_calls 碰到了安全上限, 只有最早的那一段; Codex on aw#187)。
+    这时靠调用算的几层(check_rules / comments_for / score_comments、双号那天给了读者数那个「漏了」)都是 None、``read`` 里
+    calls / first_scores 是 False、``calls_truncated`` 是 True —— 不拿最早那一段冒充读全(后面几天看着一次调用都没有, 漏了
+    也看不出来)。读到的那一段只用来认「那天是哪一组」(记下的组是真的, 少的只是后面的)。
 
     回 ``{"rev", "since", "until", "diff_rev", "read", "outcomes_comparable": False, "phrases": None, "phrases_note",
     "days": [一天一行…], "totals": {…}}``, 每一行:
@@ -328,7 +337,8 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
     by_version = (adoption or {}).get("by_version") if adoption is not None else None
     have_pub = have_versions and isinstance(by_version, dict)
     have_hit = have_pub and notes is not None
-    have_calls = calls is not None
+    calls_truncated = bool(calls_truncated) and calls is not None
+    have_calls = calls is not None and not calls_truncated  # 没读全的不算读到了: 那几层是 None, 不是只数最早那一段
     have_first = have_calls and scored_before is not None   # 每篇帖第一次: 还要知道窗口之前判过哪几篇
     earlier = set(scored_before or ())
     acc = {d: _day_acc() for d in days}
@@ -481,7 +491,7 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
     }
     return {"rev": W62_REPORT_REV, "since": s.isoformat(), "until": u.isoformat(), "diff_rev": DIFF_REV,
             "read": {"edits": have_edits, "calls": have_calls, "first_scores": have_first, "published": have_pub,
-                     "hits": have_hit},
+                     "hits": have_hit, "calls_truncated": calls_truncated},
             "outcomes_comparable": False, "phrases": None, "phrases_note": PHRASES_NOTE,
             "days": rows, "totals": totals}
 
@@ -506,18 +516,33 @@ def _score_text(cell: dict) -> str:
             f"要改 {cell['fix']}, 写法要改 {cell['style_fix']}")
 
 
+CALLS_TRUNCATED_LINE = ("注意: 调用留痕超过了安全上限, 没读全(只读到最早的一段): check_rules / comments_for / score_comments 和"
+                        "「双号那天给了读者数」这几栏这次写「不全」、不算; 天的组只按读到的那一段和批次认。"
+                        "把窗口改小(--since / --until)或者加 --project 再跑。")
+
+
 def format_w62(rep: dict) -> str:
     t = rep["totals"]
+    # 调用留痕没读全时, 靠它算的那几栏写「不全」(不是「读不到」, 也不是只数了最早那一段的数)
+    miss = "不全" if (rep.get("read") or {}).get("calls_truncated") else "读不到"
+
+    def _c(v) -> str:
+        return miss if v is None else str(v)
+
     lines = [
         f"W-62 两组(北京日 {rep['since']} ~ {rep['until']}; 单号给、双号不给经验卡和已验证规律; 只有计数, 不给比率和 p 值)",
         "读法见 docs/deskcore.md §3.43: 只在先登记好的窗口里比; 不知道 / 混了 / 开关关着 / W-62 之前 / 部署那天单列, "
-        "照报条数; 发出去和起量两列只列着, 两组不可比(D-181 的主指标不变); 读不到的写「读不到」。",
+        "照报条数; 发出去和起量两列只列着, 两组不可比(D-181 的主指标不变); 读不到的写「读不到」, 没读全的写「不全」。",
+    ]
+    if miss == "不全":
+        lines.append(CALLS_TRUNCATED_LINE)
+    lines += [
         "天数: " + "、".join(f"{_DAYG_ZH[g]} {t['days'][g]} 天" for g in DAY_GROUPS)
         + " (" + "; ".join(f"{_DAYG_ZH[g]}: " + " ".join(f"{_STRATA_ZH[st]} {t['days_by_stratum'][g][st]}" for st in STRATA)
                            for g in ("give", "withhold")) + ")",
         "批次: " + "、".join(f"{_CLASS_ZH[c]} {t['batches'][c]}" for c in W62_CLASSES),
         f"漏了(都该是 0): 双号那组的批次带了卡或规律 {t['leaks']['batches']} 个; "
-        f"双号那天 comments_for 给了读者数 {_n(t['leaks']['comments'])} 次",
+        f"双号那天 comments_for 给了读者数 {_c(t['leaks']['comments'])} 次",
         f"单号那组带了卡的批次: {t['give_with_cards']}/{t['give_batches']}",
         f"探索臂的项目天: {t['explore_project_days']}(拿探索臂比规律只看单号那几天)",
     ]
@@ -526,16 +551,16 @@ def format_w62(rep: dict) -> str:
         "读不到" if ed is None else "; ".join(f"{_CLASS_ZH[c]} {_edits_text(ed[c])}" for c in W62_OUTCOME_CLASSES)))
     cr = t["check_rules"]
     lines.append("check_rules 必须改(按调用那天的组): " + (
-        "读不到" if cr is None else "; ".join(f"{_DAYG_ZH[g]}的日子 {cr[g]['calls']} 次 {cr[g]['must_fix']} 条"
-                                         for g in DAY_GROUPS if cr[g]["calls"] or g in ("give", "withhold"))))
+        miss if cr is None else "; ".join(f"{_DAYG_ZH[g]}的日子 {cr[g]['calls']} 次 {cr[g]['must_fix']} 条"
+                                          for g in DAY_GROUPS if cr[g]["calls"] or g in ("give", "withhold"))))
     cf = t["comments_for"]
     lines.append("comments_for(按帖): " + (
-        "读不到" if cf is None else "、".join(f"{_RS_ZH[st]} {cf[st]}" for st in RS_STATES)))
+        miss if cf is None else "、".join(f"{_RS_ZH[st]} {cf[st]}" for st in RS_STATES)))
     sc = t["score_comments"]
     lines.append("score_comments(每篇帖第一次, 窗口之前判过的整篇不算; 按同一篇帖前 12 小时里最近那次 comments_for 的组归; "
                  "没有的按它自己那一次):")
     if sc is None:
-        lines.append("  读不到")
+        lines.append("  " + miss)
     else:
         groups = [g for g in W62_GROUPS if g in sc] + sorted(g for g in sc if g not in W62_GROUPS)
         lines += [f"  {_DAYG_ZH.get(g, g)}: {_score_text(sc[g])}" for g in groups] or ["  (没有)"]
@@ -555,10 +580,10 @@ def format_w62(rep: dict) -> str:
         ed = r["edits"]
         edt = "读不到" if ed is None else ";".join(f"{ed[c]['changed']}/{ed[c]['pairs']}" for c in ("give", "withhold"))
         cr = r["check_rules"]
-        cft = "读不到" if r["comments_for"] is None else "/".join(str(r["comments_for"][st]) for st in RS_STATES)
-        sct = "读不到" if r["score_comments"] is None else "/".join(
+        cft = miss if r["comments_for"] is None else "/".join(str(r["comments_for"][st]) for st in RS_STATES)
+        sct = miss if r["score_comments"] is None else "/".join(
             str((r["score_comments"].get(g) or {}).get("posts", 0)) for g in W62_GROUPS)
         lines.append(f"  {r['date']} {r['weekday']} {'单' if r['parity'] == 'odd' else '双'} {_DAYG_ZH[r['group']]:<4} | {bt} | "
-                     f"{r['leaks']['batches']}/{_n(r['leaks']['comments'])} | {r['give_with_cards']}/{r['give_batches']} | "
-                     f"{r['explore_project_days']} | {edt} | {'读不到' if cr is None else cr['must_fix']} | {cft} | {sct}")
+                     f"{r['leaks']['batches']}/{_c(r['leaks']['comments'])} | {r['give_with_cards']}/{r['give_batches']} | "
+                     f"{r['explore_project_days']} | {edt} | {miss if cr is None else cr['must_fix']} | {cft} | {sct}")
     return "\n".join(lines)

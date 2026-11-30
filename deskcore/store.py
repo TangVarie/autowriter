@@ -3386,7 +3386,11 @@ def report_exposure_batches(sb, days: int, project_id: str | None = None,
 # ── W-62 两组的周报(docs/deskcore.md §3.43, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────
 # 两样新读的都只回整数、布尔和 ASCII 的词: 改稿差异只取几个计数列(不取标题、原句), 调用留痕只取 meta 里那几块、再过一遍
 # calllog._clean。读挂了回 None(周报里那一层写「读不到」), 日志只记异常类型 —— PostgREST 的报错原文里可能带着行的内容。
-REPORT_TOOL_CALL_CAP = 20000
+# 调用留痕那两读翻页翻到窗口读完为止(Codex on aw#187: 原来到 2 万行就静默停下、回最早的那一段, 周报当成读全了 —— 后面
+# 几天看着一次调用都没有, 漏了也看不出来)。REPORT_TOOL_CALL_CEILING 只是防跑飞的安全上限: 窗口里的行比它多时不截一段
+# 冒充读全, 而是明说没读全(report_tool_calls 回 truncated=True; report_scored_posts_before 认不全就回 None), 周报那几层
+# 标「不全」。碰到了就把窗口改小(--since / --until)或者加 --project。
+REPORT_TOOL_CALL_CEILING = 100_000
 _REPORT_CALL_KEYS = ("tool", "outcome", "w62", "comments", "rules")
 
 
@@ -3419,59 +3423,86 @@ def report_edit_diffs(sb, version_ids) -> dict[str, dict] | None:
 
 
 def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None = None,
-                      cap: int = REPORT_TOOL_CALL_CAP) -> list[dict] | None:
-    """``[since, until)`` 里这几个工具的调用留痕(``batch_metrics``, ``meta.mode = 'tool_call'``, calllog): ``[{"at", "tool",
-    "meta"}]``, 旧的在前。``meta`` 只留 tool / outcome / w62 / comments / rules 这几块, 再过一遍 ``calllog._clean`` —— 只剩
-    整数、布尔和 ASCII 的词。``project_id`` 给了只看这个项目(那一列只在调用成了的时候有)。读挂了回 None。"""
+                      ceiling: int = REPORT_TOOL_CALL_CEILING) -> tuple[list[dict], bool] | None:
+    """``[since, until)`` 里这几个工具的调用留痕(``batch_metrics``, ``meta.mode = 'tool_call'``, calllog): 回
+    ``(rows, truncated)``, rows 是 ``[{"at", "tool", "meta"}]``, 旧的在前。``meta`` 只留 tool / outcome / w62 / comments /
+    rules 这几块, 再过一遍 ``calllog._clean`` —— 只剩整数、布尔和 ASCII 的词。``project_id`` 给了只看这个项目(那一列只在
+    调用成了的时候有)。读挂了回 None。
+
+    翻页翻到窗口读完(同 ``fingerprints`` 回 ``(rows, truncated)``): 窗口里的行超过 ``ceiling``(安全上限)时只回最早的
+    ``ceiling`` 行、``truncated`` 是 True —— 调用方必须把靠这些行算的那几层标成不全, 不能当读全了(Codex on aw#187)。
+    多要一行(``ceiling + 1``)来判断后面还有没有, 不靠「正好拿满」猜。逐页摘, 原样的 meta 不攒着。"""
     from . import calllog
     names = sorted({str(t) for t in (tools or ()) if t})
     if not names:
-        return []
+        return [], False
+    limit = max(int(ceiling), 0)
+    out: list[dict] = []
+    taken = 0
     try:
-        rows = _paged(lambda off, lim: _maybe_eq(
-            sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
-            .eq("meta->>mode", TOOL_CALL_MODE).in_("meta->>tool", names)
-            .gte("created_at", since).lt("created_at", until)
-            .order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
+        for page in _paged_iter(lambda off, lim: _maybe_eq(
+                sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                .eq("meta->>mode", TOOL_CALL_MODE).in_("meta->>tool", names)
+                .gte("created_at", since).lt("created_at", until)
+                .order("created_at").order("id").range(off, off + lim - 1), hard_cap=limit + 1):
+            for r in page:
+                taken += 1
+                if taken > limit:                       # 第 ceiling + 1 行: 只用来知道后面还有, 不收
+                    break
+                meta = _as_params(r.get("meta"))
+                tool = meta.get("tool")
+                if meta.get("mode") != TOOL_CALL_MODE or tool not in names:
+                    continue
+                clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})
+                out.append({"at": str(r.get("created_at") or ""), "tool": tool,
+                            "meta": clean if isinstance(clean, dict) else {}})
     except Exception as exc:                            # noqa: BLE001
         logger.warning("w62 report: tool-call rows unreadable (%s)", type(exc).__name__)
         return None
-    out = []
-    for r in rows:
-        meta = _as_params(r.get("meta"))
-        tool = meta.get("tool")
-        if meta.get("mode") != TOOL_CALL_MODE or tool not in names:
-            continue
-        clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})
-        out.append({"at": str(r.get("created_at") or ""), "tool": tool, "meta": clean if isinstance(clean, dict) else {}})
-    return out
+    truncated = taken > limit
+    if truncated:
+        logger.warning("w62 report: tool-call rows hit the safety ceiling (%d); the readout marks them incomplete", limit)
+    return out, truncated
 
 
 def report_scored_posts_before(sb, post8s, before: str, project_id: str | None = None,
-                               cap: int = REPORT_TOOL_CALL_CAP) -> set[str] | None:
+                               ceiling: int = REPORT_TOOL_CALL_CEILING) -> set[str] | None:
     """这几篇帖(``post8``)在 ``before`` 之前有没有判过评论(``score_comments`` 的调用留痕, 不管是不是 W-62 之后): 回判过的
     那几个 post8。W-62 周报每篇帖只取【第一次】score_comments; 窗口(连往前多读的 12 小时)里看到的那一次不一定是那篇的
     第一次 —— 更早判过的, 整篇不进(不然后来那次重判会被当成第一次, 同一篇也会在两周的周报里各算一回)。
 
     只在库里按 mode / tool / post8 / created_at 筛, 读回来只认 ``meta.comments.post8`` 这一个词。``project_id`` 同
-    ``report_tool_calls``。读挂了回 None(周报里「每篇帖第一次」那一列写读不到), 日志只记异常类型。"""
+    ``report_tool_calls``。读挂了回 None(周报里「每篇帖第一次」那一列写读不到), 日志只记异常类型。
+    每一段 post8 翻页翻到都找到了或者读完为止; 一段里读了 ``ceiling`` 行还有、又还有没找到的, 认不全 —— 回 None(同读不到),
+    不把没找到的当成「之前没判过」(Codex on aw#187, 同 report_tool_calls)。"""
     from . import calllog
     wanted = sorted({p for p in (post8s or ()) if isinstance(p, str) and calllog._WORD.fullmatch(p)})
     if not wanted:
         return set()
+    limit = max(int(ceiling), 0)
     found: set[str] = set()
     try:
         for chunk in db._in_chunks(wanted, NOTE_ANSWERS_CHUNK):
-            rows = _paged(lambda off, lim, _c=chunk: _maybe_eq(
-                sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
-                .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
-                .in_("meta->comments->>post8", _c).lt("created_at", before)
-                .order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
-            for r in rows:
-                meta = _as_params(r.get("meta"))
-                com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
-                if meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments" and com.get("post8") in chunk:
-                    found.add(com["post8"])
+            todo, taken = set(chunk), 0
+            for page in _paged_iter(lambda off, lim, _c=chunk: _maybe_eq(
+                    sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                    .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
+                    .in_("meta->comments->>post8", _c).lt("created_at", before)
+                    .order("created_at").order("id").range(off, off + lim - 1), hard_cap=limit + 1):
+                for r in page[:max(limit - taken, 0)]:
+                    meta = _as_params(r.get("meta"))
+                    com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
+                    if (meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments"
+                            and com.get("post8") in todo):
+                        found.add(com["post8"])
+                        todo.discard(com["post8"])
+                taken += len(page)
+                if not todo:                            # 这一段的都找到了, 后面的行不用再读
+                    break
+            if todo and taken > limit:
+                logger.warning("w62 report: earlier score_comments rows hit the safety ceiling (%d); "
+                               "first scores marked incomplete", limit)
+                return None
     except Exception as exc:                            # noqa: BLE001
         logger.warning("w62 report: earlier score_comments rows unreadable (%s)", type(exc).__name__)
         return None

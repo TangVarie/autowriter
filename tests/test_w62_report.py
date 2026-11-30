@@ -333,6 +333,42 @@ def test_check_rules_must_fix_per_day_and_per_day_group():
     assert cr["off"] == {"calls": 1, "must_fix": 7}
 
 
+def _cr_g(at, must_fix, g) -> dict:
+    """check_rules 的留痕行, 带它自己那一刻的组(Codex on aw#187 之后 core.check_rules 记 w62.g)。"""
+    row = _cr(at, must_fix)
+    row["meta"]["w62"] = {"g": g}
+    return row
+
+
+def test_a_project_day_with_only_check_rules_goes_to_its_own_group():
+    """Codex on aw#187 (1): 12-08 那个项目只查了规则(没借卡、没写评论)。check_rules 自己记了组, 那天认得出是不给的那组,
+    3 条必须改记在不给那一栏, 不在「没有记录」。"""
+    rep = er.w62([], {}, {}, [_cr_g(_bj(8, 10), 3, "withhold")], "2026-12-07", "2026-12-08")
+    d8 = _day(rep, "2026-12-08")
+    assert d8["group"] == "withhold" and d8["g_seen"]["withhold"] == 1
+    assert d8["check_rules"] == {"calls": 1, "must_fix": 3}
+    cr = rep["totals"]["check_rules"]
+    assert cr["withhold"] == {"calls": 1, "must_fix": 3}
+    assert cr["none"] == {"calls": 0, "must_fix": 0} and cr["give"] == {"calls": 0, "must_fix": 0}
+    assert rep["totals"]["days"]["withhold"] == 1 and rep["totals"]["days"]["none"] == 1, "12-07 什么都没有"
+    assert "不给的日子 1 次 3 条" in er.format_w62(rep)
+
+
+def test_a_check_rules_row_without_its_group_still_has_no_evidence():
+    """修之前的那种行(没有 w62): 那天别的凭据也没有, 还是「没有记录」—— 不按单双号猜。上面那条用例就是靠 w62.g 才对的。"""
+    rep = er.w62([], {}, {}, [_cr(_bj(8, 10), 3)], "2026-12-08", "2026-12-08")
+    assert _day(rep, "2026-12-08")["group"] == "none"
+    assert rep["totals"]["check_rules"]["none"] == {"calls": 1, "must_fix": 3}
+    assert rep["totals"]["check_rules"]["withhold"] == {"calls": 0, "must_fix": 0}
+
+
+@pytest.mark.parametrize("day, g, want", [(7, "give", "give"), (8, "withhold", "withhold"), (9, "off", "off")])
+def test_check_rules_alone_sets_the_day_group(day, g, want):
+    rep = er.w62([], {}, {}, [_cr_g(_bj(day, 9), 2, g)], f"2026-12-{day:02d}", f"2026-12-{day:02d}")
+    assert _day(rep, f"2026-12-{day:02d}")["group"] == want
+    assert rep["totals"]["check_rules"][want] == {"calls": 1, "must_fix": 2}
+
+
 def test_phrases_are_not_wired_yet():
     rep = _rep()
     assert rep["phrases"] is None and rep["phrases_note"] == "用词清单还没接上"
@@ -359,7 +395,8 @@ def test_unreadable_layers_are_none_not_zero():
     d8 = _day(rep, "2026-12-08")
     assert d8["check_rules"] is None and d8["comments_for"] is None and d8["score_comments"] is None
     assert d8["group"] == "withhold", "读不到留痕时那天的组按批次的 holdout 认"
-    assert rep["read"] == {"edits": True, "calls": False, "first_scores": False, "published": True, "hits": True}
+    assert rep["read"] == {"edits": True, "calls": False, "first_scores": False, "published": True, "hits": True,
+                           "calls_truncated": False}
     text = er.format_w62(rep)
     assert "读不到" in text
 
@@ -486,7 +523,8 @@ def test_report_tool_calls_filters_and_keeps_only_ints_and_words():
         _metric(_bj(7, 13), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 3, "status": MARK}}),
     ]
     sb = FakeClient(rows={"batch_metrics": rows})
-    out = store.report_tool_calls(sb, _bj(6, 0), _bj(8, 0), er.W62_TOOLS)
+    out, truncated = store.report_tool_calls(sb, _bj(6, 0), _bj(8, 0), er.W62_TOOLS)
+    assert truncated is False
     assert [c["tool"] for c in out] == ["score_comments", "check_rules"]
     first = out[0]["meta"]
     assert set(first) == {"tool", "outcome", "comments", "w62"}, "只留那几块: 客户端、项目代号、耗时都不要"
@@ -499,13 +537,106 @@ def test_report_tool_calls_filters_and_keeps_only_ints_and_words():
     call = next(c for c in sb.calls if c["table"] == "batch_metrics")
     assert call["cols"] == "id, created_at, meta"
     assert not [c for c in sb.calls if c["op"] != "select"]
-    assert store.report_tool_calls(sb, _bj(6, 0), _bj(8, 0), []) == []
+    assert store.report_tool_calls(sb, _bj(6, 0), _bj(8, 0), []) == ([], False)
 
 
 def test_report_tool_calls_failure_is_none_and_logs_the_type_only(caplog):
     caplog.set_level(logging.DEBUG)
     assert store.report_tool_calls(_Boom(), _bj(6, 0), _bj(8, 0), er.W62_TOOLS) is None
     assert "RuntimeError" in caplog.text and MARK not in caplog.text
+
+
+def _calls_rows(n: int, *, post8: str = "fxpost01", day: int = 7) -> list[dict]:
+    """``n`` 行 score_comments 的留痕, 一分钟一行(北京 ``day`` 号 0 点起), id 各不相同。"""
+    start = datetime(2026, 12, day, tzinfo=CN)
+    return [{"id": f"m-{i:06d}", "project_id": None,
+             "created_at": (start + timedelta(minutes=i)).astimezone(timezone.utc).isoformat(),
+             "meta": {"mode": "tool_call", "tool": "score_comments", "comments": {"post8": post8, "n": 1},
+                      "w62": {"g": "give", "v": 1, "n": 1}}} for i in range(n)]
+
+
+def test_report_tool_calls_reads_the_whole_window_past_the_old_cap():
+    """Codex on aw#187 (2): 原来 2 万行就停、回最早的那一段, 当成读全了。现在翻到窗口读完: 2 万多行一行不少, 不标没读全。"""
+    rows = _calls_rows(20_050, day=1)
+    sb = FakeClient(rows={"batch_metrics": rows})
+    out, truncated = store.report_tool_calls(sb, _bj(1, 0), _bj(20, 0), er.W62_TOOLS)
+    assert truncated is False and len(out) == 20_050
+    assert out[-1]["at"] == rows[-1]["created_at"], "最后几天的也在"
+    assert store.REPORT_TOOL_CALL_CEILING > 20_000
+
+
+def test_report_tool_calls_pages_through_a_clamping_server():
+    """PostgREST 的 max-rows 把每一页都钳短: 照样翻到底(同 _paged 的终止判据)。"""
+    rows = _calls_rows(23)
+    sb = FakeClient(rows={"batch_metrics": rows}, max_rows=4)
+    out, truncated = store.report_tool_calls(sb, _bj(6, 0), _bj(9, 0), er.W62_TOOLS, ceiling=100)
+    assert truncated is False and [c["at"] for c in out] == [r["created_at"] for r in rows]
+
+
+@pytest.mark.parametrize("n, ceiling, truncated", [(9, 5, True), (6, 5, True), (5, 5, False), (4, 5, False)])
+def test_report_tool_calls_says_when_the_ceiling_is_hit(caplog, n, ceiling, truncated):
+    """窗口里的行比安全上限多: 回最早的 ``ceiling`` 行, ``truncated`` 是 True(多要一行来判断, 正好拿满不算超)。"""
+    caplog.set_level(logging.DEBUG)
+    rows = _calls_rows(n)
+    sb = FakeClient(rows={"batch_metrics": rows}, max_rows=2)
+    out, got = store.report_tool_calls(sb, _bj(6, 0), _bj(9, 0), er.W62_TOOLS, ceiling=ceiling)
+    assert got is truncated
+    assert [c["at"] for c in out] == [r["created_at"] for r in rows[:min(n, ceiling)]]
+    assert ("safety ceiling" in caplog.text) is truncated
+    assert MARK not in caplog.text
+    fetched = sum(1 for c in sb.calls if c["table"] == "batch_metrics")
+    assert fetched <= -(-(ceiling + 1) // 2) + 1, "不越过上限再多读"
+
+
+def test_report_scored_posts_before_reads_past_the_old_cap_and_stops_when_all_are_found():
+    rows = _calls_rows(30, post8="fxpost61", day=1) + _calls_rows(3, post8="fxpost62", day=3)
+    for i, r in enumerate(rows):
+        r["id"] = f"m-{i:06d}"
+    sb = FakeClient(rows={"batch_metrics": rows}, max_rows=4)
+    assert store.report_scored_posts_before(sb, ["fxpost61", "fxpost62"], _bj(7, 0), ceiling=40) == \
+        {"fxpost61", "fxpost62"}
+    sb2 = FakeClient(rows={"batch_metrics": rows}, max_rows=4)
+    assert store.report_scored_posts_before(sb2, ["fxpost61"], _bj(7, 0), ceiling=40) == {"fxpost61"}
+    assert sum(1 for c in sb2.calls if c["table"] == "batch_metrics") == 1, "找到了就不再往下读"
+
+
+def test_report_scored_posts_before_is_none_when_the_ceiling_leaves_a_post_unknown(caplog):
+    """读到上限还有行、又有没找到的那篇: 认不全, 回 None(同读不到) —— 不把它当成「之前没判过」。"""
+    caplog.set_level(logging.DEBUG)
+    rows = _calls_rows(12, post8="fxpost61", day=1) + _calls_rows(1, post8="fxpost62", day=3)
+    for i, r in enumerate(rows):
+        r["id"] = f"m-{i:06d}"
+    sb = FakeClient(rows={"batch_metrics": rows}, max_rows=4)
+    assert store.report_scored_posts_before(sb, ["fxpost61", "fxpost62"], _bj(7, 0), ceiling=8) is None
+    assert "safety ceiling" in caplog.text
+    sb = FakeClient(rows={"batch_metrics": rows}, max_rows=4)
+    assert store.report_scored_posts_before(sb, ["fxpost61", "fxpost63"], _bj(7, 0), ceiling=40) == {"fxpost61"}, \
+        "读完了没找到就是没判过"
+
+
+def test_a_truncated_call_read_marks_the_call_layers_incomplete():
+    """Codex on aw#187 (2): 没读全的调用留痕不当读全 —— check_rules / comments_for / score_comments 和评论那个「漏了」都是
+    None, read 里标着 calls_truncated; 读到的那一段照样拿来认那天是哪一组。"""
+    partial = [c for c in CALLS if c["at"] < _bj(8, 0)]
+    rep = _rep(calls=partial, calls_truncated=True)
+    t = rep["totals"]
+    assert t["check_rules"] is None and t["comments_for"] is None and t["score_comments"] is None
+    assert t["leaks"] == {"batches": 2, "comments": None}, "批次的漏照算(不靠调用)"
+    assert rep["read"]["calls"] is False and rep["read"]["first_scores"] is False
+    assert rep["read"]["calls_truncated"] is True
+    for r in rep["days"]:
+        assert r["check_rules"] is None and r["comments_for"] is None and r["score_comments"] is None
+        assert r["leaks"]["comments"] is None
+    assert _day(rep, "2026-12-07")["g_seen"]["give"] >= 1, "读到的那一段照样是组的凭据"
+    text = er.format_w62(rep)
+    assert er.CALLS_TRUNCATED_LINE in text and "不全" in text
+    assert "check_rules 必须改(按调用那天的组): 不全" in text and "comments_for(按帖): 不全" in text
+    full = _rep()
+    assert full["read"]["calls_truncated"] is False and er.CALLS_TRUNCATED_LINE not in er.format_w62(full)
+    unread = er.format_w62(_rep(calls=None))
+    assert er.CALLS_TRUNCATED_LINE not in unread and "check_rules 必须改(按调用那天的组): 读不到" in unread, \
+        "读不到的还是写读不到"
+    assert "必须改(按调用那天的组): 不全" not in unread
 
 
 def test_report_scored_posts_before_filters_in_the_database_and_returns_only_post8s():
@@ -561,7 +692,8 @@ def test_the_call_log_rows_as_written_feed_the_readout():
               {"source": "tv", "post8": "fxpostzz", "n": 3,
                "w62": {"g": "give", "v": 1, "n": 3, "len_med": 14, "len_sum": 45, "emoji": 1, "ask": 1}})
     sb = FakeClient(rows={"batch_metrics": [_metric(_bj(8, 23, 50), cf), _metric(_bj(9, 0, 5), sc)]})
-    calls = store.report_tool_calls(sb, _bj(8, 0), _bj(10, 0), er.W62_TOOLS)
+    calls, truncated = store.report_tool_calls(sb, _bj(8, 0), _bj(10, 0), er.W62_TOOLS)
+    assert truncated is False
     rep = er.w62([], {}, {}, calls, "2026-12-08", "2026-12-09")
     assert _day(rep, "2026-12-08")["comments_for"]["withheld"] == 1
     assert _day(rep, "2026-12-09")["score_comments"] == {"withhold": {
@@ -693,6 +825,42 @@ def test_cli_says_which_layer_was_unreadable(monkeypatch, capsys):
     assert "调用留痕读不到" in out and "tv_edit_diffs 读不到" in out
     rep = json.loads(out[out.index("{"):])
     assert rep["w62"]["totals"]["edits"] is None and rep["w62"]["totals"]["score_comments"] is None
+
+
+def test_cli_marks_the_call_layers_incomplete_when_the_ceiling_is_hit(monkeypatch, capsys):
+    """Codex on aw#187 (2): 调用留痕超过安全上限 → 印一句没读全; JSON 里那几层是 None、read 里标着; 不再往前查「更早判过」。"""
+    monkeypatch.setattr(store, "REPORT_TOOL_CALL_CEILING", 2)
+    c = _cli_client()
+    assert cli._lesson_exposure(c, _Args) == 0
+    out = capsys.readouterr().out
+    assert "调用留痕超过 2 行的安全上限, 没读全" in out
+    rep = json.loads(out[out.index("{"):])
+    w = rep["w62"]
+    assert w["read"]["calls_truncated"] is True and w["read"]["calls"] is False and w["read"]["first_scores"] is False
+    t = w["totals"]
+    assert t["check_rules"] is None and t["comments_for"] is None and t["score_comments"] is None
+    assert t["leaks"]["comments"] is None
+    assert t["edits"] is not None and t["batches"]["give"] == 1, "别的几层照常"
+    earlier = [x for x in c.calls if x["table"] == "batch_metrics" and ("lt", "created_at", "2026-12-06T16:00:00+00:00")
+               in x["filters"]]
+    assert not earlier, "没读全就不查更早判过没有"
+    assert not [x for x in c.calls if x["op"] != "select"]
+
+    _Args.json = False
+    try:
+        assert cli._lesson_exposure(_cli_client(), _Args) == 0
+    finally:
+        _Args.json = True
+    text = capsys.readouterr().out
+    assert er.CALLS_TRUNCATED_LINE in text and "不全" in text and MARK not in text
+
+
+def test_cli_reads_the_whole_window_when_it_fits(capsys):
+    assert cli._lesson_exposure(_cli_client(), _Args) == 0
+    out = capsys.readouterr().out
+    assert "安全上限" not in out
+    rep = json.loads(out[out.index("{"):])
+    assert rep["w62"]["read"]["calls_truncated"] is False and rep["w62"]["read"]["calls"] is True
 
 
 @pytest.mark.parametrize("since, until", [("12/07", None), ("2026-12-09", "2026-12-08")])
