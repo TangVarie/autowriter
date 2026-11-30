@@ -10770,6 +10770,22 @@ def record_edit(client, project_id: str, *, user_id: str,
     return out
 
 
+# 精修对子里每篇正文最多给模型看多少字(2026-11-30)。原来是 400 字一刀切、不标 —— 11-30 路觅那场(DSH)6 对精修里写手改得最多的
+# 正是结尾(收尾一句、括号里的吐槽、「二编」那一段), 而 300~560 字的稿子被截在 400 字, 交给模型的材料里第 1 篇停在半句、
+# 第 5 篇的括号整段没了。那场的模型对话里还有全文, 笔记没受影响; 换一场对话按 my_style 补学时就只剩前 400 字, 结尾的改法
+# 学不到, 也看不出被截过。现在给到 1000 字(小红书正文的上限; 11-30 生产库 51 对精修最长 558 字, 一对都没到), 还超了就照实
+# 标一句后面还有多少字。库里本来就存全文(store.add_style_edit 不截), 只是这里给模型看的那份变了。8 对、两边各 1000 字封顶。
+DISTILL_BODY_CHARS = 1000
+
+
+def _distill_body(text) -> str:
+    """一篇正文 → 给模型看的那一份: 不超过 DISTILL_BODY_CHARS 原样给; 超了截住, 照实说后面还有几个字没放进来。"""
+    t = text or ""
+    if len(t) <= DISTILL_BODY_CHARS:
+        return t
+    return t[:DISTILL_BODY_CHARS] + f"…(后面还有 {len(t) - DISTILL_BODY_CHARS} 字没放进来)"
+
+
 def build_distillation_task(client, project_id: str, *, user_id: str,
                             max_edits: int = 8) -> dict | None:
     """把"该蒸馏什么"打包成一份【交给调用方模型做】的任务。返回 None 表示没料。
@@ -10794,10 +10810,10 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
     for e in edits:
         b = ("AI 原版：\n"
              f"  标题：{e.get('ai_title','')}\n"
-             f"  正文：{(e.get('ai_body') or '')[:400]}\n"
+             f"  正文：{_distill_body(e.get('ai_body'))}\n"
              "手改版：\n"
              f"  标题：{e.get('my_title','')}\n"
-             f"  正文：{(e.get('my_body') or '')[:400]}")
+             f"  正文：{_distill_body(e.get('my_body'))}")
         if e.get("note"):
             b += f"\n  改稿备注：{e['note']}"
         blocks.append(b)

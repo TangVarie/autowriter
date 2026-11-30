@@ -366,3 +366,33 @@ def test_save_my_style_is_registered_needs_an_identity_and_does_not_swallow_erro
     assert '完整' in doc, 'notes is the complete note, not an increment'
     assert 'edit_ids' in doc and 'expected_revision' in doc
     assert 'expected_revision' in inspect.signature(fn).parameters
+
+
+# ── 2026-11-30: 给模型看的正文不再截在 400 字 ──────────────────────────────────────────────────────────────
+# 11-30 路觅那场(DSH)写手改得最多的是结尾, 而 300~560 字的稿子原来被截在 400 字、不标: 换一场对话补学时结尾的改法
+# 学不到。现在给到 1000 字(小红书正文上限), 超了照实说后面还有几个字。
+
+def _one_edit(ai_body, my_body):
+    c = CalibrationClient()
+    c.rows['style_edits'] = [dict(c.rows['style_edits'][0], ai_title='t', my_title='t',
+                                  ai_body=ai_body, my_body=my_body)]
+    return core.build_distillation_task(c, PID, user_id=UID)['edits']
+
+
+def test_an_edit_at_the_end_of_a_560_character_note_reaches_the_model():
+    head = '前面的正文一字不改。' * 50                      # 500 字, 两边一样
+    edits = _one_edit(head + '结尾原来是一句总结。', head + '（结尾改成了括号里的一句吐槽，二编也加上了）')
+    assert '结尾原来是一句总结。' in edits and '（结尾改成了括号里的一句吐槽，二编也加上了）' in edits, edits[-200:]
+    assert '没放进来' not in edits
+
+
+def test_a_body_over_the_cap_says_how_much_was_left_out():
+    long = '字' * (core.DISTILL_BODY_CHARS + 37)
+    edits = _one_edit(long, '短')
+    assert f'…(后面还有 37 字没放进来)' in edits
+    assert '字' * core.DISTILL_BODY_CHARS in edits and '字' * (core.DISTILL_BODY_CHARS + 1) not in edits
+
+
+def test_the_cap_covers_a_full_xiaohongshu_note():
+    assert core.DISTILL_BODY_CHARS >= 1000, '小红书正文上限 1000 字: 一篇完整的笔记不该被截'
+    assert core._distill_body(None) == '' and core._distill_body('a' * 1000) == 'a' * 1000
