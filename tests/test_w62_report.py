@@ -1,0 +1,618 @@
+"""W-62 ②③(D-188): ``lesson-exposure`` 末尾那一段「W-62 两组」(deskcore/exposurereport.py 的 w62 / format_w62, docs/deskcore.md §3.42)。
+
+钉的是:
+  · 批次的类: holdout 的组(give / withhold / off), 12 小时里两组都有的 mixed, exposure 是 null 的 unknown, 没有这个键或者
+    没有 holdout 的 before; 曝光表里双号那组(withheld)和 mixed 不算进「一张卡都没拿到」;
+  · 一天一行(北京日): 日期、星期、周一 / 周二到四 / 其他、单双号、那天的组;
+  · 漏了: 双号那组(没混的)批次带了卡或规律、双号那天 comments_for 给了读者数; 混了的不算漏, 也不算单号带卡;
+  · 人改了多少只认当前口径(DIFF_REV), 记到那一版所在批次的组; 发出去 / 起量照列, 标着不可比;
+  · score_comments 每篇帖只取第一次(第一次在窗口外的整篇不进), 按同一篇帖前 12 小时里最近那次 comments_for 的组归,
+    没有就按它自己那一次(own);
+  · check_rules 的必须改按调用那天归到那天的组; comments_for 按结局数帖;
+  · 读不到的那一层是 None; 结果里没有小数、没有比率、没有 p 值;
+  · 两个新的读法只回整数、布尔和 ASCII 的词, 只取计数列; 读挂了回 None、日志只有异常类型;
+  · CLI: --since / --until 按北京日, 只读, 印出「W-62 两组」, JSON 里有 rep["w62"]。
+
+全部是合成数据(批次号、版本号、笔记号、帖子代号都是现编的短串, 记号 READERMARK甲 只是用来查它漏没漏出来)。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import pathlib
+import re
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from deskcore import calllog, cli, exposurereport as er, store, tools, tvlink
+from tests.fakes import FakeClient
+
+CN = timezone(timedelta(hours=8))
+MARK = "READERMARK甲"
+CUR = tvlink.DIFF_REV
+
+
+def _bj(day: int, hh: int, mm: int = 0, month: int = 12, year: int = 2026) -> str:
+    """北京时间 → UTC 的 ISO 串(和库里 created_at 一个样子)。"""
+    return datetime(year, month, day, hh, mm, tzinfo=CN).astimezone(timezone.utc).isoformat()
+
+
+def _exp(group, *, cards=(), patterns=(), mixed=False, day=None) -> dict:
+    holdout = {"rev": 1, "group": group, "day": day}
+    if mixed:
+        holdout["mixed"] = True
+    return {"cards": list(cards), "patterns": list(patterns), "borrows": 1,
+            "latest": {"cards": len(cards), "patterns": len(patterns)}, "holdout": holdout}
+
+
+def _batch(bid, day, hh, exposure, *, project="fxproj-a", arm="patterns", mm=0) -> dict:
+    return {"id": bid, "project_id": project, "created_at": _bj(day, hh, mm), "exposure": exposure, "flywheel_arm": arm}
+
+
+# 窗口: 北京 2026-12-07(周一, 单)~ 12-11(周五, 单)。12-07 give、12-08 withhold、12-09 give、12-10 开关关着、12-11 没人用
+BATCHES = [
+    _batch("b-give1", 7, 10, _exp("give", cards=["fxc1"], patterns=["fxp1"], day="2026-12-07")),
+    _batch("b-give2", 7, 11, _exp("give", day="2026-12-07"), project="fxproj-b", arm="explore"),
+    _batch("b-give3", 7, 12, _exp("give", day="2026-12-07"), project="fxproj-b", arm="explore"),
+    _batch("b-wh1", 8, 10, _exp("withhold", day="2026-12-08")),
+    _batch("b-wh-leak", 8, 11, _exp("withhold", cards=["fxc2"], day="2026-12-08")),
+    _batch("b-wh-leak-pat", 8, 12, _exp("withhold", patterns=["fxp2"], day="2026-12-08")),
+    _batch("b-mixed", 9, 0, _exp("give", cards=["fxc1"], mixed=True, day="2026-12-09"), mm=30),
+    _batch("b-unknown", 9, 10, None),
+    _batch("b-before", 9, 11, "absent"),
+    _batch("b-before-dict", 9, 12, {"cards": ["fxc9"], "patterns": []}),
+    _batch("b-off", 10, 10, _exp("off", cards=["fxc3"], day="2026-12-10")),
+    _batch("b-outside", 6, 10, _exp("withhold", cards=["fxc4"], day="2026-12-06")),
+]
+VERSIONS = {"b-give1": ["v1", "v2"], "b-wh1": ["v3"], "b-mixed": ["v4"], "b-unknown": ["v5"]}
+EDITS = {"v1": {"rev": CUR, "changed": True, "title_changed": False, "removed": 2, "added": 1, "edited": 3},
+         "v2": {"rev": CUR - 1, "changed": True, "title_changed": True, "removed": 9, "added": 9, "edited": 9},
+         "v3": {"rev": CUR, "changed": False, "title_changed": False, "removed": 0, "added": 0, "edited": 0},
+         "v4": {"rev": CUR, "changed": True, "title_changed": False, "removed": 1, "added": 0, "edited": 0},
+         "v5": {"rev": CUR, "changed": True, "title_changed": False, "removed": 5, "added": 5, "edited": 5}}
+ADOPTION = {"by_version": {"v1": {"note_id": "t1"}, "v2": {"note_id": "t2"}, "v3": {"note_id": "t3"},
+                           "v4": {"note_id": "t4"}, "v5": {"note_id": "t5"}}}
+NOTES = {"t1": {"tier": "爆"}, "t2": {"tier": "趴"}, "t3": {"tier": "大爆"}, "t4": {"tier": "趴"}, "t5": {"tier": "爆"}}
+
+
+def _cf(post8, at, g, rs) -> dict:
+    return {"at": at, "tool": "comments_for",
+            "meta": {"tool": "comments_for", "outcome": "ok", "comments": {"resolved": True, "post8": post8},
+                     "w62": {"g": g, "rs": rs, "v": 1}}}
+
+
+def _sc(post8, at, g, *, n, len_med, len_sum, emoji, ask, passed_n=None, fix=0, style_fix=0) -> dict:
+    com = {"resolved": True, "post8": post8, "n": n, "checks": {"fix": fix, "style_fix": style_fix}}
+    if passed_n is not None:
+        com["passed_n"] = passed_n
+    return {"at": at, "tool": "score_comments",
+            "meta": {"tool": "score_comments", "outcome": "ok", "comments": com,
+                     "w62": {"g": g, "v": 1, "n": n, "len_med": len_med, "len_sum": len_sum, "emoji": emoji, "ask": ask}}}
+
+
+def _cr(at, must_fix) -> dict:
+    return {"at": at, "tool": "check_rules", "meta": {"tool": "check_rules", "outcome": "ok",
+                                                      "rules": {"status": "checked", "must_fix": must_fix}}}
+
+
+CALLS = [
+    _cf("fxpost05", _bj(6, 22), "withhold", "withheld"),               # 窗口前一晚(往前多读的 12 小时里)
+    _sc("fxpost07", _bj(6, 20), "withhold", n=1, len_med=5, len_sum=5, emoji=0, ask=0),   # 这篇的第一次在窗口外
+    _cf("fxpost08", _bj(7, 1), "give", "thin"),
+    _cf("fxpost04", _bj(7, 1, 30), "give", "cold"),
+    _sc("fxpost05", _bj(7, 8), "give", n=2, len_med=9, len_sum=18, emoji=0, ask=0, passed_n=2),
+    _sc("fxpost07", _bj(7, 9), "give", n=9, len_med=99, len_sum=900, emoji=9, ask=9, passed_n=9),
+    _cf("fxpost01", _bj(7, 10), "give", "given"),
+    _cf("fxpost01", _bj(7, 10, 5), "give", "given"),
+    _sc("fxpost01", _bj(7, 10, 10), "give", n=5, len_med=20, len_sum=110, emoji=1, ask=0, passed_n=4, fix=1),
+    _sc("fxpost01", _bj(7, 11), "give", n=5, len_med=99, len_sum=999, emoji=5, ask=5, passed_n=0, fix=5),
+    _sc("fxpost08", _bj(7, 14, 30), "give", n=6, len_med=30, len_sum=200, emoji=3, ask=2, passed_n=5, fix=2,
+        style_fix=1),                                                   # 13.5 小时前那次 comments_for 不算: own
+    _cr(_bj(7, 15), 2),
+    _cr(_bj(8, 9), 1),
+    _cf("fxpost03", _bj(8, 9), "withhold", "given"),                   # 漏: 双号那天给了读者数
+    _cr(_bj(8, 10), 4),
+    _sc("fxpost06", _bj(8, 15), "withhold", n=3, len_med=15, len_sum=40, emoji=0, ask=3, passed_n=3),
+    _cf("fxpost02", _bj(8, 23, 30), "withhold", "withheld"),
+    _sc("fxpost02", _bj(9, 0, 20), "give", n=4, len_med=12, len_sum=50, emoji=2, ask=1, style_fix=2),  # 跨了 0 点
+    _cr(_bj(10, 10), 7),
+]
+
+
+def _rep(**kw):
+    args = {"batches": BATCHES, "versions": VERSIONS, "edits": EDITS, "calls": CALLS, "since": "2026-12-07",
+            "until": "2026-12-11", "adoption": ADOPTION, "notes": NOTES}
+    args.update(kw)
+    return er.w62(args.pop("batches"), args.pop("versions"), args.pop("edits"), args.pop("calls"), args.pop("since"),
+                  args.pop("until"), **args)
+
+
+def _day(rep, date):
+    return next(r for r in rep["days"] if r["date"] == date)
+
+
+# ── 批次的类 / 曝光表 ──────────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("exposure, want", [
+    ("absent", "before"), (None, "unknown"), ({"cards": ["x"]}, "before"),
+    (_exp("give"), "give"), (_exp("withhold"), "withhold"), (_exp("off"), "off"),
+    (_exp("give", mixed=True), "mixed"), (_exp("withhold", mixed=True), "mixed"),
+    ({"cards": [], "holdout": {"rev": 1, "group": "elsewhere"}}, "unknown"),
+])
+def test_batch_class(exposure, want):
+    assert er.batch_class(exposure) == want
+
+
+def test_the_exposure_table_counts_withheld_and_mixed_apart_from_no_cards():
+    rep = er.report(BATCHES)
+    b = rep["batches"]
+    assert b["withheld"] == 4 and b["mixed"] == 1, "窗口外那一批也在(曝光表不看北京日窗口)"
+    # 一张卡都没拿到: 只算单号 / 开关关着 / W-62 之前的 —— 双号那组本来就不给, 混了的分不清
+    assert b["no_cards"] == 2 and rep["no_cards"]["batches"] == 2
+    assert b["known"] == b["total"] - b["unknown"] - b["before_feature"]
+    cards = {r["id"]: r["batches"] for r in rep["cards"]}
+    assert cards["fxc1"] == 2, "混了的批次照样是看到过这张卡"
+    assert "双号那组没给卡的 4 个" in er.format_report(rep)
+
+
+# ── 一天一行 ────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_one_row_per_beijing_day_with_weekday_stratum_and_parity():
+    rep = _rep()
+    assert [r["date"] for r in rep["days"]] == ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+    assert [(r["weekday"], r["stratum"], r["parity"]) for r in rep["days"]] == [
+        ("Mon", "mon", "odd"), ("Tue", "tue_thu", "even"), ("Wed", "tue_thu", "odd"), ("Thu", "tue_thu", "even"),
+        ("Fri", "other", "odd")]
+    assert [r["group"] for r in rep["days"]] == ["give", "withhold", "give", "off", "none"]
+    assert rep["totals"]["days"] == {"give": 2, "withhold": 1, "off": 1, "none": 1}
+    assert rep["totals"]["days_by_stratum"]["give"] == {"mon": 1, "tue_thu": 1, "other": 0}
+    assert rep["totals"]["days_by_stratum"]["withhold"] == {"mon": 0, "tue_thu": 1, "other": 0}
+
+
+def test_year_end_parity_is_odd_twice_in_a_row():
+    rep = er.w62([], {}, {}, [], "2026-12-31", "2027-01-01")
+    assert [(r["date"], r["parity"]) for r in rep["days"]] == [("2026-12-31", "odd"), ("2027-01-01", "odd")]
+    rep = er.w62([], {}, {}, [], "2027-02-28", "2027-03-01")
+    assert [r["parity"] for r in rep["days"]] == ["even", "odd"]
+
+
+def test_the_day_boundary_is_beijing_midnight():
+    early = [_batch("x1", 7, 23, _exp("give", day="2026-12-07"), mm=59),     # 北京 12-07 23:59 = UTC 15:59
+             _batch("x2", 8, 0, _exp("withhold", day="2026-12-08"))]         # 北京 12-08 00:00 = UTC 16:00
+    rep = er.w62(early, {}, {}, [], "2026-12-07", "2026-12-08")
+    assert _day(rep, "2026-12-07")["batches"]["give"] == 1 and _day(rep, "2026-12-08")["batches"]["withhold"] == 1
+
+
+def test_batches_by_class_per_day_and_outside_the_window_left_out():
+    rep = _rep()
+    assert _day(rep, "2026-12-07")["batches"] == {"give": 3, "withhold": 0, "mixed": 0, "off": 0, "unknown": 0, "before": 0}
+    assert _day(rep, "2026-12-08")["batches"]["withhold"] == 3
+    assert _day(rep, "2026-12-09")["batches"] == {"give": 0, "withhold": 0, "mixed": 1, "off": 0, "unknown": 1, "before": 2}
+    assert _day(rep, "2026-12-10")["batches"]["off"] == 1
+    assert rep["totals"]["batches"] == {"give": 3, "withhold": 3, "mixed": 1, "off": 1, "unknown": 1, "before": 2}
+
+
+# ── 漏了 / 带卡 / 探索臂 ────────────────────────────────────────────────────────────────────────────────────────
+
+def test_leaks_are_withhold_batches_with_cards_or_patterns_and_given_sentences_on_withhold_days():
+    rep = _rep()
+    assert _day(rep, "2026-12-08")["leaks"] == {"batches": 2, "comments": 1}
+    assert _day(rep, "2026-12-09")["leaks"] == {"batches": 0, "comments": 0}, "混了的批次带着卡不算漏"
+    assert rep["totals"]["leaks"] == {"batches": 2, "comments": 1}
+
+
+def test_mixed_batches_are_neither_leaks_nor_give_with_cards():
+    only_mixed = [_batch("m1", 8, 1, _exp("withhold", cards=["fxc1"], mixed=True, day="2026-12-08")),
+                  _batch("m2", 7, 9, _exp("give", cards=["fxc1"], mixed=True, day="2026-12-07"))]
+    rep = er.w62(only_mixed, {}, {}, [], "2026-12-07", "2026-12-08")
+    t = rep["totals"]
+    assert t["batches"]["mixed"] == 2 and t["leaks"]["batches"] == 0
+    assert t["give_with_cards"] == 0 and t["give_batches"] == 0
+
+
+def test_give_batches_with_cards_and_explore_project_days():
+    rep = _rep()
+    d7 = _day(rep, "2026-12-07")
+    assert (d7["give_with_cards"], d7["give_batches"]) == (1, 3)
+    assert d7["explore_project_days"] == 1, "同一个项目同一天两批探索臂算一个项目天"
+    assert (rep["totals"]["give_with_cards"], rep["totals"]["give_batches"]) == (1, 3)
+
+
+# ── 人改了多少 / 发出去 / 起量 ─────────────────────────────────────────────────────────────────────────────────
+
+def test_edits_count_only_the_current_diff_rev_and_go_to_the_batch_group():
+    rep = _rep()
+    assert _day(rep, "2026-12-07")["edits"]["give"] == {"pairs": 1, "changed": 1, "ops": 6}, "口径过时的那一对不算"
+    assert _day(rep, "2026-12-08")["edits"]["withhold"] == {"pairs": 1, "changed": 0, "ops": 0}
+    assert _day(rep, "2026-12-09")["edits"]["mixed"] == {"pairs": 1, "changed": 1, "ops": 1}
+    assert set(rep["totals"]["edits"]) == {"give", "withhold", "mixed", "off"}, "不知道 / 之前的批次不进这一列"
+    assert rep["diff_rev"] == CUR
+
+
+def test_outcomes_are_listed_per_class_and_marked_not_comparable():
+    rep = _rep()
+    assert rep["outcomes_comparable"] is False
+    out = rep["totals"]["outcomes"]
+    assert out["give"] == {"posts": 2, "hits": 1} and out["withhold"] == {"posts": 1, "hits": 1}
+    assert out["mixed"] == {"posts": 1, "hits": 0} and out["off"] == {"posts": 0, "hits": 0}
+    assert "两组不可比" in er.format_w62(rep)
+
+
+# ── 评论 ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_comments_for_posts_by_state():
+    rep = _rep()
+    assert _day(rep, "2026-12-07")["comments_for"] == {"given": 1, "withheld": 0, "cold": 1, "thin": 1, "off": 0}
+    assert _day(rep, "2026-12-08")["comments_for"] == {"given": 1, "withheld": 1, "cold": 0, "thin": 0, "off": 0}
+    assert rep["totals"]["comments_for"] == {"given": 2, "withheld": 1, "cold": 1, "thin": 1, "off": 0}, "窗口外那一次不算"
+
+
+def test_the_first_score_comments_per_post_goes_to_the_latest_comments_for_group_within_twelve_hours():
+    rep = _rep()
+    d7 = _day(rep, "2026-12-07")["score_comments"]
+    # fxpost01: 第二次(len_med 99)不算; fxpost08: 13.5 小时前的 comments_for 不算, 按自己那一次(own)
+    assert d7["give"] == {"posts": 2, "from_cf": 1, "own": 1, "n": 11, "len_med": 25, "len_sum": 310, "emoji": 4,
+                          "ask": 2, "judged_n": 11, "passed_n": 9, "fix": 3, "style_fix": 1}
+    # fxpost05: 自己记的是 give, 可前一晚 22:00 那次 comments_for 是 withhold —— 按 comments_for 归
+    assert d7["withhold"]["posts"] == 1 and d7["withhold"]["from_cf"] == 1 and d7["withhold"]["len_med"] == 9
+    # fxpost02: 12-09 00:20 判的(自己记 give), 50 分钟前 12-08 23:30 的 comments_for 是 withhold; 记在判的那天
+    d9 = _day(rep, "2026-12-09")["score_comments"]
+    assert d9 == {"withhold": {"posts": 1, "from_cf": 1, "own": 0, "n": 4, "len_med": 12, "len_sum": 50, "emoji": 2,
+                               "ask": 1, "judged_n": 0, "passed_n": 0, "fix": 0, "style_fix": 2}}
+    tot = rep["totals"]["score_comments"]
+    assert tot["withhold"]["posts"] == 3 and tot["withhold"]["len_med"] == 12 and tot["withhold"]["own"] == 1
+    assert tot["give"]["posts"] == 2
+    assert "fxpost07" not in json.dumps(rep), "第一次在窗口外的那篇整篇不进(也不留帖子代号)"
+    assert sum(c["posts"] for d in rep["days"] for c in (d["score_comments"] or {}).values()) == 5
+
+
+def test_check_rules_must_fix_per_day_and_per_day_group():
+    rep = _rep()
+    assert _day(rep, "2026-12-07")["check_rules"] == {"calls": 1, "must_fix": 2}
+    assert _day(rep, "2026-12-08")["check_rules"] == {"calls": 2, "must_fix": 5}
+    cr = rep["totals"]["check_rules"]
+    assert cr["give"] == {"calls": 1, "must_fix": 2} and cr["withhold"] == {"calls": 2, "must_fix": 5}
+    assert cr["off"] == {"calls": 1, "must_fix": 7}
+
+
+def test_phrases_are_not_wired_yet():
+    rep = _rep()
+    assert rep["phrases"] is None and rep["phrases_note"] == "用词清单还没接上"
+    assert all(r["phrases"] is None for r in rep["days"])
+    assert "用词清单还没接上" in er.format_w62(rep)
+
+
+# ── 读不到的那一层 ────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_unreadable_layers_are_none_not_zero():
+    rep = _rep(versions=None)
+    assert rep["totals"]["edits"] is None and rep["totals"]["outcomes"]["give"] == {"posts": None, "hits": None}
+    assert all(r["edits"] is None for r in rep["days"])
+    rep = _rep(edits=None)
+    assert rep["totals"]["edits"] is None and rep["totals"]["outcomes"]["give"]["posts"] == 2
+    rep = _rep(notes=None)
+    assert rep["totals"]["outcomes"]["give"] == {"posts": 2, "hits": None}
+    rep = _rep(adoption=None)
+    assert rep["totals"]["outcomes"]["give"] == {"posts": None, "hits": None}
+    rep = _rep(calls=None)
+    t = rep["totals"]
+    assert t["check_rules"] is None and t["comments_for"] is None and t["score_comments"] is None
+    assert t["leaks"] == {"batches": 2, "comments": None}
+    d8 = _day(rep, "2026-12-08")
+    assert d8["check_rules"] is None and d8["comments_for"] is None and d8["score_comments"] is None
+    assert d8["group"] == "withhold", "读不到留痕时那天的组按批次的 holdout 认"
+    assert rep["read"] == {"edits": True, "calls": False, "published": True, "hits": True}
+    text = er.format_w62(rep)
+    assert "读不到" in text
+
+
+# ── 只有计数: 没有小数、比率、p 值 ─────────────────────────────────────────────────────────────────────────────
+
+def _leaves(obj, path=""):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _leaves(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _leaves(v, f"{path}[{i}]")
+    else:
+        yield path, obj
+
+
+def _keys(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _keys(v)
+
+
+def test_no_floats_ratios_or_p_values_anywhere():
+    for rep in (_rep(), _rep(calls=None), _rep(versions=None)):
+        for path, v in _leaves(rep):
+            assert v is None or isinstance(v, (bool, int, str)), path
+        assert not [k for k in _keys(rep) if re.search(r"ratio|rate|share|pct|percent|p_?val|signif|lift", k, re.I)]
+        text = er.format_w62(rep).replace("§3.42", "")
+        assert "%" not in text and not re.search(r"\bp\s*[=<>]", text) and not re.search(r"\d\.\d", text)
+        json.dumps(rep)                                 # 能原样进 --json
+
+
+def test_the_text_lists_the_days_after_leading_days_without_records():
+    rep = _rep(since="2026-12-01")
+    text = er.format_w62(rep)
+    # 12-06 那天有留痕(窗口外那几次评论这回在窗口里), 所以从 12-06 起逐日列
+    assert "W-62 两组" in text and "2026-12-01 ~ 2026-12-05 这 5 天没有 W-62 的记录" in text
+    assert "2026-12-06 Sun 双" in text
+    assert "2026-12-07 Mon 单" in text and "2026-12-11 Fri 单" in text
+    # 12-06 那一批(双号、带着卡)这回也在窗口里: 漏的批次是 3 个
+    assert "漏了(都该是 0): 双号那组的批次带了卡或规律 3 个; 双号那天 comments_for 给了读者数 1 次" in text
+
+
+# ── 窗口 ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_the_window_is_beijing_days_inclusive():
+    win = er.window(days=90, since="2026-12-14", until="2026-12-27")
+    assert win["explicit"] is True
+    assert win["since_ts"] == "2026-12-13T16:00:00+00:00" and win["until_ts"] == "2026-12-27T16:00:00+00:00"
+    assert win["calls_since_ts"] == "2026-12-13T04:00:00+00:00", "往前多读 12 小时, 给评论归组"
+    now = datetime(2026, 12, 9, 3, tzinfo=timezone.utc)
+    win = er.window(days=7, now=now)
+    assert win["explicit"] is False and win["until"].isoformat() == "2026-12-09"
+    assert win["since"].isoformat() == "2026-12-03", "--days 那段里第一天不完整, 从下一个整天算"
+    win = er.window(days=7, until="2026-12-27", now=now)
+    assert (win["since"].isoformat(), win["until"].isoformat()) == ("2026-12-21", "2026-12-27")
+
+
+@pytest.mark.parametrize("since, until", [("2026-12-28", "2026-12-27"), ("12/14", None), ("2026-13-01", None)])
+def test_a_bad_window_raises(since, until):
+    with pytest.raises(ValueError):
+        er.window(days=7, since=since, until=until)
+
+
+# ── 两个新的读法 ───────────────────────────────────────────────────────────────────────────────────────────────
+
+class _Boom:
+    """哪一步都抛, 报错原文里带着记号(PostgREST 的报错会带行的内容)。"""
+
+    def table(self, _name):
+        raise RuntimeError(f"row content {MARK}")
+
+    def schema(self, _name):
+        return self
+
+
+def test_report_edit_diffs_takes_only_count_columns_and_one_pair_per_version():
+    sb = FakeClient(rows={"tv_edit_diffs": [
+        {"note_id": "t2", "version_id": "v1", "diff_rev": CUR, "changed": True, "title_changed": False,
+         "removed_count": 9, "added_count": 9, "edited_count": 9, "draft_title": MARK, "added_sentences": [MARK]},
+        {"note_id": "t1", "version_id": "v1", "diff_rev": CUR, "changed": True, "title_changed": True,
+         "removed_count": 2, "added_count": 1, "edited_count": 3, "draft_title": MARK, "removed_sentences": [MARK],
+         "edited_sentences": [[MARK, MARK]]},
+        {"note_id": "t3", "version_id": "v3", "diff_rev": CUR - 1, "changed": False, "title_changed": False,
+         "removed_count": 0, "added_count": 0, "edited_count": 0},
+        {"note_id": "t9", "version_id": "v9", "diff_rev": CUR, "changed": True, "title_changed": False,
+         "removed_count": 1, "added_count": 1, "edited_count": 1}]})
+    out = store.report_edit_diffs(sb, ["v1", "v3", "v-none"])
+    assert out == {"v1": {"rev": CUR, "changed": True, "title_changed": True, "removed": 2, "added": 1, "edited": 3},
+                   "v3": {"rev": CUR - 1, "changed": False, "title_changed": False, "removed": 0, "added": 0,
+                          "edited": 0}}, "一版对上两条笔记取 note_id 排在前面的那条"
+    for path, v in _leaves(out):
+        assert isinstance(v, (bool, int)), path
+    cols = " ".join(c["cols"] for c in sb.calls if c["table"] == "tv_edit_diffs")
+    assert "title" not in cols.replace("title_changed", "") and "sentences" not in cols
+    assert not [c for c in sb.calls if c["op"] != "select"]
+    assert store.report_edit_diffs(sb, []) == {}
+
+
+def test_report_edit_diffs_failure_is_none_and_logs_the_type_only(caplog):
+    caplog.set_level(logging.DEBUG)
+    assert store.report_edit_diffs(_Boom(), ["v1"]) is None
+    assert "RuntimeError" in caplog.text and MARK not in caplog.text
+
+
+def _metric(at, meta, *, project=None) -> dict:
+    return {"id": f"m-{at}", "created_at": at, "project_id": project, "meta": meta}
+
+
+def test_report_tool_calls_filters_and_keeps_only_ints_and_words():
+    rows = [
+        _metric(_bj(7, 10), {"mode": "tool_call", "v": 1, "tool": "score_comments", "outcome": "ok", "elapsed_ms": 9,
+                             "client_mark": {"app": "fxapp"}, "project8": "abcd1234",
+                             "comments": {"post8": "fxpost01", "source": MARK, "n": 2, "checks": {"fix": 1}},
+                             "w62": {"g": "give", "v": 1, "n": 2, "len_med": 7, "note": MARK, "x": 1.5}}),
+        _metric(_bj(7, 11), {"mode": "deskcore_commit", "tool": "score_comments"}),
+        _metric(_bj(7, 12), {"mode": "tool_call", "tool": "open_project", "w62": {"g": "give"}}),
+        _metric(_bj(5, 12), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 1}}),
+        _metric(_bj(7, 13), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 3, "status": MARK}}),
+    ]
+    sb = FakeClient(rows={"batch_metrics": rows})
+    out = store.report_tool_calls(sb, _bj(6, 0), _bj(8, 0), er.W62_TOOLS)
+    assert [c["tool"] for c in out] == ["score_comments", "check_rules"]
+    first = out[0]["meta"]
+    assert set(first) == {"tool", "outcome", "comments", "w62"}, "只留那几块: 客户端、项目代号、耗时都不要"
+    assert first["w62"] == {"g": "give", "v": 1, "n": 2, "len_med": 7}
+    assert first["comments"] == {"post8": "fxpost01", "n": 2, "checks": {"fix": 1}}
+    assert out[1]["meta"]["rules"] == {"must_fix": 3}
+    assert MARK not in json.dumps(out, ensure_ascii=False)
+    for path, v in _leaves([c["meta"] for c in out]):
+        assert isinstance(v, (bool, int)) or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.]+", v)), path
+    call = next(c for c in sb.calls if c["table"] == "batch_metrics")
+    assert call["cols"] == "id, created_at, meta"
+    assert not [c for c in sb.calls if c["op"] != "select"]
+    assert store.report_tool_calls(sb, _bj(6, 0), _bj(8, 0), []) == []
+
+
+def test_report_tool_calls_failure_is_none_and_logs_the_type_only(caplog):
+    caplog.set_level(logging.DEBUG)
+    assert store.report_tool_calls(_Boom(), _bj(6, 0), _bj(8, 0), er.W62_TOOLS) is None
+    assert "RuntimeError" in caplog.text and MARK not in caplog.text
+
+
+def test_the_call_log_rows_as_written_feed_the_readout():
+    """calllog.build 真写出来的那一行(comments_for / score_comments)原样读回来, 归组和计数对得上。"""
+    def meta(tool, result, sink):
+        row = calllog.build({"tool": tool, "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                             "elapsed_ms": 5, "result": result, "outcome": "ok"})
+        return {**row["meta"], "mode": "tool_call"}
+
+    cf = meta("comments_for", {"resolved": True, "existing_comments": [], "comment_rules": [], "hard_rules": []},
+              {"source": "tv", "post8": "fxpostzz", "w62": {"g": "withhold", "rs": "withheld", "v": 1, "r_n": 140,
+                                                            "r_len": 18, "r_emoji": 25, "r_ask": 7}})
+    sc = meta("score_comments",
+              {"judge_status": "ok", "passed": False, "summary": {"passed": 2, "needs_review": 0},
+               "comments": [{"fix": "改一下"}, {"style_fix": "写法"}, {}]},
+              {"source": "tv", "post8": "fxpostzz", "n": 3,
+               "w62": {"g": "give", "v": 1, "n": 3, "len_med": 14, "len_sum": 45, "emoji": 1, "ask": 1}})
+    sb = FakeClient(rows={"batch_metrics": [_metric(_bj(8, 23, 50), cf), _metric(_bj(9, 0, 5), sc)]})
+    calls = store.report_tool_calls(sb, _bj(8, 0), _bj(10, 0), er.W62_TOOLS)
+    rep = er.w62([], {}, {}, calls, "2026-12-08", "2026-12-09")
+    assert _day(rep, "2026-12-08")["comments_for"]["withheld"] == 1
+    assert _day(rep, "2026-12-09")["score_comments"] == {"withhold": {
+        "posts": 1, "from_cf": 1, "own": 0, "n": 3, "len_med": 14, "len_sum": 45, "emoji": 1, "ask": 1, "judged_n": 3,
+        "passed_n": 2, "fix": 1, "style_fix": 1}}
+    assert calllog.VERSION == 1
+
+
+def test_exposure_batches_carry_the_arm_and_honour_the_window():
+    rows = [{"id": "b1", "project_id": "p", "created_at": _bj(7, 10),
+             "params": {"source": "deskcore", "flywheel_arm": "explore", "lesson_exposure": _exp("give")}},
+            {"id": "b2", "project_id": "p", "created_at": _bj(8, 10),
+             "params": {"source": "deskcore", "flywheel_arm": None}},
+            {"id": "b3", "project_id": "p", "created_at": _bj(12, 10),
+             "params": {"source": "deskcore", "flywheel_arm": "patterns"}}]
+    sb = FakeClient(rows={"batches": rows})
+    out = store.report_exposure_batches(sb, 1, since=_bj(7, 0), until=_bj(9, 0))
+    assert [(b["id"], b["flywheel_arm"]) for b in out] == [("b1", "explore"), ("b2", None)]
+    call = next(c for c in sb.calls if c["table"] == "batches")
+    assert ("gte", "created_at", _bj(7, 0)) in call["filters"] and ("lt", "created_at", _bj(9, 0)) in call["filters"]
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _cli_client() -> FakeClient:
+    def params(exp, arm="patterns"):
+        return {"source": "deskcore", "flywheel_arm": arm, "lesson_exposure": exp}
+    return FakeClient(rows={
+        "batches": [
+            {"id": "b-g", "project_id": "fxproj-a", "created_at": _bj(7, 10),
+             "params": params(_exp("give", cards=["fxc1"], day="2026-12-07"))},
+            {"id": "b-w", "project_id": "fxproj-a", "created_at": _bj(8, 10),
+             "params": params(_exp("withhold", day="2026-12-08"), arm="explore")},
+            {"id": "b-early", "project_id": "fxproj-a", "created_at": _bj(6, 10),
+             "params": params(_exp("withhold", cards=["fxc9"], day="2026-12-06"))}],
+        "items": [{"id": "i-g", "batch_id": "b-g"}, {"id": "i-w", "batch_id": "b-w"}],
+        "versions": [{"id": "v-g", "item_id": "i-g", "title": MARK, "body": MARK},
+                     {"id": "v-w", "item_id": "i-w", "title": MARK, "body": MARK}],
+        "tv_note_links": [{"note_id": "t-g", "version_id": "v-g", "match_kind": "body_exact"},
+                          {"note_id": "t-w", "version_id": "v-w", "match_kind": "edited"}],
+        "tv_edit_diffs": [
+            {"note_id": "t-g", "version_id": "v-g", "diff_rev": CUR, "changed": True, "title_changed": False,
+             "draft_chars": 300, "published_chars": 280, "removed_count": 1, "added_count": 2, "edited_count": 0,
+             "draft_title": MARK, "removed_sentences": [MARK]},
+            {"note_id": "t-w", "version_id": "v-w", "diff_rev": CUR, "changed": False, "title_changed": False,
+             "draft_chars": 300, "published_chars": 300, "removed_count": 0, "added_count": 0, "edited_count": 0}],
+        "truth_vault.notes": [{"note_id": "t-g", "tier": "爆", "raw_content": MARK},
+                              {"note_id": "t-w", "tier": "趴", "raw_content": MARK}],
+        "batch_metrics": [
+            _metric(_bj(7, 9), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 3}}),
+            _metric(_bj(8, 9), {"mode": "tool_call", "tool": "comments_for", "comments": {"post8": "fxpost01",
+                                                                                         "source": MARK},
+                                "w62": {"g": "withhold", "rs": "withheld", "v": 1}}),
+            _metric(_bj(8, 9, 30), {"mode": "tool_call", "tool": "score_comments",
+                                    "comments": {"post8": "fxpost01", "passed_n": 2, "checks": {"fix": 0}},
+                                    "w62": {"g": "withhold", "v": 1, "n": 2, "len_med": 11, "len_sum": 22,
+                                            "emoji": 0, "ask": 1}})]})
+
+
+class _Args:
+    days, project, json, since, until = 90, None, True, "2026-12-07", "2026-12-08"
+
+
+def test_cli_prints_the_two_group_section_read_only(capsys):
+    c = _cli_client()
+    assert cli._lesson_exposure(c, _Args) == 0
+    out = capsys.readouterr().out
+    rep = json.loads(out[out.index("{"):])
+    w = rep["w62"]
+    assert (w["since"], w["until"]) == ("2026-12-07", "2026-12-08")
+    assert rep["window"] == {"since": "2026-12-07", "until": "2026-12-08"}
+    assert rep["batches"]["total"] == 2, "窗口前一天那一批不在"
+    assert w["totals"]["batches"]["give"] == 1 and w["totals"]["batches"]["withhold"] == 1
+    assert w["totals"]["edits"]["give"] == {"pairs": 1, "changed": 1, "ops": 3}
+    assert w["totals"]["outcomes"]["give"] == {"posts": 1, "hits": 1}
+    assert w["totals"]["check_rules"]["give"] == {"calls": 1, "must_fix": 3}
+    assert w["totals"]["score_comments"]["withhold"]["len_med"] == 11
+    assert w["totals"]["explore_project_days"] == 1
+    assert not [x for x in c.calls if x["op"] != "select"], "只读"
+    batch_call = next(x for x in c.calls if x["table"] == "batches")
+    assert ("gte", "created_at", "2026-12-06T16:00:00+00:00") in batch_call["filters"]
+    assert ("lt", "created_at", "2026-12-08T16:00:00+00:00") in batch_call["filters"]
+    calls_call = next(x for x in c.calls if x["table"] == "batch_metrics")
+    assert ("gte", "created_at", "2026-12-06T04:00:00+00:00") in calls_call["filters"]
+    assert MARK not in out
+
+    _Args.json = False
+    try:
+        assert cli._lesson_exposure(c, _Args) == 0
+    finally:
+        _Args.json = True
+    text = capsys.readouterr().out
+    assert "经验卡曝光(北京日 2026-12-07 ~ 2026-12-08" in text and "W-62 两组" in text and MARK not in text
+
+
+def test_cli_says_which_layer_was_unreadable(monkeypatch, capsys):
+    monkeypatch.setattr(store, "report_tool_calls", lambda *a, **k: None)
+    monkeypatch.setattr(store, "report_edit_diffs", lambda *a, **k: None)
+    assert cli._lesson_exposure(_cli_client(), _Args) == 0
+    out = capsys.readouterr().out
+    assert "调用留痕读不到" in out and "tv_edit_diffs 读不到" in out
+    rep = json.loads(out[out.index("{"):])
+    assert rep["w62"]["totals"]["edits"] is None and rep["w62"]["totals"]["score_comments"] is None
+
+
+@pytest.mark.parametrize("since, until", [("12/07", None), ("2026-12-09", "2026-12-08")])
+def test_cli_rejects_a_bad_window(capsys, since, until):
+    class Bad(_Args):
+        pass
+    Bad.since, Bad.until = since, until
+    assert cli._lesson_exposure(_cli_client(), Bad) == 2
+    assert "YYYY-MM-DD" in capsys.readouterr().out
+
+
+def test_cli_without_a_window_keeps_the_days_query():
+    c = FakeClient(rows={"batches": [], "batch_metrics": []})
+
+    class Old:
+        days, project, json = 30, None, True
+    assert cli._lesson_exposure(c, Old) == 0
+    batch_call = next(x for x in c.calls if x["table"] == "batches")
+    assert not [f for f in batch_call["filters"] if f[0] == "lt"], "不给窗口时批次那一读和原来一样"
+
+
+def test_cli_parser_takes_since_and_until(monkeypatch):
+    import config
+    from deskcore import core
+    seen = {}
+
+    def fake(sb, args):
+        seen.update(since=args.since, until=args.until, days=args.days)
+        return 0
+    monkeypatch.setattr(cli, "_lesson_exposure", fake)
+    monkeypatch.setattr(core, "sb", lambda: None)
+    monkeypatch.setattr(config, "RULE_COMPILE_AUTO", config.RULE_COMPILE_AUTO)   # main 会把它关掉; 用例完了还原
+    assert cli.main(["lesson-exposure", "--since", "2026-12-14", "--until", "2026-12-27"]) == 0
+    assert seen == {"since": "2026-12-14", "until": "2026-12-27", "days": 90}
+
+
+def test_the_protocol_and_the_call_log_version_are_untouched():
+    assert tools.protocol_text()[1] == "00ff79b30fcc"
+    assert calllog.VERSION == 1
+
+
+def test_this_file_has_no_uuid_shaped_strings():
+    text = pathlib.Path(__file__).read_text(encoding="utf-8")
+    assert not re.search(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", text)

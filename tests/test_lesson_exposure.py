@@ -317,7 +317,8 @@ def test_report_counts_batches_posts_and_hits_per_card():
     adoption = {"by_version": {"v1": {"note_id": "t1"}, "v2": {"note_id": "t2"}, "v4": {"note_id": "t4"}}}
     notes = {"t1": {"tier": "爆"}, "t2": {"tier": "趴"}, "t4": {"tier": "大爆"}}
     rep = exposurereport.report(_batches(), versions=versions, adoption=adoption, notes=notes, days=90)
-    assert rep["batches"] == {"total": 5, "known": 3, "unknown": 1, "before_feature": 1, "no_cards": 1}
+    assert rep["batches"] == {"total": 5, "known": 3, "unknown": 1, "before_feature": 1, "no_cards": 1,
+                              "withheld": 0, "mixed": 0}
     cards = {r["id"]: r for r in rep["cards"]}
     assert cards["n1"] == {"id": "n1", "batches": 2, "batches_published": 1, "posts": 2, "hits": 1}
     assert cards["n2"] == {"id": "n2", "batches": 1, "batches_published": 1, "posts": 2, "hits": 1}
@@ -361,7 +362,8 @@ def test_cli_reads_only_and_prints_counts(capsys):
     assert cli._lesson_exposure(c, Args) == 0
     out = capsys.readouterr().out
     rep = json.loads(out[out.index("{"):])
-    assert rep["batches"] == {"total": 3, "known": 1, "unknown": 1, "before_feature": 1, "no_cards": 0}, "补录副本不算"
+    assert rep["batches"] == {"total": 3, "known": 1, "unknown": 1, "before_feature": 1, "no_cards": 0,
+                              "withheld": 0, "mixed": 0}, "补录副本不算"
     assert rep["cards"] == [{"id": "n1", "batches": 1, "batches_published": 1, "posts": 1, "hits": 1}]
     assert not [x for x in c.calls if x["op"] != "select"], "只读"
     for call in c.calls:

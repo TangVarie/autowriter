@@ -30,9 +30,11 @@
                                                     ← 发牌 v2 的模拟(假台账, 不写库): 5 张/天判上线闸, 10 张/天只报数;
                                                       TV 项目号 / --profile 不连库(用 vendored 快照 / 给的 Profile)
   python -m deskcore.cli draw-report --days 28 [--project <uuid>] [--json]
-  python -m deskcore.cli lesson-exposure --days 90 [--project <uuid>] [--json]
                                                     ← 发牌 v2 的读数(只读): 来源 × 项目 × 周的 M1/M2/M3/D1/M5/M6、
                                                       MH 比较、配额内均匀乱抽和杠杆提升(都只用试新牌)、健康指标
+  python -m deskcore.cli lesson-exposure --days 90 [--since YYYY-MM-DD --until YYYY-MM-DD] [--project <uuid>] [--json]
+                                                    ← 经验卡曝光(只读), 末尾一段「W-62 两组」(北京日一天一行, 只有计数;
+                                                      --since / --until 是北京日, 两头都含, 给了就不看 --days)
   python -m deskcore.cli tv-sync --all [--dry-run] [--write-tv] [--gate-all]
                                                     ← TV 的笔记按内容对到写作台的版本,
                                                       对不上的补进指纹库(每天跑一次); --all 跑完
@@ -1019,9 +1021,22 @@ def _draw_report(sb, args) -> int:
 
 def _lesson_exposure(sb, args) -> int:
     """lesson-exposure(2026-11-15): 只读。带着曝光记录的 batch → 各自的版本 → 版本对上 TV 的情况 → 那几篇的 tier,
-    然后按卡 / 按规律数。只有 id 和计数。"""
+    然后按卡 / 按规律数。只有 id 和计数。
+
+    W-62(2026-11-30, docs/deskcore.md §3.42): 末尾多一段「W-62 两组」(JSON 是 ``rep["w62"]``): 再读两样, 都只读、只有数 ——
+    这几版发出去以后人改了多少(tv_edit_diffs 的计数列)和 check_rules / comments_for / score_comments 的调用留痕(从窗口
+    开头往前多读 12 小时, 给评论按帖归组)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。"""
     from . import exposurereport, store
-    batches = store.report_exposure_batches(sb, args.days, args.project)
+    since, until = getattr(args, "since", None), getattr(args, "until", None)
+    try:
+        win = exposurereport.window(days=args.days, since=since, until=until)
+    except (TypeError, ValueError) as exc:
+        print(f"lesson-exposure: --since / --until 要写成 YYYY-MM-DD(北京日), since 不能晚于 until ({type(exc).__name__})")
+        return 2
+    if win["explicit"]:
+        batches = store.report_exposure_batches(sb, args.days, args.project, since=win["since_ts"], until=win["until_ts"])
+    else:
+        batches = store.report_exposure_batches(sb, args.days, args.project)
     if batches is None:
         print("lesson-exposure: batches 读不到, 什么都没算")
         return 1
@@ -1038,10 +1053,25 @@ def _lesson_exposure(sb, args) -> int:
     if notes is None:
         print("lesson-exposure: TV 笔记读不到, 起量这次不算")
     rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days)
+    if win["explicit"]:
+        rep["window"] = {"since": win["since"].isoformat(), "until": win["until"].isoformat()}
+    # W-62 两组: 人改了多少只按给 / 不给 / 混了 / 开关关着那四类的批次读(上面 versions 已经读了这些批次的版本)
+    w62_ids = {b["id"] for b in batches if exposurereport.batch_class(b.get("exposure")) in exposurereport.W62_OUTCOME_CLASSES}
+    w62_vids = sorted({v for bid, vs in (versions or {}).items() if bid in w62_ids for v in vs})
+    edits = store.report_edit_diffs(sb, w62_vids) if versions is not None else None
+    if versions is not None and edits is None:
+        print("lesson-exposure: tv_edit_diffs 读不到, W-62 两组里「人改了多少」这次不算")
+    calls = store.report_tool_calls(sb, win["calls_since_ts"], win["until_ts"], exposurereport.W62_TOOLS, args.project)
+    if calls is None:
+        print("lesson-exposure: 调用留痕读不到, W-62 两组里 check_rules / comments_for / score_comments 这次不算")
+    rep["w62"] = exposurereport.w62(batches, versions, edits, calls, win["since"], win["until"],
+                                    adoption=adoption, notes=notes)
     if args.json:
         _print(rep)
     else:
         print(exposurereport.format_report(rep))
+        print()
+        print(exposurereport.format_w62(rep["w62"]))
     return 0
 
 
@@ -1237,8 +1267,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 经验卡的曝光读数(2026-11-15): 运维命令, 只读, 同 draw-report 不要 --user。
     p = sub.add_parser("lesson-exposure",
-                       help="每张经验卡 / 每条规律被几批稿子看到过、那几批发出去几篇、几篇起量(只读, 只有计数; 是曝光不是归因)")
+                       help="每张经验卡 / 每条规律被几批稿子看到过、那几批发出去几篇、几篇起量, 末尾一段 W-62 两组"
+                            "(只读, 只有计数; 是曝光不是归因)")
     p.add_argument("--days", type=int, default=90)
+    p.add_argument("--since", default=None, help="W-62 周报的窗口开头, 北京日 YYYY-MM-DD(含); 给了就不看 --days")
+    p.add_argument("--until", default=None, help="窗口结尾, 北京日 YYYY-MM-DD(含); 不给是今天")
     p.add_argument("--project", default=None, help="只看这一个写作台项目(uuid); 不给就全部")
     p.add_argument("--json", action="store_true")
 

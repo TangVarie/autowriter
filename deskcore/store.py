@@ -3344,16 +3344,24 @@ REPORT_EXPOSURE_BATCH_CAP = 5000
 
 
 def report_exposure_batches(sb, days: int, project_id: str | None = None,
-                            cap: int = REPORT_EXPOSURE_BATCH_CAP) -> list[dict] | None:
+                            cap: int = REPORT_EXPOSURE_BATCH_CAP, *, since: str | None = None,
+                            until: str | None = None) -> list[dict] | None:
     """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): ``[{"id", "project_id", "created_at",
-    "exposure"}]``, 旧的在前。``exposure`` 是 ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 /
-    没借过卡); 没有这个键的(这个功能之前的批次)记 ``"absent"``。读挂了回 None。"""
-    since = iso_ago(max(int(days), 1))
+    "exposure", "flywheel_arm"}]``, 旧的在前。``exposure`` 是 ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 /
+    没借过卡); 没有这个键的(这个功能之前的批次)记 ``"absent"``。``flywheel_arm``(W-62 周报数探索臂的项目天用): 那一批记的臂,
+    不是字就是 None。读挂了回 None。
+
+    ``since`` / ``until``(UTC 的 ISO 时刻, W-62 周报按北京日给的窗口): 给了 ``since`` 就不看 ``days``; ``until`` 不含。"""
+    since = since or iso_ago(max(int(days), 1))
     try:
-        rows = _paged(lambda off, lim: _maybe_eq(
-            sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
-            .eq("params->>source", "deskcore")          # 在库里就筛(同 desk_batches_since): 补录、界面生成的批次不占上限(Codex on #161)
-            .gte("created_at", since).order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
+        def _q(off, lim):
+            q = (_maybe_eq(sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
+                 .eq("params->>source", "deskcore")     # 在库里就筛(同 desk_batches_since): 补录、界面生成的批次不占上限(Codex on #161)
+                 .gte("created_at", since))
+            if until:
+                q = q.lt("created_at", until)
+            return q.order("created_at").order("id").range(off, off + lim - 1)
+        rows = _paged(_q, hard_cap=cap)
     except Exception as exc:                            # noqa: BLE001
         logger.warning("lesson exposure report: batches unreadable: %s", f"{type(exc).__name__}: {exc}"[:200])
         return None
@@ -3367,8 +3375,74 @@ def report_exposure_batches(sb, days: int, project_id: str | None = None,
             # 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
             continue
         exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
+        arm = params.get("flywheel_arm")
         out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""), "created_at": r.get("created_at"),
-                    "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None})
+                    "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None,
+                    "flywheel_arm": arm if isinstance(arm, str) else None})
+    return out
+
+
+# ── W-62 两组的周报(docs/deskcore.md §3.42, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────
+# 两样新读的都只回整数、布尔和 ASCII 的词: 改稿差异只取几个计数列(不取标题、原句), 调用留痕只取 meta 里那几块、再过一遍
+# calllog._clean。读挂了回 None(周报里那一层写「读不到」), 日志只记异常类型 —— PostgREST 的报错原文里可能带着行的内容。
+REPORT_TOOL_CALL_CAP = 20000
+_REPORT_CALL_KEYS = ("tool", "outcome", "w62", "comments", "rules")
+
+
+def _int0(v) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else 0
+
+
+def report_edit_diffs(sb, version_ids) -> dict[str, dict] | None:
+    """这几版稿子发出去以后人改了多少(``tv_edit_diffs``, 013 / 014): ``{版本 id: {"rev", "changed", "title_changed",
+    "removed", "added", "edited"}}``, 值只有整数和布尔。一版对上两条笔记(重复发)只取一条(按 note_id 排的第一条,
+    同 desk_adoption)。还没算出差异的版本不在里面。只取这几列, 标题、原句一样不取。读挂了回 None。"""
+    vids = sorted({str(v) for v in (version_ids or ()) if v})
+    out: dict[str, dict] = {}
+    try:
+        for chunk in db._in_chunks(vids, NOTE_ANSWERS_CHUNK):
+            for r in _paged(lambda off, lim, _c=chunk: (
+                    sb.table("tv_edit_diffs")
+                    .select("version_id, diff_rev, changed, title_changed, removed_count, added_count, edited_count")
+                    .in_("version_id", _c).order("note_id").range(off, off + lim - 1))):
+                vid = str(r.get("version_id") or "")
+                if vid in out or not vid:
+                    continue
+                out[vid] = {"rev": _int0(r.get("diff_rev")), "changed": r.get("changed") is True,
+                            "title_changed": r.get("title_changed") is True, "removed": _int0(r.get("removed_count")),
+                            "added": _int0(r.get("added_count")), "edited": _int0(r.get("edited_count"))}
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: tv_edit_diffs unreadable (%s)", type(exc).__name__)
+        return None
+    return out
+
+
+def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None = None,
+                      cap: int = REPORT_TOOL_CALL_CAP) -> list[dict] | None:
+    """``[since, until)`` 里这几个工具的调用留痕(``batch_metrics``, ``meta.mode = 'tool_call'``, calllog): ``[{"at", "tool",
+    "meta"}]``, 旧的在前。``meta`` 只留 tool / outcome / w62 / comments / rules 这几块, 再过一遍 ``calllog._clean`` —— 只剩
+    整数、布尔和 ASCII 的词。``project_id`` 给了只看这个项目(那一列只在调用成了的时候有)。读挂了回 None。"""
+    from . import calllog
+    names = sorted({str(t) for t in (tools or ()) if t})
+    if not names:
+        return []
+    try:
+        rows = _paged(lambda off, lim: _maybe_eq(
+            sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+            .eq("meta->>mode", TOOL_CALL_MODE).in_("meta->>tool", names)
+            .gte("created_at", since).lt("created_at", until)
+            .order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: tool-call rows unreadable (%s)", type(exc).__name__)
+        return None
+    out = []
+    for r in rows:
+        meta = _as_params(r.get("meta"))
+        tool = meta.get("tool")
+        if meta.get("mode") != TOOL_CALL_MODE or tool not in names:
+            continue
+        clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})
+        out.append({"at": str(r.get("created_at") or ""), "tool": tool, "meta": clean if isinstance(clean, dict) else {}})
     return out
 
 
