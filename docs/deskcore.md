@@ -2770,7 +2770,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 被替换的那几篇在这一批里有新版，本批内互比照旧比得到；这一次没被替换的存档稿照旧是整批的对手。没有改稿的批次一次多余的查询都不加，同以前。复审（11-30，四个角度、每条发现再核一遍）找出的头两条和最后一条都是第一版这么改时漏的：第一版把这一次所有被替换的旧版一律排除，于是正文空的改稿、被拒的改稿的旧版也不算了，同批照抄它的新稿查重放行、存档拦下。
 
-**B. 材料给到 1000 字。** `core.DISTILL_BODY_CHARS = 1000`（小红书正文上限），`_distill_body` 不超过就原样给，超了截住并标「…(后面还有 N 字没放进来)」。标题本来就不截。一次最多 8 对，两边各 1000 字封顶。
+**B. 材料给到 1000 字，整包按 8192 裁剪线分页。** `core.DISTILL_BODY_CHARS = 1000`（小红书正文上限），`_distill_body` 不超过就原样给，超了截住并标「…(后面还有 N 字没放进来)」。标题本来就不截。单批最多 8 对，同时按整份工具回包（含 `record_edit` / `my_style` 外壳）的序列化长度控制在 `core.DISTILL_RESULT_BUDGET_CHARS = 7800` 以内（避开 DSH 8192 字符的 `tool-result-pruner`，免得中间几对被裁掉而尾巴上的 `edit_ids` 仍被静默销账；余下的靠 `more_pending` 下一批接着学，单条超大时仍至少给 1 对不卡死）。
 
 **C. 借卡说清书架。** TV `/librarian` 的回包多一个 `external_shelf`（TV D-189：带 `explore` 的请求才有；`registered` / `unregistered` / `off`，和 TV 选卡认的是同一张表，选卡崩了也照说）。`librarian_client.fetch_flywheel_lessons` 只认这三个词（`EXTERNAL_SHELF_STATES`，别的当没说），在看 `status` 之前读（TV 降级时照样有）；`_borrow_for_brief` 带着它，`_borrow_for_brief_bounded._shown` 换成一句话（`core.EXTERNAL_SHELF_NOTES`）、机器那个词不往外给：`borrow_lessons` 回包里是 `external_note`（本来就在最后），`open_project` 里是 `lessons_external_note`，挪到回包的尾巴上（倒数第二，封面那一栏最后）：DSH 把大的工具结果裁成头 4096 + 尾 1024 个字符（§3.36），放在 `lessons` 后面就落在最先丢的中间。同一个 status dict 传第二次时上一次的书架不留着。只在 `unregistered`（品牌没登记，这个项目借卡永远没有外部参考卡）和 `off`（TV 那边这次读不到书架配置）时有；`registered`、老 TV 没这个键、借卡超时都没有，和以前一样。话是说给模型的：用户问起再照它说，没问不用提。两个工具的说明各加了一句。
 

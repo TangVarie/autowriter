@@ -10816,7 +10816,9 @@ def record_edit(client, project_id: str, *, user_id: str,
         return out
 
     try:
-        task = build_distillation_task(client, project_id, user_id=user_id)
+        task = build_distillation_task(
+            client, project_id, user_id=user_id,
+            _envelope=({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     except store.CalibrationReadError:
         # 精修已经落库, 不把整次报成"没写"让模型重传同一条; 不发空历史的任务。
         logger.warning("record_edit: 精修已保存, 旧调校笔记未读成, 学习仍待处理(project=%s)", project_id)
@@ -10829,20 +10831,34 @@ def record_edit(client, project_id: str, *, user_id: str,
         out["next_step"] = "没有可蒸馏的材料。"
         return out
     out["distillation_task"] = task
-    out["next_step"] = (
-        "⚠️ 这一步【还没做完】。请按 distillation_task.instruction 的口径, "
-        "拿 existing_notes 和 edits 提炼出【更新后的完整笔记】, 然后调用 "
-        "save_my_style 写回去, 并把 distillation_task.edit_ids 和 expected_revision 原样传回。"
-        "不写回去的话这次精修等于白喂 —— diff 存下来了, 但文风不会变。")
+    out["next_step"] = _RECORD_EDIT_NEXT_STEP
     return out
 
+
+_RECORD_EDIT_NEXT_STEP = (
+    "⚠️ 这一步【还没做完】。请按 distillation_task.instruction 的口径, "
+    "拿 existing_notes 和 edits 提炼出【更新后的完整笔记】, 然后调用 "
+    "save_my_style 写回去, 并把 distillation_task.edit_ids 和 expected_revision 原样传回。"
+    "不写回去的话这次精修等于白喂 —— diff 存下来了, 但文风不会变。")
+
+_MY_STYLE_NEXT_STEP = (
+    "有精修还没被吸收进笔记。按 pending_distillation_task.instruction "
+    "提炼出更新后的完整笔记, 调 save_my_style 写回, "
+    "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
 
 # 精修对子里每篇正文最多给模型看多少字(2026-11-30)。原来是 400 字一刀切、不标 —— 11-30 路觅那场(DSH)6 对精修里写手改得最多的
 # 正是结尾(收尾一句、括号里的吐槽、「二编」那一段), 而 300~560 字的稿子被截在 400 字, 交给模型的材料里第 1 篇停在半句、
 # 第 5 篇的括号整段没了。那场的模型对话里还有全文, 笔记没受影响; 换一场对话按 my_style 补学时就只剩前 400 字, 结尾的改法
 # 学不到, 也看不出被截过。现在给到 1000 字(小红书正文的上限; 11-30 生产库 51 对精修最长 558 字, 一对都没到), 还超了就照实
-# 标一句后面还有多少字。库里本来就存全文(store.add_style_edit 不截), 只是这里给模型看的那份变了。8 对、两边各 1000 字封顶。
+# 标一句后面还有多少字。库里本来就存全文(store.add_style_edit 不截), 只是这里给模型看的那份变了。
 DISTILL_BODY_CHARS = 1000
+
+# DSH 的 tool-result-pruner 超过 8192 字符会把工具回包裁成头 4096 + 尾 1024
+# (clients/dsh-plugin/presets/writing-desk.patch.yml): 蒸馏任务的 edits 在中间、edit_ids 在尾巴上,
+# 整包越线会把中间几对精修裁掉, 尾巴上的 edit_ids 却照旧传给 save_my_style 把没看过的精修静默销账
+# (codex review on #186 P2)。按整份工具回包(含 record_edit / my_style 外壳)的序列化长度分页:
+# 宁可少装几对、靠 more_pending 下一批接着学, 不让回包触发裁剪; 至少装 1 对, 避免单条或旧笔记过长时卡死。
+DISTILL_RESULT_BUDGET_CHARS = 7800      # 8192 留 392 字符余量(FastMCP 外壳 / 缩进差异)
 
 
 def _distill_body(text) -> str:
@@ -10853,8 +10869,31 @@ def _distill_body(text) -> str:
     return t[:DISTILL_BODY_CHARS] + f"…(后面还有 {len(t) - DISTILL_BODY_CHARS} 字没放进来)"
 
 
+def _distill_task_payload(existing: str, revision: str | None,
+                          kept_edits: list[dict], kept_blocks: list[str],
+                          total_pending: int, max_edits: int) -> dict:
+    out = {
+        "instruction": _CALIB_SYSTEM,
+        "existing_notes": existing,
+        "expected_revision": revision or "new",
+        "edits": "\n\n---\n".join(kept_blocks),
+        "edit_count": len(kept_edits),
+        # ⚠️ 这批的确切 id。save_my_style 只销这几条的账 —— 见
+        # 021 的 CAS 事务只销这批 id(全量销账会吃掉快照外的行)。
+        "edit_ids": [e["id"] for e in kept_edits if e.get("id")],
+    }
+    if total_pending > len(kept_edits):
+        out["more_pending"] = total_pending - len(kept_edits)
+        out["note"] = (
+            f"这个项目还有 {total_pending - len(kept_edits)} 条精修没进本次快照"
+            f"(单批最多 {max_edits} 条, 且按客户端回包上限分页以免中间被截断)。写回之后【再调一次 record_edit 或看 "
+            "my_style】会拿到下一批, 别以为一次就吸收完了。")
+    return out
+
+
 def build_distillation_task(client, project_id: str, *, user_id: str,
-                            max_edits: int = 8) -> dict | None:
+                            max_edits: int = 8,
+                            _envelope: tuple[dict, str] | None = None) -> dict | None:
     """把"该蒸馏什么"打包成一份【交给调用方模型做】的任务。返回 None 表示没料。
 
     ⚠️ 这里【不调 LLM】。deskcore 原来自己拿 Anthropic 客户端蒸馏, 那违反了本
@@ -10886,22 +10925,19 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
         blocks.append(b)
 
     total_pending = store.count_pending_distillation(client, project_id, user_id)
-    out = {
-        "instruction": _CALIB_SYSTEM,
-        "existing_notes": existing,
-        "expected_revision": revision or "new",
-        "edits": "\n\n---\n".join(blocks),
-        "edit_count": len(edits),
-        # ⚠️ 这批的确切 id。save_my_style 只销这几条的账 —— 见
-        # 021 的 CAS 事务只销这批 id(全量销账会吃掉快照外的行)。
-        "edit_ids": [e["id"] for e in edits if e.get("id")],
-    }
-    if total_pending > len(edits):
-        out["more_pending"] = total_pending - len(edits)
-        out["note"] = (
-            f"这个项目还有 {total_pending - len(edits)} 条精修没进本次快照"
-            f"(一次最多取 {max_edits} 条)。写回之后【再调一次 record_edit 或看 "
-            "my_style】会拿到下一批, 别以为一次就吸收完了。")
+    env_base, env_key = (_envelope if _envelope is not None
+                         else ({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
+    kept_edits: list[dict] = []
+    kept_blocks: list[str] = []
+    out: dict | None = None
+    for e, b in zip(edits, blocks):
+        cand_edits = kept_edits + [e]
+        cand_blocks = kept_blocks + [b]
+        cand = _distill_task_payload(existing, revision, cand_edits, cand_blocks, total_pending, max_edits)
+        size = len(json.dumps({**env_base, env_key: cand}, ensure_ascii=False, indent=2, default=str))
+        if kept_edits and size > DISTILL_RESULT_BUDGET_CHARS:
+            break
+        kept_edits, kept_blocks, out = cand_edits, cand_blocks, cand
     return out
 
 
@@ -11027,13 +11063,12 @@ def my_style(client, project_id: str, *, user_id: str) -> dict:
     # 所以 pending > 0 时把任务原样带上, 恢复就是自明的。
     # (codex review #56 P2)
     if pending:
-        task = build_distillation_task(client, project_id, user_id=user_id)
+        task = build_distillation_task(
+            client, project_id, user_id=user_id,
+            _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
         if task:
             out["pending_distillation_task"] = task
-            out["next_step"] = (
-                "有精修还没被吸收进笔记。按 pending_distillation_task.instruction "
-                "提炼出更新后的完整笔记, 调 save_my_style 写回, "
-                "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
+            out["next_step"] = _MY_STYLE_NEXT_STEP
     return out
 
 
