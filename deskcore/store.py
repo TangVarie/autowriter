@@ -3363,7 +3363,8 @@ def report_exposure_batches(sb, days: int, project_id: str | None = None,
             return q.order("created_at").order("id").range(off, off + lim - 1)
         rows = _paged(_q, hard_cap=cap)
     except Exception as exc:                            # noqa: BLE001
-        logger.warning("lesson exposure report: batches unreadable: %s", f"{type(exc).__name__}: {exc}"[:200])
+        # 只记异常类型(W-62 周报的窗口也走这一读): PostgREST 的报错原文里可能带着行的内容
+        logger.warning("lesson exposure report: batches unreadable (%s)", type(exc).__name__)
         return None
     out = []
     for r in rows:
@@ -3444,6 +3445,37 @@ def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None 
         clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})
         out.append({"at": str(r.get("created_at") or ""), "tool": tool, "meta": clean if isinstance(clean, dict) else {}})
     return out
+
+
+def report_scored_posts_before(sb, post8s, before: str, project_id: str | None = None,
+                               cap: int = REPORT_TOOL_CALL_CAP) -> set[str] | None:
+    """这几篇帖(``post8``)在 ``before`` 之前有没有判过评论(``score_comments`` 的调用留痕, 不管是不是 W-62 之后): 回判过的
+    那几个 post8。W-62 周报每篇帖只取【第一次】score_comments; 窗口(连往前多读的 12 小时)里看到的那一次不一定是那篇的
+    第一次 —— 更早判过的, 整篇不进(不然后来那次重判会被当成第一次, 同一篇也会在两周的周报里各算一回)。
+
+    只在库里按 mode / tool / post8 / created_at 筛, 读回来只认 ``meta.comments.post8`` 这一个词。``project_id`` 同
+    ``report_tool_calls``。读挂了回 None(周报里「每篇帖第一次」那一列写读不到), 日志只记异常类型。"""
+    from . import calllog
+    wanted = sorted({p for p in (post8s or ()) if isinstance(p, str) and calllog._WORD.fullmatch(p)})
+    if not wanted:
+        return set()
+    found: set[str] = set()
+    try:
+        for chunk in db._in_chunks(wanted, NOTE_ANSWERS_CHUNK):
+            rows = _paged(lambda off, lim, _c=chunk: _maybe_eq(
+                sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
+                .in_("meta->comments->>post8", _c).lt("created_at", before)
+                .order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
+            for r in rows:
+                meta = _as_params(r.get("meta"))
+                com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
+                if meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments" and com.get("post8") in chunk:
+                    found.add(com["post8"])
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: earlier score_comments rows unreadable (%s)", type(exc).__name__)
+        return None
+    return found
 
 
 def report_batch_versions(sb, batch_ids) -> dict[str, list[str]] | None:
@@ -4247,12 +4279,23 @@ TV_READER_SOURCE = "linkcheck_records"      # 读者那一侧只认巡检的明�
 TV_COMMENT_TEXT_CHUNK = 100
 
 
-def tv_comment_texts(sb, tv_project_id: str, *, reader: bool, cap: int) -> list[str]:
+def tv_project_note_ids(sb, tv_project_id: str) -> list[str]:
+    """这个 TV 项目的笔记 id(按项目翻页读, 去重、保持顺序)。给 tv_comment_texts 用; **不吞异常**。"""
+    tv = str(tv_project_id or "")
+    if not tv:
+        return []
+    return list(dict.fromkeys(str(r["note_id"]) for r in _paged(lambda off, lim: (
+        sb.schema("truth_vault").table("notes").select("note_id")
+          .eq("project_id", tv).order("note_id").range(off, off + lim - 1))) if r.get("note_id")))
+
+
+def tv_comment_texts(sb, tv_project_id: str, *, reader: bool, cap: int, note_ids: list[str] | None = None) -> list[str]:
     """这个 TV 项目帖子下的评论原文, 只给 readernums 算形状: ``reader=True`` 读者写的(``source = 'linkcheck_records'``、
     ``is_scripted`` 不是真、``is_truncated`` 不是真、不是贴主), ``reader=False`` 我们铺的(``source`` 为空、不是贴主)。
 
-    先按项目翻页读笔记 id, 再按 100 个一批 ``in_("note_id", …)`` 翻页读评论(同本文件别处读 truth_vault 的办法, 不用
-    嵌入查询)。服务端只按 ``source`` 筛; 只取 content / is_scripted / comment_role / is_truncated 四列, 其余在这里筛。
+    先按项目翻页读笔记 id(``tv_project_note_ids``; 调用方已经读过就从 ``note_ids`` 传进来, 读者和我们铺的两种共用一份,
+    不重读), 再按 100 个一批 ``in_("note_id", …)`` 翻页读评论(同本文件别处读 truth_vault 的办法, 不用嵌入查询)。服务端
+    只按 ``source`` 筛; 只取 content / is_scripted / comment_role / is_truncated 四列, 其余在这里筛。
     ``cap``: 读回来的评论行最多这么多(两种各算各的)。
 
     **不吞异常**: 没有 ``source`` 这一列(TV v1.27 没跑)时照样报错, 不退回不筛 source 的读法 —— 那样读者和我们铺的就
@@ -4261,9 +4304,8 @@ def tv_comment_texts(sb, tv_project_id: str, *, reader: bool, cap: int) -> list[
     cap = max(int(cap), 0)
     if not tv or not cap:
         return []
-    note_ids = [str(r["note_id"]) for r in _paged(lambda off, lim: (
-        sb.schema("truth_vault").table("notes").select("note_id")
-          .eq("project_id", tv).order("note_id").range(off, off + lim - 1))) if r.get("note_id")]
+    if note_ids is None:
+        note_ids = tv_project_note_ids(sb, tv)
     out: list[str] = []
     taken = 0
     for chunk in db._in_chunks(list(dict.fromkeys(note_ids)), TV_COMMENT_TEXT_CHUNK):

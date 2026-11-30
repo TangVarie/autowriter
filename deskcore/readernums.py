@@ -147,8 +147,9 @@ def build(sb, project_id: str) -> dict | None:
         reader: list[str] = []
         ours: list[str] = []
         for tv in tv_ids:
-            reader += store.tv_comment_texts(sb, tv, reader=True, cap=MAX_ROWS)
-            ours += store.tv_comment_texts(sb, tv, reader=False, cap=MAX_ROWS)
+            note_ids = store.tv_project_note_ids(sb, tv)    # 笔记 id 每个 TV 项目只读一次, 两种共用
+            reader += store.tv_comment_texts(sb, tv, reader=True, cap=MAX_ROWS, note_ids=note_ids)
+            ours += store.tv_comment_texts(sb, tv, reader=False, cap=MAX_ROWS, note_ids=note_ids)
         out = {"reader": shape(reader), "ours": shape(ours), "v": SHAPE_REV}
         reader.clear()
         ours.clear()

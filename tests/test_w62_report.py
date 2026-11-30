@@ -4,13 +4,14 @@
   · 批次的类: holdout 的组(give / withhold / off), 12 小时里两组都有的 mixed, exposure 是 null 的 unknown, 没有这个键或者
     没有 holdout 的 before; 曝光表里双号那组(withheld)和 mixed 不算进「一张卡都没拿到」;
   · 一天一行(北京日): 日期、星期、周一 / 周二到四 / 其他、单双号、那天的组;
-  · 漏了: 双号那组(没混的)批次带了卡或规律、双号那天 comments_for 给了读者数; 混了的不算漏, 也不算单号带卡;
+  · 漏了: 双号那组(没混的)批次带了卡或规律、双号那组的 comments_for 给了读者数(开关关着那天给的不算); 混了的不算漏, 也不算
+    单号带卡; 单号带卡只数卡(只带了规律的不算);
   · 人改了多少只认当前口径(DIFF_REV), 记到那一版所在批次的组; 发出去 / 起量照列, 标着不可比;
-  · score_comments 每篇帖只取第一次(第一次在窗口外的整篇不进), 按同一篇帖前 12 小时里最近那次 comments_for 的组归,
-    没有就按它自己那一次(own);
+  · score_comments 每篇帖只取第一次(第一次在窗口外的整篇不进 —— 不只是往前多读的那 12 小时, 更早判过的也不进), 按同一篇帖
+    前 12 小时里最近那次 comments_for 的组归(判之后的 comments_for 不算, 几次里取最近的那次), 没有就按它自己那一次(own);
   · check_rules 的必须改按调用那天归到那天的组; comments_for 按结局数帖;
   · 读不到的那一层是 None; 结果里没有小数、没有比率、没有 p 值;
-  · 两个新的读法只回整数、布尔和 ASCII 的词, 只取计数列; 读挂了回 None、日志只有异常类型;
+  · 几个新的读法只回整数、布尔和 ASCII 的词, 只取计数列; 读挂了回 None、日志只有异常类型(批次那一读也是);
   · CLI: --since / --until 按北京日, 只读, 印出「W-62 两组」, JSON 里有 rep["w62"]。
 
 全部是合成数据(批次号、版本号、笔记号、帖子代号都是现编的短串, 记号 READERMARK甲 只是用来查它漏没漏出来)。
@@ -157,6 +158,12 @@ def test_the_exposure_table_counts_withheld_and_mixed_apart_from_no_cards():
     assert "双号那组没给卡的 4 个" in er.format_report(rep)
 
 
+def test_no_cards_leaves_out_mixed_batches():
+    rep = er.report([{"id": "b-mx", "project_id": "fxproj-a", "created_at": _bj(8, 0, 30),
+                      "exposure": _exp("withhold", mixed=True, day="2026-12-08")}], days=7)
+    assert rep["batches"]["mixed"] == 1 and rep["batches"]["no_cards"] == 0
+
+
 # ── 一天一行 ────────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_one_row_per_beijing_day_with_weekday_stratum_and_parity():
@@ -220,6 +227,21 @@ def test_give_batches_with_cards_and_explore_project_days():
     assert (rep["totals"]["give_with_cards"], rep["totals"]["give_batches"]) == (1, 3)
 
 
+def test_a_given_sentence_is_a_leak_only_in_the_withhold_group():
+    """开关关着(off)那天给了读者数是照常, 不是漏; 只有双号那组给了才算。"""
+    calls = [_cf("fxpost31", _bj(8, 10), "off", "given"), _cf("fxpost32", _bj(8, 11), "give", "given")]
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-09")
+    assert rep["totals"]["leaks"]["comments"] == 0
+    rep = er.w62([], {}, {}, calls + [_cf("fxpost33", _bj(8, 12), "withhold", "given")], "2026-12-07", "2026-12-09")
+    assert rep["totals"]["leaks"]["comments"] == 1
+
+
+def test_give_with_cards_counts_cards_not_patterns():
+    only_patterns = [_batch("b-pat", 7, 10, _exp("give", patterns=["fxp1"], day="2026-12-07"))]
+    rep = er.w62(only_patterns, {}, {}, [], "2026-12-07", "2026-12-07")
+    assert (rep["totals"]["give_with_cards"], rep["totals"]["give_batches"]) == (0, 1)
+
+
 # ── 人改了多少 / 发出去 / 起量 ─────────────────────────────────────────────────────────────────────────────────
 
 def test_edits_count_only_the_current_diff_rev_and_go_to_the_batch_group():
@@ -268,6 +290,40 @@ def test_the_first_score_comments_per_post_goes_to_the_latest_comments_for_group
     assert sum(c["posts"] for d in rep["days"] for c in (d["score_comments"] or {}).values()) == 5
 
 
+def _scores(calls, **kw):
+    return er.w62([], {}, {}, calls, "2026-12-07", "2026-12-09", **kw)["totals"]["score_comments"]
+
+
+def test_a_comments_for_after_the_score_does_not_decide_its_group():
+    calls = [_cf("fxpost41", _bj(7, 23, 40), "give", "given"),
+             _sc("fxpost41", _bj(7, 23, 50), "give", n=1, len_med=5, len_sum=5, emoji=0, ask=0),
+             _cf("fxpost41", _bj(8, 0, 10), "withhold", "withheld")]           # 判完之后才来的: 不算
+    tot = _scores(calls)
+    assert set(tot) == {"give"} and tot["give"]["from_cf"] == 1
+
+
+def test_the_latest_comments_for_before_the_score_decides_its_group():
+    calls = [_cf("fxpost42", _bj(7, 22), "give", "given"),
+             _cf("fxpost42", _bj(8, 1), "withhold", "withheld"),
+             _sc("fxpost42", _bj(8, 2), "withhold", n=1, len_med=5, len_sum=5, emoji=0, ask=0)]
+    tot = _scores(calls)
+    assert set(tot) == {"withhold"} and tot["withhold"]["from_cf"] == 1, "前 12 小时里两次, 取最近那次"
+
+
+def test_a_post_scored_before_the_window_is_left_out_however_long_ago():
+    """往前多读的 12 小时之外、更早就判过的帖(scored_before): 窗口里那一次是重判, 整篇不进。"""
+    calls = [_sc("fxpost43", _bj(7, 10), "give", n=2, len_med=99, len_sum=22, emoji=0, ask=0),
+             _sc("fxpost44", _bj(7, 11), "give", n=3, len_med=7, len_sum=21, emoji=0, ask=0)]
+    assert _scores(calls)["give"]["posts"] == 2
+    tot = _scores(calls, scored_before={"fxpost43"})
+    assert tot["give"]["posts"] == 1 and tot["give"]["len_med"] == 7
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-09", scored_before=None)
+    assert rep["totals"]["score_comments"] is None and all(r["score_comments"] is None for r in rep["days"])
+    assert rep["read"]["first_scores"] is False and rep["read"]["calls"] is True
+    assert rep["totals"]["check_rules"] is not None, "只有「每篇帖第一次」那一列读不到"
+    assert "读不到" in er.format_w62(rep)
+
+
 def test_check_rules_must_fix_per_day_and_per_day_group():
     rep = _rep()
     assert _day(rep, "2026-12-07")["check_rules"] == {"calls": 1, "must_fix": 2}
@@ -303,7 +359,7 @@ def test_unreadable_layers_are_none_not_zero():
     d8 = _day(rep, "2026-12-08")
     assert d8["check_rules"] is None and d8["comments_for"] is None and d8["score_comments"] is None
     assert d8["group"] == "withhold", "读不到留痕时那天的组按批次的 holdout 认"
-    assert rep["read"] == {"edits": True, "calls": False, "published": True, "hits": True}
+    assert rep["read"] == {"edits": True, "calls": False, "first_scores": False, "published": True, "hits": True}
     text = er.format_w62(rep)
     assert "读不到" in text
 
@@ -373,7 +429,7 @@ def test_a_bad_window_raises(since, until):
         er.window(days=7, since=since, until=until)
 
 
-# ── 两个新的读法 ───────────────────────────────────────────────────────────────────────────────────────────────
+# ── 几个新的读法 ───────────────────────────────────────────────────────────────────────────────────────────────
 
 class _Boom:
     """哪一步都抛, 报错原文里带着记号(PostgREST 的报错会带行的内容)。"""
@@ -449,6 +505,43 @@ def test_report_tool_calls_filters_and_keeps_only_ints_and_words():
 def test_report_tool_calls_failure_is_none_and_logs_the_type_only(caplog):
     caplog.set_level(logging.DEBUG)
     assert store.report_tool_calls(_Boom(), _bj(6, 0), _bj(8, 0), er.W62_TOOLS) is None
+    assert "RuntimeError" in caplog.text and MARK not in caplog.text
+
+
+def test_report_scored_posts_before_filters_in_the_database_and_returns_only_post8s():
+    rows = [
+        _metric(_bj(1, 10), {"mode": "tool_call", "tool": "score_comments", "comments": {"post8": "fxpost51"}}),
+        _metric(_bj(6, 23), {"mode": "tool_call", "tool": "score_comments", "comments": {"post8": "fxpost52"}}),
+        _metric(_bj(1, 10), {"mode": "tool_call", "tool": "comments_for", "comments": {"post8": "fxpost53"}}),
+        _metric(_bj(7, 10), {"mode": "tool_call", "tool": "score_comments", "comments": {"post8": "fxpost54"}}),
+        _metric(_bj(1, 10), {"mode": "tool_call", "tool": "score_comments", "comments": {"post8": "fxpost55"}},
+                project="fxproj-other"),
+    ]
+    sb = FakeClient(rows={"batch_metrics": rows})
+    want = ["fxpost51", "fxpost52", "fxpost53", "fxpost54", "fxpost55", MARK]
+    assert store.report_scored_posts_before(sb, want, _bj(7, 0)) == {"fxpost51", "fxpost52", "fxpost55"}
+    call = next(c for c in sb.calls if c["table"] == "batch_metrics")
+    assert ("lt", "created_at", _bj(7, 0)) in call["filters"]
+    assert ("eq", "meta->>tool", "score_comments") in call["filters"]
+    (ins,) = [f for f in call["filters"] if f[0] == "in"]
+    assert ins[1] == "meta->comments->>post8" and MARK not in ins[2], "只认 ASCII 的词"
+    assert not [c for c in sb.calls if c["op"] != "select"]
+    assert store.report_scored_posts_before(sb, want, _bj(7, 0), "fxproj-other") == {"fxpost55"}, "同 report_tool_calls"
+    assert store.report_scored_posts_before(sb, [], _bj(7, 0)) == set()
+
+
+def test_report_scored_posts_before_failure_is_none_and_logs_the_type_only(caplog):
+    caplog.set_level(logging.DEBUG)
+    assert store.report_scored_posts_before(_Boom(), ["fxpost51"], _bj(7, 0)) is None
+    assert "RuntimeError" in caplog.text and MARK not in caplog.text
+
+
+def test_report_exposure_batches_failure_logs_the_type_only(caplog):
+    """周报的窗口也走这一读(那个 except 原来记异常原文)。"""
+    caplog.set_level(logging.DEBUG)
+    win = er.window(days=7, since="2026-12-07", until="2026-12-13")
+    assert store.report_exposure_batches(_Boom(), 7, since=win["since_ts"], until=win["until_ts"]) is None
+    assert store.report_exposure_batches(_Boom(), 7) is None
     assert "RuntimeError" in caplog.text and MARK not in caplog.text
 
 
@@ -562,6 +655,34 @@ def test_cli_prints_the_two_group_section_read_only(capsys):
         _Args.json = True
     text = capsys.readouterr().out
     assert "经验卡曝光(北京日 2026-12-07 ~ 2026-12-08" in text and "W-62 两组" in text and MARK not in text
+
+
+def test_cli_leaves_out_a_post_first_scored_long_before_the_window(capsys):
+    """那篇帖第一次判是在窗口前两天(往前多读的 12 小时之外), 窗口里那一次是重判: 整篇不进。"""
+    sc = {"mode": "tool_call", "tool": "score_comments", "comments": {"post8": "fxpostB1", "checks": {}},
+          "w62": {"g": "withhold", "v": 1, "n": 2, "len_med": 11, "len_sum": 22, "emoji": 0, "ask": 0}}
+    rescore = dict(sc, w62=dict(sc["w62"], g="give", len_med=99))
+    fresh = dict(sc, comments={"post8": "fxpostB2", "checks": {}}, w62=dict(sc["w62"], g="give", len_med=7))
+    c = FakeClient(rows={"batches": [], "batch_metrics": [
+        _metric(_bj(5, 10), sc), _metric(_bj(7, 10), rescore), _metric(_bj(7, 11), fresh)]})
+    assert cli._lesson_exposure(c, _Args) == 0
+    out = capsys.readouterr().out
+    rep = json.loads(out[out.index("{"):])
+    tot = rep["w62"]["totals"]["score_comments"]
+    assert set(tot) == {"give"} and tot["give"]["posts"] == 1 and tot["give"]["len_med"] == 7
+    earlier = [x for x in c.calls if x["table"] == "batch_metrics" and ("lt", "created_at", "2026-12-06T16:00:00+00:00")
+               in x["filters"]]
+    assert earlier, "窗口里判过的那几篇, 再往前查有没有判过"
+    assert not [x for x in c.calls if x["op"] != "select"]
+
+
+def test_cli_says_when_the_earlier_scores_are_unreadable(monkeypatch, capsys):
+    monkeypatch.setattr(store, "report_scored_posts_before", lambda *a, **k: None)
+    assert cli._lesson_exposure(_cli_client(), _Args) == 0
+    out = capsys.readouterr().out
+    assert "更早的 score_comments 留痕读不到" in out
+    rep = json.loads(out[out.index("{"):])
+    assert rep["w62"]["totals"]["score_comments"] is None and rep["w62"]["totals"]["check_rules"] is not None
 
 
 def test_cli_says_which_layer_was_unreadable(monkeypatch, capsys):

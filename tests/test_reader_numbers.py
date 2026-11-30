@@ -204,6 +204,28 @@ def test_the_read_is_note_ids_then_chunks_of_in_with_only_the_source_filter_serv
     assert len(chunks) == 2, "151 篇笔记 → 两批"
 
 
+def test_the_note_ids_are_read_once_per_tv_project_for_both_kinds(monkeypatch):
+    """读者和我们铺的两种共用一份笔记 id(复审: 原来每种各翻一遍, 后台那两个线程多占一倍时间)。"""
+    c, want = _client()
+    c.rows["tv_project_map"].append({"tv_project_id": TV2, "project_id": PROJ, "ingest_target": False})
+    _seed(c, readers=3, ours=2, noise=False, tv=TV2, note_ids=["fxsecond-0", "fxsecond-1"])
+    seen: list = []
+    real = store.tv_project_note_ids
+
+    def counting(sb, tv):
+        seen.append(tv)
+        return real(sb, tv)
+    monkeypatch.setattr(store, "tv_project_note_ids", counting)
+    got = readernums.build(c, PROJ)
+    assert sorted(seen) == sorted([TV, TV2]), "每个 TV 项目一次"
+    assert got["reader"]["n"] == 123 and got["ours"]["n"] == 113
+    notes = [x for x in c._tv.calls if x["table"] == "notes"]
+    before = len(c._tv.calls)
+    real(c, TV)
+    real(c, TV2)
+    assert len(notes) == len(c._tv.calls) - before, "笔记 id 那一读的请求数 = 两个 TV 项目各读一遍"
+
+
 def test_mapped_tv_projects_are_pooled_and_other_projects_are_not():
     c, want = _client()
     c.rows["tv_project_map"].append({"tv_project_id": TV2, "project_id": PROJ, "ingest_target": False})

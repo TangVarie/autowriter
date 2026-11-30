@@ -7,7 +7,11 @@
     封面表; borrow_lessons 一样; 规则、P0 / P1、最近标题和单号那天一样;
   · 单号那天 / 开关关着: 回包和上线之前一字不差; 馆员没配: 照旧 not_configured;
   · 存档: 只在 lesson_exposure 里多 holdout / card_v / pattern_v / rules, 顶层键不多一个; 指标那一行记 withheld;
-  · 跨北京 0 点的 12 小时里两组都有 → mixed; 重启过 → null; 底稿转正的 batch 带着 holdout;
+  · 组在调用开头定一次: 等选卡的时候过了北京 0 点, 回包和记下的组都还是开头那一组; 跨 0 点的两次调用并到同一次选卡上,
+    谁也不取消谁、给的那一方照样拿到卡;
+  · 双号那天选卡已经回来了(并到一次跑完的上)也照样换成空的那一份;
+  · 跨北京 0 点的 12 小时里两组都有(不只看最后两次) → mixed; 双号那天接着单号那一场补借(carry)的, 规律条数照旧取大的;
+    重启过 → null; 底稿转正的 batch 带着 holdout;
   · 卡和规律的版本只跟内容走(馆员每次现写的批注、投流那句、外部卡天天变的数不算); 规则版本跟规则原文走, 原文不进库;
   · 飞轮分臂一点不动(W-31 的纠正 / 核对不了在双号那天照旧)。
 
@@ -20,6 +24,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures as cf
 import contextlib
 import json
 import logging
@@ -33,7 +38,7 @@ import pytest
 
 import config
 import librarian_client as lib
-from deskcore import calllog, core, priors, store, tools
+from deskcore import calllog, core, priors, readernums, store, tools
 from tests.fakes import FakeClient
 from tests.test_flywheel_arm import ME, PID, _commit_out
 from tests.test_open_project_borrow_budget import _DeadPool
@@ -251,13 +256,24 @@ def test_the_detail_line_does_not_name_the_experiment():
     assert (core.W62_REV, core.LESSONS_WITHHELD) == (1, "withheld")
 
 
+def test_the_detail_line_is_the_spec_text():
+    """一字不差(复审: 只查禁用词时, 删掉「也不用主动跟用户提」那一截照样是绿的)。"""
+    assert core.HOLDOUT_DETAIL == ("这一场按安排不带经验卡和已验证规律, 照常写就行; 不用调 borrow_lessons, "
+                                   "也不用主动跟用户提; 用户问起就照实说这一场没带。")
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 双号那天: open_project / borrow_lessons
 # ══════════════════════════════════════════════════════════════════════
 
-def test_open_project_on_a_withhold_day_starts_the_same_borrow_but_does_not_wait_or_hand_over(monkeypatch, caplog):
+ARMS = ["patterns", "explore"]
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_open_project_on_a_withhold_day_starts_the_same_borrow_but_does_not_wait_or_hand_over(monkeypatch, caplog, arm):
     reads = _cover_reads(monkeypatch)
     fake = _librarian(monkeypatch, wait=True)
+    monkeypatch.setattr(core, "flywheel_arm", lambda pid, uid, **kw: arm)
     _at(monkeypatch, T_WITHHOLD)
     sink: dict = {}
     t0 = time.monotonic()
@@ -265,8 +281,10 @@ def test_open_project_on_a_withhold_day_starts_the_same_borrow_but_does_not_wait
         out = _open(_client(), sink)
     assert time.monotonic() - t0 < 0.5, "双号那天一秒都不等"
     assert _until(fake.started.is_set) and len(fake.briefs) == 1, "照常向馆员发一次"
-    assert fake.briefs[0]["explore"] is (out["flywheel_arm"] == "explore") and fake.briefs[0]["consumer"] == "deskcore"
-    assert [k[2] for k in core._borrows_running] == [out["flywheel_arm"]], "照样登记成正在跑的那次选卡"
+    assert out["flywheel_arm"] == arm
+    # 探索臂的标记和单号那天一样发给馆员(TV 的流量和缓存的键不变): 两个臂都钉住, 不只是 patterns 那一边
+    assert fake.briefs[0]["explore"] is (arm == "explore") and fake.briefs[0]["consumer"] == "deskcore"
+    assert [k[2] for k in core._borrows_running] == [arm], "照样登记成正在跑的那次选卡(臂也一样)"
 
     assert out["lessons"] == [] and out["counts"]["lessons"] == 0
     assert out["lessons_status"] == {"status": lib.BORROW_EMPTY, "count": 0, "elapsed_ms": 0,
@@ -297,21 +315,28 @@ def test_the_rest_of_the_brief_is_the_same_on_both_days(monkeypatch):
         {k: v for k, v in give["counts"].items() if k != "lessons"}
 
 
-def test_borrow_lessons_on_a_withhold_day_returns_at_once_with_the_same_empty_reply(monkeypatch):
+@pytest.mark.parametrize("arm", ARMS)
+def test_borrow_lessons_on_a_withhold_day_returns_at_once_with_the_same_empty_reply(monkeypatch, arm):
     reads = _cover_reads(monkeypatch)
     fake = _librarian(monkeypatch, wait=True)
+    monkeypatch.setattr(core, "flywheel_arm", lambda pid, uid, **kw: arm)
     _at(monkeypatch, T_WITHHOLD)
+    c = _client()
     sink: dict = {}
     t0 = time.monotonic()
-    out = _borrow(_client(), sink)
+    out = _borrow(c, sink)
     assert time.monotonic() - t0 < 0.5
     assert _until(fake.started.is_set) and len(fake.briefs) == 1
+    assert fake.briefs[0]["explore"] is (arm == "explore")
     assert (out["lessons"], out["count"], out["status"], out["elapsed_ms"], out["detail"]) == \
         ([], 0, lib.BORROW_EMPTY, 0, core.HOLDOUT_DETAIL)
-    assert out["validated_patterns"] == [] and out["flywheel_arm"] == "patterns"
+    assert out["validated_patterns"] == [] and out["flywheel_arm"] == arm
     for key in ("validated_patterns_usage", "paid_boost_note", "cover_note"):
         assert key not in out, key
     assert reads == [] and sink["w62"] == {"g": "withhold"}
+    # 存档那一行记 withheld —— 不是补借走的那条「到点了」(followup_timeout), 那样会把 A3「补借也没等到」冲大
+    _, _, meta = _commit(c)
+    assert meta["flywheel_lessons"]["statuses"] == {"withheld": 1}
 
 
 def test_a_borrow_lessons_after_open_project_joins_the_same_selection_on_a_withhold_day(monkeypatch):
@@ -324,6 +349,144 @@ def test_a_borrow_lessons_after_open_project_joins_the_same_selection_on_a_withh
     fake.gate.set()
     assert _until(lambda: not core._borrows_running)
     assert len(fake.briefs) == 1, "并到 open_project 起的那次上, 不向馆员发第二次(和单号那天一样)"
+
+
+def test_a_finished_selection_is_still_replaced_on_a_withhold_day(monkeypatch):
+    """选卡已经回来了(并到一次跑完、还登记着的上, fut.result 直接拿到卡)的那一路: 双号那天照样换成空的那一份, 三笔账记的
+    也是空的 —— 不是只有「到点了」那一路才换。"""
+    reads = _cover_reads(monkeypatch)
+    fake = _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    c = _client()
+    project = core.assert_project_access(c, PID, user_id=ME)
+    key = core._borrow_running_key(project, dict(TOPIC), "patterns")
+    done = cf.Future()
+    done.set_result({"lessons": [dict(x) for x in CARDS], "count": len(CARDS), "status": lib.BORROW_BORROWED,
+                     "elapsed_ms": 5, "detail": "", "validated_patterns": [dict(x) for x in PATTERNS],
+                     "flywheel_arm": "patterns"})
+    monkeypatch.setitem(core._borrows_running, key, (done, time.monotonic()))
+    out = _borrow(c, flywheel_arm="patterns")
+    assert (out["lessons"], out["count"], out["status"], out["elapsed_ms"], out["detail"]) == \
+        ([], 0, lib.BORROW_EMPTY, 0, core.HOLDOUT_DETAIL)
+    assert out["validated_patterns"] == []
+    for k in ("paid_boost_note", "cover_note", "validated_patterns_usage"):
+        assert k not in out, k
+    assert reads == [] and fake.briefs == [], "并到跑完的那次上: 不读封面、不再问馆员"
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["latest"] == {"cards": 0, "patterns": 0} and exp["cards"] == exp["patterns"] == []
+    assert core._lessons_meta(PID, ME)["statuses"] == {"withheld": 1}
+    assert not any(m in _text(out) for m in FIXTURE_IDS)
+
+
+GIVE_LAST = datetime(2026, 12, 7, 15, 59, 58, tzinfo=timezone.utc)        # 北京 12-07 23:59:58(单号)
+WITHHOLD_FIRST = datetime(2026, 12, 7, 16, 0, 2, tzinfo=timezone.utc)     # 北京 12-08 00:00:02(双号)
+WITHHOLD_LAST = datetime(2026, 12, 8, 15, 59, 58, tzinfo=timezone.utc)    # 北京 12-08 23:59:58(双号)
+GIVE_FIRST = datetime(2026, 12, 8, 16, 0, 2, tzinfo=timezone.utc)         # 北京 12-09 00:00:02(单号)
+
+
+def _clock(monkeypatch, start: datetime) -> list:
+    """能拨的钟: 改 ``now[0]`` 就是改服务端的这一刻。"""
+    now = [start]
+    monkeypatch.setattr(core, "_utcnow", lambda: now[0])
+    return now
+
+
+def test_the_group_is_fixed_at_the_start_even_if_the_wait_crosses_beijing_midnight(monkeypatch):
+    """单号那天 23:59:58 开的项目, 等选卡的时候过了北京 0 点: 卡照给, 记下的也是开头那一组和那一天(不在交出去时重算)。"""
+    _cover_reads(monkeypatch)
+    fake = _librarian(monkeypatch, wait=True)
+    now = _clock(monkeypatch, GIVE_LAST)
+
+    def release():
+        fake.started.wait(3)
+        now[0] = WITHHOLD_FIRST
+        fake.gate.set()
+    threading.Thread(target=release, daemon=True).start()
+    sink: dict = {}
+    brief = _open(_client(), sink)
+    assert now[0] == WITHHOLD_FIRST, "交出去的时候已经是双号那天了"
+    assert brief["lessons_status"]["status"] == lib.BORROW_BORROWED
+    assert [x["source_note_id"] for x in brief["lessons"]] == [x["source_note_id"] for x in CARDS]
+    assert brief["validated_patterns"], "规律也照给"
+    assert sink["w62"] == {"g": "give"}
+    assert core.lesson_exposure(PID, ME)["holdout"] == {"rev": 1, "group": "give", "day": "2026-12-07"}
+
+
+def test_the_group_is_fixed_at_the_start_even_if_beijing_midnight_passes_before_the_hand_over(monkeypatch):
+    """反过来: 双号那天 23:59:58 起的调用, 定完组以后才过 0 点 —— 交出去的还是空的那一份, 记的还是双号那天。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch, wait=True)
+    now = _clock(monkeypatch, WITHHOLD_LAST)
+    real_key = core._borrow_running_key
+
+    def key_then_midnight(*a, **kw):                     # 组已经定了(在这之前), 选卡还没起
+        now[0] = GIVE_FIRST
+        return real_key(*a, **kw)
+    monkeypatch.setattr(core, "_borrow_running_key", key_then_midnight)
+    sink: dict = {}
+    brief = _open(_client(), sink)
+    assert now[0] == GIVE_FIRST
+    assert brief["lessons"] == []
+    assert brief["lessons_status"] == {"status": lib.BORROW_EMPTY, "count": 0, "elapsed_ms": 0,
+                                       "detail": core.HOLDOUT_DETAIL}
+    assert sink["w62"] == {"g": "withhold"}
+    assert core.lesson_exposure(PID, ME)["holdout"] == {"rev": 1, "group": "withhold", "day": "2026-12-08"}
+
+
+def test_a_give_waiter_is_not_cancelled_when_a_withhold_call_joins_across_midnight(monkeypatch):
+    """单号那天 23:59:58 开的项目在等选卡; 0:00:02 一次双号那天的补借并到同一次选卡上、马上回 —— 不取消、不摘掉那次
+    选卡, 单号那一方照样拿到卡, 馆员只被问了一次。"""
+    fake = _librarian(monkeypatch, wait=True)
+    _at(monkeypatch, GIVE_LAST)
+    c = _client()
+    box: dict = {}
+    t = threading.Thread(target=lambda: box.setdefault("give", _open(c)))
+    t.start()
+    assert _until(lambda: len(core._borrows_running) == 1), "登记在起线程之后, 等登记上了再并"
+    fut = next(iter(core._borrows_running.values()))[0]
+    _at(monkeypatch, WITHHOLD_FIRST)
+    t0 = time.monotonic()
+    out = _borrow(c, flywheel_arm="patterns")
+    assert time.monotonic() - t0 < 0.5
+    assert out["lessons"] == [] and out["detail"] == core.HOLDOUT_DETAIL
+    assert not fut.cancelled() and not fut.done(), "双号那一方不等, 但也不能把单号那一方等的那次选卡取消掉"
+    assert len(core._borrows_running) == 1 and next(iter(core._borrows_running.values()))[0] is fut
+    fake.gate.set()
+    t.join(5)
+    give = box["give"]
+    assert give["lessons_status"]["status"] == lib.BORROW_BORROWED
+    assert [x["source_note_id"] for x in give["lessons"]] == [x["source_note_id"] for x in CARDS]
+    assert len(fake.briefs) == 1
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["holdout"]["group"] == "give" and exp["holdout"].get("mixed") is True
+
+
+def test_a_give_call_joins_a_selection_a_withhold_call_started_before_midnight(monkeypatch):
+    """双号那天 23:59:58 开的项目起了选卡(没等); 0:00:02 单号那天的补借并上去、等到了卡。馆员只被问了一次。"""
+    fake = _librarian(monkeypatch, wait=True)
+    _at(monkeypatch, WITHHOLD_LAST)
+    c = _client()
+    brief = _open(c)
+    assert brief["lessons"] == [] and _until(fake.started.is_set)
+    joined = threading.Event()
+    real_joinable = core._borrow_joinable
+
+    def joinable(running):
+        fut = real_joinable(running)
+        if fut is not None:
+            joined.set()
+        return fut
+    monkeypatch.setattr(core, "_borrow_joinable", joinable)
+    _at(monkeypatch, GIVE_FIRST)
+    box: dict = {}
+    t = threading.Thread(target=lambda: box.setdefault("out", _borrow(c, flywheel_arm=brief["flywheel_arm"])))
+    t.start()
+    assert joined.wait(3), "并上了正在跑的那次"
+    fake.gate.set()
+    t.join(5)
+    out = box["out"]
+    assert out["status"] == lib.BORROW_BORROWED and len(out["lessons"]) == len(CARDS)
+    assert len(fake.briefs) == 1
 
 
 def _outcome(monkeypatch, outcome: str) -> _Librarian:
@@ -496,6 +659,78 @@ def test_a_single_group_window_is_not_mixed(monkeypatch):
     assert exp["rules"]["n"] == 3, "规则版本取 12 小时里最近那次 open_project 的; 补借不覆盖它"
 
 
+def test_mixed_looks_at_the_whole_twelve_hours_not_just_the_last_two_borrows(monkeypatch):
+    _librarian(monkeypatch)
+    now = _clock(monkeypatch, datetime(2026, 12, 7, 15, 50, tzinfo=timezone.utc))     # 北京 12-07 23:50 单号
+    c = _client()
+    _borrow(c)
+    now[0] = datetime(2026, 12, 7, 16, 10, tzinfo=timezone.utc)                       # 北京 12-08 00:10 双号
+    _borrow(c)
+    now[0] = datetime(2026, 12, 7, 17, 10, tzinfo=timezone.utc)                       # 北京 12-08 01:10 双号
+    _borrow(c, draft_topic="另一个示例选题")
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["borrows"] == 3
+    assert exp["holdout"] == {"rev": 1, "group": "withhold", "day": "2026-12-08", "mixed": True}, \
+        "最后两次都是双号, 可 12 小时里还有单号那一次"
+
+
+def test_a_withhold_followup_that_continues_a_give_session_keeps_the_patterns_count(monkeypatch):
+    """单号那天 23:00 开的项目拿到 2 条规律, 过了北京 0 点带着同一个臂补借(carry): 规律条数照旧和前面那次取大的 —— 双号那天
+    的补借不把 flywheel_patterns_shown 冲成别的数(那个键的意思不变); 这一批是 mixed, 读数时单列。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    now = _clock(monkeypatch, datetime(2026, 12, 7, 15, tzinfo=timezone.utc))         # 北京 12-07 23:00 单号
+    c = _client()
+    brief = _open(c)
+    assert len(brief["validated_patterns"]) == 2
+    now[0] = datetime(2026, 12, 7, 16, 30, tzinfo=timezone.utc)                       # 北京 12-08 00:30 双号
+    out = _borrow(c, flywheel_arm=brief["flywheel_arm"])
+    assert out["validated_patterns"] == [] and out["lessons"] == []
+    assert [n for _at_, n in core._patterns_shown[(str(PID), str(ME), brief["flywheel_arm"])]][-1] == 2
+    _, params, _ = _commit(c)
+    assert params["flywheel_patterns_shown"] == 2
+    assert params["lesson_exposure"]["holdout"].get("mixed") is True
+
+
+def test_versions_stay_aligned_with_the_truncated_lists(monkeypatch):
+    _at(monkeypatch, T_GIVE)
+    cards = [dict(CARDS[1], source_note_id=f"fxcard-{i:02d}", why_it_worked=f"CARDMARK{i}") for i in range(45)]
+    pats = [dict(PATTERNS[0], id=f"fxpat-{i:02d}", label=f"PATMARK{i}") for i in range(25)]
+    core._note_lesson_exposure(PID, ME, {"lessons": cards, "validated_patterns": pats}, group="give", day="2026-12-07")
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["truncated"] is True
+    assert len(exp["card_v"]) == len(exp["cards"]) == core._EXPOSURE_MAX_CARDS
+    assert len(exp["pattern_v"]) == len(exp["patterns"]) == core._EXPOSURE_MAX_PATTERNS
+    assert exp["card_v"] == [core._card_version(x) for x in cards[:core._EXPOSURE_MAX_CARDS]]
+    assert exp["pattern_v"] == [core._pattern_version(x) for x in pats[:core._EXPOSURE_MAX_PATTERNS]]
+
+
+def test_concurrent_borrows_lose_no_exposure_record(monkeypatch):
+    """进程内存那一份是读改写: 在锁里做。几个线程一起记、一起读, 一条都不丢, 版本还和卡对得上。"""
+    _at(monkeypatch, T_GIVE)
+    errors: list = []
+
+    def work():
+        try:
+            for j in range(100):
+                core._note_lesson_exposure(PID, ME, {"lessons": [dict(CARDS[j % 3])], "validated_patterns": []},
+                                           group="give", day="2026-12-07")
+                core.lesson_exposure(PID, ME)
+        except Exception as exc:                        # noqa: BLE001
+            errors.append(type(exc).__name__)
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["borrows"] == 800
+    by_id = {x["source_note_id"]: x for x in CARDS}
+    assert sorted(exp["cards"]) == sorted(by_id)
+    assert exp["card_v"] == [core._card_version(by_id[c]) for c in exp["cards"]]
+
+
 def test_a_restart_makes_the_exposure_unknown(monkeypatch):
     _librarian(monkeypatch)
     _at(monkeypatch, T_WITHHOLD)
@@ -578,6 +813,11 @@ def test_the_paid_boost_line_does_not_change_the_version():
     # 没标投流的卡开头碰巧也是「注意:」: 不去掉
     odd = dict(plain, why_it_worked=f"注意: 示例。{plain['why_it_worked']}")
     assert core._card_version(odd) != core._card_version(plain)
+    # 卡自己的话里也有句号(真的卡几乎都有): 只去掉到【第一个】「。」为止那一截, 后面几句都算
+    prose = dict(plain, why_it_worked="CARDMARK乙 第一句。第二句。第三句")
+    paid = dict(prose, paid_boost=True, why_it_worked=f"{PAID_LINE}。{prose['why_it_worked']}")
+    assert core._card_version(paid) == core._card_version(prose)
+    assert core._card_version(paid) != core._card_version(dict(prose, why_it_worked="第三句"))
 
 
 def test_pattern_versions_follow_label_and_instruction_not_evidence():
@@ -618,6 +858,47 @@ def test_changing_one_rule_changes_the_rules_version(monkeypatch):
     _reset_memory(monkeypatch)
     _open(_client(calibration=""))
     assert core.lesson_exposure(PID, ME)["rules"]["calib"] is None
+
+
+def _many_rules_client(*, other="RULEMARK另 流量贴的示例规则", **kw) -> FakeClient:
+    """1 条硬约束、22 条软规则(超过封顶)、1 条另一个方向(流量向)的规则, 项目名里带「产品」(产品向)。"""
+    rules = [dict(RULES[0])] + [{"id": f"r62soft{i:03d}", "content": f"RULEMARK软{i} 示例偏好", "severity": "soft"}
+                                for i in range(22)]
+    c = _client(rules=[], **kw)
+    c.rows["memories"] = [_mem(r) for r in rules] + [
+        dict(_mem({"id": "r62othr01", "content": other, "severity": "soft"}), applicability="流量向")]
+    c.rows["projects"][0]["name"] = "示例产品项目"
+    return c
+
+
+def test_the_rules_version_counts_exactly_what_the_brief_gave(monkeypatch):
+    """硬约束 + 过了方向闸、相关性、封顶的软规则 + 另一个方向那一截: n 和简报里那几个数对得上(复审: 用没过闸 / 没封顶的
+    软规则、或者漏了另一个方向那一截, 用例原来都看不出来)。"""
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_GIVE)
+    brief = _open(_many_rules_client())
+    counts = brief["counts"]
+    assert counts["soft_rules_pool"] == 23 and counts["soft_rules"] < 22, "封顶起了作用"
+    assert counts["soft_dropped_by_direction"] == 1 and counts["soft_rules_for_other_layers"] == 1
+    rules = core.lesson_exposure(PID, ME)["rules"]
+    assert rules["n"] == counts["hard_rules"] + counts["soft_rules"] + counts["soft_rules_for_other_layers"]
+    assert "r62othr0" in rules["ids"]
+
+
+def test_the_rules_version_moves_with_the_other_direction_rule_and_the_personal_calibration(monkeypatch):
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_GIVE)
+    note = {"project_id": PID, "user_id": ME, "notes": "CALIBMARK个人 示例", "updated_at": "2026-11-01T00:00:00+00:00"}
+    _open(_many_rules_client(user_calibration_notes=[note]))
+    before = core.lesson_exposure(PID, ME)["rules"]
+    _reset_memory(monkeypatch)
+    _open(_many_rules_client(other="RULEMARK另 流量贴的示例规则改过", user_calibration_notes=[note]))
+    after = core.lesson_exposure(PID, ME)["rules"]
+    assert after["v"] != before["v"] and after["calib"] == before["calib"], "另一个方向那一截的原文也算进版本"
+    _reset_memory(monkeypatch)
+    _open(_many_rules_client(user_calibration_notes=[dict(note, notes="CALIBMARK个人 改过的示例")]))
+    after = core.lesson_exposure(PID, ME)["rules"]
+    assert after["calib"] != before["calib"] and after["v"] == before["v"], "calib 是合起来的调校笔记(连个人那一份)"
 
 
 def test_a_failed_rules_version_leaves_the_key_out_without_breaking_the_brief(monkeypatch):
@@ -755,6 +1036,90 @@ def test_the_tool_docs_tell_the_model_to_write_normally_without_digits():
         assert doc.count(clause) == 1, fn.__name__
         for word in ("单号", "双号", "留组", "holdout", "withheld", "w62"):
             assert word not in doc, (fn.__name__, word)
+
+
+LOGMARK = "READERMARK甲"
+
+
+class _Loud:
+    """一个变成字就抛的值: 异常原文里带着记号(PostgREST 的报错、卡和规则的原文都可能这样进异常)。"""
+
+    def __str__(self):
+        raise RuntimeError(f"row content {LOGMARK}")
+
+    __repr__ = __str__
+
+
+def _raise(*_a, **_k):
+    raise RuntimeError(f"row content {LOGMARK}")
+
+
+def _h_note_exposure(monkeypatch):
+    monkeypatch.setattr(core, "_pattern_key", _raise)
+    core._note_lesson_exposure(PID, ME, {"lessons": [], "validated_patterns": [{"id": "fxpat-z"}]}, group="give",
+                               day="2026-12-07")
+
+
+def _h_lesson_exposure(monkeypatch):
+    core._note_lesson_exposure(PID, ME, {"lessons": [dict(CARDS[1])]}, group="give", day="2026-12-07")
+    monkeypatch.setattr(core, "_utcnow", _raise)
+    assert core.lesson_exposure(PID, ME) is None
+
+
+def _h_reader_step(monkeypatch):
+    monkeypatch.setattr(readernums, "numbers", _raise)
+    out = {"next_step": "示例"}
+    core._reader_numbers_step(_client(), {"id": PID}, out)
+    assert out == {"next_step": "示例"}
+
+
+def _h_comment_counts(monkeypatch):
+    monkeypatch.setattr(readernums, "counts", _raise)
+    sink: dict = {}
+    calllog.collecting(sink, core._note_comment_counts, [{"text": "示例评论", "slot": "a"}], [])
+    assert "w62" not in sink and sink["n"] == 1
+
+
+def _h_rules_version_in_brief(monkeypatch):
+    _librarian(monkeypatch)
+    monkeypatch.setattr(core, "_rules_version", _raise)
+    assert _open(_client())["p0"]
+
+
+def _h_card_version(monkeypatch):
+    assert core._card_version(dict(CARDS[1], hook_type=_Loud())) is None
+
+
+def _h_pattern_version(monkeypatch):
+    assert core._pattern_version(dict(PATTERNS[0], label=_Loud())) is None
+
+
+def _h_rules_version(monkeypatch):
+    assert core._rules_version([{"id": "r62x", "content": _Loud()}], [], [], "") is None
+
+
+def _h_group(monkeypatch):
+    monkeypatch.setattr(core, "learned_group", _raise)
+    assert core._learned_group_now()[0] == "give"
+
+
+def _h_reader_numbers(monkeypatch):
+    monkeypatch.delenv(readernums.ENV, raising=False)
+    monkeypatch.setattr(priors, "cached_value", _raise)
+    assert readernums.numbers(_client(), {"id": PID}) == ("cold", None)
+
+
+@pytest.mark.parametrize("handler", [_h_note_exposure, _h_lesson_exposure, _h_reader_step, _h_comment_counts,
+                                     _h_rules_version_in_brief, _h_card_version, _h_pattern_version, _h_rules_version,
+                                     _h_group, _h_reader_numbers], ids=lambda f: f.__name__[3:])
+def test_every_new_handler_logs_the_exception_type_only(monkeypatch, caplog, handler):
+    """新路上的每一个 except 都只记异常类型, 不记原文、不带 traceback(原文里可能有行的内容或卡、规则的字)。"""
+    caplog.set_level(logging.DEBUG)
+    for name in ("deskcore", "deskcore.core", "deskcore.readernums"):
+        caplog.set_level(logging.DEBUG, logger=name)
+    handler(monkeypatch)
+    assert "RuntimeError" in caplog.text, "确实走到了那个 except"
+    assert LOGMARK not in caplog.text and "Traceback" not in caplog.text
 
 
 def test_the_protocol_and_the_call_log_shape_are_untouched():

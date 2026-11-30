@@ -136,8 +136,8 @@ def format_report(rep: dict) -> str:
 #   · 批次按建的那一刻落在哪个北京日; 组看 lesson_exposure.holdout(借卡那一刻定的), 不按建的那天的单双号重算;
 #   · 人改了多少(tv_edit_diffs, 只认当前口径 DIFF_REV)、发出去 / 起量, 都记到那一版所在批次的组;
 #   · check_rules 的必须改按调用的那个北京日记, 归到那天的组;
-#   · score_comments 每篇帖只取第一次, 按同一篇帖(post8)前 12 小时里最近那次 comments_for 的组归; 没有就按它自己那一次
-#     记的组(标 own);
+#   · score_comments 每篇帖只取第一次(那篇在窗口之前判过的整篇不进, 往前查到最早, 见 store.report_scored_posts_before),
+#     按同一篇帖(post8)前 12 小时里最近那次 comments_for 的组归; 没有就按它自己那一次记的组(标 own);
 #   · 读不到的那一层是 None, 不是 0。
 W62_REPORT_REV = 1
 DIFF_REV = tvlink.DIFF_REV
@@ -299,13 +299,15 @@ def _day_acc() -> dict:
             "check_rules": {"calls": 0, "must_fix": 0}, "cf_posts": {s: set() for s in RS_STATES}, "score": {}}
 
 
-def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=None) -> dict:
+def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=None, scored_before=frozenset()) -> dict:
     """W-62 两组的周报, 纯函数, 只有计数。
 
     ``batches``: store.report_exposure_batches 的行(要 created_at / exposure / flywheel_arm / project_id);
     ``versions``: {batch_id: [version_id…]}(None = 读不到); ``edits``: store.report_edit_diffs(None = 读不到);
     ``calls``: store.report_tool_calls(check_rules / comments_for / score_comments, 从 ``since`` 往前多读 12 小时; None = 读不到);
     ``since`` / ``until``: 北京日(两头都含); ``adoption`` / ``notes``: 同 ``report``, 只给发出去 / 起量那两列(不传 = 读不到)。
+    ``scored_before``: 在窗口开头之前就判过评论的那几篇帖(store.report_scored_posts_before; None = 读不到, 那一列是 None):
+    ``calls`` 只往前多读 12 小时, 窗口里看到的那一次不一定是那篇的第一次 —— 这几篇整篇不进。
 
     回 ``{"rev", "since", "until", "diff_rev", "read", "outcomes_comparable": False, "phrases": None, "phrases_note",
     "days": [一天一行…], "totals": {…}}``, 每一行:
@@ -326,6 +328,8 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
     have_pub = have_versions and isinstance(by_version, dict)
     have_hit = have_pub and notes is not None
     have_calls = calls is not None
+    have_first = have_calls and scored_before is not None   # 每篇帖第一次: 还要知道窗口之前判过哪几篇
+    earlier = set(scored_before or ())
     acc = {d: _day_acc() for d in days}
 
     for b in batches or ():
@@ -400,7 +404,7 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
 
     for post8, (at, w, com) in firsts.items():
         a = acc.get(at.astimezone(CN_TZ).date())
-        if a is None or w is None:                    # 第一次在窗口外, 或者是 W-62 之前判的
+        if a is None or w is None or post8 in earlier:  # 第一次在窗口外(往前多读的 12 小时里, 或更早), 或者是 W-62 之前判的
             continue
         prior = [x for x in cf_by_post.get(post8, ()) if x[0] <= at and at - x[0] <= SESSION]
         if prior:
@@ -435,7 +439,7 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
             "edits": {c: dict(v) for c, v in a["edits"].items()} if have_edits else None,
             "check_rules": dict(a["check_rules"]) if have_calls else None,
             "comments_for": {st: len(v) for st, v in a["cf_posts"].items()} if have_calls else None,
-            "score_comments": {g: _score_done(v) for g, v in a["score"].items()} if have_calls else None,
+            "score_comments": {g: _score_done(v) for g, v in a["score"].items()} if have_first else None,
             "outcomes": {c: {"posts": len(a["notes"][c]) if have_pub else None,
                              "hits": len(a["hits"][c]) if have_hit else None} for c in W62_OUTCOME_CLASSES},
             "phrases": None,
@@ -470,12 +474,13 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
         "edits": tot_edits if have_edits else None,
         "check_rules": tot_rules if have_calls else None,
         "comments_for": {st: len(v) for st, v in tot_cf.items()} if have_calls else None,
-        "score_comments": {g: _score_done(v) for g, v in tot_score.items()} if have_calls else None,
+        "score_comments": {g: _score_done(v) for g, v in tot_score.items()} if have_first else None,
         "outcomes": {c: {"posts": len(tot_notes[c]) if have_pub else None, "hits": len(tot_hits[c]) if have_hit else None}
                      for c in W62_OUTCOME_CLASSES},
     }
     return {"rev": W62_REPORT_REV, "since": s.isoformat(), "until": u.isoformat(), "diff_rev": DIFF_REV,
-            "read": {"edits": have_edits, "calls": have_calls, "published": have_pub, "hits": have_hit},
+            "read": {"edits": have_edits, "calls": have_calls, "first_scores": have_first, "published": have_pub,
+                     "hits": have_hit},
             "outcomes_comparable": False, "phrases": None, "phrases_note": PHRASES_NOTE,
             "days": rows, "totals": totals}
 
@@ -526,7 +531,8 @@ def format_w62(rep: dict) -> str:
     lines.append("comments_for(按帖): " + (
         "读不到" if cf is None else "、".join(f"{_RS_ZH[st]} {cf[st]}" for st in RS_STATES)))
     sc = t["score_comments"]
-    lines.append("score_comments(每篇帖第一次, 按同一篇帖前 12 小时里最近那次 comments_for 的组归; 没有的按它自己那一次):")
+    lines.append("score_comments(每篇帖第一次, 窗口之前判过的整篇不算; 按同一篇帖前 12 小时里最近那次 comments_for 的组归; "
+                 "没有的按它自己那一次):")
     if sc is None:
         lines.append("  读不到")
     else:
