@@ -668,6 +668,13 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     other_block = _other_direction_block(other_dir, direction)
     if other_block:
         layers["p1"] = (layers["p1"] + "\n\n" + other_block) if layers.get("p1") else other_block
+    # 这一场规则的版本(W-62 ②, D-188): 硬约束 + 上面过完方向闸、相关性、封顶的软规则 + 另一个方向那一截, 加调校笔记。只有哈希
+    # 和数, 随借卡记进这一场的曝光(lesson_exposure.rules)。规则照给, 两组一样; 这里只是记下给的是哪一版。算不出来就不带
+    try:
+        rules_v = _rules_version(hard, soft, other_dir, calibration) or {}
+    except Exception as exc:                            # noqa: BLE001 — 附带的记录, 不能碰简报
+        logger.debug("rules version skipped (%s)", type(exc).__name__)
+        rules_v = {}
 
     out = {
         "project_id": project_id,
@@ -722,7 +729,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # ⚠️ 这一段的失败**不能**影响简报: P0 已经拿到了, 卡借不到只是少点参考。
     # fetch_flywheel_lessons 本身绝不抛, 但 build_brief / 其它意外仍兜一层 ——
     # 兜住之后照样留痕(status.state=error + WARN 日志), 不吞成看似成功。
-    borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started, client=client)
+    borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started, client=client,
+                                         rules=rules_v)
     out["lessons"] = borrowed["lessons"]
     if borrowed.get("paid_boost_note"):
         out["lessons_paid_boost_note"] = borrowed["paid_boost_note"]
@@ -10966,6 +10974,49 @@ def flywheel_arm(project_id, user_id, *, now: datetime | None = None) -> str:
     return "explore" if h % 100 < FLYWHEEL_EXPLORE_PCT else "patterns"
 
 
+# ── 北京日单号给、双号不给经验卡和已验证规律(W-62 ②, D-188, docs/deskcore.md §3.42) ─────────────────────────────────
+# 量的是「卡加规律」这一份学到的东西有没有让稿子变好: 看北京日期的「日」, 单号那天照常给(give), 双号那天不给(withhold)。
+# 所有项目、所有身份、所有客户端同一天同一组; 不哈希、不随机, 谁都能一眼核今天是哪组。边界是 UTC 16:00(北京 0 点);
+# 月底 31 号接 1 号连着两天都给, 2027-02-28 不给、03-01 给。
+# 组在借卡那一刻定一次(_borrow_for_brief_bounded 开头, open_project 和 borrow_lessons 走同一处), 入库不重算。
+# 双号那天照常向馆员发同样的请求(探索臂标记也一样, 也登记进 _borrows_running), 只是不等、不交给模型: TV 的借阅灯、缓存、
+# 花费和现在一样, 写手也不白等。回包里 lessons 是空的, status 报 empty(协议列的五种之一), detail 是 HOLDOUT_DETAIL。
+# 规则、调校笔记、正反例、最近标题、项目情况两组一样(规则只记版本, 见 _rules_version)。
+# 飞轮分臂(上面那段)一点不动: 臂的值、哈希、回显、W-31 的核对都照旧; 拿探索臂比规律有没有用, 从上线起只看单号那几天。
+# 开关 DESKCORE_W62_HOLDOUT(默认开; 0 / false / off / no 关): 关了天天给, 记 "off"。每次现读, 同 calllog.enabled。
+# 只有借卡那一路在馆员配好了(librarian_client.configured)时才扣; 没配的部署和原来一模一样(回 not_configured)。
+W62_HOLDOUT_ENV = "DESKCORE_W62_HOLDOUT"
+W62_REV = 1                               # 扣的东西变了(比如用词清单接进来)就加一
+LEARNED_GROUPS = ("give", "withhold", "off")
+# 存档那一行指标(batch_metrics.meta.flywheel_lessons.statuses)里双号那天的结局名。只在服务端: 回包里的 status 还是 empty
+LESSONS_WITHHELD = "withheld"
+# 双号那天 lessons_status.detail 那一句(念给模型的)。不提单双号、不提对照: 写手模型照常写, 不用补借, 也不用主动提
+HOLDOUT_DETAIL = ("这一场按安排不带经验卡和已验证规律, 照常写就行; 不用调 borrow_lessons, 也不用主动跟用户提; "
+                  "用户问起就照实说这一场没带。")
+
+
+def learned_holdout_on() -> bool:
+    """单双号留组的开关(默认开)。每次现读: 改了环境变量重启之后马上生效, 用例里也好切。"""
+    return (os.environ.get(W62_HOLDOUT_ENV) or "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def learned_group(*, now: datetime | None = None) -> str:
+    """这一刻落在哪一组: ``"give"``(北京日单号) | ``"withhold"``(北京日双号) | ``"off"``(开关关着)。纯函数, 不读写库。"""
+    if not learned_holdout_on():
+        return "off"
+    return "give" if (now or _utcnow()).astimezone(_CN_TZ).day % 2 == 1 else "withhold"
+
+
+def _learned_group_now() -> tuple[str, str]:
+    """借卡那一刻的 (组, 北京日期 YYYY-MM-DD)。**不抛**: 出了意外按单号那天照常给(和上线之前一样), 记 give。"""
+    now = _utcnow()
+    try:
+        return learned_group(now=now), now.astimezone(_CN_TZ).date().isoformat()
+    except Exception as exc:                            # noqa: BLE001 — 留组只是附带的, 不能碰借卡
+        logger.debug("w62 group fell back to give (%s)", type(exc).__name__)
+        return "give", now.astimezone(_CN_TZ).date().isoformat()
+
+
 # 入库记的是【这场写作借卡时】的臂, 不是入库这一刻重算的 (codex review on #104): 一次写作跨了北京 0 点, 两天的
 # 哈希可能不同, 重算会把拿到规律的批次记成对照组。三层, 先到先用, 来源记进 batch 的 flywheel_arm_source:
 #   · "brief"      —— open_project / borrow_lessons 把臂随简报交给模型, 模型入库时原样传回 (commit_drafts 的
@@ -11151,11 +11202,95 @@ def _lessons_meta(project_id, user_id) -> dict:
 #     模型拿到卡之后用没用、用了哪张, 服务端不知道;
 #   · 团队共用一个身份、12 小时里同一个项目开了几场时, 几场拿到的卡并在一起, 分不出这一批是哪一场的(同 flywheel_lessons);
 #   · 进程内存: 借卡之后进程重启过, 这一批记 null(不知道), 不是「没看到卡」。空列表才是「借过、一张都没拿到」。
+#
+# W-62 ②(2026-11-30, D-188): 每一条另记借卡那一刻的组和北京日期(learned_group)、每张卡 / 每条规律内容的短哈希, open_project
+# 那一条再记这一场规则的版本。都还在 lesson_exposure 这一个键里(不加顶层键、不加迁移), 底稿那一列、转正的 batch 跟着带:
+#   · ``holdout``: {rev, group, day} —— 最近一次借卡的组和北京日期; 12 小时里两组都有才多一个 ``mixed: true``;
+#   · ``card_v`` / ``pattern_v``: 和 ``cards`` / ``patterns`` 一一对上(同顺序、同截断), 见 _card_version / _pattern_version;
+#     同一张卡借过两次, 取最近那次的;
+#   · ``rules``: 12 小时里最近那次 open_project 的 {v, n, ids, calib}(_rules_version); 那次没算出来、或者 12 小时里没开过
+#     项目就没有这个键;
+#   · ``phrases`` 留给 ①(用词清单), 现在不出。
+# 双号那天借的那一次记的是空的卡和规律(latest 0 / 0)。没有 ``holdout`` 的 dict = W-62 之前记的。
 LESSON_EXPOSURE_KEY = "lesson_exposure"
 _EXPOSURE_MAX_CARDS = 40
 _EXPOSURE_MAX_PATTERNS = 20
 _EXPOSURE_ID_MAX = 80
-_lesson_exposure: dict[tuple[str, str], list[tuple[datetime, tuple[str, ...], tuple[str, ...]]]] = {}
+_RULES_IDS_MAX = 60
+
+
+class _ExposureRec(NamedTuple):
+    """一次借卡交出去的那一份(进程内存)。``card_v`` / ``pattern_v`` 和 ``cards`` / ``patterns`` 一一对上; ``rules``:
+    None = 不是 open_project(borrow_lessons 补借); {} = open_project 但规则版本没算出来; 否则 _rules_version 的结果。"""
+    at: datetime
+    cards: tuple
+    patterns: tuple
+    group: str | None = None
+    day: str | None = None
+    card_v: tuple = ()
+    pattern_v: tuple = ()
+    rules: dict | None = None
+
+
+_lesson_exposure: dict[tuple[str, str], list[_ExposureRec]] = {}
+
+# 一张卡的版本只算卡本身的字(W-62, D-188)。不算的: why_relevant / borrow_what(馆员每次按这次的简报现写)、validated_hits
+# (跟臂走)、paid_boost(读不到投流标记时是 null)和外部卡那几个天天变的数(posted_days_ago / age_at_scrape_days /
+# comments_per_day / fq / product_in_body)。paid_boost 是 true 时馆员在 why_it_worked 最前面加了一句「注意: …。」, 也去掉
+# (TV librarian/core.py 的 _label_paid 拼的是「{那一句}。{原来的}」): 同一张卡投流标记读没读到, 版本都一样。
+_CARD_VERSION_FIELDS = ("hook_type", "structure", "why_it_worked", "transferable_tactic", "excerpt", "tier",
+                        "synthetic", "external")
+_PAID_PREFIX = "注意:"
+
+
+def _card_version(card) -> str | None:
+    """一张卡内容的短哈希(8 位): 上面那几个字段的规范 JSON(sort_keys、ensure_ascii=False)的 sha256。**不抛**, 算不出来回 None。"""
+    try:
+        if not isinstance(card, dict):
+            return None
+        body = {k: card.get(k) for k in _CARD_VERSION_FIELDS}
+        why = body.get("why_it_worked")
+        if card.get("paid_boost") is True and isinstance(why, str) and why.startswith(_PAID_PREFIX) and "。" in why:
+            body["why_it_worked"] = why[why.index("。") + 1:]
+        text = json.dumps(body, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("card version not computed (%s)", type(exc).__name__)
+        return None
+
+
+def _pattern_version(p) -> str | None:
+    """一条规律内容的短哈希(8 位): sha256(label + "\\x1f" + instruction), 不算 evidence。**不抛**, 算不出来回 None。"""
+    try:
+        if not isinstance(p, dict):
+            return None
+        text = str(p.get("label") or "") + "\x1f" + str(p.get("instruction") or "")
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("pattern version not computed (%s)", type(exc).__name__)
+        return None
+
+
+def _rules_version(hard, soft, other, calibration) -> dict | None:
+    """这一场简报里规则的版本(W-62, D-188): 硬约束 + 过了方向闸、相关性、封顶的软规则 + 另一个方向那一截的规则。
+    ``{"v": 12 位, "n": 几条, "ids": [规则 id 前 8 位, 排好序, 最多 60 个], "calib": 调校笔记合起来那一段的 8 位 | None}``。
+    ``v`` 是排好序的「规则 id \\x1f sha256(原文) 前 12 位」一行一条, 合起来的 sha256。只有哈希和数, 没有规则原文。
+    **不抛**, 算不出来回 None。"""
+    try:
+        lines: dict[str, str] = {}
+        for m in list(hard or []) + list(soft or []) + list(other or []):
+            if not isinstance(m, dict) or m.get("id") in (None, "") or not str(m["id"]).strip():
+                continue
+            lines.setdefault(str(m["id"]).strip(),
+                             hashlib.sha256(str(m.get("content") or "").encode("utf-8")).hexdigest()[:12])
+        text = "\n".join(sorted(f"{mid}\x1f{h}" for mid, h in lines.items()))
+        calib = calibration if isinstance(calibration, str) else ""
+        return {"v": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], "n": len(lines),
+                "ids": sorted(mid[:8] for mid in lines)[:_RULES_IDS_MAX],
+                "calib": hashlib.sha256(calib.encode("utf-8")).hexdigest()[:8] if calib.strip() else None}
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("rules version not computed (%s)", type(exc).__name__)
+        return None
 
 
 def _pattern_key(p) -> str | None:
@@ -11171,20 +11306,32 @@ def _pattern_key(p) -> str | None:
     return "h:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-def _note_lesson_exposure(project_id, user_id, out: dict) -> None:
-    """借卡交出去之后记一条: 这一次带出去的卡的 source_note_id 和规律的标识(去重、保持顺序)。只写进程内存。**不抛**。"""
+def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None = None, day: str | None = None,
+                          rules: dict | None = None) -> None:
+    """借卡交出去之后记一条: 这一次带出去的卡的 source_note_id 和规律的标识(去重、保持顺序), 各自内容的短哈希, 借卡那一刻
+    的组(``group``)和北京日期(``day``), open_project 那一次再加这一场规则的版本(``rules``, 见 _ExposureRec)。
+    只写进程内存。**不抛**。"""
     try:
         now = _utcnow()
         key = (str(project_id), str(user_id or ""))
-        cards = tuple(dict.fromkeys(
-            str(c["source_note_id"]).strip()[:_EXPOSURE_ID_MAX] for c in out.get("lessons") or []
-            if isinstance(c, dict) and c.get("source_note_id") not in (None, "") and str(c["source_note_id"]).strip()))
-        patterns = tuple(dict.fromkeys(k for k in map(_pattern_key, out.get("validated_patterns") or []) if k))
+        card_v: dict[str, str | None] = {}
+        for c in out.get("lessons") or []:
+            if isinstance(c, dict) and c.get("source_note_id") not in (None, "") and str(c["source_note_id"]).strip():
+                card_v.setdefault(str(c["source_note_id"]).strip()[:_EXPOSURE_ID_MAX], _card_version(c))
+        pattern_v: dict[str, str | None] = {}
+        for p in out.get("validated_patterns") or []:
+            k = _pattern_key(p)
+            if k:
+                pattern_v.setdefault(k, _pattern_version(p))
+        rec = _ExposureRec(now, tuple(card_v), tuple(pattern_v), group if group in LEARNED_GROUPS else None, day,
+                           tuple(card_v.values()), tuple(pattern_v.values()),
+                           dict(rules) if isinstance(rules, dict) else None)
         with _borrowed_arms_lock:
-            kept = [r for r in _lesson_exposure.get(key, ()) if now - r[0] <= _ARM_REPORT_TTL]
-            _lesson_exposure[key] = kept + [(now, cards, patterns)]
-    except Exception:                                   # noqa: BLE001 — 只是攒一份记录, 不能碰借卡
-        logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s)", project_id, exc_info=True)
+            kept = [r for r in _lesson_exposure.get(key, ()) if now - r.at <= _ARM_REPORT_TTL]
+            _lesson_exposure[key] = kept + [rec]
+    except Exception as exc:                            # noqa: BLE001 — 只是攒一份记录, 不能碰借卡
+        # 只记异常类型(W-62 起这里也算卡和规律的版本: 异常原文里可能带着卡上的字)
+        logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s): %s", project_id, type(exc).__name__)
 
 
 def lesson_exposure(project_id, user_id) -> dict | None:
@@ -11193,27 +11340,46 @@ def lesson_exposure(project_id, user_id) -> dict | None:
     ``{"cards": [source_note_id…], "patterns": [规律标识…], "borrows": 几次借卡, "latest": {"cards": k, "patterns": m},
     "first_at", "last_at"}``: 两个列表是几次借卡的并集, 最近一次的排前面(去过重), 所以 ``cards`` 的前 k 个、``patterns``
     的前 m 个正好是【最近一次借卡】带出去的 —— 共用一个身份的几场并在一起之后, 这是唯一还分得出来的一层, 只有这一刻
-    知道。超过上限截掉的带 ``truncated: true``。只有 id 和数, 没有卡的文字。**不抛**。"""
+    知道。超过上限截掉的带 ``truncated: true``。只有 id、短哈希和数, 没有卡、规律、规则的文字。**不抛**。
+
+    W-62 起另有 ``holdout`` / ``card_v`` / ``pattern_v`` / ``rules``(见 _lesson_exposure 上面那段)。"""
     try:
         now = _utcnow()
         with _borrowed_arms_lock:
             recs = [r for r in _lesson_exposure.get((str(project_id), str(user_id or "")), ())
-                    if now - r[0] <= _ARM_REPORT_TTL]
+                    if now - r.at <= _ARM_REPORT_TTL]
         if not recs:
             return None
-        cards = list(dict.fromkeys(c for _at, cs, _ps in reversed(recs) for c in cs))
-        patterns = list(dict.fromkeys(k for _at, _cs, ps in reversed(recs) for k in ps))
+        card_v: dict[str, str | None] = {}
+        pattern_v: dict[str, str | None] = {}
+        for r in reversed(recs):                        # 最近的排前面; 同一张卡借过两次, 版本取最近那次的
+            for c, v in zip(r.cards, r.card_v):
+                card_v.setdefault(c, v)
+            for k, v in zip(r.patterns, r.pattern_v):
+                pattern_v.setdefault(k, v)
+        cards = list(dict.fromkeys(c for r in reversed(recs) for c in r.cards))
+        patterns = list(dict.fromkeys(k for r in reversed(recs) for k in r.patterns))
         out = {"cards": cards[:_EXPOSURE_MAX_CARDS], "patterns": patterns[:_EXPOSURE_MAX_PATTERNS],
                "borrows": len(recs),
-               "latest": {"cards": min(len(recs[-1][1]), _EXPOSURE_MAX_CARDS),
-                          "patterns": min(len(recs[-1][2]), _EXPOSURE_MAX_PATTERNS)},
-               "first_at": recs[0][0].isoformat(timespec="seconds"),
-               "last_at": recs[-1][0].isoformat(timespec="seconds")}
+               "latest": {"cards": min(len(recs[-1].cards), _EXPOSURE_MAX_CARDS),
+                          "patterns": min(len(recs[-1].patterns), _EXPOSURE_MAX_PATTERNS)},
+               "first_at": recs[0].at.isoformat(timespec="seconds"),
+               "last_at": recs[-1].at.isoformat(timespec="seconds")}
         if len(cards) > _EXPOSURE_MAX_CARDS or len(patterns) > _EXPOSURE_MAX_PATTERNS:
             out["truncated"] = True
+        out["card_v"] = [card_v.get(c) for c in out["cards"]]
+        out["pattern_v"] = [pattern_v.get(k) for k in out["patterns"]]
+        if recs[-1].group is not None:
+            holdout = {"rev": W62_REV, "group": recs[-1].group, "day": recs[-1].day}
+            if len({r.group for r in recs if r.group is not None}) > 1:
+                holdout["mixed"] = True                 # 12 小时里两组都有(跨了北京 0 点 / 共用身份的几场): 分析时剔掉
+            out["holdout"] = holdout
+        rules = next((r.rules for r in reversed(recs) if r.rules is not None), None)
+        if rules:                                       # 最近那次 open_project 算出来了才有; {} = 那次没算出来, 不拿更早的顶
+            out["rules"] = {**rules, "ids": list(rules.get("ids") or [])}
         return out
-    except Exception:                                   # noqa: BLE001 — 附带的记录, 出错就是不知道
-        logger.debug("这一场看到了哪几张卡没读出来(project=%s)", project_id, exc_info=True)
+    except Exception as exc:                            # noqa: BLE001 — 附带的记录, 出错就是不知道
+        logger.debug("这一场看到了哪几张卡没读出来(project=%s): %s", project_id, type(exc).__name__)
         return None
 
 
@@ -11515,7 +11681,8 @@ def _run_borrow(fut: cf.Future, key, project: dict, delta: dict | None, user_id,
 def _borrow_for_brief_bounded(project: dict, delta: dict | None,
                               budget: float | None = None, *, user_id: str | None = None,
                               started: float | None = None, arm: str | None = None,
-                              carry: bool = False, followup: bool = False, client=None) -> dict:
+                              carry: bool = False, followup: bool = False, client=None,
+                              rules: dict | None = None) -> dict:
     """限时的借阅体: 和 ``_borrow_for_brief`` 一样绝不抛, 但只等 ``budget`` 秒, 到点先回。两个调用方:
 
     · ``open_project``(build_writing_brief): 不传 ``budget`` / ``arm``。**只等 ``OPEN_PROJECT_BORROW_SEC``**(默认 15 秒),
@@ -11538,20 +11705,44 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
 
     ``client``(2026-11-16): 调用方的库客户端, 只用来读那一句封面参考(_cover_note); 不传就没有那一句。那一步只用
     ``budget`` 里剩下的时间, 所以这一层最坏等多久和原来一样。
+
+    W-62 ②(2026-11-30, D-188, 见 learned_group 那段): 组在这里定一次。北京日双号(withhold)、馆员也配好了的那天:
+    选卡照常起或者并上去(同一份 _borrow_request、同一个臂、照样登记进 _borrows_running), 只是 ``budget`` 记成 0, 一秒都不等;
+    交出去的(选卡回来的、到点的、出错的都一样)换成空的那一份(status empty, detail 是 HOLDOUT_DETAIL), 没有投流那句、
+    封面那句(也就不读 TV 的封面表)。三笔账照记: 规律 0 条、卡 0 张(结局记 LESSONS_WITHHELD)、曝光是空的加上这一组。
+    单号那天、开关关着、馆员没配: 和原来一字不差。``rules``: open_project 传这一场规则的版本(见 _rules_version; 没算出来
+    传 {}), borrow_lessons 不传。
     """
     budget = _brief_borrow_budget(started) if budget is None else float(budget)
     deadline = time.monotonic() + budget
     # 臂在这里先定: 借阅超时 / 线程起不来, 简报也要带着臂交出去 (入库时原样传回)。调用方定好了的原样用
     arm = arm or _borrow_arm(project.get("id"), user_id)
+    # 组也在这里定一次(W-62 ②): open_project 和 borrow_lessons 都走这里, 入库不重算
+    group, day = _learned_group_now()
+    try:
+        withhold = group == "withhold" and librarian_client.configured()
+    except Exception as exc:                            # noqa: BLE001 — 认不出配没配就照原来借
+        logger.debug("w62 withhold check skipped (%s)", type(exc).__name__)
+        withhold = False
+    if withhold:
+        budget = 0.0                                    # 照常起 / 并上那次选卡, 只是不等(deadline 只给封面那句用, 这天不读)
+    calllog.note(w62={"g": group})                      # 这一次调用的留痕行里记是哪一组
 
     def _shown(out: dict, *, status: str | None = None) -> dict:
+        if withhold:
+            # 双号那天: 不管选卡回来了什么(卡、到点、出错), 交出去的都是这一份 —— 空的, status 还是协议列的五种之一
+            out = {"lessons": [], "count": 0, "status": librarian_client.BORROW_EMPTY, "elapsed_ms": 0,
+                   "detail": HOLDOUT_DETAIL, "validated_patterns": [], "flywheel_arm": arm}
+            status = LESSONS_WITHHELD
         # 外部审计 11-02 F13: 这一次实际带出去几条规律(超时 / 线程起不来 = 0 —— 后台线程之后选完了也不算, 这一份回包里
         # 没有), 记在这个臂旁边。open_project 是新开的一场, 不和上一场取大(carry=False); borrow_lessons 的 carry 照它传的
         _note_patterns_shown(project.get("id"), user_id, arm, len(out.get("validated_patterns") or []), carry=carry)
         # 这一次实际带出去几张卡(超时 = 0), 给存档那一行指标(A3)
         _note_lessons_shown(project.get("id"), user_id, out, status=status)
-        # 是哪几张卡、哪几条规律(2026-11-15): 查重 / 存档时写到底稿和 batch 上(见 _lesson_exposure 那段)
-        _note_lesson_exposure(project.get("id"), user_id, out)
+        # 是哪几张卡、哪几条规律(2026-11-15): 查重 / 存档时写到底稿和 batch 上(见 _lesson_exposure 那段); W-62 起带上组
+        _note_lesson_exposure(project.get("id"), user_id, out, group=group, day=day, rules=rules)
+        if withhold:
+            return out
         note = _paid_boost_note(out.get("lessons"))
         if note:
             out["paid_boost_note"] = note               # 有投过流的帖的卡: 叫模型把卡上那一句转告用户(见常量)
@@ -11591,9 +11782,11 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
             # 拷一份: 同一个 future 可能有几个人在等, 各拿各的(调用方会往里加键)
             return _shown(copy.deepcopy(fut.result(timeout=budget)))
         except cf.TimeoutError:
-            logger.warning("flywheel borrow exceeded %s budget %.1fs (project_id=%s); "
-                           "replied without cards, borrow thread left running",
-                           "borrow_lessons" if followup else "open_project", budget, project.get("id"))
+            # 双号那天本来就不等(budget 0): 不是 TV 慢了, 记 debug, 不占 WARNING
+            (logger.debug if withhold else logger.warning)(
+                "flywheel borrow exceeded %s budget %.1fs (project_id=%s); "
+                "replied without cards, borrow thread left running",
+                "borrow_lessons" if followup else "open_project", budget, project.get("id"))
             return _shown({"lessons": [], "count": 0,
                            "status": librarian_client.BORROW_TIMEOUT,
                            "elapsed_ms": int(budget * 1000),
