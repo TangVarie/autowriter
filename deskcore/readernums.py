@@ -1,4 +1,4 @@
-"""deskcore/readernums.py — comments_for 末尾那一句读者数(W-62 ③, D-188, docs/deskcore.md §3.42)。
+"""deskcore/readernums.py — comments_for 末尾那一句读者数(W-62 ③, D-188, docs/deskcore.md §3.43)。
 
 为什么: 我们铺的评论比这个项目帖子下读者自己写的长得多、表情少(同一个项目里差二三十个字)。给写评论的模型一句只有数的
 参考 —— 这个项目读者的评论一半不超过几个字、几成带表情或贴纸、几成带问号 —— 看它会不会自己往读者那边靠。只是参考,

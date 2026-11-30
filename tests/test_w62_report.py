@@ -1,4 +1,4 @@
-"""W-62 ②③(D-188): ``lesson-exposure`` 末尾那一段「W-62 两组」(deskcore/exposurereport.py 的 w62 / format_w62, docs/deskcore.md §3.42)。
+"""W-62 ②③(D-188): ``lesson-exposure`` 末尾那一段「W-62 两组」(deskcore/exposurereport.py 的 w62 / format_w62, docs/deskcore.md §3.43)。
 
 钉的是:
   · 批次的类: holdout 的组(give / withhold / off), 12 小时里两组都有的 mixed, exposure 是 null 的 unknown, 没有这个键或者
@@ -392,7 +392,7 @@ def test_no_floats_ratios_or_p_values_anywhere():
         for path, v in _leaves(rep):
             assert v is None or isinstance(v, (bool, int, str)), path
         assert not [k for k in _keys(rep) if re.search(r"ratio|rate|share|pct|percent|p_?val|signif|lift", k, re.I)]
-        text = er.format_w62(rep).replace("§3.42", "")
+        text = er.format_w62(rep).replace("§3.43", "")
         assert "%" not in text and not re.search(r"\bp\s*[=<>]", text) and not re.search(r"\d\.\d", text)
         json.dumps(rep)                                 # 能原样进 --json
 

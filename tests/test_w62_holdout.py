@@ -1,4 +1,4 @@
-"""W-62 ②(D-188): 北京日单号给、双号不给经验卡和已验证规律; 每批记下给了什么、连版本(docs/deskcore.md §3.42)。
+"""W-62 ②(D-188): 北京日单号给、双号不给经验卡和已验证规律; 每批记下给了什么、连版本(docs/deskcore.md §3.43)。
 
 钉的是:
   · 分组只看北京日期的「日」: 单号 give、双号 withhold、开关关着 off; 边界是 UTC 16:00, 31 号接 1 号连着两天都给;
@@ -98,10 +98,13 @@ def _client(*, rules=RULES, calibration=CALIB, **rows) -> FakeClient:
 
 
 class _Librarian:
-    """替身馆员: 记下收到的 brief; ``wait`` 时等放行(``gate``, 最多 3 秒)才回。``state`` 是这次的结局。"""
+    """替身馆员: 记下收到的 brief; ``wait`` 时等放行(``gate``, 最多 3 秒)才回。``state`` 是这次的结局。
+    ``shelf``: TV 回包里的 external_shelf(aw#186, TV D-189; None = 老 TV 没说)。"""
 
-    def __init__(self, *, state=lib.BORROW_BORROWED, cards=CARDS, patterns=PATTERNS, wait=False, raises=False):
+    def __init__(self, *, state=lib.BORROW_BORROWED, cards=CARDS, patterns=PATTERNS, wait=False, raises=False,
+                 shelf=None):
         self.state, self.cards, self.patterns, self.raises = state, list(cards), list(patterns), raises
+        self.shelf = shelf
         self.gate, self.started = threading.Event(), threading.Event()
         self.briefs: list[dict] = []
         if not wait:
@@ -117,6 +120,8 @@ class _Librarian:
         if status is not None:
             status.update({"state": self.state, "count": len(cards), "elapsed_ms": 5, "detail": "",
                            "patterns": [] if brief.get("explore") else [dict(p) for p in self.patterns]})
+            if self.shelf is not None:
+                status["external_shelf"] = self.shelf
         return cards
 
 
@@ -1084,23 +1089,144 @@ def test_a_withhold_reply_has_no_key_the_give_reply_lacks_and_no_fixture_ids(mon
     assert any(m in _text(give_open) for m in FIXTURE_IDS), "单号那天确实带着它们(这条用例没有空转)"
 
 
+@pytest.mark.parametrize("shelf", [None, "unregistered", "off"])
 @pytest.mark.parametrize("when", [T_GIVE, T_WITHHOLD, None])
-def test_no_reply_names_the_experiment(monkeypatch, when):
-    """STEP 12-5(open_project / borrow_lessons 两个工具, 连工具层加的那几栏)。"""
+def test_no_reply_names_the_experiment(monkeypatch, when, shelf):
+    """STEP 12-5(open_project / borrow_lessons 两个工具, 连工具层加的那几栏; aw#186 起连「为什么没有外部参考卡」那一句)。"""
     _cover_reads(monkeypatch)
-    _librarian(monkeypatch)
+    _librarian(monkeypatch, shelf=shelf)
     if when is None:
         monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
     _at(monkeypatch, when or T_WITHHOLD)
-    c = _client()
-    monkeypatch.setattr(core, "sb", lambda: c)
-    replies = [tools.open_project(PID, draft_topic=TOPIC["draft_topic"], _user_id=ME),
-               tools.borrow_lessons(PID, draft_topic=TOPIC["draft_topic"], _user_id=ME)]
+    replies = _tool_replies(monkeypatch, _client())
     assert "p0" in replies[0] and "lessons" in replies[1]
+    if shelf and when is not T_WITHHOLD:
+        # 单号那天 / 开关关着那句真的在回包里(这条用例扫到了 aw#186 新加的字, 没有空转)
+        assert replies[0]["lessons_external_note"] == replies[1]["external_note"] == core.EXTERNAL_SHELF_NOTES[shelf]
     for reply in replies:
         text = _text(reply)
         for word in FORBIDDEN_WORDS:
             assert word not in text, word
+
+
+def _tool_replies(monkeypatch, c) -> tuple[dict, dict]:
+    """工具那一层的 open_project / borrow_lessons(连 tools 加的那几栏、挪到尾巴上的那几栏)。"""
+    monkeypatch.setattr(core, "sb", lambda: c)
+    return (tools.open_project(PID, draft_topic=TOPIC["draft_topic"], _user_id=ME),
+            tools.borrow_lessons(PID, draft_topic=TOPIC["draft_topic"], _user_id=ME))
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 和 aw#186 那一句(借卡说清为什么没有外部参考卡, TV D-189)放在一起
+# ══════════════════════════════════════════════════════════════════════
+# 那一句是从 TV 这一次选卡的回包里来的(external_shelf: 品牌在不在外部参考书架上), 也是卡那一路的信息: 双号那天交出去的
+# 是空的那一份(_shown 第一步整个换掉), 不带它; 单号那天 / 开关关着和上线之前一样带, 回包一字不差。
+
+SHELF_NOTES = tuple(core.EXTERNAL_SHELF_NOTES.values())
+SHELF_KEYS = ("lessons_external_note", "external_note", "external_shelf")
+
+
+@pytest.mark.parametrize("shelf", ["unregistered", "off", "registered"])
+def test_a_withhold_reply_has_no_shelf_note_even_when_tv_sent_one(monkeypatch, shelf):
+    _cover_reads(monkeypatch)
+    fake = _librarian(monkeypatch, shelf=shelf)
+    _at(monkeypatch, T_WITHHOLD)
+    replies = [_open(_client()), _borrow(_client()), *_tool_replies(monkeypatch, _client())]
+    assert _until(lambda: fake.briefs) and fake.briefs[0]["consumer"] == "deskcore", "照常向馆员发了, TV 说了书架"
+    for reply in replies:
+        for key in SHELF_KEYS:
+            assert key not in reply, key
+        assert set(reply.get("lessons_status") or {}) <= {"status", "count", "elapsed_ms", "detail"}
+        text = _text(reply)
+        for note in SHELF_NOTES:
+            assert note not in text, "双号那天的回包里没有一句来自书架那一路"
+    if shelf != "registered":
+        # 同一个馆员、单号那天: 那句真的会出来(这条用例没有空转)
+        _reset_memory(monkeypatch)
+        _at(monkeypatch, T_GIVE)
+        give_open, give_borrow = _tool_replies(monkeypatch, _client())
+        assert give_open["lessons_external_note"] == give_borrow["external_note"] == core.EXTERNAL_SHELF_NOTES[shelf]
+
+
+@pytest.mark.parametrize("shelf", ["unregistered", "off"])
+def test_a_finished_selection_that_carries_the_shelf_is_still_replaced_on_a_withhold_day(monkeypatch, shelf):
+    """上面那条多半走的是「不等、到点」那一路(那一份里本来就没有 TV 的回话)。这条钉住选卡已经回来、带着 external_shelf
+    的那一路: 并到一次跑完、还登记着的上, fut.result 直接拿到卡和书架 —— 双号那天也整个换掉, 那句话和机器那个词都不出去。"""
+    reads = _cover_reads(monkeypatch)
+    fake = _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    c = _client()
+    project = core.assert_project_access(c, PID, user_id=ME)
+    key = core._borrow_running_key(project, dict(TOPIC), "patterns")
+    done = cf.Future()
+    done.set_result({"lessons": [dict(x) for x in CARDS], "count": len(CARDS), "status": lib.BORROW_BORROWED,
+                     "elapsed_ms": 5, "detail": "", "validated_patterns": [dict(x) for x in PATTERNS],
+                     "flywheel_arm": "patterns", "external_shelf": shelf})
+    monkeypatch.setitem(core._borrows_running, key, (done, time.monotonic()))
+    replies = [_open(c), _borrow(c, flywheel_arm="patterns"), *_tool_replies(monkeypatch, c)]
+    assert fake.briefs == [] and reads == [], "四次都并到跑完的那一次上(走的确实是「已经回来了」那一路)"
+    for reply in replies:
+        for key_ in SHELF_KEYS:
+            assert key_ not in reply, key_
+        text = _text(reply)
+        assert core.EXTERNAL_SHELF_NOTES[shelf] not in text and not any(m in text for m in FIXTURE_IDS)
+    assert replies[1]["status"] == replies[3]["status"] == lib.BORROW_EMPTY
+    # 同一份跑完的结果, 单号那天交出去就带那一句(换掉的确实是它)
+    _reset_memory(monkeypatch)
+    monkeypatch.setitem(core._borrows_running, key, (done, time.monotonic()))
+    _at(monkeypatch, T_GIVE)
+    give = _borrow(c, flywheel_arm="patterns")
+    assert give["external_note"] == core.EXTERNAL_SHELF_NOTES[shelf] and fake.briefs == []
+
+
+@pytest.mark.parametrize("shelf", ["unregistered", "off"])
+def test_withhold_reply_keys_stay_a_subset_of_give_keys_with_the_shelf_note(monkeypatch, shelf):
+    """STEP 12-4 带上 aw#186 那一栏: 单号那天多一栏 lessons_external_note / external_note, 双号那天没有, 也不多出别的键。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch, shelf=shelf)
+    _at(monkeypatch, T_GIVE)
+    give = [_open(_client()), _borrow(_client()), *_tool_replies(monkeypatch, _client())]
+    _reset_memory(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    hold = [_open(_client()), _borrow(_client()), *_tool_replies(monkeypatch, _client())]
+    assert "lessons_external_note" in give[0] and "external_note" in give[1]
+    assert "lessons_external_note" in give[2] and "external_note" in give[3]
+    for g, h in zip(give, hold):
+        assert set(h) <= set(g), set(h) - set(g)
+        if "lessons_status" in g:
+            assert set(h["lessons_status"]) == set(g["lessons_status"])
+        if "counts" in g:
+            assert set(h["counts"]) <= set(g["counts"])
+    assert list(give[2])[-1] == "lessons_external_note", "单号那天那一栏照 aw#186 在尾巴上"
+
+
+@pytest.mark.parametrize("layer", ["core", "tools"])
+@pytest.mark.parametrize("shelf", ["unregistered", "off"])
+def test_a_give_day_reply_with_the_shelf_note_is_byte_identical_to_the_switch_off(monkeypatch, shelf, layer):
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch, shelf=shelf)
+    _at(monkeypatch, T_GIVE)
+
+    def replies() -> list[dict]:
+        if layer == "core":
+            return [_open(_client()), _borrow(_client())]
+        return list(_tool_replies(monkeypatch, _client()))
+
+    on = replies()
+    _reset_memory(monkeypatch)
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    off = replies()
+    assert _text(on) == _text(off)
+    assert [list(r) for r in on] == [list(r) for r in off], "键的先后也一样"
+    assert on[0]["lessons_external_note"] == on[1]["external_note"] == core.EXTERNAL_SHELF_NOTES[shelf]
+    assert on[0]["lessons"], "单号那天照常给卡"
+
+
+def test_the_shelf_notes_do_not_name_the_experiment():
+    """aw#186 新加的两句话本身也过一遍 STEP 12-5 的词表(它们单号那天会进回包)。"""
+    for note in SHELF_NOTES:
+        for word in FORBIDDEN_WORDS:
+            assert word not in note, word
 
 
 def test_the_tool_docs_tell_the_model_to_write_normally_without_digits():
