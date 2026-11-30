@@ -726,6 +726,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     out["lessons"] = borrowed["lessons"]
     if borrowed.get("paid_boost_note"):
         out["lessons_paid_boost_note"] = borrowed["paid_boost_note"]
+    if borrowed.get("external_note"):
+        out["lessons_external_note"] = borrowed["external_note"]   # 为什么没有外部参考卡(TV D-188), 用户问起才说
     if borrowed.get("cover_note"):
         out["lessons_cover_note"] = borrowed["cover_note"]     # 借到的几篇帖封面的计数 {text, task}; 返回前挪到最后
     if borrowed.get("validated_patterns"):
@@ -11446,12 +11448,15 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
         logger.warning("flywheel borrow %s (project_id=%s elapsed_ms=%s): %s",
                        state, project.get("id"), st.get("elapsed_ms"),
                        st.get("detail") or "")
-    return {"lessons": lessons, "count": len(lessons),
-            "status": state,
-            "elapsed_ms": st.get("elapsed_ms"),
-            "detail": st.get("detail") or "",
-            "validated_patterns": list(st.get("patterns") or []),
-            "flywheel_arm": arm}
+    out = {"lessons": lessons, "count": len(lessons),
+           "status": state,
+           "elapsed_ms": st.get("elapsed_ms"),
+           "detail": st.get("detail") or "",
+           "validated_patterns": list(st.get("patterns") or []),
+           "flywheel_arm": arm}
+    if st.get("external_shelf"):
+        out["external_shelf"] = st["external_shelf"]    # TV D-188: 品牌在不在外部参考书架上; _shown 换成一句话
+    return out
 
 
 # open_project 里借阅之后还要跑的几步留出来的时间(2026-10-30 发布收尾): 角度债 2~3 + 最近标题 2 + 最近结构 1 次库往返,
@@ -11482,6 +11487,23 @@ BORROW_TIMEOUT_NOTE = ("这次随简报借卡没来得及选完(选卡要跑一�
 # borrow_lessons 自己等到点时 detail 里那句(念给模型的; 2026-11-11, 审计 A3)。上面那句是叫模型去调 borrow_lessons 的,
 # 放在 borrow_lessons 自己的回包里, 模型会照着再调一次、再等一轮 —— 所以另写一句: 照常写, 不用再调。
 BORROW_STILL_SELECTING_NOTE = "卡还在选, 这次没等到。照常写就行, 不用再调 borrow_lessons, 也别跟用户说没有可借的经验。"
+
+
+# 借到的卡里为什么没有外部参考卡(念给模型的; 2026-11-30, TV D-188)。外部参考卡只给在 TV 书架上登记了品类的品牌
+# (TV prompts/external_shelf_v1.json; 这边发牌照抄的那张是 priors.EXT_CATEGORY_BY_PROJECT)。11-30 路觅那场(DSH, 品牌没登记)
+# 借了两次都只有公司自己的卡, 写手问「库里有外采的爆款经验卡吗」, 模型答「目前库里没有外采的参考卡」—— 回包里没有任何
+# 一句说为什么, 它就自己下了结论; 写手追问途鸽, 它改去途鸽的项目下借才看到外部卡。现在 TV 回包说品牌在不在书架上
+# (librarian_client.EXTERNAL_SHELF_*), 这边照它补一句。只在没登记(unregistered)和书架这次读不了(off)时说; 登记了
+# (registered)、老 TV 没说、借卡超时都不说 —— 那几种没有外部卡就是这次没挑到, 和以前一样。不是要转告的话: 用户问起才说。
+EXTERNAL_SHELF_NOTES = {
+    librarian_client.EXTERNAL_SHELF_UNREGISTERED: (
+        "这个项目的品牌还没登记进外部参考卡的品类, 借卡只会借到公司自己的卡, 不会有外部参考卡(卡上 external 是 true 的那种: "
+        "别家同品类最近涨得快的帖)。这不等于库里没有外部参考卡。用户问起再照这个说, 要外部参考卡得请负责人给这个品牌登记"
+        "一个品类; 用户没问就不用提。"),
+    librarian_client.EXTERNAL_SHELF_OFF: (
+        "这次借卡没查外部参考卡那一路(那边这次读不到品类表), 借到的都是公司自己的卡。这不等于库里没有外部参考卡, 也不等于"
+        "这个项目没有; 用户问起再照这个说, 用户没问就不用提。"),
+}
 
 
 # 正在跑的选卡(2026-11-11, 审计 A3; TV 那头的同款合并是 AU-F09, 另做)。open_project 到点交了简报, 那次选卡还在后台跑;
@@ -11580,6 +11602,9 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         note = _paid_boost_note(out.get("lessons"))
         if note:
             out["paid_boost_note"] = note               # 有投过流的帖的卡: 叫模型把卡上那一句转告用户(见常量)
+        shelf_note = EXTERNAL_SHELF_NOTES.get(out.pop("external_shelf", None))
+        if shelf_note:
+            out["external_note"] = shelf_note           # 为什么没有外部参考卡(TV D-188, 见常量); 机器那个词不往外给
         cover = _cover_note(client, out.get("lessons"), min(COVER_NOTE_WAIT_SEC, deadline - time.monotonic()))
         if cover:
             # 借到的几篇帖封面的计数; 没有就没有这个键。值是 {text, task}: 拿它做什么跟着值走(见 covernote.TASK)
