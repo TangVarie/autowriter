@@ -1119,7 +1119,8 @@ def _tool_replies(monkeypatch, c) -> tuple[dict, dict]:
 @pytest.mark.parametrize("when, want", [(T_GIVE, "give"), (T_WITHHOLD, "withhold"), (None, "off")])
 def test_check_rules_records_its_group_at_call_time(monkeypatch, when, want):
     """Codex on aw#187 (1): check_rules 也记调用那一刻的组(同一个 _learned_group_now), 周报拿它认那一天是哪一组。
-    只进留痕(只有组名), 不进回包; 组在调用一开头定 —— 参数不对、早早报错的那一次也记了。"""
+    只进留痕(只有组名), 不进回包; 组在调用一开头定 —— 参数不对、早早报错的那一次也记了, 归属校验没过的那一次(项目不存在、
+    别人的项目、认不出调用者)也记了(W-62 复核 on aw#187: 原来只钉了参数不对, 那是归属校验之后才报的错)。"""
     if when is None:
         monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
     _at(monkeypatch, when or T_WITHHOLD)
@@ -1136,6 +1137,17 @@ def test_check_rules_records_its_group_at_call_time(monkeypatch, when, want):
     with pytest.raises(core.RuleCheckInputError):
         calllog.collecting(bad, core.check_rules, _client(), PID, [], user_id=ME)
     assert bad["w62"] == {"g": want}
+    # 归属校验那一步就拒了的: 组照样记了(记组在 assert_project_access 之前)
+    refused = [
+        (core.ProjectNotFound, "fxproj-missing", ME),       # 项目不存在
+        (PermissionError, PID, "fxuser-other"),             # 别人的项目(项目归 ME, 调用的是另一个人)
+        (PermissionError, PID, None),                       # 认不出调用者
+    ]
+    for exc, pid, uid in refused:
+        denied: dict = {}
+        with pytest.raises(exc):
+            calllog.collecting(denied, core.check_rules, _client(), pid, ["fxver-a"], user_id=uid)
+        assert denied.get("w62") == {"g": want}, (exc.__name__, pid, uid)
 
 
 # ══════════════════════════════════════════════════════════════════════

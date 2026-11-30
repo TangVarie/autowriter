@@ -3340,19 +3340,29 @@ def report_title_answers(sb, version_ids) -> dict[str, str] | None:
 
 
 # ── lesson-exposure(2026-11-15, 运维 CLI, 只读): 哪张经验卡被几批稿子看到过、那几批发出去的帖里有几篇起量 ──────────
-REPORT_EXPOSURE_BATCH_CAP = 5000
+# 批次这一读也翻页翻到窗口读完(W-62 复核 on aw#187, 同下面 report_tool_calls): 原来到 5000 个就静默停下、回最早的那一段,
+# 曝光表和 W-62 两组都当成读全了 —— 后面几天看着一批都没有。REPORT_EXPOSURE_BATCH_CEILING 只是防跑飞的安全上限: 窗口里的
+# 批次比它多时回 truncated=True, 靠批次算的那几层标「不全」。碰到了就把窗口改小(--since / --until / --days)或者加 --project。
+REPORT_EXPOSURE_BATCH_CEILING = 100_000
 
 
 def report_exposure_batches(sb, days: int, project_id: str | None = None,
-                            cap: int = REPORT_EXPOSURE_BATCH_CAP, *, since: str | None = None,
-                            until: str | None = None) -> list[dict] | None:
-    """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): ``[{"id", "project_id", "created_at",
-    "exposure", "flywheel_arm"}]``, 旧的在前。``exposure`` 是 ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 /
-    没借过卡); 没有这个键的(这个功能之前的批次)记 ``"absent"``。``flywheel_arm``(W-62 周报数探索臂的项目天用): 那一批记的臂,
-    不是字就是 None。读挂了回 None。
+                            ceiling: int = REPORT_EXPOSURE_BATCH_CEILING, *, since: str | None = None,
+                            until: str | None = None) -> tuple[list[dict], bool] | None:
+    """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): 回 ``(rows, truncated)``,
+    rows 是 ``[{"id", "project_id", "created_at", "exposure", "flywheel_arm"}]``, 旧的在前。``exposure`` 是
+    ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 / 没借过卡); 没有这个键的(这个功能之前的批次)记
+    ``"absent"``。``flywheel_arm``(W-62 周报数探索臂的项目天用): 那一批记的臂, 不是字就是 None。读挂了回 None。
 
-    ``since`` / ``until``(UTC 的 ISO 时刻, W-62 周报按北京日给的窗口): 给了 ``since`` 就不看 ``days``; ``until`` 不含。"""
+    ``since`` / ``until``(UTC 的 ISO 时刻, W-62 周报按北京日给的窗口): 给了 ``since`` 就不看 ``days``; ``until`` 不含。
+
+    翻页翻到窗口读完(同 ``report_tool_calls``): 库里筛出来的行超过 ``ceiling``(安全上限)时只回最早的那一段、``truncated``
+    是 True —— 调用方必须把靠这些批次算的那几层标成不全, 不能当读全了(W-62 复核 on aw#187)。多要一行(``ceiling + 1``)来
+    判断后面还有没有, 不靠「正好拿满」猜。逐页摘, 原样的 params 不攒着。"""
     since = since or iso_ago(max(int(days), 1))
+    limit = max(int(ceiling), 0)
+    out: list[dict] = []
+    taken = 0
     try:
         def _q(off, lim):
             q = (_maybe_eq(sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
@@ -3361,26 +3371,33 @@ def report_exposure_batches(sb, days: int, project_id: str | None = None,
             if until:
                 q = q.lt("created_at", until)
             return q.order("created_at").order("id").range(off, off + lim - 1)
-        rows = _paged(_q, hard_cap=cap)
+        for page in _paged_iter(_q, hard_cap=limit + 1):
+            for r in page:
+                taken += 1
+                if taken > limit:                       # 第 ceiling + 1 行: 只用来知道后面还有, 不收
+                    break
+                params = _as_params(r.get("params"))
+                if not r.get("id") or params.get("source") != "deskcore":
+                    continue
+                if params.get("via") == "record_edit":
+                    # 只由 record_edit 记下的写手手改版转正的(2026-11-26): 是人写的字, 故意不记 lesson_exposure —— 不跳过的话
+                    # 没有这个键, 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
+                    continue
+                exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
+                arm = params.get("flywheel_arm")
+                out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""),
+                            "created_at": r.get("created_at"),
+                            "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None,
+                            "flywheel_arm": arm if isinstance(arm, str) else None})
     except Exception as exc:                            # noqa: BLE001
         # 只记异常类型(W-62 周报的窗口也走这一读): PostgREST 的报错原文里可能带着行的内容
         logger.warning("lesson exposure report: batches unreadable (%s)", type(exc).__name__)
         return None
-    out = []
-    for r in rows:
-        params = _as_params(r.get("params"))
-        if not r.get("id") or params.get("source") != "deskcore":
-            continue
-        if params.get("via") == "record_edit":
-            # 只由 record_edit 记下的写手手改版转正的(2026-11-26): 是人写的字, 故意不记 lesson_exposure —— 不跳过的话没有这个键,
-            # 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
-            continue
-        exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
-        arm = params.get("flywheel_arm")
-        out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""), "created_at": r.get("created_at"),
-                    "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None,
-                    "flywheel_arm": arm if isinstance(arm, str) else None})
-    return out
+    truncated = taken > limit
+    if truncated:
+        logger.warning("lesson exposure report: batches hit the safety ceiling (%d); the readout marks them incomplete",
+                       limit)
+    return out, truncated
 
 
 # ── W-62 两组的周报(docs/deskcore.md §3.43, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────

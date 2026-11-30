@@ -1027,7 +1027,9 @@ def _lesson_exposure(sb, args) -> int:
     这几版发出去以后人改了多少(tv_edit_diffs 的计数列)和 check_rules / comments_for / score_comments 的调用留痕(从窗口
     开头往前多读 12 小时, 给评论按帖归组); 再查一下窗口里判过评论的那几篇帖在窗口之前判过没有(每篇帖只取第一次, 更早判过的
     整篇不进)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。调用留痕翻页读到窗口读完; 超过
-    store.REPORT_TOOL_CALL_CEILING 行时印一句没读全, 靠调用算的那几层标「不全」(Codex on aw#187)。"""
+    store.REPORT_TOOL_CALL_CEILING 行时印一句没读全, 靠调用算的那几层标「不全」(Codex on aw#187)。批次那一读同样: 超过
+    store.REPORT_EXPOSURE_BATCH_CEILING 个时印一句没读全, 曝光表和 W-62 两组里靠批次算的那几层标「不全」, 往下那几读
+    (版本、对上 TV、笔记、改稿差异)不读了(W-62 复核 on aw#187)。"""
     from . import exposurereport, store
     since, until = getattr(args, "since", None), getattr(args, "until", None)
     try:
@@ -1035,14 +1037,22 @@ def _lesson_exposure(sb, args) -> int:
     except (TypeError, ValueError) as exc:
         print(f"lesson-exposure: --since / --until 要写成 YYYY-MM-DD(北京日), since 不能晚于 until ({type(exc).__name__})")
         return 2
+    bceiling = store.REPORT_EXPOSURE_BATCH_CEILING
     if win["explicit"]:
-        batches = store.report_exposure_batches(sb, args.days, args.project, since=win["since_ts"], until=win["until_ts"])
+        got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling, since=win["since_ts"],
+                                            until=win["until_ts"])
     else:
-        batches = store.report_exposure_batches(sb, args.days, args.project)
-    if batches is None:
+        got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling)
+    if got is None:
         print("lesson-exposure: batches 读不到, 什么都没算")
         return 1
-    known = [b["id"] for b in batches if isinstance(b.get("exposure"), dict)]
+    batches, batches_truncated = got
+    if batches_truncated:
+        # 翻到安全上限还没读完(W-62 复核 on aw#187): 不拿最早那一段当读全, 靠批次算的那几层这次都标「不全」, 往下那几读不读了
+        print(f"lesson-exposure: 批次超过 {bceiling} 个的安全上限, 没读全; 曝光表和 W-62 两组里靠批次算的那几层"
+              "(批次各几个、漏了的批次、单号带卡、探索臂、人改了多少、发出去 / 起量)这次标「不全」、不算。"
+              "把窗口改小(--since / --until / --days)或者加 --project 再跑")
+    known = [b["id"] for b in batches if isinstance(b.get("exposure"), dict)] if not batches_truncated else []
     versions = store.report_batch_versions(sb, known) if known else {}
     if versions is None:
         print("lesson-exposure: 批次的版本读不到, 发出去 / 起量这次不算")
@@ -1054,7 +1064,8 @@ def _lesson_exposure(sb, args) -> int:
     notes = store.report_note_outcomes(sb, note_ids) if note_ids else {}
     if notes is None:
         print("lesson-exposure: TV 笔记读不到, 起量这次不算")
-    rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days)
+    rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days,
+                                batches_truncated=batches_truncated)
     if win["explicit"]:
         rep["window"] = {"since": win["since"].isoformat(), "until": win["until"].isoformat()}
     # W-62 两组: 人改了多少只按给 / 不给 / 混了 / 开关关着那四类的批次读(上面 versions 已经读了这些批次的版本)
@@ -1085,7 +1096,7 @@ def _lesson_exposure(sb, args) -> int:
         print("lesson-exposure: 更早的 score_comments 留痕读不到(或超过安全上限没读全), W-62 两组里「每篇帖第一次」这次不算")
     rep["w62"] = exposurereport.w62(batches, versions, edits, calls, win["since"], win["until"],
                                     adoption=adoption, notes=notes, scored_before=scored_before,
-                                    calls_truncated=calls_truncated)
+                                    calls_truncated=calls_truncated, batches_truncated=batches_truncated)
     if args.json:
         _print(rep)
     else:

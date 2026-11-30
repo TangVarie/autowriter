@@ -558,6 +558,7 @@ def test_the_exposure_report_skips_record_edit_batches():
             {"id": "edit", "project_id": "p", "created_at": "2026-11-03T00:00:00",
              "params": {"source": "deskcore", "via": "record_edit"}}]
     sb = type("SB", (), {"table": lambda self, name: _RecordingBatches(rows, [])})()
-    out = store.report_exposure_batches(sb, 30)
+    out, truncated = store.report_exposure_batches(sb, 30)
+    assert truncated is False
     assert [b["id"] for b in out] == ["old", "snap"], "写手手改版转正的 batch 故意没有 lesson_exposure, 不进这张表"
     assert exposurereport.report(out)["batches"]["before_feature"] == 1, "「这个功能之前的批次」只剩真在之前的"

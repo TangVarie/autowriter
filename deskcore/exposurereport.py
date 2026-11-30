@@ -25,12 +25,19 @@ from . import priors, tvlink
 HIT_TIERS = priors.HIT_TIERS
 
 
+BATCH_COUNTS = ("total", "known", "unknown", "before_feature", "no_cards", "withheld", "mixed")
+# 批次没读全时(store.report_exposure_batches 碰到了安全上限)曝光表和 W-62 两组正文开头那一句(W-62 复核 on aw#187)
+BATCHES_TRUNCATED_LINE = ("注意: 批次超过了安全上限, 没读全(只读到最早的一段): 靠批次算的几栏(曝光表整张; W-62 两组里批次各几个、"
+                          "双号那组带了卡的批次、单号带卡、探索臂、人改了多少、发出去 / 起量)这次写「不全」、不算; "
+                          "天的组只按读到的那一段和调用留痕认。把窗口改小(--since / --until / --days)或者加 --project 再跑。")
+
+
 def _blank() -> dict:
     return {"batches": 0, "batches_published": 0, "posts": 0, "hits": 0}
 
 
 def report(batches, *, versions: dict | None = None, adoption: dict | None = None,
-           notes: dict | None = None, days: int | None = None) -> dict:
+           notes: dict | None = None, days: int | None = None, batches_truncated: bool = False) -> dict:
     """``batches``: store.report_exposure_batches 的行; ``versions``: {batch_id: [version_id…]};
     ``adoption``: store.desk_adoption 的结果(None = 对照读不到, 发了没有这次不算); ``notes``: {note_id: {"tier"…}}
     (None = TV 笔记读不到, 起量这次不算)。
@@ -43,11 +50,18 @@ def report(batches, *, versions: dict | None = None, adoption: dict | None = Non
 
     W-62: ``withheld`` = 北京日双号那组、没混的批次, ``mixed`` = 12 小时里两组都有(或者重启过、可能有)的批次(都在 ``known`` 里面)。
     ``no_cards`` 和「一张卡都没拿到的批次」那一行只算单号那组、开关关着的和 W-62 之前的: 双号那组本来就不给卡, 混了的
-    分不清, 算进去就把「没拿到」冲成了「没给」。"""
+    分不清, 算进去就把「没拿到」冲成了「没给」。
+
+    ``batches_truncated``: ``batches`` 没读全(store.report_exposure_batches 碰到了安全上限, 只有最早的那一段; W-62 复核 on
+    aw#187)。这时整张表都靠批次算, 不拿最早那一段冒充读全: ``batches`` 里各个数、``cards`` / ``patterns`` / ``no_cards`` 都是
+    None, ``outcomes_read`` 两个都是 False, ``batches_truncated`` 是 True(读全了是 False)。"""
+    if batches_truncated:
+        return {"days": days, "batches": {k: None for k in BATCH_COUNTS}, "cards": None, "patterns": None,
+                "no_cards": None, "outcomes_read": {"published": False, "hits": False}, "batches_truncated": True}
     by_version = (adoption or {}).get("by_version") if adoption is not None else None
     have_pub = by_version is not None and versions is not None
     have_hit = have_pub and notes is not None
-    counts = {"total": 0, "known": 0, "unknown": 0, "before_feature": 0, "no_cards": 0, "withheld": 0, "mixed": 0}
+    counts = {k: 0 for k in BATCH_COUNTS}
     cards: dict[str, dict] = {}
     patterns: dict[str, dict] = {}
     none = _blank()
@@ -100,7 +114,8 @@ def report(batches, *, versions: dict | None = None, adoption: dict | None = Non
                 "hits": row["hits"] if have_hit else None}
 
     return {"days": days, "batches": counts, "cards": _rows(cards), "patterns": _rows(patterns),
-            "no_cards": _mask(none), "outcomes_read": {"published": bool(have_pub), "hits": bool(have_hit)}}
+            "no_cards": _mask(none), "outcomes_read": {"published": bool(have_pub), "hits": bool(have_hit)},
+            "batches_truncated": False}
 
 
 def _n(v) -> str:
@@ -111,6 +126,10 @@ def format_report(rep: dict) -> str:
     b = rep["batches"]
     win = rep.get("window") if isinstance(rep.get("window"), dict) else None
     span = f"北京日 {win.get('since')} ~ {win.get('until')}" if win else f"近 {rep.get('days') or '?'} 天"
+    if rep.get("batches_truncated"):
+        # 批次没读全: 整张表都靠批次算, 写「不全」(不是只数了最早那一段的数, 也不是「读不到」)
+        return "\n".join([f"经验卡曝光({span}, 只有 id 和计数)", BATCHES_TRUNCATED_LINE,
+                          "写作台的批次: 不全", "经验卡、一张卡都没拿到的批次、已验证规律: 不全"])
     lines = [
         f"经验卡曝光({span}, 只有 id 和计数)",
         f"写作台的批次 {b['total']} 个: 记下了看到哪些卡的 {b['known']} 个(其中一张卡都没拿到的 {b['no_cards']} 个; "
@@ -304,7 +323,7 @@ def _day_acc() -> dict:
 
 
 def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=None, scored_before=frozenset(),
-        calls_truncated: bool = False) -> dict:
+        calls_truncated: bool = False, batches_truncated: bool = False) -> dict:
     """W-62 两组的周报, 纯函数, 只有计数。
 
     ``batches``: store.report_exposure_batches 的行(要 created_at / exposure / flywheel_arm / project_id);
@@ -318,6 +337,10 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
     这时靠调用算的几层(check_rules / comments_for / score_comments、双号那天给了读者数那个「漏了」)都是 None、``read`` 里
     calls / first_scores 是 False、``calls_truncated`` 是 True —— 不拿最早那一段冒充读全(后面几天看着一次调用都没有, 漏了
     也看不出来)。读到的那一段只用来认「那天是哪一组」(记下的组是真的, 少的只是后面的)。
+    ``batches_truncated``: ``batches`` 没读全(store.report_exposure_batches 碰到了安全上限; W-62 复核 on aw#187)。同上: 靠批次
+    算的几层(``batches``、漏了的 ``batches``、``give_with_cards`` / ``give_batches``、``explore_project_days``、``edits``、
+    ``outcomes``)都是 None, ``read`` 里 edits / published / hits 是 False、``batches_truncated`` 是 True; 读到的那几批照样
+    是「那天是哪一组」的凭据。
 
     回 ``{"rev", "since", "until", "diff_rev", "read", "outcomes_comparable": False, "phrases": None, "phrases_note",
     "days": [一天一行…], "totals": {…}}``, 每一行:
@@ -332,7 +355,9 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
       · ``outcomes``: {类: {posts, hits}}(两组不可比, 只列着); ``phrases``: None(用词清单还没接上)。"""
     s, u = as_day(since), as_day(until)
     days = [s + timedelta(days=i) for i in range((u - s).days + 1)] if u >= s else []
-    have_versions = versions is not None
+    batches_truncated = bool(batches_truncated) and batches is not None
+    have_batches = not batches_truncated                     # 批次没读全: 靠批次算的那几层是 None, 不是只数最早那一段
+    have_versions = versions is not None and have_batches
     have_edits = have_versions and edits is not None
     by_version = (adoption or {}).get("by_version") if adoption is not None else None
     have_pub = have_versions and isinstance(by_version, dict)
@@ -443,10 +468,12 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
         rows.append({
             "date": d.isoformat(), "weekday": WEEKDAYS[d.weekday()], "stratum": _stratum(d),
             "parity": "odd" if d.day % 2 else "even", "group": group, "g_seen": dict(a["seen"]),
-            "batches": dict(a["batches"]),
-            "leaks": {"batches": a["leak_batches"], "comments": a["leak_comments"] if have_calls else None},
-            "give_with_cards": a["give_with_cards"], "give_batches": a["give_batches"],
-            "explore_project_days": len(a["explore"]),
+            "batches": dict(a["batches"]) if have_batches else None,
+            "leaks": {"batches": a["leak_batches"] if have_batches else None,
+                      "comments": a["leak_comments"] if have_calls else None},
+            "give_with_cards": a["give_with_cards"] if have_batches else None,
+            "give_batches": a["give_batches"] if have_batches else None,
+            "explore_project_days": len(a["explore"]) if have_batches else None,
             "edits": {c: dict(v) for c, v in a["edits"].items()} if have_edits else None,
             "check_rules": dict(a["check_rules"]) if have_calls else None,
             "comments_for": {st: len(v) for st, v in a["cf_posts"].items()} if have_calls else None,
@@ -479,9 +506,10 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
         explore += len(a["explore"])
 
     totals = {
-        "days": tot_days, "days_by_stratum": tot_strata, "batches": tot_batches,
-        "leaks": {"batches": leak_b, "comments": leak_c if have_calls else None},
-        "give_with_cards": give_cards, "give_batches": give_n, "explore_project_days": explore,
+        "days": tot_days, "days_by_stratum": tot_strata, "batches": tot_batches if have_batches else None,
+        "leaks": {"batches": leak_b if have_batches else None, "comments": leak_c if have_calls else None},
+        "give_with_cards": give_cards if have_batches else None, "give_batches": give_n if have_batches else None,
+        "explore_project_days": explore if have_batches else None,
         "edits": tot_edits if have_edits else None,
         "check_rules": tot_rules if have_calls else None,
         "comments_for": {st: len(v) for st, v in tot_cf.items()} if have_calls else None,
@@ -491,7 +519,7 @@ def w62(batches, versions, edits, calls, since, until, *, adoption=None, notes=N
     }
     return {"rev": W62_REPORT_REV, "since": s.isoformat(), "until": u.isoformat(), "diff_rev": DIFF_REV,
             "read": {"edits": have_edits, "calls": have_calls, "first_scores": have_first, "published": have_pub,
-                     "hits": have_hit, "calls_truncated": calls_truncated},
+                     "hits": have_hit, "calls_truncated": calls_truncated, "batches_truncated": batches_truncated},
             "outcomes_comparable": False, "phrases": None, "phrases_note": PHRASES_NOTE,
             "days": rows, "totals": totals}
 
@@ -523,11 +551,19 @@ CALLS_TRUNCATED_LINE = ("注意: 调用留痕超过了安全上限, 没读全(�
 
 def format_w62(rep: dict) -> str:
     t = rep["totals"]
-    # 调用留痕没读全时, 靠它算的那几栏写「不全」(不是「读不到」, 也不是只数了最早那一段的数)
-    miss = "不全" if (rep.get("read") or {}).get("calls_truncated") else "读不到"
+    read = rep.get("read") or {}
+    # 调用留痕没读全时, 靠它算的那几栏写「不全」(不是「读不到」, 也不是只数了最早那一段的数); 批次没读全时同样(bmiss)
+    miss = "不全" if read.get("calls_truncated") else "读不到"
+    bmiss = "不全" if read.get("batches_truncated") else "读不到"
 
     def _c(v) -> str:
         return miss if v is None else str(v)
+
+    def _b(v) -> str:
+        return bmiss if v is None else str(v)
+
+    def _xn(x, n) -> str:
+        return bmiss if x is None or n is None else f"{x}/{n}"
 
     lines = [
         f"W-62 两组(北京日 {rep['since']} ~ {rep['until']}; 单号给、双号不给经验卡和已验证规律; 只有计数, 不给比率和 p 值)",
@@ -536,19 +572,21 @@ def format_w62(rep: dict) -> str:
     ]
     if miss == "不全":
         lines.append(CALLS_TRUNCATED_LINE)
+    if bmiss == "不全":
+        lines.append(BATCHES_TRUNCATED_LINE)
     lines += [
         "天数: " + "、".join(f"{_DAYG_ZH[g]} {t['days'][g]} 天" for g in DAY_GROUPS)
         + " (" + "; ".join(f"{_DAYG_ZH[g]}: " + " ".join(f"{_STRATA_ZH[st]} {t['days_by_stratum'][g][st]}" for st in STRATA)
                            for g in ("give", "withhold")) + ")",
-        "批次: " + "、".join(f"{_CLASS_ZH[c]} {t['batches'][c]}" for c in W62_CLASSES),
-        f"漏了(都该是 0): 双号那组的批次带了卡或规律 {t['leaks']['batches']} 个; "
+        "批次: " + (bmiss if t["batches"] is None else "、".join(f"{_CLASS_ZH[c]} {t['batches'][c]}" for c in W62_CLASSES)),
+        f"漏了(都该是 0): 双号那组的批次带了卡或规律 {_b(t['leaks']['batches'])} 个; "
         f"双号那天 comments_for 给了读者数 {_c(t['leaks']['comments'])} 次",
-        f"单号那组带了卡的批次: {t['give_with_cards']}/{t['give_batches']}",
-        f"探索臂的项目天: {t['explore_project_days']}(拿探索臂比规律只看单号那几天)",
+        f"单号那组带了卡的批次: {_xn(t['give_with_cards'], t['give_batches'])}",
+        f"探索臂的项目天: {_b(t['explore_project_days'])}(拿探索臂比规律只看单号那几天)",
     ]
     ed = t["edits"]
     lines.append(f"人改了多少(tv_edit_diffs, 口径 {rep['diff_rev']}): " + (
-        "读不到" if ed is None else "; ".join(f"{_CLASS_ZH[c]} {_edits_text(ed[c])}" for c in W62_OUTCOME_CLASSES)))
+        bmiss if ed is None else "; ".join(f"{_CLASS_ZH[c]} {_edits_text(ed[c])}" for c in W62_OUTCOME_CLASSES)))
     cr = t["check_rules"]
     lines.append("check_rules 必须改(按调用那天的组): " + (
         miss if cr is None else "; ".join(f"{_DAYG_ZH[g]}的日子 {cr[g]['calls']} 次 {cr[g]['must_fix']} 条"
@@ -565,25 +603,27 @@ def format_w62(rep: dict) -> str:
         groups = [g for g in W62_GROUPS if g in sc] + sorted(g for g in sc if g not in W62_GROUPS)
         lines += [f"  {_DAYG_ZH.get(g, g)}: {_score_text(sc[g])}" for g in groups] or ["  (没有)"]
     lines.append("发出去 / 起量(两组不可比, 只列着): " + "; ".join(
-        f"{_CLASS_ZH[c]} {_n(t['outcomes'][c]['posts'])} 篇、起量 {_n(t['outcomes'][c]['hits'])}" for c in W62_OUTCOME_CLASSES))
+        f"{_CLASS_ZH[c]} {_b(t['outcomes'][c]['posts'])} 篇、起量 {_b(t['outcomes'][c]['hits'])}" for c in W62_OUTCOME_CLASSES))
     lines.append(f"稿里用词的占比: {rep.get('phrases_note') or PHRASES_NOTE}")
     lines += ["", "逐日: 日期 星期 单双 那天的组 | 批次 给/不给/混/关/不知道/之前 | 漏 批/评 | 单号带卡 | 探索 | "
                   "改过/对 给;不给 | 必须改 | comments_for 给了/没给/冷/少/关 | 首判帖 给/不给/关"]
     rows = rep["days"]
     lead = 0
-    while lead < len(rows) and rows[lead]["group"] == "none" and not any(rows[lead]["batches"][c] for c in W62_CLASSES[:4]):
+    while (lead < len(rows) and rows[lead]["group"] == "none"
+           and not any((rows[lead]["batches"] or {}).get(c) for c in W62_CLASSES[:4])):
         lead += 1
     if lead:
         lines.append(f"  ({rows[0]['date']} ~ {rows[lead - 1]['date']} 这 {lead} 天没有 W-62 的记录, 不逐日列)")
     for r in rows[lead:]:
-        bt = "/".join(str(r["batches"][c]) for c in W62_CLASSES)
+        bt = bmiss if r["batches"] is None else "/".join(str(r["batches"][c]) for c in W62_CLASSES)
         ed = r["edits"]
-        edt = "读不到" if ed is None else ";".join(f"{ed[c]['changed']}/{ed[c]['pairs']}" for c in ("give", "withhold"))
+        edt = bmiss if ed is None else ";".join(f"{ed[c]['changed']}/{ed[c]['pairs']}" for c in ("give", "withhold"))
         cr = r["check_rules"]
         cft = miss if r["comments_for"] is None else "/".join(str(r["comments_for"][st]) for st in RS_STATES)
         sct = miss if r["score_comments"] is None else "/".join(
             str((r["score_comments"].get(g) or {}).get("posts", 0)) for g in W62_GROUPS)
         lines.append(f"  {r['date']} {r['weekday']} {'单' if r['parity'] == 'odd' else '双'} {_DAYG_ZH[r['group']]:<4} | {bt} | "
-                     f"{r['leaks']['batches']}/{_c(r['leaks']['comments'])} | {r['give_with_cards']}/{r['give_batches']} | "
-                     f"{r['explore_project_days']} | {edt} | {miss if cr is None else cr['must_fix']} | {cft} | {sct}")
+                     f"{_b(r['leaks']['batches'])}/{_c(r['leaks']['comments'])} | "
+                     f"{_xn(r['give_with_cards'], r['give_batches'])} | {_b(r['explore_project_days'])} | {edt} | "
+                     f"{miss if cr is None else cr['must_fix']} | {cft} | {sct}")
     return "\n".join(lines)

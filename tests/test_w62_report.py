@@ -396,7 +396,7 @@ def test_unreadable_layers_are_none_not_zero():
     assert d8["check_rules"] is None and d8["comments_for"] is None and d8["score_comments"] is None
     assert d8["group"] == "withhold", "读不到留痕时那天的组按批次的 holdout 认"
     assert rep["read"] == {"edits": True, "calls": False, "first_scores": False, "published": True, "hits": True,
-                           "calls_truncated": False}
+                           "calls_truncated": False, "batches_truncated": False}
     text = er.format_w62(rep)
     assert "读不到" in text
 
@@ -614,6 +614,17 @@ def test_report_scored_posts_before_is_none_when_the_ceiling_leaves_a_post_unkno
         "读完了没找到就是没判过"
 
 
+@pytest.mark.parametrize("n, ceiling, want", [(7, 8, {"fxpost61"}), (8, 8, {"fxpost61"}), (9, 8, None)])
+def test_report_scored_posts_before_exactly_full_is_not_over_the_ceiling(caplog, n, ceiling, want):
+    """一段里更早的行正好 ``ceiling`` 行、读完了, 有一篇(fxpost63)没找到: 那就是之前没判过, 回找到的那几篇, 不是 None。
+    多一行(``ceiling + 1``)才算读不全(W-62 复核 on aw#187: 原来只有超过的那一头, 正好拿满的这一头没钉)。"""
+    caplog.set_level(logging.DEBUG)
+    rows = _calls_rows(n, post8="fxpost61", day=1)
+    sb = FakeClient(rows={"batch_metrics": rows}, max_rows=4)
+    assert store.report_scored_posts_before(sb, ["fxpost61", "fxpost63"], _bj(7, 0), ceiling=ceiling) == want
+    assert ("safety ceiling" in caplog.text) is (want is None)
+
+
 def test_a_truncated_call_read_marks_the_call_layers_incomplete():
     """Codex on aw#187 (2): 没读全的调用留痕不当读全 —— check_rules / comments_for / score_comments 和评论那个「漏了」都是
     None, read 里标着 calls_truncated; 读到的那一段照样拿来认那天是哪一组。"""
@@ -628,6 +639,14 @@ def test_a_truncated_call_read_marks_the_call_layers_incomplete():
         assert r["check_rules"] is None and r["comments_for"] is None and r["score_comments"] is None
         assert r["leaks"]["comments"] is None
     assert _day(rep, "2026-12-07")["g_seen"]["give"] >= 1, "读到的那一段照样是组的凭据"
+    # 那天没有批次、凭据只有读到的那一行调用(W-62 复核 on aw#187: 上面 12-07 本来就有批次的凭据, 不靠调用也对)
+    for day, g in ((7, "give"), (8, "withhold"), (9, "off")):
+        date = f"2026-12-{day:02d}"
+        only = er.w62([], {}, {}, [_cr_g(_bj(day, 10), 3, g)], date, date, calls_truncated=True)
+        assert only["read"]["calls_truncated"] is True and only["totals"]["check_rules"] is None
+        d = _day(only, date)
+        assert d["group"] == g and d["g_seen"][g] == 1, (date, g)
+        assert only["totals"]["days"][g] == 1 and only["totals"]["days"]["none"] == 0, (date, g)
     text = er.format_w62(rep)
     assert er.CALLS_TRUNCATED_LINE in text and "不全" in text
     assert "check_rules 必须改(按调用那天的组): 不全" in text and "comments_for(按帖): 不全" in text
@@ -710,10 +729,90 @@ def test_exposure_batches_carry_the_arm_and_honour_the_window():
             {"id": "b3", "project_id": "p", "created_at": _bj(12, 10),
              "params": {"source": "deskcore", "flywheel_arm": "patterns"}}]
     sb = FakeClient(rows={"batches": rows})
-    out = store.report_exposure_batches(sb, 1, since=_bj(7, 0), until=_bj(9, 0))
+    out, truncated = store.report_exposure_batches(sb, 1, since=_bj(7, 0), until=_bj(9, 0))
+    assert truncated is False
     assert [(b["id"], b["flywheel_arm"]) for b in out] == [("b1", "explore"), ("b2", None)]
     call = next(c for c in sb.calls if c["table"] == "batches")
     assert ("gte", "created_at", _bj(7, 0)) in call["filters"] and ("lt", "created_at", _bj(9, 0)) in call["filters"]
+
+
+# ── 批次那一读也不静默截断(W-62 复核 on aw#187: 原来 _paged(hard_cap=5000) 到 5000 个就停、回最早的那一段) ──────────
+
+def _batch_rows(n: int, *, day: int = 7, group: str = "give") -> list[dict]:
+    """``n`` 个写作台批次, 一分钟一个(北京 ``day`` 号 0 点起), id 各不相同。"""
+    start = datetime(2026, 12, day, tzinfo=CN)
+    return [{"id": f"b-{i:06d}", "project_id": "fxproj-a",
+             "created_at": (start + timedelta(minutes=i)).astimezone(timezone.utc).isoformat(),
+             "params": {"source": "deskcore", "flywheel_arm": "patterns",
+                        "lesson_exposure": _exp(group, day=f"2026-12-{day:02d}")}} for i in range(n)]
+
+
+def test_report_exposure_batches_reads_the_whole_window_past_the_old_cap():
+    rows = _batch_rows(5050)
+    sb = FakeClient(rows={"batches": rows})
+    out, truncated = store.report_exposure_batches(sb, 1, since=_bj(7, 0), until=_bj(20, 0))
+    assert truncated is False and len(out) == 5050
+    assert out[-1]["id"] == rows[-1]["id"], "最后几天的也在"
+    assert store.REPORT_EXPOSURE_BATCH_CEILING > 5000
+
+
+@pytest.mark.parametrize("n, ceiling, truncated", [(9, 5, True), (6, 5, True), (5, 5, False), (4, 5, False)])
+def test_report_exposure_batches_says_when_the_ceiling_is_hit(caplog, n, ceiling, truncated):
+    """窗口里的批次比安全上限多: 回最早的 ``ceiling`` 个, ``truncated`` 是 True(多要一行来判断, 正好拿满不算超); 服务端把每一页
+    都钳短也照样翻到上限。"""
+    caplog.set_level(logging.DEBUG)
+    rows = _batch_rows(n)
+    sb = FakeClient(rows={"batches": rows}, max_rows=2)
+    out, got = store.report_exposure_batches(sb, 1, None, ceiling, since=_bj(7, 0), until=_bj(9, 0))
+    assert got is truncated
+    assert [b["id"] for b in out] == [r["id"] for r in rows[:min(n, ceiling)]]
+    assert ("safety ceiling" in caplog.text) is truncated
+    fetched = sum(1 for c in sb.calls if c["table"] == "batches")
+    assert fetched <= -(-(ceiling + 1) // 2) + 1, "不越过上限再多读"
+
+
+def test_a_truncated_batch_read_marks_the_exposure_table_incomplete():
+    rep = er.report(BATCHES, versions=VERSIONS, adoption=ADOPTION, notes=NOTES, days=7, batches_truncated=True)
+    assert rep["batches_truncated"] is True
+    assert rep["batches"] == {k: None for k in er.BATCH_COUNTS}
+    assert rep["cards"] is None and rep["patterns"] is None and rep["no_cards"] is None
+    assert rep["outcomes_read"] == {"published": False, "hits": False}
+    text = er.format_report(rep)
+    assert er.BATCHES_TRUNCATED_LINE in text and "写作台的批次: 不全" in text
+    full = er.report(BATCHES, versions=VERSIONS, adoption=ADOPTION, notes=NOTES, days=7)
+    assert full["batches_truncated"] is False and full["batches"]["total"] == len(BATCHES)
+    assert er.BATCHES_TRUNCATED_LINE not in er.format_report(full)
+
+
+def test_a_truncated_batch_read_marks_the_batch_layers_incomplete():
+    """批次没读全: 靠批次算的几层(批次各几个、漏了的批次、单号带卡、探索臂、人改了多少、发出去 / 起量)都是 None, 写「不全」;
+    靠调用算的照常; 读到的那几批照样是「那天是哪一组」的凭据。"""
+    partial = [b for b in BATCHES if b["created_at"] < _bj(8, 0)]
+    rep = _rep(batches=partial, batches_truncated=True)
+    t = rep["totals"]
+    assert t["batches"] is None and t["leaks"] == {"batches": None, "comments": 1}
+    assert t["give_with_cards"] is None and t["give_batches"] is None and t["explore_project_days"] is None
+    assert t["edits"] is None and t["outcomes"] == {c: {"posts": None, "hits": None} for c in er.W62_OUTCOME_CLASSES}
+    assert t["check_rules"] is not None and t["comments_for"] is not None and t["score_comments"] is not None
+    assert rep["read"] == {"edits": False, "calls": True, "first_scores": True, "published": False, "hits": False,
+                           "calls_truncated": False, "batches_truncated": True}
+    for r in rep["days"]:
+        assert r["batches"] is None and r["leaks"]["batches"] is None and r["edits"] is None
+        assert r["give_with_cards"] is None and r["give_batches"] is None and r["explore_project_days"] is None
+        assert r["outcomes"] == {c: {"posts": None, "hits": None} for c in er.W62_OUTCOME_CLASSES}
+    text = er.format_w62(rep)
+    assert er.BATCHES_TRUNCATED_LINE in text and er.CALLS_TRUNCATED_LINE not in text
+    assert "批次: 不全" in text and "单号那组带了卡的批次: 不全" in text and f"口径 {CUR}): 不全" in text
+    assert "探索臂的项目天: 不全" in text and "给 不全 篇、起量 不全" in text
+    # 那天的凭据只有读到的那一批(没有调用)
+    for day, g in ((7, "give"), (8, "withhold"), (9, "off")):
+        date = f"2026-12-{day:02d}"
+        only = er.w62([_batch("b-only", day, 10, _exp(g, day=date))], {}, {}, [], date, date, batches_truncated=True)
+        assert _day(only, date)["group"] == g and only["totals"]["days"][g] == 1, (date, g)
+    full = _rep()
+    assert full["read"]["batches_truncated"] is False and er.BATCHES_TRUNCATED_LINE not in er.format_w62(full)
+    unread = er.format_w62(_rep(versions=None))
+    assert er.BATCHES_TRUNCATED_LINE not in unread and f"口径 {CUR}): 读不到" in unread, "读不到的还是写读不到"
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -827,13 +926,32 @@ def test_cli_says_which_layer_was_unreadable(monkeypatch, capsys):
     assert rep["w62"]["totals"]["edits"] is None and rep["w62"]["totals"]["score_comments"] is None
 
 
-def test_cli_marks_the_call_layers_incomplete_when_the_ceiling_is_hit(monkeypatch, capsys):
-    """Codex on aw#187 (2): 调用留痕超过安全上限 → 印一句没读全; JSON 里那几层是 None、read 里标着; 不再往前查「更早判过」。"""
-    monkeypatch.setattr(store, "REPORT_TOOL_CALL_CEILING", 2)
+def _cli_client_over() -> FakeClient:
+    """``_cli_client`` 再加一行更晚的 check_rules(12-08 11:00): 上限 3 时 score_comments 那一行在读到的那一段里, 后面还有。"""
     c = _cli_client()
+    c.rows["batch_metrics"].append(_metric(_bj(8, 11), {"mode": "tool_call", "tool": "check_rules",
+                                                        "rules": {"must_fix": 1}, "w62": {"g": "withhold"}}))
+    return c
+
+
+def test_cli_marks_the_call_layers_incomplete_when_the_ceiling_is_hit(monkeypatch, capsys):
+    """Codex on aw#187 (2): 调用留痕超过安全上限 → 印一句没读全; JSON 里那几层是 None、read 里标着; 不再往前查「更早判过」。
+    读到的那一段里就有一行 score_comments(W-62 复核 on aw#187: 原来上限 2 时它不在读到的那一段里, 当成读全也不会往前查,
+    「不再往前查」那一句是空转的)。"""
+    monkeypatch.setattr(store, "REPORT_TOOL_CALL_CEILING", 3)
+    real, got = store.report_tool_calls, []
+
+    def spy(*a, **k):
+        got.append(real(*a, **k))
+        return got[-1]
+    monkeypatch.setattr(store, "report_tool_calls", spy)
+    c = _cli_client_over()
     assert cli._lesson_exposure(c, _Args) == 0
     out = capsys.readouterr().out
-    assert "调用留痕超过 2 行的安全上限, 没读全" in out
+    assert "调用留痕超过 3 行的安全上限, 没读全" in out
+    ((read_rows, truncated),) = got
+    assert truncated is True and [r["tool"] for r in read_rows] == ["check_rules", "comments_for", "score_comments"], \
+        "读到的那一段里有 score_comments(帖 fxpost01), 当成读全的话会拿它往前查"
     rep = json.loads(out[out.index("{"):])
     w = rep["w62"]
     assert w["read"]["calls_truncated"] is True and w["read"]["calls"] is False and w["read"]["first_scores"] is False
@@ -848,11 +966,55 @@ def test_cli_marks_the_call_layers_incomplete_when_the_ceiling_is_hit(monkeypatc
 
     _Args.json = False
     try:
-        assert cli._lesson_exposure(_cli_client(), _Args) == 0
+        assert cli._lesson_exposure(_cli_client_over(), _Args) == 0
     finally:
         _Args.json = True
     text = capsys.readouterr().out
     assert er.CALLS_TRUNCATED_LINE in text and "不全" in text and MARK not in text
+
+    # 对照: 同一个上限、正好三行(没有那一行更晚的)是读全了 —— 照常往前查那篇帖之前判过没有(上面那个「不查」不是空转)
+    full = _cli_client()
+    assert cli._lesson_exposure(full, _Args) == 0
+    out = capsys.readouterr().out
+    assert "安全上限" not in out and json.loads(out[out.index("{"):])["w62"]["read"]["calls_truncated"] is False
+    assert [x for x in full.calls if x["table"] == "batch_metrics"
+            and ("lt", "created_at", "2026-12-06T16:00:00+00:00") in x["filters"]]
+
+
+@pytest.mark.parametrize("ceiling, truncated", [(1, True), (2, False)])
+def test_cli_marks_the_batch_layers_incomplete_when_the_ceiling_is_hit(monkeypatch, capsys, ceiling, truncated):
+    """批次超过安全上限(窗口里两批: 12-07 的给、12-08 的不给) → 印一句没读全; 曝光表和 W-62 两组里靠批次算的那几层是 None、
+    标着; 往下那几读(版本、对上 TV、笔记、改稿差异)不读了; 调用留痕那几层照常。正好两批不算超。"""
+    monkeypatch.setattr(store, "REPORT_EXPOSURE_BATCH_CEILING", ceiling)
+    c = _cli_client()
+    assert cli._lesson_exposure(c, _Args) == 0
+    out = capsys.readouterr().out
+    assert (f"批次超过 {ceiling} 个的安全上限, 没读全" in out) is truncated
+    rep = json.loads(out[out.index("{"):])
+    w = rep["w62"]
+    assert rep["batches_truncated"] is truncated and w["read"]["batches_truncated"] is truncated
+    assert w["totals"]["check_rules"]["give"] == {"calls": 1, "must_fix": 3}, "调用那几层照常"
+    assert _day(w, "2026-12-07")["group"] == "give", "读到的那一批照样认得出组"
+    downstream = [x for x in c.calls if x["table"] in ("items", "versions", "tv_note_links", "tv_edit_diffs",
+                                                         "truth_vault.notes")]
+    if truncated:
+        assert rep["batches"] == {k: None for k in er.BATCH_COUNTS} and rep["cards"] is None
+        assert w["totals"]["batches"] is None and w["totals"]["edits"] is None
+        assert w["totals"]["outcomes"]["give"] == {"posts": None, "hits": None}
+        assert not downstream, "没读全就不往下读"
+    else:
+        assert rep["batches"]["total"] == 2 and w["totals"]["batches"]["withhold"] == 1
+        assert w["totals"]["edits"]["give"] == {"pairs": 1, "changed": 1, "ops": 3} and downstream
+    assert not [x for x in c.calls if x["op"] != "select"]
+
+    _Args.json = False
+    try:
+        assert cli._lesson_exposure(_cli_client(), _Args) == 0
+    finally:
+        _Args.json = True
+    text = capsys.readouterr().out
+    assert text.count(er.BATCHES_TRUNCATED_LINE) == (2 if truncated else 0), "曝光表和 W-62 两组各一句"
+    assert MARK not in text
 
 
 def test_cli_reads_the_whole_window_when_it_fits(capsys):
@@ -861,6 +1023,7 @@ def test_cli_reads_the_whole_window_when_it_fits(capsys):
     assert "安全上限" not in out
     rep = json.loads(out[out.index("{"):])
     assert rep["w62"]["read"]["calls_truncated"] is False and rep["w62"]["read"]["calls"] is True
+    assert rep["batches_truncated"] is False and rep["w62"]["read"]["batches_truncated"] is False
 
 
 @pytest.mark.parametrize("since, until", [("12/07", None), ("2026-12-09", "2026-12-08")])

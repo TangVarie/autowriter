@@ -385,7 +385,7 @@ def test_cli_says_so_when_batches_cannot_be_read(monkeypatch, capsys):
     assert "什么都没算" in capsys.readouterr().out
 
 
-# ── Codex on #161: 报表的批次查询在库里就按 source 筛, 补录 / 界面生成的批次不占那 5000 行的上限 ─────────────
+# ── Codex on #161: 报表的批次查询在库里就按 source 筛, 补录 / 界面生成的批次不占上限(W-62 复核起是安全上限, 见 test_w62_report) ──
 
 class _RecordingBatches:
     """只认 report_exposure_batches 用到的那几个链式调用: 记下筛选条件, 按条件回行。"""
@@ -426,6 +426,7 @@ def test_exposure_report_filters_desk_batches_in_the_query_before_the_cap():
             "params": {"source": "deskcore", store.SNAPSHOT_EXPOSURE_COL: {"cards": ["c1"]}}}
     log: list = []
     sb = type("SB", (), {"table": lambda self, name: _RecordingBatches(noise + [desk], log)})()
-    out = store.report_exposure_batches(sb, 30, cap=3)       # 上限比前面那些不相干的批次少
+    out, truncated = store.report_exposure_batches(sb, 30, ceiling=3)   # 上限比前面那些不相干的批次少
     assert [b["id"] for b in out] == ["d1"], "不相干的批次不能把上限占满"
+    assert truncated is False
     assert all(("params->>source", "deskcore") in f for f in log)
