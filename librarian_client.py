@@ -94,7 +94,7 @@ BORROW_TIMEOUT = "timeout"              # 超时
 BORROW_ERROR = "error"                  # 网络 / 4xx / 5xx / 解析失败
 
 
-# TV 回包里 external_shelf 的三个值(TV D-188, librarian/external.py 的 SHELF_*): 品牌在不在外部参考书架上。
+# TV 回包里 external_shelf 的三个值(TV D-189, librarian/external.py 的 SHELF_*): 品牌在不在外部参考书架上。
 #   registered = 登记了品类(这次有没有外部卡另说); unregistered = 一个品类都没登记, 这个项目借卡永远没有外部卡;
 #   off = TV 那边书架配置读不了, 这次谁都没有外部卡。只给带了 explore 的请求(写作台每次都带)。
 EXTERNAL_SHELF_REGISTERED = "registered"
@@ -122,7 +122,7 @@ def fetch_flywheel_lessons(brief: dict, *,
 
     ⚠️ **空列表不等于"没匹配上"。** 传一个 dict 给 ``status``, 调用完它会被填成
     ``{"state", "count", "elapsed_ms", "detail"}`` —— ``state`` 是上面那五个之一。TV 回了
-    ``external_shelf``(D-188)的, 还多一个同名键, 值是 ``EXTERNAL_SHELF_STATES`` 之一。
+    ``external_shelf``(D-189)的, 还多一个同名键, 值是 ``EXTERNAL_SHELF_STATES`` 之一。
     不传就只有 telemetry 记着(每种结局一个独立事件名), 调用方看不见区别。
 
     返回类型刻意**没变**: 借阅是增强项, 让它的失败去改生成路径的函数签名不值当。
@@ -130,6 +130,7 @@ def fetch_flywheel_lessons(brief: dict, *,
     st = status if status is not None else {}
     st.update({"state": BORROW_ERROR, "count": 0,
                "elapsed_ms": 0, "detail": "", "patterns": []})
+    st.pop("external_shelf", None)      # 只在这一次 TV 回了才有(同一个 dict 传第二次, 上一次的不能留着)
     pid = str(brief.get("project_id") or "")
 
     if not configured():
@@ -206,7 +207,7 @@ def fetch_flywheel_lessons(brief: dict, *,
     # 照样按 patterns 臂记 —— 对照组里混进了没看到规律的批次。卡照旧是空的、结局照旧是 error, 只是规律不丢。
     pats = payload.get("patterns")
     st["patterns"] = [p for p in pats if isinstance(p, dict)] if isinstance(pats, list) else []
-    # 2026-11-30(TV D-188): 这个品牌在不在 TV 的外部参考书架上。和选卡成不成无关(TV 选卡崩了也照说), 所以和规律一样在看
+    # 2026-11-30(TV D-189): 这个品牌在不在 TV 的外部参考书架上。和选卡成不成无关(TV 选卡崩了也照说), 所以和规律一样在看
     # status 之前读。只认三个词, 别的(老 TV 没有这个键、值不认得)都当没说 —— 下游就不补那句话, 和以前一样。
     shelf = payload.get("external_shelf")
     if shelf in EXTERNAL_SHELF_STATES:

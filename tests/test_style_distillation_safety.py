@@ -386,9 +386,11 @@ def test_an_edit_at_the_end_of_a_560_character_note_reaches_the_model():
     assert '没放进来' not in edits
 
 
-def test_a_body_over_the_cap_says_how_much_was_left_out():
+@pytest.mark.parametrize('side', ['ai', 'my'])
+def test_a_body_over_the_cap_says_how_much_was_left_out(side):
+    """两边都管, 尤其手改版那一边(学的就是它)。"""
     long = '字' * (core.DISTILL_BODY_CHARS + 37)
-    edits = _one_edit(long, '短')
+    edits = _one_edit(long, '短') if side == 'ai' else _one_edit('短', long)
     assert f'…(后面还有 37 字没放进来)' in edits
     assert '字' * core.DISTILL_BODY_CHARS in edits and '字' * (core.DISTILL_BODY_CHARS + 1) not in edits
 

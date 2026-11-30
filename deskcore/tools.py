@@ -516,7 +516,9 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 服务端版本探针 (skillcheck): 只看这次传的 skill_version —— 一个团队共用一个身份, 别人的旧版、重启后没核到都不算到这一场头上。
     out = _attach_skill_update(out, "open_project", _user_id, skill_version)
     # 封面那一栏(有才有)排在整个回包的最后: 上面几步还会往后加键(edit_digest / skill_update), 所以在这里再挪一次
-    return covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_cover_note")
+    # edit_digest / skill_update 是这一层才加的, 尾巴上那两栏要在这里再挪一次(见 core.build_writing_brief 的末尾)
+    out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
+    return covernote.move_last(out, "lessons_cover_note")
 
 
 def draw_angles(project_id: str, n: int, avoid_days: int = 30,

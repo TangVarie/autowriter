@@ -361,3 +361,46 @@ def test_the_title_warn_from_the_1130_session_is_gone(path, monkeypatch):
                              user_id=ME)["results"]
     assert [r["status"] for r in both] == ["pass", "pass"], both
     assert both[1]["signals"]["title_similarity"] < fp.TITLE_SIM_WARN, both[1]
+
+
+# ── 复审(11-30): 只排除存档真会摘的旧版; 判了 reject 的改稿旧版照旧算; 历史拉不全时新稿不重比 ──────────────────────
+
+@pytest.mark.parametrize("bad", [{"body": ""}, {"body": "   \n "}, {"_source_autowriter_version_id": OTHER_VID}],
+                         ids=["empty", "blank", "bad-caller-id"])
+def test_a_replacement_the_archive_will_not_pull_still_guards_its_old_version(path, bad):
+    """正文空的、自带 id 核不上的改稿, score_drafts 不摘它的旧版(它自己反正被拒): 同批另一篇照抄旧版, 存档拦下 ——
+    查重也得拦, 不能放行。"""
+    c, vx, _vy = _two_archived(path)
+    drafts = [{"title": "秋招等回音", "body": BODY_C, "replaces_version_id": vx, **bad},
+              {"title": "另起一篇", "body": BODY_A}]
+    checked = core.check_drafts(c, PROJ, drafts, user_id=ME)["results"]
+    assert checked[1]["status"] == "reject" and checked[1]["collided_with"] == "秋招等回音", checked
+    committed = core.commit_drafts(c, PROJ, drafts, user_id=ME)
+    assert 1 in {r["index"] for r in committed["rejected"]}, committed
+
+
+def test_a_rejected_replacement_keeps_its_old_version_for_the_rest_of_the_batch(path):
+    """改稿 A 照抄了没被替换的 Y, 判 reject、存不进去, X 的旧版会留在库里: 同批新稿 B 照抄 X 的旧版, 查重照旧拦。
+    (存档那边被拒改稿的旧版是事后才放回去的, B 存得进去 —— 查重不跟着放这个口子, 见 _gate_revisions。)"""
+    c, vx, _vy = _two_archived(path)
+    drafts = [{"title": "秋招等回音", "body": BODY_B, "replaces_version_id": vx},
+              {"title": "另起一篇", "body": BODY_A}]
+    checked = core.check_drafts(c, PROJ, drafts, user_id=ME)["results"]
+    assert checked[0]["status"] == "reject" and checked[0]["collided_with"] == "简历第一行", checked
+    assert checked[1]["status"] == "reject" and checked[1]["collided_with"] == "秋招等回音", checked
+
+
+def test_a_new_draft_keeps_the_full_history_hit_when_the_recheck_is_truncated(monkeypatch):
+    """库里那一路比的是全量; 排除旧版重比要把历史拉回来(有条数上限)。拉不全时新稿不重比: 按最近这一截比可能漏掉更早的
+    撞车(存档那边是全量, 会拦), 所以留着库里那一路的命中。截断也不因为新稿报(写手那句说的是「改过的那几篇」)。"""
+    c, vx, _vy = _two_archived("rpc")
+    _ingested(c, "很早的一篇", BODY_A, opening_hash="0" * 16)
+    real = store.fingerprints
+    monkeypatch.setattr(store, "fingerprints", lambda *a, **k: real(*a, **{**k, "limit": 1}))
+    drafts = [{"title": "全新的改法", "body": BODY_C, "replaces_version_id": vx},
+              {"title": "另起一篇", "body": BODY_A2}]
+    out = core.check_drafts(c, PROJ, drafts, user_id=ME)
+    assert out["results"][1]["status"] == "reject", out["results"]
+    assert out["summary"]["history_truncated"] is False, out["summary"]
+    committed = core.commit_drafts(c, PROJ, drafts, user_id=ME)
+    assert 1 in {r["index"] for r in committed["rejected"]}, "存档那边(全量)同样拦"

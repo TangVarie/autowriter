@@ -1,4 +1,4 @@
-"""借卡回包说清为什么没有外部参考卡(2026-11-30, TV D-188)。
+"""借卡回包说清为什么没有外部参考卡(2026-11-30, TV D-189)。
 
 11-30 路觅那场(DSH): 品牌没登记进 TV 外部参考书架的品类, 借了两次都只有公司自己的卡。写手问「库里有外采的爆款经验卡
 吗」, 模型答「目前库里没有外采的参考卡」—— 回包里没有一句说为什么, 它就自己下了结论。现在 TV 的 /librarian 回包带
@@ -25,7 +25,7 @@ class _ShelfLibrarian:
     """替身馆员: 回卡, 并照 ``shelf`` 填 external_shelf(None = 老 TV 没说)。"""
 
     def __init__(self, shelf, cards=None, state=lib.BORROW_BORROWED):
-        self.shelf, self.cards, self.state = shelf, list(cards or [_card(1)]), state
+        self.shelf, self.cards, self.state = shelf, list([_card(1)] if cards is None else cards), state
 
     def __call__(self, brief, *, status=None):
         if status is not None:
@@ -123,3 +123,53 @@ def test_a_timed_out_borrow_has_no_note(monkeypatch):
 def test_the_tool_docs_tell_the_model_what_the_note_is_for():
     assert "lessons_external_note" in T.open_project.__doc__
     assert "external_note" in T.borrow_lessons.__doc__ and "库里没有外部卡" in T.borrow_lessons.__doc__
+
+
+@pytest.mark.parametrize("shelf", ["unregistered", "off"])
+@pytest.mark.parametrize("state", [lib.BORROW_EMPTY, lib.BORROW_ERROR])
+def test_the_note_survives_an_empty_or_failed_borrow(monkeypatch, shelf, state):
+    """模型最容易说「库里没有外部卡」的正是一张卡都没借到的时候(这次没匹配上 / TV 降级): 那句照样有。"""
+    monkeypatch.setattr(lib, "fetch_flywheel_lessons", _ShelfLibrarian(shelf, cards=[], state=state))
+    b = core.build_writing_brief(_client(), PID, user_id=ME, brief={"draft_topic": "出分季"})
+    assert b["lessons"] == [] and b["lessons_external_note"] == core.EXTERNAL_SHELF_NOTES[shelf]
+    out = core.borrow_lessons(_client(), PID, user_id=ME, draft_topic="出分季")
+    assert out["status"] == state and out["external_note"] == core.EXTERNAL_SHELF_NOTES[shelf]
+
+
+def test_a_reused_status_dict_does_not_keep_last_times_shelf(monkeypatch):
+    """同一个 status dict 传两次: 第二次超时了, 上一次 TV 说的 unregistered 不能留着(不然超时那次也带那句)。"""
+    import requests
+    monkeypatch.setattr(config, "LIBRARIAN_URL", "https://example.invalid")
+    monkeypatch.setattr(config, "LIBRARIAN_API_KEY", "k")
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp({"selected": [], "status": "ok",
+                                                                 "external_shelf": "unregistered"}))
+    st: dict = {}
+    brief = {"project_id": "p", "consumer": "deskcore", "explore": False}
+    lib.fetch_flywheel_lessons(brief, status=st)
+    assert st["external_shelf"] == "unregistered"
+
+    def boom(*a, **k):
+        raise requests.Timeout("synthetic")
+    monkeypatch.setattr(requests, "post", boom)
+    lib.fetch_flywheel_lessons(brief, status=st)
+    assert st["state"] == lib.BORROW_TIMEOUT and "external_shelf" not in st, st
+
+
+def test_the_brief_keeps_the_note_in_the_tail_that_survives_trimming(monkeypatch):
+    """DSH 把大的工具结果裁成头 4096 + 尾 1024 个字符(§3.36): 紧跟在 lessons 后面的那句会被裁掉。放到尾巴上(封面那一栏
+    之前), 一份比裁剪线长得多的简报裁完那句还在。"""
+    from tests.test_cover_note import TAIL, THRESHOLD, _trimmed, _wire
+    c = _client()
+    monkeypatch.setattr(lib, "fetch_flywheel_lessons", _ShelfLibrarian("unregistered"))
+    b = core.build_writing_brief(c, PID, user_id=ME)
+    assert list(b)[-1] == "lessons_external_note", list(b)[-4:]
+    monkeypatch.setattr(core, "sb", lambda: c)
+    real = core.build_writing_brief
+    monkeypatch.setattr(core, "build_writing_brief", lambda cl, pid, **kw: {"规则": "规" * 9000, **real(cl, pid, **kw)})
+    monkeypatch.setattr(core, "edit_digest", lambda *a, **k: {"message": "改动摘要", "task": "归纳"})
+    out = T.open_project(PID, skill_version="0123456789ab", _user_id=ME)
+    assert "edit_digest" in out and "skill_update" in out and list(out)[-1] == "lessons_external_note", list(out)[-4:]
+    note = core.EXTERNAL_SHELF_NOTES["unregistered"]
+    for wire in _wire(out):
+        assert len(wire) > THRESHOLD + 2000
+        assert note in _trimmed(wire)[-TAIL:]
