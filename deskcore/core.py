@@ -1832,7 +1832,9 @@ def check_drafts(client, project_id: str, drafts: list[dict],
         replace, bad_ref = ({}, {})
         if any(isinstance(d, dict) and d.get("replaces_version_id") for d in drafts):
             replace, bad_ref = _lookup_replacements(client, project_id, drafts)
-        out = _gate_revisions(client, project_id, drafts, titles, bodies, new_vecs, replace)
+        # 没有改稿就是原来那一次 _gate; 有改稿时排除哪些旧版和 score_drafts 一样(_gate_revisions, 里面跑的还是 _gate)
+        out = (_gate_revisions(client, project_id, drafts, titles, bodies, new_vecs, replace) if replace
+               else _gate(client, project_id, titles, bodies, new_vecs, own={}))
         if replace or bad_ref:
             _mark_replacements(out, replace, bad_ref)
     except Exception:
