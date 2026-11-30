@@ -1,4 +1,7 @@
-"""scripts/phrase_dryrun_run.py — W-62 ① 用词清单的跑数脚本(D-166 / D-167; 只读、工程本机跑、不接线、写手看不到)。
+"""scripts/phrase_dryrun_run.py — W-62 ① 用词清单的跑数脚本(D-166 / D-167; 只读、工程手动跑、不接线、写手看不到)。
+
+在哪跑: TV 仓里只能手动点的 workflow ``phrase-dryrun.yml``(用 TV 已有的库钥匙, 只跑本仓默认分支上合过的版本,
+只出计数, 什么文件都不留), 或者任何有生产库钥匙的机器。
 
 做什么
   1. 只读地从生产库取对照对。一对 = ``autowriter.tv_edit_diffs`` 里当前口径(``diff_rev`` = ``tvlink.DIFF_REV``)的一行:
@@ -29,7 +32,8 @@
   · **不打印、不落盘原文**: 稿和帖的字、挑出来的说法、品牌名、项目名、品类名、完整 id 都不出现在输出里(写出去之前按结构查一遍:
     只认数、固定的几个英文词、时间和品类代号, 整份是 ASCII)。挑出来的说法只在 ``--write-phrases`` 时写进 ``--out-dir`` 下的一个文件(权限 600); 品类代号对应
     的品类名、品类代号的钥匙同样只写在 ``--out-dir`` 里。这几样都不要贴进仓库、PR、issue 或对话。
-  · **不接线**: 不在 deskcore 包里; 没有 cli 子命令、MCP 工具、定时任务、workflow 引用它; 写手看不到。
+  · **不接线**: 不在 deskcore 包里; 本仓没有 cli 子命令、MCP 工具、定时任务、workflow 引用它; 写手看不到。TV 那个手动
+    workflow 只在工程点的时候跑一趟, 不定时、不接进任何写手用的东西。
   · 不调模型、不花钱。
 
 用法(仓库根目录; 要生产库的 ``SUPABASE_URL`` / ``SUPABASE_SERVICE_ROLE_KEY`` 两个环境变量, 和 deskcore cli 同名):
