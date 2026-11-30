@@ -4167,6 +4167,54 @@ def tv_note_comments(sb, note_id: str, limit: int = TV_COMMENTS_MAX) -> list[dic
     return list(_q(False).execute().data or [])
 
 
+# comments_for 末尾那一句读者数(W-62 ③, deskcore/readernums.py)读的评论。和上面的 tv_note_comments(已有评论、查重, W-59)
+# 完全分开: 这里读回来的字只给 readernums 算形状, 不进 existing_comments、不进查重。
+TV_READER_SOURCE = "linkcheck_records"      # 读者那一侧只认巡检的明细行(D-155)
+TV_COMMENT_TEXT_CHUNK = 100
+
+
+def tv_comment_texts(sb, tv_project_id: str, *, reader: bool, cap: int) -> list[str]:
+    """这个 TV 项目帖子下的评论原文, 只给 readernums 算形状: ``reader=True`` 读者写的(``source = 'linkcheck_records'``、
+    ``is_scripted`` 不是真、``is_truncated`` 不是真、不是贴主), ``reader=False`` 我们铺的(``source`` 为空、不是贴主)。
+
+    先按项目翻页读笔记 id, 再按 100 个一批 ``in_("note_id", …)`` 翻页读评论(同本文件别处读 truth_vault 的办法, 不用
+    嵌入查询)。服务端只按 ``source`` 筛; 只取 content / is_scripted / comment_role / is_truncated 四列, 其余在这里筛。
+    ``cap``: 读回来的评论行最多这么多(两种各算各的)。
+
+    **不吞异常**: 没有 ``source`` 这一列(TV v1.27 没跑)时照样报错, 不退回不筛 source 的读法 —— 那样读者和我们铺的就
+    混在一起了。调用方(readernums.build)自己兜住、只记异常类型。"""
+    tv = str(tv_project_id or "")
+    cap = max(int(cap), 0)
+    if not tv or not cap:
+        return []
+    note_ids = [str(r["note_id"]) for r in _paged(lambda off, lim: (
+        sb.schema("truth_vault").table("notes").select("note_id")
+          .eq("project_id", tv).order("note_id").range(off, off + lim - 1))) if r.get("note_id")]
+    out: list[str] = []
+    taken = 0
+    for chunk in db._in_chunks(list(dict.fromkeys(note_ids)), TV_COMMENT_TEXT_CHUNK):
+        if taken >= cap:
+            break
+
+        def _q(off, lim, chunk=chunk):
+            q = (sb.schema("truth_vault").table("comments")
+                 .select("content, is_scripted, comment_role, is_truncated")
+                 .in_("note_id", chunk))
+            q = q.eq("source", TV_READER_SOURCE) if reader else q.is_("source", "null")
+            return q.order("comment_id").range(off, off + lim - 1)
+
+        rows = _paged(_q, hard_cap=cap - taken)
+        taken += len(rows)
+        for r in rows:
+            text = r.get("content")
+            if not isinstance(text, str) or not text.strip() or r.get("comment_role") == "贴主":
+                continue
+            if reader and (r.get("is_scripted") is True or r.get("is_truncated") is True):
+                continue
+            out.append(text)
+    return out
+
+
 def tv_note_extra_text(sb, note_id: str, key: str) -> str:
     """这条笔记 ``raw_extra`` 里 ``key`` 那一格的原文; 没有这一格回 ``""``(2026-11-10)。
 

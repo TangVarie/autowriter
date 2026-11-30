@@ -60,7 +60,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import priors, project_now, store, structure, tvlink, viewpage, vocab
+from . import priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -4572,14 +4572,25 @@ def _post8(note: dict | None, body: str) -> str:
 
 
 def _note_comment_counts(cands: list[dict], earlier: list[str]) -> None:
-    """这一组几条、带了几条前面判过的、几条没带评论位、写法底线每样打回几条(只看每条自己的那五样, 不含整组的)。"""
+    """这一组几条、带了几条前面判过的、几条没带评论位、写法底线每样打回几条(只看每条自己的那五样, 不含整组的)。
+
+    W-62 ③(D-188): 另记 ``w62`` —— 这次调用落在哪一组(调用这一刻的 learned_group, 周报再按同一篇帖子前 12 小时里最近那次
+    comments_for 归组)和这一组评论的几个数(readernums.counts: 条数、字数的中位和合计、带表情或贴纸的条数、带问号的条数)。
+    只有整数和组名; 算不出来就不记这一块。"""
     if not calllog.active():
         return
     kinds: dict[str, int] = {}
     for c in cands:
         for kind in commentstyle.issue_kinds(c["text"]):
             kinds[kind] = kinds.get(kind, 0) + 1
-    calllog.note(n=len(cands), earlier=len(earlier), no_slot=sum(1 for c in cands if not c["slot"]), style=kinds)
+    extra: dict = {}
+    try:
+        extra["w62"] = {"g": _learned_group_now()[0], "v": readernums.SHAPE_REV,
+                        **readernums.counts([c["text"] for c in cands])}
+    except Exception as exc:                            # noqa: BLE001 — 附带的几个数, 不能碰判评论
+        logger.debug("w62 comment counts skipped (%s)", type(exc).__name__)
+    calllog.note(n=len(cands), earlier=len(earlier), no_slot=sum(1 for c in cands if not c["slot"]), style=kinds,
+                 **extra)
 
 
 def _note_comment_checks(checks: dict) -> None:
@@ -5063,6 +5074,7 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
     帖子所在的项目不归调用者时报 PermissionError, 不回帖子内容。归属闸在 ``_resolve_post`` 里, 两条路都过。
     项目配了 ``comment_set``(2026-11-10): 回包多一个 ``comment_set``(按配的数写的几句 + 列名); 配了列名时, 帖子那一格里
     已有的维护评论也放进 ``existing_comments``(``source`` 是列名), 读不到只记日志、回一句。
+    W-62 ③(2026-11-30): ``next_step`` 最后可能多一句这个项目读者评论的几个数(``_reader_numbers_step``), 别的键不变。
     """
     project, title, body, note, missing = _resolve_post(
         client, user_id=user_id, link=link, project_id=project_id, post_title=post_title, post_body=post_body,
@@ -5125,6 +5137,7 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
             out["next_step"] += (f"existing_comments 里 source 是「{column}」的, 是这条帖子那一格里已经有的维护评论: "
                                  "里面用过的说法也别再用; 它们是按以前的规矩写的(提品牌多、短评少), 只拿来避开重复, "
                                  "配比照 comment_set。")
+    _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
     if comment_rules or hard_rules:
         out["rules_note"] = RULE_SELF_SERVICE
     if cfg_note:
@@ -5157,6 +5170,30 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
                 + (f"里只列了库里我们自己铺的 {tv_existing} 条" if tv_existing else "里没有库里我们自己铺的评论")
                 + "; 避开重复时以列出来的为准, 不用叫用户去截读者评论。")
     return out
+
+
+# ── comments_for 末尾那一句读者数(W-62 ③, D-188, deskcore/readernums.py, docs/deskcore.md §3.42) ──────────────────────
+# 这个项目帖子下读者自己写的评论一半不超过几个字、几成带表情或贴纸、几成带问号(库里我们铺的够多时也说我们铺的那一半)。
+# 只接在 next_step 最后, 不进 style / comment_rules / hard_rules / slots / comment_set / existing_comments; 只是参考。
+#   · 组在这次调用这一刻定(learned_group): 单号(give)和开关关着(off)给, 双号(withhold)不给 —— 数照样记进留痕;
+#   · 缓存还没建好(cold)、读者评论不到 readernums.MIN_READER_N 条(thin)、读者数开关关着(off): 都没有那一句;
+#   · 留痕(calllog 的 w62): g 组名、rs 那一句的结局(given / withheld / cold / thin / off)、v、知道的几个数(r_ 读者、
+#     o_ 我们铺的)。只有整数和 ASCII 词; 评论的字不进留痕、不进日志。
+def _reader_numbers_step(client, project: dict, out: dict) -> None:
+    """comments_for(帖子对上了的那一路)最后一步: 按组和读者数的状态决定 next_step 末尾接不接那一句, 并记一笔留痕。**不抛**。"""
+    try:
+        group = _learned_group_now()[0]
+        state, nums = readernums.numbers(client, project)
+        rs = state
+        if state == "ok":
+            if group == "withhold":
+                rs = "withheld"
+            else:
+                out["next_step"] = out["next_step"] + readernums.format_note(nums)
+                rs = "given"
+        calllog.note(w62={"g": group, "rs": rs, "v": readernums.SHAPE_REV, **readernums.log_fields(nums)})
+    except Exception as exc:                            # noqa: BLE001 — 只是少一句参考, 不能碰写评论
+        logger.debug("reader numbers step skipped (%s)", type(exc).__name__)
 
 
 # comments_for: 项目配了维护评论那一列、这条帖子那一格在库里是空的时给模型的一句(2026-11-24)。
