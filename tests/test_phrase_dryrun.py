@@ -826,12 +826,15 @@ def test_summary_and_reprs_contain_no_raw_sentences_or_phrases():
 
 
 def test_phrase_dryrun_is_not_wired_anywhere():
-    """W-62 ① 只是干跑模块: 除了它自己和这份测试, 仓里没有任何地方 import 它(没有 CLI、tools、app、定时任务入口)。"""
+    """W-62 ① 只是干跑模块: 除了它自己、这份测试和本机手动跑的跑数脚本(scripts/phrase_dryrun_run.py, 连同它的测试),
+    仓里没有任何地方 import 它(没有 CLI、tools、app、定时任务入口)。跑数脚本自己不接线, 由 tests/test_phrase_dryrun_run.py 钉。"""
     me = Path(__file__).resolve()
-    module = REPO / "deskcore" / "phrase_dryrun.py"
+    allowed = {me, (REPO / "deskcore" / "phrase_dryrun.py").resolve(),
+               (REPO / "scripts" / "phrase_dryrun_run.py").resolve(),
+               (REPO / "tests" / "test_phrase_dryrun_run.py").resolve()}
     files = list(REPO.glob("*.py")) + list((REPO / "deskcore").rglob("*.py")) + list((REPO / "scripts").rglob("*.py"))
     files += list((REPO / "tests").glob("*.py"))
-    hits = [f.name for f in files if f.resolve() not in (me, module)
+    hits = [f.name for f in files if f.resolve() not in allowed
             and "phrase_dryrun" in f.read_text(encoding="utf-8")]
     assert hits == []
 
