@@ -237,6 +237,42 @@ def test_comment_tools_leave_rows_with_per_check_counts_and_no_text(log, monkeyp
                  "xiaohongshu", FAKE_KEY, *texts, *earlier)
 
 
+def test_the_w62_block_is_only_ints_and_ascii_words_and_the_row_version_stays_one(log, monkeypatch, wired):
+    """W-62 ②③(docs/deskcore.md §3.42): core 记的 w62 那一块原样(过 _clean)进 meta.w62 —— 组名、读者数那一句的结局、
+    几个整数; 评论那一块(上面那条用例钉死的形状)一个键不多。这一行的形状版本还是 1(TV 的用上率读数认 v=1)。"""
+    from datetime import datetime, timezone
+
+    from deskcore import readernums
+    from tests.test_reader_numbers import MARK, OURS_MARK, _seed
+    _calls, reply = wired
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    monkeypatch.delenv(readernums.ENV, raising=False)
+    monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 7, 2, tzinfo=timezone.utc))   # 北京单号那天
+    c = _comment_client()
+    _seed(c)
+    monkeypatch.setattr(core, "sb", lambda: c)
+    texts = _comment_texts()
+    reply["fn"] = _judge([_view("提问") for _ in texts])
+    replies = [json.loads(_mcp_call("comments_for", {"link": LINK}).content[0].text) for _ in range(2)]
+    assert "另外几个数" not in replies[0]["next_step"] and "另外几个数" in replies[1]["next_step"], "冷 → 给"
+    r = _rest().post("/tool/score_comments", headers=H, json={"link": LINK, "comments": [{"text": t} for t in texts]})
+    assert r.status_code == 200, r.text
+
+    rows = _rows(c)
+    assert [row["meta"]["tool"] for row in rows] == ["comments_for", "comments_for", "score_comments"]
+    word = re.compile(r"[A-Za-z0-9_]{1,32}")
+    for row in rows:
+        w62 = row["meta"]["w62"]
+        assert w62 and all(word.fullmatch(k) and (type(v) is int or (isinstance(v, str) and word.fullmatch(v)))
+                           for k, v in w62.items()), w62
+        assert row["meta"]["v"] == calllog.VERSION == 1
+        assert "w62" not in row["meta"]["comments"], "评论那一块的形状不变"
+        _no_text(row, MARK, OURS_MARK, "READERMARK", REQ_MARK, *texts)
+    assert [row["meta"]["w62"]["rs"] for row in rows[:2]] == ["cold", "given"]
+    assert rows[1]["meta"]["w62"]["r_n"] == 120 and rows[0]["meta"]["w62"] == {"g": "give", "rs": "cold", "v": 1}
+    assert rows[2]["meta"]["w62"] == {"g": "give", "v": 1, **readernums.counts(texts)}
+
+
 def test_an_unresolved_post_is_recorded_as_such(log, monkeypatch):
     c = _comment_client()
     c._tv.rows["notes"] = []

@@ -308,6 +308,8 @@ def build(job: dict) -> dict:
         meta["check8"] = notes["check8"]                # 这次查重记的底稿的 check_id 前 8 位(2026-11-17): 底稿转正的 batch 靠它对回这一行
     if isinstance(job.get("client"), dict):
         meta["client_mark"] = job["client"]             # 这一次是哪个客户端(clientmark, §3.37): 固定的词 + 洗过的短串, _clean 再筛一遍
+    if isinstance(notes.get("w62"), dict):
+        meta["w62"] = notes["w62"]                      # W-62(§3.42): 这一次落在哪一组、读者数那一句给没给和几个数; 只有整数和 ASCII 词, _clean 再筛一遍
     return {"project_id": column, "user_id": job.get("user_id"), "phase_ms": {"total": elapsed}, "counters": {},
             "meta": _clean(meta)}
 

@@ -426,6 +426,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
         not_configured / timeout / error 里的哪一种。**是 timeout 时**(卡这次没来得及选完, 还在后台接着选):
         动笔之前调一次 borrow_lessons, 参数和这次 open_project 一样(tactic / draft_topic / key_messages /
         target_audience / tone / extra_instructions 照传, flywheel_arm 传这份简报里的); 只调这一次, 还是没有卡就照常写。
+        有的场次按安排不带卡和规律(lessons 空、status 是 empty、detail 写明): 照常写, 不用调 borrow_lessons, 不用主动跟用户提。
         只借钩子、结构、手法,
         严禁照抄标题主干或具体句子; synthetic=true 的卡指标未经验证。
         paid_boost=true 的卡来自投过流的帖(why_it_worked 开头有一句「注意: …」): 照常可以借, 数据不全是内容带来的 ——
@@ -586,6 +587,7 @@ def borrow_lessons(project_id: str, tactic: str = "", draft_topic: str = "",
     open_project 一样的参数(tactic / draft_topic / key_messages / target_audience / tone / extra_instructions 照传,
     flywheel_arm 传简报里的)调一次, 选好了就能拿到; 只调这一次, 还是没有卡就照常写。
     本工具最多等十几秒: 到点卡还没选完, 回的 status 也是 timeout —— 那就照常写, 不用再调, 也别跟用户说没有可借的经验。
+    有的场次按安排不带卡和规律(lessons 空、status 是 empty、detail 写明): 照常写, 不用调 borrow_lessons, 不用主动跟用户提。
 
     这些卡来自公司自己投放过、数据验证过的笔记, 由策展员提炼成「钩子类型 /
     结构骨架 / 为什么有效 / 可迁移手法」。写稿时可以借它的钩子或结构。
@@ -975,6 +977,9 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         每位都可自然点名品牌, 不要求每条点名。可写感受、比较、推荐、答疑, 亲历和旁观推荐也可用;
         具体经历、效果和数字依提供素材, 不编造事实; 没有素材时写提问或一般讨论。用户另有要求(比如只要两条提问)就照用户的, 位的 id 照用
       · project_id —— 下一步 score_comments 要带的
+      · next_step —— 接下来怎么写、怎么交(给你的指示, 不是念给用户的原话)。最后可能多一句这个项目读者平时怎么写评论的
+        参考: 只有几个数, 只是参考、不是要求, 也不是要写到的目标; 和 hard_rules、comment_rules、style、comment_set、
+        用户这次的要求不一样时以它们为准, 判过的评论不用为它重写。没有这一句就照常写
     写完整组交给 ``score_comments``。评论不进 check_drafts / score_drafts, 也不存库。
 
     ``skill_version``: 同 open_project, 每次都传 skill 里 ``protocol_version:`` 那一行的值; 返回里有 ``skill_update`` 时把
