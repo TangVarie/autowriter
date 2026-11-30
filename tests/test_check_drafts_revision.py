@@ -272,3 +272,92 @@ def test_a_truncated_recheck_on_the_pushdown_path_says_so(monkeypatch):
     assert again["history_truncated"] is False and "history_truncated_warning" not in again
     fresh = core.check_drafts(c, PROJ, [{"title": "一篇新稿", "body": BODY_C}], user_id=ME)["summary"]
     assert fresh["history_truncated"] is False
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 4 · 一次改好几篇: 这一次要替换的旧版对整批都不算对手, 和 score_drafts 一个口径(2026-11-30)
+# ══════════════════════════════════════════════════════════════════════
+# 11-30 路觅那场(DSH): 6 篇交付过的稿一次改完、一次 check_drafts, 每篇只排除了它自己的旧版。于是新的第 2 篇撞上了第 1 篇
+# 正要被换掉的旧标题(cos 0.84), 判 warn, 模型白改一轮标题 —— 一共 3 次。score_drafts 是先把这一次要替换的全摘了再查整批,
+# 同样的稿子存档时一次过。这里钉的是两个闸结论一样, 真撞车照旧拦。
+
+def _two_archived(path):
+    """存过档的两篇: X「秋招等回音」(BODY_A)、Y「简历第一行」(BODY_B)。回 (client, X 的 version_id, Y 的 version_id)。"""
+    c = _client()
+    out = core.commit_drafts(c, PROJ, [{"title": "秋招等回音", "body": BODY_A}, {"title": "简历第一行", "body": BODY_B}],
+                             user_id=ME)
+    assert out["written"] == 2, out
+    _embed(c)
+    if path == "rpc":
+        c.rpc_impl["deskcore_check_drafts"] = _check_rpc(c)
+    vx, vy = out["version_ids"]
+    return c, vx, vy
+
+
+def _verdicts_agree(c, drafts):
+    """check_drafts 放行的, score_drafts 也存得进去; 反过来也一样(warn 算放行: 存档那边照存)。"""
+    checked = core.check_drafts(c, PROJ, drafts, user_id=ME)["results"]
+    committed = core.commit_drafts(c, PROJ, drafts, user_id=ME)
+    blocked = {r["index"] for r in committed.get("rejected") or []}
+    for r in checked:
+        assert (r["status"] == "reject") == (r["index"] in blocked), (r, committed.get("rejected"))
+    return checked, committed
+
+
+def test_a_revision_is_not_compared_with_another_revisions_old_version_in_the_same_call(path):
+    """X 改成了 Y 原来的正文, Y 同一次整篇重写: Y 的旧版这一次就要换掉, 不算 X 的对手(存档那边也是这么判的)。"""
+    c, vx, vy = _two_archived(path)
+    drafts = [{"title": "秋招等回音", "body": BODY_B, "replaces_version_id": vx},
+              {"title": "简历第一行", "body": BODY_C, "replaces_version_id": vy}]
+    checked, committed = _verdicts_agree(c, drafts)
+    assert [r["status"] for r in checked] == ["pass", "pass"], checked
+    assert committed["written"] == 2 and not committed.get("rejected"), committed
+
+
+def test_a_new_draft_in_the_same_call_skips_the_old_versions_being_replaced(path):
+    """同一次里一篇新稿、一篇改稿: 改稿要换掉的旧版也不算新稿的对手 —— score_drafts 是整批先摘再查。"""
+    c, vx, vy = _two_archived(path)
+    drafts = [{"title": "另起一篇", "body": BODY_B},
+              {"title": "简历第一行", "body": BODY_C, "replaces_version_id": vy}]
+    checked, committed = _verdicts_agree(c, drafts)
+    assert [r["status"] for r in checked] == ["pass", "pass"], checked
+    assert "replaces_version_id" not in checked[0] and checked[1]["replaces_version_id"] == vy
+
+
+def test_two_revisions_that_copy_each_other_still_collide_inside_the_batch(path):
+    """排除的只是旧版: 同一次里两篇新写的彼此照抄, 本批内互比照旧拦。"""
+    c, vx, vy = _two_archived(path)
+    drafts = [{"title": "秋招等回音", "body": BODY_C, "replaces_version_id": vx},
+              {"title": "简历第一行", "body": BODY_C, "replaces_version_id": vy}]
+    checked = core.check_drafts(c, PROJ, drafts, user_id=ME)["results"]
+    assert checked[1]["status"] == "reject" and checked[1]["collided_scope"] == "本批内", checked
+
+
+def test_a_draft_that_is_not_replaced_still_counts_for_everyone(path):
+    """这一次没被替换的存档稿照旧是整批的对手: 改稿照抄它, 照旧判死。"""
+    c, vx, _vy = _two_archived(path)
+    drafts = [{"title": "另起一篇", "body": BODY_C},
+              {"title": "秋招等回音", "body": BODY_B, "replaces_version_id": vx}]
+    checked = core.check_drafts(c, PROJ, drafts, user_id=ME)["results"]
+    assert checked[1]["status"] == "reject" and checked[1]["collided_with"] == "简历第一行", checked
+
+
+def test_the_title_warn_from_the_1130_session_is_gone(path, monkeypatch):
+    """11-30 那一次的形状: 第 2 篇的新标题和第 1 篇的**旧**标题很像(0.87 ≥ warn 线), 和第 1 篇的新标题不像。两篇同一次改:
+    原来判 warn(撞的是一个正要换掉的标题), 现在 pass; 只改第 2 篇的时候, 第 1 篇的旧标题还在库里, 照旧 warn。"""
+    vecs = {"秋招等回音": [1.0, 0.0, 0.0, 0.0], "简历第一行": [0.0, 1.0, 0.0, 0.0],
+            "秋招等回信了": [0.87, 0.4931, 0.0, 0.0], "换了个开头": [0.0, 0.0, 1.0, 0.0]}
+    monkeypatch.setattr(core.dedup, "embeddings_available", lambda: True)
+    monkeypatch.setattr(core.dedup, "embed_texts", lambda ts: [vecs.get(t) for t in ts])
+    c, vx, vy = _two_archived(path)
+    model = core.dedup.EMBEDDING_MODEL
+    for r in c.rows["draft_fingerprints"]:
+        r["title_embedding"] = "[" + ",".join(str(x) for x in vecs[r["title"]]) + "]"
+        r["embedding_model"] = model
+    second = {"title": "秋招等回信了", "body": BODY_C, "replaces_version_id": vy}
+    alone = core.check_drafts(c, PROJ, [second], user_id=ME)["results"][0]
+    assert alone["status"] == "warn" and alone["collided_with"] == "秋招等回音", alone
+    both = core.check_drafts(c, PROJ, [{"title": "换了个开头", "body": BODY_A2, "replaces_version_id": vx}, second],
+                             user_id=ME)["results"]
+    assert [r["status"] for r in both] == ["pass", "pass"], both
+    assert both[1]["signals"]["title_similarity"] < fp.TITLE_SIM_WARN, both[1]

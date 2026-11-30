@@ -1688,7 +1688,9 @@ def _best_hits(rows: list[tuple[dict, set, list | None]], o_hash: str, grams_i: 
 
 
 # ── 改稿不和自己的旧版比(2026-10-30 发布收尾) ─────────────────────────────────────
-# check_drafts 带 replaces_version_id 的那篇, 旧 item 全部版本的指纹行不算它的对手。score_drafts 是先把那几行摘下来再查;
+# check_drafts 带 replaces_version_id 的那篇, 旧 item 全部版本的指纹行不算它的对手。2026-11-30 起: 同一次调用里有几篇改稿,
+# 它们要替换的旧 item 合在一起, 对这一批每一篇(新稿也算)都不算对手 —— 同 score_drafts(先把这一次要替换的全摘了再查整批),
+# 见 _own_fingerprints。score_drafts 是先把那几行摘下来再查;
 # check_drafts 是只读的, 不能摘, 而库里那一路(deskcore_check_drafts)每一路只回最像的那一条的标题、也没法点名排除哪几行
 # —— 不加迁移的做法是在 Python 里补:
 #   1. 拿旧版那几行和这篇逐路比一次(几行而已)。库里回的最佳命中比得过它们(更像), 或者标题和它们都对不上, 那就是别的
@@ -1797,7 +1799,8 @@ def check_drafts(client, project_id: str, drafts: list[dict],
     ── 2026-10-30: 改稿带 ``replaces_version_id`` ──────────────────────────
     改的是已经存过的那篇: 每篇可以带 ``replaces_version_id``(同 score_drafts 的字段名、同一套核对, _lookup_replacements)。
     核对通过的, 旧 item 全部版本的指纹行不算它的对手(_without_own_versions), 别的稿子照常比; 这一行带回
-    ``replaces_version_id``。核对不过的(不是 UUID / 不是本项目的版本 / 和 version_id 同时带 / 同一篇替换两次)判 reject,
+    ``replaces_version_id``。2026-11-30: 一次改几篇时, 这一次所有要替换的旧 item 对这一批每一篇都不算对手, 和 score_drafts
+    摘的范围一样(_own_fingerprints) —— 原来只排除各自的旧版, 新稿会撞上同一次里别的稿子正要换掉的旧版。核对不过的(不是 UUID / 不是本项目的版本 / 和 version_id 同时带 / 同一篇替换两次)判 reject,
     ``gate="replace_lookup"``, 和 score_drafts 那边拒的是同一种。**仍然只读**: 不摘指纹, 摘指纹是 score_drafts 存档时的事。
     """
     # 归属闸和空批次在 try 外面: 没权限 / 项目不存在的那一次一行底稿都不记
@@ -1814,7 +1817,7 @@ def check_drafts(client, project_id: str, drafts: list[dict],
         if any(isinstance(d, dict) and d.get("replaces_version_id") for d in drafts):
             replace, bad_ref = _lookup_replacements(client, project_id, drafts)
         out = _gate(client, project_id, titles, bodies, new_vecs,
-                    own=_own_fingerprints(client, project_id, replace))
+                    own=_own_fingerprints(client, project_id, replace, n=len(drafts)))
         if replace or bad_ref:
             _mark_replacements(out, replace, bad_ref)
     except Exception:
@@ -2261,20 +2264,26 @@ def _caller_version_problems(client, project_id: str, drafts: list[dict]) -> dic
     return bad
 
 
-def _own_fingerprints(client, project_id: str, replace: dict) -> dict[int, list[dict]]:
-    """check_drafts 的改稿那几篇: 旧 item **全部版本**在指纹库里的行(和 _prepare_replacements 摘的是同一批: 发出去的帖记在
-    那一版下的(W-40)也在里面), 只读。``{index: [行, …]}``, 向量列解析成 list(同 store.fingerprints)。"""
+def _own_fingerprints(client, project_id: str, replace: dict, *, n: int) -> dict[int, list[dict]]:
+    """check_drafts 里这一次要替换的旧 item **全部版本**在指纹库里的行(和 _prepare_replacements 摘的是同一批: 发出去的帖
+    记在那一版下的(W-40)也在里面), 只读。向量列解析成 list(同 store.fingerprints)。
+
+    回 ``{index: [行, …]}``, 这一批 ``n`` 篇**每一篇**都是同一份: 这一次所有被替换的旧 item 的行合在一起(2026-11-30)。
+    原来只给改稿的那一篇它自己的旧版 —— 可 score_drafts 是先把这一次要替换的旧 item 全摘了, 再拿整批(新稿也在内)去查
+    (_prepare_replacements)。一次改好几篇交付过的稿时, check_drafts 就拿每篇去比同一次里别的几篇正要换掉的旧版, 比存档
+    那道闸严: 11-30 路觅那场 5 次 warn 里 3 次是这么来的(新标题撞上同一次里另一篇的旧标题), 模型白改了 3 轮标题;
+    像到 TITLE_SIM_HARD 就是 reject。被替换的那几篇在这一批里有新版, 本批内互比照旧比得到。"""
     if not replace:
         return {}
     versions = store.version_ids_of_items(client, [r["item_id"] for r in replace.values()])
-    ids_of = {i: [v["id"] for v in versions.get(r["item_id"]) or []] or [r["old_version_id"]]
-              for i, r in replace.items()}
-    rows = store.fingerprint_rows_for_versions(client, project_id, [v for ids in ids_of.values() for v in ids])
-    by_version: dict[str, list[dict]] = {}
-    for row in rows:
-        row = {**row, "title_embedding": db._parse_pgvector(row.get("title_embedding"))}
-        by_version.setdefault(str(row.get("version_id")), []).append(row)
-    return {i: [row for v in ids for row in by_version.get(str(v), [])] for i, ids in ids_of.items()}
+    ids = []
+    for r in replace.values():
+        for v in [v["id"] for v in versions.get(r["item_id"]) or []] or [r["old_version_id"]]:
+            if v not in ids:
+                ids.append(v)
+    rows = [{**row, "title_embedding": db._parse_pgvector(row.get("title_embedding"))}
+            for row in store.fingerprint_rows_for_versions(client, project_id, ids)]
+    return {i: rows for i in range(n)}
 
 def _empty_body_reason(draft: dict) -> str:
     """正文空的那篇怎么说(W-30)。只列字段名, 不带内容。"""
