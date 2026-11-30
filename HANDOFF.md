@@ -1,5 +1,10 @@
 # autowriter / deskcore 交接
 
+> **2026-11-30 晚 · 合并收口交接（先读这条）**：本仓今日 2 个待合 PR 均已在 15:00 UTC 后以 Squash 合并进默认分支 `claude/xhs-content-workstation-BSEuH`，且 Railway `autowriter` 与 `victorious-delight` 两个服务均已部署 `success`。完整四库交接见 TV 仓 `docs/handoff-2026-11-30-merge-closeout.md`（若还没合入 `main`，看 TV 对应的交接 PR）。
+> - **#185（W-62 ① 只读跑数脚本，不接线）**：`15:05:58 UTC` Squash 合入 **`36880a00d927cf2cd93cc7c27090180424b363c9`**。已与 TV 侧 `.github/workflows/phrase-dryrun.yml`（CLI 参数、退出码 0/2/3/4、全 ASCII JSON、`requirements-phrase-dryrun.txt` 依赖）核对无误；Squash 满足 `phrase-dryrun.yml` 的 `--first-parent` 校验。**W-62 ① 冒烟和 12-07 正式跑的 `aw_sha` 直接填这串 40 位 SHA**。
+> - **#186（D-189：批量改稿查重 + 1000 字蒸馏 + 借卡书架提示）**：转 Ready 后触发 Codex 评审发现 1 条 P2——正文上限放到 1000 字后，8 对约 600 字的精修会把 `record_edit`/`my_style` 撑破 DSH 8192 字符的 `tool-result-pruner`，裁掉中间精修却保留尾巴 `edit_ids` 导致静默销账。已在 commit `c203493` 修复：`deskcore/core.py` 新增 `DISTILL_RESULT_BUDGET_CHARS = 7800`，`build_distillation_task` 按整份工具回包（含 `record_edit`/`my_style` 外壳，含 `shared_calibration`/`my_calibration`）的序列化长度分页，`edit_ids` 只列本批完整装下的条目，单条超大保底返回 1 对；补了 3 条回归测试（`tests/test_style_distillation_safety.py`），更新 `docs/deskcore.md` §3.42。修复后 CI（run `46448446893`）全绿、Codex 复审（`c203493794`）通过、线程已 Resolved，于 `15:22:20 UTC` Squash 合入 **`b3c09ad0f72c54a18613b003d303ca99ef84946f`**，Railway 两服务于 `15:23 UTC` 部署 `success`。协议仍为 `00ff79b30fcc`，写手不用重导。
+> - **后续待办**：① 配套 `TangVarie/truth-vault#324`（`9118082`）也已部署完成，请按 TV `OPEN-ITEMS.md` 第 0 节「D-189 两个 PR 合了部署之后」做三项只读核验（W-69 ④），核完关 `AU-F11`；② 在 TV 侧用 `36880a00d927cf2cd93cc7c27090180424b363c9` 跑一次 `phrase-dryrun.yml`（`mode=smoke`，避开 `13:50–15:00 UTC`）；③ 当前另开着的 Draft PR `TangVarie/autowriter#187`（`[DO NOT MERGE before 12-07]`，W-62 ②③ D-188）本次未动；④ 注意本仓合任何 PR（含纯文档）都会触发 Railway 重新部署，合本交接 PR 时照旧挑 15:00 UTC 后、避开 14:00 UTC `tv-sync`。
+
 > **2026-11-23 补**：现在的接手入口是四个库共用的那一份：TangVarie/truth-vault 的 [docs/handoff-2026-11-22-four-repos.md](https://github.com/TangVarie/truth-vault/blob/main/docs/handoff-2026-11-22-four-repos.md)；待办和决定只看 truth-vault 的 OPEN-ITEMS.md、DECISIONS.md。本文件下面都是历史快照。生产库的迁移 11-23 只读核过：001～023 都在（023 是 11-23 查重超时那一次，见 docs/deskcore.md §3.38）。
 
 ## 移交下一位 · 2026-10-22（历史快照）
