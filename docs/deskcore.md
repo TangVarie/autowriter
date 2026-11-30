@@ -171,8 +171,8 @@ fail-open 的范围**只有四个工具**：`list_projects` / `borrow_lessons` /
 | 写稿前 | `list_projects` | **我名下的**项目清单 + 各自的规则数/指纹数（按 `owner_id` 过滤，见 §2.2.1）。2026-10-30 起归档的项目默认不列，`include_archived=true` 才列（见 §3.13） |
 | | `open_project` | **一次拿全**写作简报：stable / p0 / p1 / tactics；另带最近发出去 / 写过的标题 `recent_titles`，以及最近的稿子在哪几处都写成一个样子 `recent_structure`（都是 2026-10-20，见 §3.1） |
 | | `draw_angles` | 发牌：n 组互不重复、避开台账的坐标，带可直接贴的 `prompt_block`（2026-10-30 起每篇那行带完整的 `angle_key`：「第1篇 [angle_key=…]」，模型照着贴进 `check_drafts` / `score_drafts`，不再自己编） |
-| | `borrow_lessons` | 转调 TV 馆员，**再**借一批真实爆款经验卡（`open_project` 已随简报借过一次，见 `lessons` / `lessons_status`）。最多等 `BORROW_LESSONS_WAIT_SEC`（默认 18 秒），`open_project` 起的那次选卡还在跑就等它，不再发第二次（§3.26）。借到的卡里有三篇以上有封面记录、而且有哪一项至少两篇一样时回包最后多带一栏 `cover_note`（`open_project` 是 `lessons_cover_note`；值是 `{text, task}`，§3.36） |
-| 写稿后 | `check_drafts` | **硬闸**：全量历史 + 本批内互比。改的是已经存过的那篇时带 `replaces_version_id`（2026-10-30，同 `score_drafts` 的字段、同一套核对 `_lookup_replacements`）：旧 item 全部版本的指纹不算它的对手，别的稿子照常比；**仍然只读**，不摘指纹。库里那一路（`deskcore_check_drafts`）每路只回最像的一条的标题、排除不了哪几行，不加迁移的做法是在 Python 里补（`_without_own_versions`）：先拿旧版那几行逐路比，库里回的命中比得过它们就是别的稿子、照用；比不过的那一路在去掉旧版之后的历史上重比——开头按哈希点查，标题语义 / 四字串把项目指纹拉回来再比（只拉要比的列，只给改稿那几篇）。被旧版挡在后面的别的稿子照样拦。id 对不上判 reject、`gate="replace_lookup"`。原来不认这个字段，改稿一查就被自己的旧版拦下（「正文开头与历史稿完全一致」），`archive_pending` 那句才叫模型改稿时跳过查重 |
+| | `borrow_lessons` | 转调 TV 馆员，**再**借一批真实爆款经验卡（`open_project` 已随简报借过一次，见 `lessons` / `lessons_status`）。最多等 `BORROW_LESSONS_WAIT_SEC`（默认 18 秒），`open_project` 起的那次选卡还在跑就等它，不再发第二次（§3.26）。借到的卡里有三篇以上有封面记录、而且有哪一项至少两篇一样时回包最后多带一栏 `cover_note`（`open_project` 是 `lessons_cover_note`；值是 `{text, task}`，§3.36）。品牌没登记进 TV 外部参考书架的品类、或者书架这次读不了时多一句 `external_note`（`open_project` 是 `lessons_external_note`）：为什么没有外部参考卡，用户问起才说（2026-11-30，§3.42） |
+| 写稿后 | `check_drafts` | **硬闸**：全量历史 + 本批内互比。改的是已经存过的那篇时带 `replaces_version_id`（2026-10-30，同 `score_drafts` 的字段、同一套核对 `_lookup_replacements`）：旧 item 全部版本的指纹不算它的对手，别的稿子照常比（2026-11-30 起：这一次存档真会摘掉的旧版对整批每一篇都不算，和 `score_drafts` 一个口径，见 §3.42）；**仍然只读**，不摘指纹。库里那一路（`deskcore_check_drafts`）每路只回最像的一条的标题、排除不了哪几行，不加迁移的做法是在 Python 里补（`_without_own_versions`）：先拿旧版那几行逐路比，库里回的命中比得过它们就是别的稿子、照用；比不过的那一路在去掉旧版之后的历史上重比——开头按哈希点查，标题语义 / 四字串把项目指纹拉回来再比（只拉要比的列，只给最佳命中是被替换旧版的那几篇；拉不全时新稿不重比，§3.42）。被旧版挡在后面的别的稿子照样拦。id 对不上判 reject、`gate="replace_lookup"`。原来不认这个字段，改稿一查就被自己的旧版拦下（「正文开头与历史稿完全一致」），`archive_pending` 那句才叫模型改稿时跳过查重 |
 | | `judge_draft` / `repair_plan_for` | **写后参考判定（可选，影子期不拦）**：deskcore 用服务端的管理 key 转发到 judge 的 `/judge_draft`，`write` / `return_rows` 钉死 false；项目号、品类按 `tv_project_map` 定（与 §3.8 的影子判定同一条路）。写手只有 deskcore 这一个 MCP，不再在自己机器上起 judge 仓的 `judge.mcp_server`（2026-10-09） |
 | | `list_banks` | judge 上的题库清单（每家族最新版；暗题只报个数） |
 | | `score_drafts`（旧名 `commit_drafts`，同一个函数） | 存档 + 参考分：写指纹 + 建身份（batch/item/version）+ 给坐标销账。**交付的同一轮里调，不等用户说定稿**（2026-09-18 起；此前等人开口那道门漏掉了 91%）。入库是「待审」，不代表定稿；哪些真的发了由飞书 → TV 的 `tv-sync` 按内容对照回来。改稿带 `replaces_version_id`：先摘旧版指纹再过闸，成功后同一个 item 升一版（`replaced`），被拒或异常把指纹原样放回。进程在这几秒里被杀（SIGKILL / OOM / 重启）放不回：item 的 best 还是旧版、旧版一行指纹都没有——每晚的 `tv-sync` 顺手查一遍接着的写作台项目里写作台自己的（`ai_engine = deskcore`）定稿版本有没有指纹行，没有的拿项目写锁按 `backfill` 那一套补回、打 WARNING、报 `fingerprint_gap`（外部评审 11-04 F05，2026-11-04；补回的行没有 `angle_key`）。同一个 item 别的版本还有指纹行的不补、只数 `skipped`：那是改稿的新指纹入了库、挂到旧 item 上失败（`replace_warning`），旧版的行是故意撤的，补回去新旧两版就都在查重里（复审 11-04）；新版连 versions 行都没建成的认不出来，照补。改成一个事务（RPC 里删旧写新）是后续项，这次没动 `score_drafts` 的顺序。摘指纹与原子写入不在一个事务里，所以 commit 全程持项目写锁（与 `ingest_published` 同一把，`009` 的 `ingest_locks`）：同一项目的入库与补录排队，等超时报 409 重试即可。锁放掉之后把真的建成了 versions 行的稿子发给 judge（影子期只记不拦，返回里的 `judge`，另带 `elapsed_ms` / `phase_ms`，见 §3.8）。2026-10-20 起项目有交付模板时带拼好的 `delivery`（§3.9），带 check 的规则有命中时带 `rule_checks`（§3.10）。2026-10-27 起带了 key 却对不上台账的另数（`unknown_angle_keys` / `used_angle_keys`，按形状分编的、别的项目的牌、台账没写进去），传回的飞轮臂对不上服务端发的时以服务端为准、重启过核对不了的另标（§3.12）。2026-11-10 起同一批里的重复说法和正文里混进来的版式残留带 `draft_checks`、开头一样的提示带 `batch_hints`（§3.21） 2026-11-12 起回包带 `view`：这批稿子排好版的页面的链接（服务端拿存下的稿子拼的，逐篇可复制，改稿重存后刷新就是最新一版）；有交付模板时那一句接在 `delivery.text` 的最后一行，没有模板时 `next_step` 里另有一份默认的排法；一次交付分几组存的，后一组的链接带上前面几组、一页上连着编号（§3.29） |
@@ -290,6 +290,7 @@ cap 后面会让注入数少于 12，而池子里还有相关的排在第 13 位
 | 模型拿到任务就忘了写回 | `record_edit` 的 `next_step` 明写"这一步还没做完"，指名 `save_my_style` |
 | 断点无声 | `my_style` 报 `pending_distillation` |
 | **会话没了，任务也丢了** | `pending > 0` 时 `my_style` 直接带回完整的 `pending_distillation_task`——材料、口径、`edit_ids` 都在，换个会话也能接着做，不必让用户重喂稿子 |
+| 材料不全，结尾的改法学不到 | 材料里每篇正文给到 `DISTILL_BODY_CHARS`（1000 字，小红书正文上限），还超了标「…(后面还有 N 字没放进来)」。2026-11-30 之前是 400 字一刀切、不标：写手常改结尾，换个会话补学时就学不到（§3.42） |
 
 ⚠️ **销账必须按 `edit_ids` 精确销，不能按 user+project 全量销。** 蒸馏任务是一份快照（一次最多 8 条），笔记只覆盖快照里那些。全量销账会吃掉两类不在快照里的行——第 9 条往后的、以及拿到任务之后新 `record_edit` 进来的。它们会从 `pending_distillation` 里消失却从没影响过笔记：用户喂了稿子，计数归零看着正常，那几条等于白喂。同理，`save_my_style` 不传 `edit_ids`（手动改笔记）时**一条都不销**。
 
@@ -2751,6 +2752,35 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 **没做的。** 不加迁移；`conditional`、`locked`、版式别的部分照旧只有 `delivery-format`；不替负责人修坏了的模板（配比那边库里坏了的数这里能改，话题这边模板坏了一律找负责人，§3.9 的「模板坏了只记日志、这次不拼」不变）；`open_project` 简报和 `delivery.requirements()["task"]` 的话一个字没改。
 
 回归：`tests/test_set_delivery_tags.py`（入参的边界和怪输入、只改个数 / 只改固定话题 / `fixed: []`、规整和去重、字数和个数的上限、别人的项目和不存在的项目、没有模板、`default_params` 和模板坏了、同一道校验、锁的校验和「有没有锁拼出来一字不差」、没配锁的模板存下来不带 `locked`（`delivery-format --set` 和写手改过的都是）、锁住的留着并报出来、留下的按 `fixed` 里的先后（锁写的先后不一样时全去掉也是不写）、上限只数写手自己的（锁住的写没写进列表结果一样）、一样的不写不留痕、别的键和 `delivery` 里键的顺序、仍是 JSON 字符串、留痕新的在前最多 20 条、没落库的三种、锁里再读、和 `set_comment_mix` 两个方向交替着改都不丢、同一把锁、11-27 那一句改完之后交付稿的话题行是 9 个写手的、回包里的 `delivery_requirements`、说明里的那几句（只这一批的照项目设置拼、照实告诉用户；超出上限的回去问用户）、`next_step` 说清之前交付的批次也按新的拼、`record_rule` / `my_rules` 的那一句、写手看得到的话里没有工程指令、协议版本没动、`delivery-format` 设锁 / 显示锁和留痕）、`tests/test_set_delivery_tags_http.py`（REST 署名是钥匙的备注名、400 / 403、`1e400` / NaN 是 400 和那一句；`/tools` / `/health` / MCP 的入参只有三个、后两个可选；MCP 上 NaN / Infinity / 1e400 / true / false 都拒、一个字不写，真的 null 照旧不动，列表里面的不改写，别的工具不动，转义写的工具名照样接住）、`tests/test_deskcore_ownership.py`、`tests/test_protocol_tool.py`。
+
+### 3.42 一次改几篇的查重口径同存档、学写法的材料给全文、借卡说清为什么没有外部参考卡（2026-11-30）
+
+**为什么。** owner 11-30 发来一场 DSH 的对话记录（路觅-澳洲申诉，新建项目，6 篇 demo 改了 6 轮）。§3.39 / §3.40 那几处在这场都用上了：每一轮都过了查重（生产库这个项目 50 份不同文字的底稿，连没存档、没交出去的那一版都在），最后写手贴回来的 6 篇走了 `record_edit`（6 行 `writer_edit`）。对着代码查出三处服务端的问题：
+
+1. **一次改几篇时查重比存档严。** `score_drafts` 先把这一次要替换的旧 item 的指纹全摘了（`_prepare_replacements`），再拿整批去查；`check_drafts` 只给每篇排除它自己的旧版。于是新的第 2 篇会撞上第 1 篇正要被换掉的旧标题。那场 5 次 warn 里 3 次是这么来的（例：「墨大48分挂科，熬夜翻官网理出三条路」撞「墨大出分挂了一门，别再给老师写求情信了」，那是同一次里第 1 篇的旧版），模型白改了 3 轮标题；像到 `TITLE_SIM_HARD`（0.90）就是 reject。
+2. **学写法的材料每篇正文只给前 400 字，不标。** `build_distillation_task` 给模型看 AI 原版和手改版时两边都 `[:400]`。这场 300～560 字的稿子写手改得最多的是结尾（收尾一句、括号里的吐槽、「二编」），材料里第 1 篇停在半句、第 5 篇的括号整段没了。那场模型对话里还有全文，笔记没受影响；换一场对话按 `my_style` 补学时就只剩前 400 字。库里本来就存全文（`store.add_style_edit` 不截；11-30 生产库 51 对精修最长 558 字）。
+3. **借卡回包不说为什么没有外部参考卡。** 外部参考卡只给在 TV 书架上登记了品类的品牌（TV `prompts/external_shelf_v1.json`，这边发牌照抄的是 `priors.EXT_CATEGORY_BY_PROJECT`），「路觅」没登记。写手问「库里有外采的爆款经验卡吗」，模型答「目前库里没有外采的参考卡」；写手追问途鸽，它改去途鸽的项目下借，才看到外部卡。
+
+**A. 查重排除的旧版和存档摘的一样（`_gate_revisions`）。** 有改稿的批次：
+
+- 这一次存档**真会摘掉**的旧版（`_pulled_replacements`：和 `commit_drafts` 一样先拿掉页面那一行，正文不空、自带的 `version_id` 核得上），对这一批每一篇（新稿也算）都不算对手；
+- 正文空的、自带 id 核不上的改稿，存档不摘它的旧版（它自己反正被拒），那几行只对它自己不算（同以前），对别的稿子照旧算；
+- 判了 reject 的改稿存不进去、旧版事后放回去：有改稿被判 reject，就把它的旧版放回对手里再判一遍，直到没有新的 reject（每一遍只会更严；平常一遍）。这一条**比存档严**：存档那边被拒改稿的旧版是事后才放回去的，同批照抄它的那篇照样存得进去（两份一样的字都在库里）——查重不跟着放这个口子，存档那边的口子记在 TV W-69 ③；
+- 下推那一路排除旧版要把历史拉回来重比（`store.fingerprints`，4000 条上限）：拉不全时只有改稿那几篇重比，新稿留着库里那一路（全量）的命中——按最近这一截重比可能漏掉更早的撞车，存档那边是全量、会拦；「改过的那几篇这次只和最近的 N 篇比了」也只在改稿真重比了时才说。
+
+被替换的那几篇在这一批里有新版，本批内互比照旧比得到；这一次没被替换的存档稿照旧是整批的对手。没有改稿的批次一次多余的查询都不加，同以前。复审（11-30，四个角度、每条发现再核一遍）找出的头两条和最后一条都是第一版这么改时漏的：第一版把这一次所有被替换的旧版一律排除，于是正文空的改稿、被拒的改稿的旧版也不算了，同批照抄它的新稿查重放行、存档拦下。
+
+**B. 材料给到 1000 字，整包按 8192 裁剪线分页。** `core.DISTILL_BODY_CHARS = 1000`（小红书正文上限），`_distill_body` 不超过就原样给，超了截住并标「…(后面还有 N 字没放进来)」。标题本来就不截。单批最多 8 对，同时按整份工具回包（含 `record_edit` / `my_style` 外壳）的序列化长度控制在 `core.DISTILL_RESULT_BUDGET_CHARS = 7800` 以内（避开 DSH 8192 字符的 `tool-result-pruner`，免得中间几对被裁掉而尾巴上的 `edit_ids` 仍被静默销账；余下的靠 `more_pending` 下一批接着学，单条超大时仍至少给 1 对不卡死）。
+
+**C. 借卡说清书架。** TV `/librarian` 的回包多一个 `external_shelf`（TV D-189：带 `explore` 的请求才有；`registered` / `unregistered` / `off`，和 TV 选卡认的是同一张表，选卡崩了也照说）。`librarian_client.fetch_flywheel_lessons` 只认这三个词（`EXTERNAL_SHELF_STATES`，别的当没说），在看 `status` 之前读（TV 降级时照样有）；`_borrow_for_brief` 带着它，`_borrow_for_brief_bounded._shown` 换成一句话（`core.EXTERNAL_SHELF_NOTES`）、机器那个词不往外给：`borrow_lessons` 回包里是 `external_note`（本来就在最后），`open_project` 里是 `lessons_external_note`，挪到回包的尾巴上（倒数第二，封面那一栏最后）：DSH 把大的工具结果裁成头 4096 + 尾 1024 个字符（§3.36），放在 `lessons` 后面就落在最先丢的中间。同一个 status dict 传第二次时上一次的书架不留着。只在 `unregistered`（品牌没登记，这个项目借卡永远没有外部参考卡）和 `off`（TV 那边这次读不到书架配置）时有；`registered`、老 TV 没这个键、借卡超时都没有，和以前一样。话是说给模型的：用户问起再照它说，没问不用提。两个工具的说明各加了一句。
+
+**不动协议**（`00ff79b30fcc`，写手不用重导 skill）。
+
+**没做的。** 路觅登记哪个品类是 owner 的事（挂进「求职留学」拿到的是求职机构的帖；新开「留学申诉」要先抓帖），见 TV D-189、W-69 ①。存档那边被拒改稿的旧版事后才放回去、同批照抄它的稿存得进去（见 A），这次不改 `score_drafts` 的顺序，记在 W-69 ③。路觅的项目也还没接判定服务（TV 里还没有路觅的项目，§3.35）。
+
+**上线顺序。** 两边谁先上都行：老 TV 没有 `external_shelf`，这边就不补那句；新 TV 配老写作台，多出的键没人读。
+
+**回归**：`tests/test_check_drafts_revision.py` 第 4 节（两条实现各跑一遍：两篇同一次改、新稿和改稿同一次，查重和存档结论一样；彼此照抄的照旧本批内拦；没被替换的存档稿照旧拦；11-30 那次标题 warn 的形状，同一次改不再 warn、只改第 2 篇照旧 warn；正文空 / 只有空白 / 自带 id 核不上的改稿，它的旧版照旧拦同批照抄的；被拒的改稿的旧版照旧拦同批照抄的；拉不全时新稿留着全量的命中、不报截断）、`tests/test_style_distillation_safety.py` 末尾（560 字的稿结尾的改动进得了材料、两边超了都标还剩几个字、上限盖得住一篇完整的笔记）、`tests/test_external_shelf_note.py`（只认三个词、降级照读、status dict 传第二次不留上一次的；没登记 / 读不了才有那句、一张卡都没借到 / TV 降级时照样有、念给写手不带工程指令；登记了、老 TV、超时都没有；简报裁完那句还在；工具说明）。TV `scripts/check_external_shelf.py` §9。
 
 ## 4. 接入
 

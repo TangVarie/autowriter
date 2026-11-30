@@ -726,6 +726,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     out["lessons"] = borrowed["lessons"]
     if borrowed.get("paid_boost_note"):
         out["lessons_paid_boost_note"] = borrowed["paid_boost_note"]
+    if borrowed.get("external_note"):
+        out["lessons_external_note"] = borrowed["external_note"]   # 为什么没有外部参考卡(TV D-189), 用户问起才说
     if borrowed.get("cover_note"):
         out["lessons_cover_note"] = borrowed["cover_note"]     # 借到的几篇帖封面的计数 {text, task}; 返回前挪到最后
     if borrowed.get("validated_patterns"):
@@ -846,6 +848,9 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     except Exception:                                   # noqa: BLE001 — warm 本身不抛, 这里再兜一层
         logger.exception("angle priors warm failed (project=%s)", project_id)
     # 封面那一栏放在回包的最后(客户端裁大结果时留的是头和尾, 见 covernote.move_last); 没有这一栏时什么都不动
+    # 为什么没有外部参考卡那一句也放到尾巴上(倒数第二, 封面那一栏最后): 理由同 covernote.move_last —— DSH 把大的工具结果
+    # 裁成头 4096 + 尾 1024 个字符, 放在 lessons 后面就落在最先丢的中间(11-30 复审)
+    covernote.move_last(out, "lessons_external_note")
     return covernote.move_last(out, "lessons_cover_note")
 
 
@@ -1459,11 +1464,12 @@ class HistHit(NamedTuple):
 
 
 def _history_probe(client, project_id: str, o_hashes: list[str],
-                   grams: list[set], new_vecs, *, own: dict[int, list[dict]] | None = None):
+                   grams: list[set], new_vecs, *, own: dict[int, list[dict]] | None = None,
+                   revising: set[int] | None = None):
     """返回 ``(probe, hist_size, hist_with_vec, hist_untitled, hist_truncated)``。
 
     ``hist_truncated`` 是个数(2026-10-30 复审): 0 = 比全了; 大于 0 = 有比对只拿到了最近的这么多条历史(Python 路径是整批;
-    下推路径只会是改稿那几篇排除旧版重比时, 见 _without_own_versions)。
+    下推路径只会是改稿那几篇排除旧版重比时, 见 _without_own_versions —— 新稿在拉不全时不重比, 不会因为它报)。
     ``probe(i)`` → ``HistHit`` —— 第 i 篇草稿与【历史】比对的四路最佳命中。
     ``hist_untitled`` 是空标题、也没有向量的历史条数: 它们永远算不出标题向量, 不算"缺"
     (见 store.fingerprint_stats 的说明), 由 _gate 从缺向量的数里减掉。
@@ -1480,8 +1486,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
     ⚠️ 只有"RPC 不存在"才降级到 B。查重是 deskcore 唯一不 fail-open 的路径,
     其它异常(权限 / 库故障)一律冒泡。
 
-    ``own``: 改稿那几篇不比的行(它替换的旧 item 的指纹, 见 _gate)。A 路径库里排除不了, 交给 _without_own_versions
-    在 Python 里补; B 路径本来就把历史拉回来了, 直接跳过那几行。
+    ``own``: 每篇不比的行(这一次被替换的旧 item 的指纹, 见 _gate / _gate_revisions)。A 路径库里排除不了, 交给
+    _without_own_versions 在 Python 里补; B 路径本来就把历史拉回来了, 直接跳过那几行。``revising`` 见 _gate。
     """
     # ⚠️ ``embed_texts`` 是**逐位对齐**的, 但某一位可能是 None —— 那条稿子没有
     # 可嵌入的标题(空标题)。所以判据必须是"这一位有没有向量", 不能只判
@@ -1568,7 +1574,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
         # 拉回 Python(store.fingerprints, 同样 4000 条上限), 那一步截了就照实带出去(2026-10-30 复审: 原来只记日志,
         # history_truncated 恒为 False, 写手听不到「更早的没参与查重」)。
         if own:
-            probe, cap = _without_own_versions(client, project_id, _probe, own, o_hashes, grams, new_vecs)
+            probe, cap = _without_own_versions(client, project_id, _probe, own, o_hashes, grams, new_vecs,
+                                               revising=revising)
             return probe, total, with_vec, untitled, cap
         return _probe, total, with_vec, untitled, 0
 
@@ -1634,7 +1641,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
         )
 
     if own:
-        # 改稿那几篇: 历史里去掉它旧 item 的那几行再比(按指纹行的 id); 别的稿子照旧走 _probe_py
+        # 有改稿的批次: 每篇在历史里去掉 own 给它的那几行再比(按指纹行的 id; 2026-11-30 起整批都有, 见 _gate_revisions)。
+        # own 里没有的那一篇(只有 _gate 被单独调时会有)照旧走 _probe_py
         rest = _sketch_rows(history)
         skip = {i: {str(r.get("id")) for r in rows} for i, rows in own.items()}
 
@@ -1688,7 +1696,8 @@ def _best_hits(rows: list[tuple[dict, set, list | None]], o_hash: str, grams_i: 
 
 
 # ── 改稿不和自己的旧版比(2026-10-30 发布收尾) ─────────────────────────────────────
-# check_drafts 带 replaces_version_id 的那篇, 旧 item 全部版本的指纹行不算它的对手。score_drafts 是先把那几行摘下来再查;
+# check_drafts 带 replaces_version_id 的那篇, 旧 item 全部版本的指纹行不算它的对手。2026-11-30 起: 这一次存档真会摘掉的
+# 旧版, 对这一批每一篇(新稿也算)都不算对手, 和 score_drafts 一个口径(见 _gate_revisions)。score_drafts 是先把那几行摘下来再查;
 # check_drafts 是只读的, 不能摘, 而库里那一路(deskcore_check_drafts)每一路只回最像的那一条的标题、也没法点名排除哪几行
 # —— 不加迁移的做法是在 Python 里补:
 #   1. 拿旧版那几行和这篇逐路比一次(几行而已)。库里回的最佳命中比得过它们(更像), 或者标题和它们都对不上, 那就是别的
@@ -1696,17 +1705,23 @@ def _best_hits(rows: list[tuple[dict, set, list | None]], o_hash: str, grams_i: 
 #   2. 比不过的(命中的就是旧版, 或者分不清): 这一路在去掉旧版之后的历史上重比。开头精确撞车按开头哈希点查(取旧版行数 + 1
 #      行就够分清有没有别的稿子); 标题语义 / 四字串把项目指纹拉回来、去掉旧版那几行再比, 只拉要比的列, 一次查重只拉一遍。
 # 拿不准时一律当成"命中的是旧版"去重比: 重比算的就是去掉旧版之后的真值, 多比一次只是慢, 不会错。改稿时标题、正文多半和
-# 旧版很像, 所以第 2 步在改稿时几乎总要走 —— 那是这条路的代价(同 Python 路径, 只给改稿的那几篇), 新稿一行都不多拉。
+# 旧版很像, 所以第 2 步在改稿时几乎总要走 —— 那是这条路的代价(同 Python 路径)。2026-11-30 起有改稿的批次里新稿也可能走
+# (它的最佳命中正是被替换的旧版时); 没有改稿的批次一行都不多拉。
 SIM_TIE_EPS = 1e-3          # 库里(pgvector)和这里(double)算同一对余弦能差出来的量; 差在这以内的当打平
 SKETCH_TIE_EPS = 1e-9       # sketch 的两个比值两边都是整数相除, 只差浮点误差
 
 
 def _without_own_versions(client, project_id: str, probe, own: dict[int, list[dict]],
-                          o_hashes: list[str], grams: list[set], new_vecs):
+                          o_hashes: list[str], grams: list[set], new_vecs, *, revising: set[int] | None = None):
     """库里那一路的 ``probe`` → 改稿那几篇不算旧版之后的 ``(probe, 截断)``(见上面那段说明)。出错照样上抛: 查重是硬闸。
 
     截断(2026-10-30 复审): 重比要把历史拉回来(store.fingerprints, 有条数上限), 拉不全时回实际比了的条数, 否则 0;
-    _history_probe 原样交给 _gate, 写手那边照 history_truncated 的规矩说一句「更早的没参与查重」。"""
+    _history_probe 原样交给 _gate, 写手那边照 history_truncated 的规矩说一句「更早的没参与查重」。
+
+    ``revising``(2026-11-30): 这一批里改稿的那几篇; None = ``own`` 里的每一篇都是。``own`` 现在整批都有(_gate_revisions),
+    新稿也会撞上被替换的旧版、要重比。可拉回来的历史有条数上限: 拉不全时新稿**不重比**, 留着库里那一路(全量)的命中 ——
+    那条命中可能就是被替换的旧版(宁严: 多一次 warn), 而按拉回来的这一截重比可能漏掉更早的撞车(比存档松, 存档那边是全量);
+    截断也只在真有改稿那一篇重比了时才报, 写手听到的「改过的那几篇…」才说得对。"""
     fixed: dict[int, HistHit] = {}
     redo: dict[int, set[str]] = {}
     own_ids: dict[int, set[str]] = {}
@@ -1747,8 +1762,9 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
     heavy = {s for sig in redo.values() for s in sig} - {"opening"}
     cap = 0
     if heavy:
+        revising = set(own) if revising is None else set(revising)
         history, truncated = store.fingerprints(client, project_id, vectors="title" in heavy)
-        if truncated:
+        if truncated and any(sig & heavy for i, sig in redo.items() if i in revising):
             cap = len(history)
             logger.warning("check_drafts: 改稿排除旧版时项目 %s 的历史指纹超过 %d 条, 重比只覆盖了最近的这些",
                            project_id, len(history))
@@ -1756,6 +1772,8 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
         for i, sig in redo.items():
             if not sig & heavy:
                 continue
+            if truncated and i not in revising:
+                continue                # 新稿: 拉回来的历史不全, 留着库里那一路的全量命中(见上)
             m = _best_hits([x for x in prepped if str(x[0].get("id")) not in own_ids[i]],
                            "", grams[i], _vec_at(new_vecs, i) if "title" in sig else None)
             patch: dict = {}
@@ -1766,7 +1784,7 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
             if "contain" in sig:
                 patch.update(contain=m.contain, contain_title=m.contain_title, contain_sample=m.contain_sample)
             fixed[i] = fixed[i]._replace(**patch)
-        logger.info("check_drafts: 改稿 %d 篇排除了旧版重比(project=%s, 信号=%s, 历史 %d 行)",
+        logger.info("check_drafts: %d 篇排除了这一次被替换的旧版重比(project=%s, 信号=%s, 历史 %d 行)",
                     len(redo), project_id, sorted(heavy), len(history))
     return (lambda i: fixed[i] if i in fixed else probe(i)), cap
 
@@ -1797,7 +1815,8 @@ def check_drafts(client, project_id: str, drafts: list[dict],
     ── 2026-10-30: 改稿带 ``replaces_version_id`` ──────────────────────────
     改的是已经存过的那篇: 每篇可以带 ``replaces_version_id``(同 score_drafts 的字段名、同一套核对, _lookup_replacements)。
     核对通过的, 旧 item 全部版本的指纹行不算它的对手(_without_own_versions), 别的稿子照常比; 这一行带回
-    ``replaces_version_id``。核对不过的(不是 UUID / 不是本项目的版本 / 和 version_id 同时带 / 同一篇替换两次)判 reject,
+    ``replaces_version_id``。2026-11-30: 一次改几篇时, 这一次所有要替换的旧 item 对这一批每一篇都不算对手, 和 score_drafts
+    摘的范围一样(_own_fingerprints) —— 原来只排除各自的旧版, 新稿会撞上同一次里别的稿子正要换掉的旧版。核对不过的(不是 UUID / 不是本项目的版本 / 和 version_id 同时带 / 同一篇替换两次)判 reject,
     ``gate="replace_lookup"``, 和 score_drafts 那边拒的是同一种。**仍然只读**: 不摘指纹, 摘指纹是 score_drafts 存档时的事。
     """
     # 归属闸和空批次在 try 外面: 没权限 / 项目不存在的那一次一行底稿都不记
@@ -1813,8 +1832,9 @@ def check_drafts(client, project_id: str, drafts: list[dict],
         replace, bad_ref = ({}, {})
         if any(isinstance(d, dict) and d.get("replaces_version_id") for d in drafts):
             replace, bad_ref = _lookup_replacements(client, project_id, drafts)
-        out = _gate(client, project_id, titles, bodies, new_vecs,
-                    own=_own_fingerprints(client, project_id, replace))
+        # 没有改稿就是原来那一次 _gate; 有改稿时排除哪些旧版和 score_drafts 一样(_gate_revisions, 里面跑的还是 _gate)
+        out = (_gate_revisions(client, project_id, drafts, titles, bodies, new_vecs, replace) if replace
+               else _gate(client, project_id, titles, bodies, new_vecs, own={}))
         if replace or bad_ref:
             _mark_replacements(out, replace, bad_ref)
     except Exception:
@@ -1939,7 +1959,7 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
 
 
 def _gate(client, project_id: str, titles: list[str], bodies: list[str],
-          new_vecs, *, own: dict[int, list[dict]] | None = None) -> dict:
+          new_vecs, *, own: dict[int, list[dict]] | None = None, revising: set[int] | None = None) -> dict:
     """check_drafts 的判定主体: 与历史比对 + 本批内互比 + 逐条 verdict。
 
     从 check_drafts 里抽出来是为了让 **commit_drafts 也跑同一套**(2026-09-17)。
@@ -1951,8 +1971,9 @@ def _gate(client, project_id: str, titles: list[str], bodies: list[str],
     不做归属校验、不算向量: 两个调用方各自做完再进来, 向量按 ``titles`` 逐位
     对齐(某一位可以是 None —— 空标题算不出向量)。
 
-    ``own``(2026-10-30): ``{第几篇: 它替换的旧 item 的指纹行}``, 只有 check_drafts 的改稿那几篇有 —— 这些行不算那一篇
-    的对手(见 _without_own_versions)。commit_drafts 不传: 它在进闸之前已经把旧版的指纹摘下来了。
+    ``own``(2026-10-30): ``{第几篇: 这些行不算它的对手}``, 只有 check_drafts 有改稿的批次给(见 _gate_revisions: 2026-11-30
+    起这一次真会被摘的旧版对整批每一篇都不算, 不只是改稿那一篇自己的); ``revising`` 是这一批里改稿的那几篇(历史拉回来
+    不全时只有它们重比, 见 _without_own_versions)。commit_drafts 都不传: 它在进闸之前已经把旧版的指纹摘下来了。
     """
     o_hashes = [fp.opening_hash(b) for b in bodies]
     grams = [set(fp.ngram_hashes(b)) for b in bodies]
@@ -1962,7 +1983,7 @@ def _gate(client, project_id: str, titles: list[str], bodies: list[str],
     # ``hist`` 是一个「按 i 取四路最佳命中」的可调用对象, 两条路径共用同一个
     # 形状, 下面拼 verdict 的代码因此完全不用分叉。
     hist, hist_size, hist_with_vec, hist_untitled, hist_truncated = _history_probe(
-        client, project_id, o_hashes, grams, new_vecs, own=own)
+        client, project_id, o_hashes, grams, new_vecs, own=own, revising=revising)
 
     # ⚠️ 降级判定不能只看"这批能不能算向量"(codex review P1)。
     # 历史行的 title_embedding 可能是 NULL —— 当初 commit 时 embedding 服务不可用
@@ -2263,7 +2284,8 @@ def _caller_version_problems(client, project_id: str, drafts: list[dict]) -> dic
 
 def _own_fingerprints(client, project_id: str, replace: dict) -> dict[int, list[dict]]:
     """check_drafts 的改稿那几篇: 旧 item **全部版本**在指纹库里的行(和 _prepare_replacements 摘的是同一批: 发出去的帖记在
-    那一版下的(W-40)也在里面), 只读。``{index: [行, …]}``, 向量列解析成 list(同 store.fingerprints)。"""
+    那一版下的(W-40)也在里面), 只读。``{index: [行, …]}``, 向量列解析成 list(同 store.fingerprints)。
+    这一批里谁不比哪几行由 _gate_revisions 定(2026-11-30)。"""
     if not replace:
         return {}
     versions = store.version_ids_of_items(client, [r["item_id"] for r in replace.values()])
@@ -2275,6 +2297,60 @@ def _own_fingerprints(client, project_id: str, replace: dict) -> dict[int, list[
         row = {**row, "title_embedding": db._parse_pgvector(row.get("title_embedding"))}
         by_version.setdefault(str(row.get("version_id")), []).append(row)
     return {i: [row for v in ids for row in by_version.get(str(v), [])] for i, ids in ids_of.items()}
+
+
+def _pulled_replacements(client, project_id: str, drafts: list[dict], replace: dict) -> set[int]:
+    """``replace`` 里 score_drafts 存档时**真会摘旧版**的那几篇(2026-11-30): 和 commit_drafts 一样先拿掉页面那一行, 正文还
+    不空、自带的 version_id 也核得上(_caller_version_problems)。正文空的、id 核不上的, score_drafts 不摘它的旧版(它自己
+    反正要被拒), 那几行照旧是整批的对手 —— check_drafts 也得这么算, 不然同批另一篇照抄旧版, 查重放行、存档拦下。"""
+    if not replace:
+        return set()
+    bad_vid = _caller_version_problems(client, project_id, drafts)
+    clean = _drafts_without_view_note(drafts)
+    return {i for i in replace
+            if i not in bad_vid and isinstance(clean[i], dict) and str(clean[i].get("body") or "").strip()}
+
+
+def _gate_revisions(client, project_id: str, drafts: list[dict], titles: list[str], bodies: list[str],
+                    new_vecs, replace: dict) -> dict:
+    """check_drafts 的 _gate, 改稿时哪些旧版不算对手和 score_drafts 摘的一样(2026-11-30)。
+
+    score_drafts 是先把这一次要替换的旧 item 的指纹全摘了, 再拿整批(新稿也在内)去查; 判了 reject 的改稿存不进去, 它的
+    旧版事后放回去(_restore_stash)。原来 check_drafts 只给每篇排除它自己的旧版, 一次改好几篇交付过的稿时, 就拿每篇去比
+    同一次里别的几篇正要换掉的旧版, 比存档那道闸严: 11-30 路觅那场(DSH)5 次 warn 里 3 次是这么来的, 模型白改了 3 轮标题;
+    像到 TITLE_SIM_HARD 就是 reject。现在:
+
+      · 这一次**真会被摘**的旧版(_pulled_replacements), 对这一批每一篇都不算对手 —— 和存档一样;
+      · 正文空的、自带 id 核不上的改稿, 存档不摘它的旧版: 那几行只对它自己不算(同以前), 对别的稿子照旧算;
+      · 判了 reject 的改稿存不进去、旧版会放回去: 它的旧版对别的稿子照旧算。这一步要先判完才知道, 所以有改稿被判
+        reject 就把它的旧版放回对手里再判一遍, 直到没有新的 reject(每一遍只会更严, 最多改稿那么多遍; 平常一遍)。
+        这一条比存档严: 存档那边被拒的改稿的旧版是事后才放回去的, 同批照抄它的那篇照样存得进去(两份一样的字都在库里)
+        —— 查重不跟着放这个口子;
+      · 被替换的那几篇在这一批里有新版, 本批内互比照旧比得到; 这一次没被替换的存档稿照旧是整批的对手。
+    没有改稿的批次和以前一模一样(一次多余的查询都不加)。"""
+    if not replace:
+        return _gate(client, project_id, titles, bodies, new_vecs, own={})
+    rows_of = _own_fingerprints(client, project_id, replace)
+    pulled = _pulled_replacements(client, project_id, drafts, replace)
+    restored: set[int] = set()          # 判了 reject 的改稿: 存档时旧版会放回去
+    while True:
+        shared, seen = [], set()
+        for j in sorted(pulled - restored):
+            for row in rows_of.get(j) or []:
+                if str(row.get("id")) not in seen:
+                    seen.add(str(row.get("id")))
+                    shared.append(row)
+        own = {}
+        for i in range(len(drafts)):
+            mine = [r for r in (rows_of.get(i) or []) if str(r.get("id")) not in seen] if i in replace else []
+            own[i] = shared + mine
+        out = _gate(client, project_id, titles, bodies, new_vecs, own=own, revising=set(replace))
+        newly = {r.get("index") for r in out.get("results") or []
+                 if r.get("index") in pulled - restored and r.get("status") == "reject"}
+        if not newly:
+            return out
+        restored |= newly
+
 
 def _empty_body_reason(draft: dict) -> str:
     """正文空的那篇怎么说(W-30)。只列字段名, 不带内容。"""
@@ -10740,7 +10816,9 @@ def record_edit(client, project_id: str, *, user_id: str,
         return out
 
     try:
-        task = build_distillation_task(client, project_id, user_id=user_id)
+        task = build_distillation_task(
+            client, project_id, user_id=user_id,
+            _envelope=({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     except store.CalibrationReadError:
         # 精修已经落库, 不把整次报成"没写"让模型重传同一条; 不发空历史的任务。
         logger.warning("record_edit: 精修已保存, 旧调校笔记未读成, 学习仍待处理(project=%s)", project_id)
@@ -10753,16 +10831,69 @@ def record_edit(client, project_id: str, *, user_id: str,
         out["next_step"] = "没有可蒸馏的材料。"
         return out
     out["distillation_task"] = task
-    out["next_step"] = (
-        "⚠️ 这一步【还没做完】。请按 distillation_task.instruction 的口径, "
-        "拿 existing_notes 和 edits 提炼出【更新后的完整笔记】, 然后调用 "
-        "save_my_style 写回去, 并把 distillation_task.edit_ids 和 expected_revision 原样传回。"
-        "不写回去的话这次精修等于白喂 —— diff 存下来了, 但文风不会变。")
+    out["next_step"] = _RECORD_EDIT_NEXT_STEP
+    return out
+
+
+_RECORD_EDIT_NEXT_STEP = (
+    "⚠️ 这一步【还没做完】。请按 distillation_task.instruction 的口径, "
+    "拿 existing_notes 和 edits 提炼出【更新后的完整笔记】, 然后调用 "
+    "save_my_style 写回去, 并把 distillation_task.edit_ids 和 expected_revision 原样传回。"
+    "不写回去的话这次精修等于白喂 —— diff 存下来了, 但文风不会变。")
+
+_MY_STYLE_NEXT_STEP = (
+    "有精修还没被吸收进笔记。按 pending_distillation_task.instruction "
+    "提炼出更新后的完整笔记, 调 save_my_style 写回, "
+    "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
+
+# 精修对子里每篇正文最多给模型看多少字(2026-11-30)。原来是 400 字一刀切、不标 —— 11-30 路觅那场(DSH)6 对精修里写手改得最多的
+# 正是结尾(收尾一句、括号里的吐槽、「二编」那一段), 而 300~560 字的稿子被截在 400 字, 交给模型的材料里第 1 篇停在半句、
+# 第 5 篇的括号整段没了。那场的模型对话里还有全文, 笔记没受影响; 换一场对话按 my_style 补学时就只剩前 400 字, 结尾的改法
+# 学不到, 也看不出被截过。现在给到 1000 字(小红书正文的上限; 11-30 生产库 51 对精修最长 558 字, 一对都没到), 还超了就照实
+# 标一句后面还有多少字。库里本来就存全文(store.add_style_edit 不截), 只是这里给模型看的那份变了。
+DISTILL_BODY_CHARS = 1000
+
+# DSH 的 tool-result-pruner 超过 8192 字符会把工具回包裁成头 4096 + 尾 1024
+# (clients/dsh-plugin/presets/writing-desk.patch.yml): 蒸馏任务的 edits 在中间、edit_ids 在尾巴上,
+# 整包越线会把中间几对精修裁掉, 尾巴上的 edit_ids 却照旧传给 save_my_style 把没看过的精修静默销账
+# (codex review on #186 P2)。按整份工具回包(含 record_edit / my_style 外壳)的序列化长度分页:
+# 宁可少装几对、靠 more_pending 下一批接着学, 不让回包触发裁剪; 至少装 1 对, 避免单条或旧笔记过长时卡死。
+DISTILL_RESULT_BUDGET_CHARS = 7800      # 8192 留 392 字符余量(FastMCP 外壳 / 缩进差异)
+
+
+def _distill_body(text) -> str:
+    """一篇正文 → 给模型看的那一份: 不超过 DISTILL_BODY_CHARS 原样给; 超了截住, 照实说后面还有几个字没放进来。"""
+    t = text or ""
+    if len(t) <= DISTILL_BODY_CHARS:
+        return t
+    return t[:DISTILL_BODY_CHARS] + f"…(后面还有 {len(t) - DISTILL_BODY_CHARS} 字没放进来)"
+
+
+def _distill_task_payload(existing: str, revision: str | None,
+                          kept_edits: list[dict], kept_blocks: list[str],
+                          total_pending: int, max_edits: int) -> dict:
+    out = {
+        "instruction": _CALIB_SYSTEM,
+        "existing_notes": existing,
+        "expected_revision": revision or "new",
+        "edits": "\n\n---\n".join(kept_blocks),
+        "edit_count": len(kept_edits),
+        # ⚠️ 这批的确切 id。save_my_style 只销这几条的账 —— 见
+        # 021 的 CAS 事务只销这批 id(全量销账会吃掉快照外的行)。
+        "edit_ids": [e["id"] for e in kept_edits if e.get("id")],
+    }
+    if total_pending > len(kept_edits):
+        out["more_pending"] = total_pending - len(kept_edits)
+        out["note"] = (
+            f"这个项目还有 {total_pending - len(kept_edits)} 条精修没进本次快照"
+            f"(单批最多 {max_edits} 条, 且按客户端回包上限分页以免中间被截断)。写回之后【再调一次 record_edit 或看 "
+            "my_style】会拿到下一批, 别以为一次就吸收完了。")
     return out
 
 
 def build_distillation_task(client, project_id: str, *, user_id: str,
-                            max_edits: int = 8) -> dict | None:
+                            max_edits: int = 8,
+                            _envelope: tuple[dict, str] | None = None) -> dict | None:
     """把"该蒸馏什么"打包成一份【交给调用方模型做】的任务。返回 None 表示没料。
 
     ⚠️ 这里【不调 LLM】。deskcore 原来自己拿 Anthropic 客户端蒸馏, 那违反了本
@@ -10785,31 +10916,28 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
     for e in edits:
         b = ("AI 原版：\n"
              f"  标题：{e.get('ai_title','')}\n"
-             f"  正文：{(e.get('ai_body') or '')[:400]}\n"
+             f"  正文：{_distill_body(e.get('ai_body'))}\n"
              "手改版：\n"
              f"  标题：{e.get('my_title','')}\n"
-             f"  正文：{(e.get('my_body') or '')[:400]}")
+             f"  正文：{_distill_body(e.get('my_body'))}")
         if e.get("note"):
             b += f"\n  改稿备注：{e['note']}"
         blocks.append(b)
 
     total_pending = store.count_pending_distillation(client, project_id, user_id)
-    out = {
-        "instruction": _CALIB_SYSTEM,
-        "existing_notes": existing,
-        "expected_revision": revision or "new",
-        "edits": "\n\n---\n".join(blocks),
-        "edit_count": len(edits),
-        # ⚠️ 这批的确切 id。save_my_style 只销这几条的账 —— 见
-        # 021 的 CAS 事务只销这批 id(全量销账会吃掉快照外的行)。
-        "edit_ids": [e["id"] for e in edits if e.get("id")],
-    }
-    if total_pending > len(edits):
-        out["more_pending"] = total_pending - len(edits)
-        out["note"] = (
-            f"这个项目还有 {total_pending - len(edits)} 条精修没进本次快照"
-            f"(一次最多取 {max_edits} 条)。写回之后【再调一次 record_edit 或看 "
-            "my_style】会拿到下一批, 别以为一次就吸收完了。")
+    env_base, env_key = (_envelope if _envelope is not None
+                         else ({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
+    kept_edits: list[dict] = []
+    kept_blocks: list[str] = []
+    out: dict | None = None
+    for e, b in zip(edits, blocks):
+        cand_edits = kept_edits + [e]
+        cand_blocks = kept_blocks + [b]
+        cand = _distill_task_payload(existing, revision, cand_edits, cand_blocks, total_pending, max_edits)
+        size = len(json.dumps({**env_base, env_key: cand}, ensure_ascii=False, indent=2, default=str))
+        if kept_edits and size > DISTILL_RESULT_BUDGET_CHARS:
+            break
+        kept_edits, kept_blocks, out = cand_edits, cand_blocks, cand
     return out
 
 
@@ -10935,13 +11063,12 @@ def my_style(client, project_id: str, *, user_id: str) -> dict:
     # 所以 pending > 0 时把任务原样带上, 恢复就是自明的。
     # (codex review #56 P2)
     if pending:
-        task = build_distillation_task(client, project_id, user_id=user_id)
+        task = build_distillation_task(
+            client, project_id, user_id=user_id,
+            _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
         if task:
             out["pending_distillation_task"] = task
-            out["next_step"] = (
-                "有精修还没被吸收进笔记。按 pending_distillation_task.instruction "
-                "提炼出更新后的完整笔记, 调 save_my_style 写回, "
-                "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
+            out["next_step"] = _MY_STYLE_NEXT_STEP
     return out
 
 
@@ -11421,12 +11548,15 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
         logger.warning("flywheel borrow %s (project_id=%s elapsed_ms=%s): %s",
                        state, project.get("id"), st.get("elapsed_ms"),
                        st.get("detail") or "")
-    return {"lessons": lessons, "count": len(lessons),
-            "status": state,
-            "elapsed_ms": st.get("elapsed_ms"),
-            "detail": st.get("detail") or "",
-            "validated_patterns": list(st.get("patterns") or []),
-            "flywheel_arm": arm}
+    out = {"lessons": lessons, "count": len(lessons),
+           "status": state,
+           "elapsed_ms": st.get("elapsed_ms"),
+           "detail": st.get("detail") or "",
+           "validated_patterns": list(st.get("patterns") or []),
+           "flywheel_arm": arm}
+    if st.get("external_shelf"):
+        out["external_shelf"] = st["external_shelf"]    # TV D-189: 品牌在不在外部参考书架上; _shown 换成一句话
+    return out
 
 
 # open_project 里借阅之后还要跑的几步留出来的时间(2026-10-30 发布收尾): 角度债 2~3 + 最近标题 2 + 最近结构 1 次库往返,
@@ -11457,6 +11587,23 @@ BORROW_TIMEOUT_NOTE = ("这次随简报借卡没来得及选完(选卡要跑一�
 # borrow_lessons 自己等到点时 detail 里那句(念给模型的; 2026-11-11, 审计 A3)。上面那句是叫模型去调 borrow_lessons 的,
 # 放在 borrow_lessons 自己的回包里, 模型会照着再调一次、再等一轮 —— 所以另写一句: 照常写, 不用再调。
 BORROW_STILL_SELECTING_NOTE = "卡还在选, 这次没等到。照常写就行, 不用再调 borrow_lessons, 也别跟用户说没有可借的经验。"
+
+
+# 借到的卡里为什么没有外部参考卡(念给模型的; 2026-11-30, TV D-189)。外部参考卡只给在 TV 书架上登记了品类的品牌
+# (TV prompts/external_shelf_v1.json; 这边发牌照抄的那张是 priors.EXT_CATEGORY_BY_PROJECT)。11-30 路觅那场(DSH, 品牌没登记)
+# 借了两次都只有公司自己的卡, 写手问「库里有外采的爆款经验卡吗」, 模型答「目前库里没有外采的参考卡」—— 回包里没有任何
+# 一句说为什么, 它就自己下了结论; 写手追问途鸽, 它改去途鸽的项目下借才看到外部卡。现在 TV 回包说品牌在不在书架上
+# (librarian_client.EXTERNAL_SHELF_*), 这边照它补一句。只在没登记(unregistered)和书架这次读不了(off)时说; 登记了
+# (registered)、老 TV 没说、借卡超时都不说 —— 那几种没有外部卡就是这次没挑到, 和以前一样。不是要转告的话: 用户问起才说。
+EXTERNAL_SHELF_NOTES = {
+    librarian_client.EXTERNAL_SHELF_UNREGISTERED: (
+        "这个项目的品牌还没登记进外部参考卡的品类, 借卡只会借到公司自己的卡, 不会有外部参考卡(卡上 external 是 true 的那种: "
+        "别家同品类最近涨得快的帖)。这不等于库里没有外部参考卡。用户问起再照这个说, 要外部参考卡得请负责人给这个品牌登记"
+        "一个品类; 用户没问就不用提。"),
+    librarian_client.EXTERNAL_SHELF_OFF: (
+        "这次借卡没查外部参考卡那一路(那边这次读不到品类表), 这次不会有外部参考卡(有卡也只会是公司自己的卡)。这不等于库里"
+        "没有外部参考卡, 也不等于这个项目没有; 用户问起再照这个说, 用户没问就不用提。"),
+}
 
 
 # 正在跑的选卡(2026-11-11, 审计 A3; TV 那头的同款合并是 AU-F09, 另做)。open_project 到点交了简报, 那次选卡还在后台跑;
@@ -11555,6 +11702,9 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         note = _paid_boost_note(out.get("lessons"))
         if note:
             out["paid_boost_note"] = note               # 有投过流的帖的卡: 叫模型把卡上那一句转告用户(见常量)
+        shelf_note = EXTERNAL_SHELF_NOTES.get(out.pop("external_shelf", None))
+        if shelf_note:
+            out["external_note"] = shelf_note           # 为什么没有外部参考卡(TV D-189, 见常量); 机器那个词不往外给
         cover = _cover_note(client, out.get("lessons"), min(COVER_NOTE_WAIT_SEC, deadline - time.monotonic()))
         if cover:
             # 借到的几篇帖封面的计数; 没有就没有这个键。值是 {text, task}: 拿它做什么跟着值走(见 covernote.TASK)

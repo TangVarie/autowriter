@@ -366,3 +366,119 @@ def test_save_my_style_is_registered_needs_an_identity_and_does_not_swallow_erro
     assert '完整' in doc, 'notes is the complete note, not an increment'
     assert 'edit_ids' in doc and 'expected_revision' in doc
     assert 'expected_revision' in inspect.signature(fn).parameters
+
+
+# ── 2026-11-30: 给模型看的正文不再截在 400 字 ──────────────────────────────────────────────────────────────
+# 11-30 路觅那场(DSH)写手改得最多的是结尾, 而 300~560 字的稿子原来被截在 400 字、不标: 换一场对话补学时结尾的改法
+# 学不到。现在给到 1000 字(小红书正文上限), 超了照实说后面还有几个字。
+
+def _one_edit(ai_body, my_body):
+    c = CalibrationClient()
+    c.rows['style_edits'] = [dict(c.rows['style_edits'][0], ai_title='t', my_title='t',
+                                  ai_body=ai_body, my_body=my_body)]
+    return core.build_distillation_task(c, PID, user_id=UID)['edits']
+
+
+def test_an_edit_at_the_end_of_a_560_character_note_reaches_the_model():
+    head = '前面的正文一字不改。' * 50                      # 500 字, 两边一样
+    edits = _one_edit(head + '结尾原来是一句总结。', head + '（结尾改成了括号里的一句吐槽，二编也加上了）')
+    assert '结尾原来是一句总结。' in edits and '（结尾改成了括号里的一句吐槽，二编也加上了）' in edits, edits[-200:]
+    assert '没放进来' not in edits
+
+
+@pytest.mark.parametrize('side', ['ai', 'my'])
+def test_a_body_over_the_cap_says_how_much_was_left_out(side):
+    """两边都管, 尤其手改版那一边(学的就是它)。"""
+    long = '字' * (core.DISTILL_BODY_CHARS + 37)
+    edits = _one_edit(long, '短') if side == 'ai' else _one_edit('短', long)
+    assert f'…(后面还有 37 字没放进来)' in edits
+    assert '字' * core.DISTILL_BODY_CHARS in edits and '字' * (core.DISTILL_BODY_CHARS + 1) not in edits
+
+
+def test_the_cap_covers_a_full_xiaohongshu_note():
+    assert core.DISTILL_BODY_CHARS >= 1000, '小红书正文上限 1000 字: 一篇完整的笔记不该被截'
+    assert core._distill_body(None) == '' and core._distill_body('a' * 1000) == 'a' * 1000
+
+
+def test_eight_600_char_pairs_are_paginated_below_dsh_pruner_threshold():
+    """Codex P2 on #186: 8 对 600 字正文不分页会超过 DSH 8192 字符裁剪线, 中间几对被裁掉但尾巴上的 edit_ids 仍在,
+    save_my_style 会静默销掉模型没看过的精修。分页后整份回包始终 < 8192, edit_ids 只列这一批真的发出去的 id, 逐批吸完。"""
+    import json
+    c = CalibrationClient()
+    c.rows['user_calibration_notes'][0]['notes'] = ''
+    c.rows['style_edits'] = [
+        dict(c.rows['style_edits'][0], id=str(uuid.UUID(int=n)),
+             ai_title=f'旧标题{n}', my_title=f'新标题{n}',
+             ai_body=f'甲{n}' + '原' * 598, my_body=f'乙{n}' + '改' * 598)
+        for n in range(1, 9)
+    ]
+    c.rpc_impl['deskcore_save_style_cas'] = _absorbing_rpc(c)
+
+    # record_edit 路径: 新存一条(共 9 条待吸收)也必须压在 8192 以下
+    rec = core.record_edit(c, PID, user_id=UID, ai_title='旧9', ai_body='原' * 600,
+                           my_title='新9', my_body='改' * 600)
+    rec_json = json.dumps(rec, ensure_ascii=False, indent=2, default=str)
+    assert len(rec_json) < 8192, len(rec_json)
+    rec_task = rec['distillation_task']
+    assert 1 <= rec_task['edit_count'] == len(rec_task['edit_ids']) < 8
+    assert rec_task['more_pending'] == 9 - rec_task['edit_count']
+
+    # my_style 路径: 逐批吸收直到全部清零, 每一批整包都 < 8192, 且每一批 edit_ids 与正文一一对应
+    seen_ids: set[str] = set()
+    rounds = 0
+    while True:
+        st = core.my_style(c, PID, user_id=UID)
+        if not st['pending_distillation']:
+            break
+        rounds += 1
+        assert rounds <= 9, 'must converge cleanly'
+        st_json = json.dumps(st, ensure_ascii=False, indent=2, default=str)
+        assert len(st_json) < 8192, (rounds, len(st_json))
+        task = st['pending_distillation_task']
+        assert task['edit_count'] == len(task['edit_ids']) >= 1
+        assert set(task['edit_ids']).isdisjoint(seen_ids)
+        # 本批列进 edit_ids 的每条都在 edits 里完整出现, 没列进去的不提前销账
+        for e in c.rows['style_edits']:
+            marker = (e.get('my_title') or '')
+            if e['id'] in task['edit_ids']:
+                assert marker in task['edits']
+            elif not e['distilled']:
+                assert marker not in task['edits']
+        seen_ids.update(task['edit_ids'])
+        core.save_my_style(c, PID, f'notes round {rounds}', user_id=UID,
+                           edit_ids=task['edit_ids'], expected_revision=task['expected_revision'])
+    assert rounds >= 2 and len(seen_ids) == 9
+    assert all(e['distilled'] for e in c.rows['style_edits'])
+
+
+def test_my_style_counts_outer_calibration_notes_against_the_pruner_budget():
+    """my_style 外壳里还有 shared_calibration 和 my_calibration: 它们变长时这一批自动少装几对, 整份 my_style 仍 < 8192。"""
+    import json
+    c = CalibrationClient()
+    c.rows['projects'][0]['calibration_notes'] = '共' * 1500
+    c.rows['user_calibration_notes'][0]['notes'] = '私' * 1200
+    c.rows['style_edits'] = [
+        dict(c.rows['style_edits'][0], id=str(uuid.UUID(int=n)),
+             ai_title=f'旧{n}', my_title=f'新{n}',
+             ai_body='原' * 600, my_body='改' * 600)
+        for n in range(1, 6)
+    ]
+    st = core.my_style(c, PID, user_id=UID)
+    st_json = json.dumps(st, ensure_ascii=False, indent=2, default=str)
+    assert len(st_json) < 8192, len(st_json)
+    task = st['pending_distillation_task']
+    assert 1 <= task['edit_count'] == len(task['edit_ids']) < 5
+    assert task['more_pending'] == 5 - task['edit_count']
+
+
+def test_a_single_oversized_pair_still_makes_progress():
+    """即便单条 + 旧笔记已经超过预算, 仍至少返回 1 对, 不会返回空任务导致分页卡死。"""
+    c = CalibrationClient()
+    c.rows['user_calibration_notes'][0]['notes'] = '旧' * 6500
+    c.rows['style_edits'] = [
+        dict(c.rows['style_edits'][0], id=E1, ai_body='原' * 1000, my_body='改' * 1000),
+        dict(c.rows['style_edits'][0], id=E2, ai_body='短', my_body='改'),
+    ]
+    task = core.build_distillation_task(c, PID, user_id=UID)
+    assert task['edit_count'] == 1 and task['edit_ids'] == [E1] and task['more_pending'] == 1
+
