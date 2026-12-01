@@ -1593,3 +1593,42 @@ def test_check_rules_also_notes_unmapped_when_the_judge_read_finds_no_map(wired,
     mapped: dict = {}
     calllog.collecting(mapped, core.check_rules, full_client(), PROJ, [V1], user_id=ME)
     assert mapped["w62"] == {"g": "give"}
+
+
+@pytest.mark.parametrize("how", ["judge_error", "judge_timeout", "read_fails"])
+def test_check_rules_keeps_the_parity_group_when_the_judge_read_fails_on_a_mapped_project(wired, monkeypatch, how):
+    """发题之前那一读只有说「没映射」(not_configured)才改记 unmapped。接了 TV 的项目那一读出错、超时(project 也是 None)
+    照记单双号: 不然它那天的必须改会挪进 check_rules_unmapped。读 tv_project_map 整个挂了(归属闸后那一问也认不出)也一样。"""
+    from datetime import datetime, timezone
+
+    import judge_client
+    from deskcore import calllog, store
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 8, 2, tzinfo=timezone.utc))   # 北京 12-08 双号
+    if how == "read_fails":
+        def boom(*_a, **_k):
+            raise RuntimeError("示例读挂了")
+        monkeypatch.setattr(store, "tv_projects_of", boom)
+        want = judge_client.JUDGE_ERROR
+    else:
+        want = judge_client.JUDGE_ERROR if how == "judge_error" else judge_client.JUDGE_TIMEOUT
+        monkeypatch.setattr(core, "_judge_project_context", lambda client, pid: {
+            "project": None, "category": None, "status": want, "detail": "示例"})
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, full_client(), PROJ, [V1], user_id=ME)
+    assert out["versions"][0]["judge_status"] == want, "走到了发题之前那一读"
+    assert sink["w62"] == {"g": "withhold"}
+
+
+def test_check_rules_with_the_switch_off_stays_off_on_the_judge_path(wired, monkeypatch):
+    """开关关着: 发题之前那一读说没映射也不改记(照记 off), 同归属闸后那一问(关着不问)。"""
+    from datetime import datetime, timezone
+
+    import judge_client
+    from deskcore import calllog
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 8, 2, tzinfo=timezone.utc))
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, _unmapped_full_client(), PROJ, [V1], user_id=ME)
+    assert out["versions"][0]["judge_status"] == judge_client.JUDGE_NOT_CONFIGURED, "走到了发题之前那一读, 它说没映射"
+    assert sink["w62"] == {"g": "off"}

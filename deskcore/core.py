@@ -12025,11 +12025,19 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     """
     # 组也在这里定一次(W-62 ②): open_project 和 borrow_lessons 都走这里, 入库不重算。没接 TV 的项目记 unmapped、天天照常给
     # (D-188 补, 见 W62_UNMAPPED 那段); 接没接只在开关开着时才问(关着就是 off, 不多读库), 进程里记 10 分钟。放在算等多久之前:
-    # 10 分钟里头一次要读一次库, open_project 那一份等待按剩下的时间算(_brief_borrow_budget), 整次回包的目标不变
+    # 10 分钟里头一次要读一次库, 这一读算在等待里, 整次回包的目标不变 —— open_project 那一份按剩下的时间算
+    # (_brief_borrow_budget, 从 open_project 开始的时刻算起); borrow_lessons 那一份是固定的, 从进这一层算起, 读库用掉的从
+    # 里面扣(复审 on aw#187: 原来是加在固定的 18 秒外面, 慢的一读能把回包推过客户端约 22 秒那一刀)。回包里的 elapsed_ms
+    # 照旧写那一份(``budget``), 接了 TV 的项目超时那一份回包一个字不变
+    entered = time.monotonic()
     group, day = _learned_group_now(
         mapped=_project_mapped(client, project.get("id")) if learned_holdout_on() else None)
-    budget = _brief_borrow_budget(started) if budget is None else float(budget)
-    deadline = time.monotonic() + budget
+    if budget is None:
+        budget = wait = _brief_borrow_budget(started)
+    else:
+        budget = float(budget)
+        wait = max(0.0, budget - (time.monotonic() - entered))
+    deadline = time.monotonic() + wait
     # 臂在这里先定: 借阅超时 / 线程起不来, 简报也要带着臂交出去 (入库时原样传回)。调用方定好了的原样用
     arm = arm or _borrow_arm(project.get("id"), user_id)
     try:
@@ -12038,7 +12046,7 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         logger.debug("w62 withhold check skipped (%s)", type(exc).__name__)
         withhold = False
     if withhold:
-        budget = 0.0                                    # 照常起 / 并上那次选卡, 只是不等(deadline 只给封面那句用, 这天不读)
+        budget = wait = 0.0                             # 照常起 / 并上那次选卡, 只是不等(deadline 只给封面那句用, 这天不读)
     calllog.note(w62={"g": group})                      # 这一次调用的留痕行里记是哪一组
 
     def _shown(out: dict, *, status: str | None = None) -> dict:
@@ -12099,7 +12107,7 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
             return _failed(f"借阅线程起不来: {type(exc).__name__}: {exc}", BORROW_ERR_NO_THREAD)
         try:
             # 拷一份: 同一个 future 可能有几个人在等, 各拿各的(调用方会往里加键)
-            return _shown(copy.deepcopy(fut.result(timeout=budget)))
+            return _shown(copy.deepcopy(fut.result(timeout=wait)))
         except cf.TimeoutError:
             # 双号那天本来就不等(budget 0): 不是 TV 慢了, 记 debug, 不占 WARNING
             (logger.debug if withhold else logger.warning)(

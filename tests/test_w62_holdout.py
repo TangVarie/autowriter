@@ -1721,3 +1721,54 @@ def test_card_rel_stays_aligned_when_truncated_and_takes_the_latest_borrow(monke
     core._note_lesson_exposure(PID, ME, {"lessons": [dict(cards[0], rel="same")]}, group="give", day="2026-12-07")
     exp = core.lesson_exposure(PID, ME)
     assert exp["cards"][0] == "fxcard-00" and exp["card_rel"][0] == "same", "同一张卡借过两次, 取最近那次的"
+
+
+# ── 复审 on aw#187 补钉(12-01): 认不出接没接照单双号、开关关着压过 unmapped、读库那一下算在 borrow_lessons 的等待里 ──────
+
+@pytest.mark.parametrize("when", [T_GIVE, T_WITHHOLD])
+def test_the_switch_off_wins_over_unmapped(monkeypatch, when):
+    """learned_group 的说明: 开关关着就是 off, 没接 TV 的也是(先看开关, 再看接没接)。"""
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    assert core.learned_group(now=when, mapped=False) == core.learned_group(now=when, mapped=None) == "off"
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "on")
+    assert core.learned_group(now=when, mapped=False) == "unmapped"
+
+
+@pytest.mark.parametrize("how", ["read_fails", "unknown"])
+@pytest.mark.parametrize("when, want", [(T_GIVE, "give"), (T_WITHHOLD, "withhold")])
+def test_check_rules_with_an_unknown_mapping_keeps_the_parity_group(monkeypatch, how, when, want):
+    """check_rules 认不出接没接(读挂了 / 不知道): 照记单双号, 不改记 unmapped —— 同借卡那一处。不然一个接了 TV 的项目
+    那天的必须改会挪进 check_rules_unmapped, 那是 ②「变差」那一侧的安全数。夹具是没接 TV 的那一份: 真读到了就会记 unmapped。"""
+    _at(monkeypatch, when)
+    if how == "read_fails":
+        monkeypatch.setattr(store, "tv_projects_of", _raise)
+    else:
+        monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid: None)
+    sink: dict = {}
+    calllog.collecting(sink, core.check_rules, _unmapped_client(), PID, ["fxver-a"], user_id=ME)
+    assert sink["w62"] == {"g": want}
+
+
+def test_the_mapping_read_counts_inside_the_borrow_lessons_wait(monkeypatch):
+    """borrow_lessons 的等待是固定的一份(BORROW_LESSONS_WAIT_SEC): 10 分钟里头一次问接没接 TV 的那一读算在里面、从里面扣,
+    不加在外面(复审 on aw#187: 原来慢的一读能把回包推过客户端约 22 秒那一刀; config 里 18 秒那笔账只留了一次库往返)。
+    接了 TV 的项目超时那一份回包不变: elapsed_ms 照旧是那一份。"""
+    _cover_reads(monkeypatch)
+    monkeypatch.setattr(config, "BORROW_LESSONS_WAIT_SEC", 1.0)
+    _librarian(monkeypatch, wait=True)
+    _at(monkeypatch, T_GIVE)
+    reads: list = []
+
+    def slow(sb, pid):
+        reads.append(pid)
+        time.sleep(0.8)
+        return [dict(m) for m in TV_MAP]
+    monkeypatch.setattr(store, "tv_projects_of", slow)
+    sink: dict = {}
+    t0 = time.monotonic()
+    out = _borrow(_client(), sink)
+    took = time.monotonic() - t0
+    assert reads == [PID] and sink["w62"] == {"g": "give"}
+    assert out["status"] == lib.BORROW_TIMEOUT and out["elapsed_ms"] == 1000
+    assert out["detail"] == core.BORROW_STILL_SELECTING_NOTE
+    assert 0.9 <= took < 1.45, f"读库 0.8 秒算在 1 秒里面, 不是 1.8 秒({took:.2f}s)"

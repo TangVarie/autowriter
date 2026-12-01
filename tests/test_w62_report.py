@@ -1270,3 +1270,16 @@ def test_the_protocol_and_the_call_log_version_are_untouched():
 def test_this_file_has_no_uuid_shaped_strings():
     text = pathlib.Path(__file__).read_text(encoding="utf-8")
     assert not re.search(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", text)
+
+
+def test_same_cat_reads_each_relation():
+    """同品类 = card_rel 是 same、不是外部卡; no_rel = 有卡、一个关系标记都没有(own / same / other 都算标记)。"""
+    def sc(cards, rels):
+        return er._same_cat({"cards": cards, "card_rel": rels})
+    assert sc(["fxa", "fxb"], ["other", "other"]) == (False, False), "只有别的品类的卡: 有关系标记, 不算 no_rel"
+    assert sc(["fxa"], ["own"]) == (False, False)
+    assert sc(["fxa", "fxb"], ["other", "same"]) == (True, False)
+    assert sc(["ext:fxe"], ["same"]) == (False, False), "外部卡不算同品类"
+    assert sc(["fxa"], [None]) == sc(["fxa", "fxb"], ["外部"]) == (False, True)
+    assert sc([], []) == (False, False), "没卡不算 no_rel"
+    assert er._same_cat({"cards": ["fxa"]}) == (False, True), "12-01 之前的行(没有 card_rel)"
