@@ -315,6 +315,12 @@ def build(job: dict) -> dict:
         meta["client_mark"] = job["client"]             # 这一次是哪个客户端(clientmark, §3.37): 固定的词 + 洗过的短串, _clean 再筛一遍
     if isinstance(notes.get("w62"), dict):
         meta["w62"] = notes["w62"]                      # W-62(§3.44): 这一次落在哪一组、读者数那一句给没给和几个数; 只有整数和 ASCII 词, _clean 再筛一遍
+        w62_at = _int(notes.get("w62_at"))
+        if w62_at is not None and w62_at > 0:
+            # 那一组是哪一刻定的(UTC 的 epoch 秒, core._w62_at; 复审 on aw#187): comments_for 的组在调用最后一步才定,
+            # check_rules 的在 core 里开头那一步, 都不是 called_at(app 交过来时倒推的调用开始那一刻)。跨了北京 0 点两头就
+            # 不是同一天, W-62 周报先按这个数归天(store.report_tool_calls)。只是一个整数
+            meta["w62_at"] = w62_at
     if isinstance(notes.get("lessons"), dict):
         # 借卡那两个工具(open_project / borrow_lessons, 2026-12-01, §3.44 末尾): 这一次交出去的结局、几张卡、出错时的 ASCII 码
         # (core._lessons_log)。detail 那一句不进; _clean 再筛一遍, 只剩整数和 ASCII 词
@@ -401,8 +407,9 @@ def _wall() -> float:
 
 
 def _called_at(elapsed_ms) -> int | None:
-    """这一次调用开始的那一刻: 交过来这一刻的墙上时间减去耗时(app 那两处是回包定下来就交), UTC 的 epoch 秒, 往下取整。
-    算不出来回 None(那一行就没有 ``called_at``, 周报照旧按 created_at)。"""
+    """这一次调用开始的那一刻: 交过来这一刻的墙上时间减去耗时(app 那两处是回包定下来就交), UTC 的 epoch 秒, 往下取整 ——
+    北京 0 点是整秒, 往下取整的不会把 23:59:59.x 开始的调用推进第二天(四舍五入会)。算不出来回 None(那一行就没有
+    ``called_at``, 周报照旧按 created_at)。"""
     try:
         ms = _int(elapsed_ms)
         return int((_wall() * 1000 - max(ms or 0, 0)) // 1000)

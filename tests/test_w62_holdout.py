@@ -1794,10 +1794,11 @@ class _StalledMap:
 
 @pytest.fixture
 def stalled_map(monkeypatch):
-    """接没接那一读卡住(等放行才回): 自己的池子和槽(不占别的用例的), 用例结束时放行、等后台那几读收完。"""
+    """接没接那一读卡住(等放行才回): 自己的池子和槽(不占别的用例的; 2 个线程、3 个槽 = 2 个在读 + 1 个排着), 用例结束时放行、
+    等后台那几读收完。"""
     pool = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="tv-map-read-test")
     monkeypatch.setattr(core, "_PROJECT_TV_IDS_POOL", pool)
-    monkeypatch.setattr(core, "_PROJECT_TV_IDS_SLOTS", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(core, "_PROJECT_TV_IDS_SLOTS", threading.BoundedSemaphore(3))
     fakes: list[_StalledMap] = []
 
     def make(rows=()):
@@ -1880,18 +1881,137 @@ def test_a_mapping_read_that_answers_in_time_is_unchanged(monkeypatch, rows, wan
 
 
 def test_the_mapping_reads_are_bounded_and_one_per_project(monkeypatch, stalled_map):
-    """库卡住时线程不越攒越多: 同一个项目正在读的那一次不再起第二次(并上去等); 两个槽都占着时别的项目不排队、直接当不知道
-    (不起线程)。放行之后读成的都记进记忆, 没读的那个下一次照常读。"""
+    """库卡住时线程不越攒越多: 同一个项目正在读(或排着)的那一次不再起第二次(并上去等); 线程都占着时别的项目排队、不起线程,
+    在自己那一份等待里等不到就当不知道; 排队的槽也都占着时不排队、马上当不知道(复审 on aw#187 之后: 原来是槽一满就不排队)。
+    放行之后读成的(排着的那一个也读)都记进记忆, 没排上的那个下一次照常读。这里是 2 个线程、3 个槽(见 stalled_map)。"""
     monkeypatch.setattr(core, "_PROJECT_TV_IDS_WAIT_SEC", 0.03)
     fake = stalled_map(TV_MAP)
     c = _client()
     assert core._project_tv_ids(c, "fxproj-one") is None and core._project_tv_ids(c, "fxproj-one") is None
     assert fake.reads == ["fxproj-one"], "同一个项目只读一次"
     assert core._project_tv_ids(c, "fxproj-two") is None and fake.reads == ["fxproj-one", "fxproj-two"]
-    assert core._project_tv_ids(c, "fxproj-three", wait=5) is None, "槽都占着: 马上当不知道"
-    assert fake.reads == ["fxproj-one", "fxproj-two"] and set(core._project_tv_ids_running) == {"fxproj-one", "fxproj-two"}
+    assert core._project_tv_ids(c, "fxproj-three") is None, "线程都占着: 排着, 到点当不知道"
+    assert core._project_tv_ids(c, "fxproj-three") is None, "排着的那一次也并上去等, 不再投第二次"
+    assert fake.reads == ["fxproj-one", "fxproj-two"], "排着的还没读: 线程只有两个"
+    assert set(core._project_tv_ids_running) == {"fxproj-one", "fxproj-two", "fxproj-three"}
+    monkeypatch.setattr(core, "_PROJECT_TV_IDS_WAIT_SEC", 2.0)
+    t0 = time.monotonic()
+    assert core._project_tv_ids(c, "fxproj-four", wait=2) is None, "槽都占着: 不排队"
+    assert time.monotonic() - t0 < 0.5, "槽都占着: 马上当不知道, 不等那 2 秒"
+    assert "fxproj-four" not in core._project_tv_ids_running and len(fake.reads) == 2
     fake.gate.set()
     assert _until(lambda: not core._project_tv_ids_running)
-    assert set(core._project_tv_ids_memo) == {"fxproj-one", "fxproj-two"}
-    assert core._project_tv_ids(c, "fxproj-three") == ("FXTV_phase1",) and len(fake.reads) == 3
-    assert core._project_tv_ids(c, "fxproj-one") == ("FXTV_phase1",) and len(fake.reads) == 3, "读成的记着"
+    assert sorted(fake.reads) == ["fxproj-one", "fxproj-three", "fxproj-two"], "排着的那一个等到线程就读"
+    assert set(core._project_tv_ids_memo) == {"fxproj-one", "fxproj-two", "fxproj-three"}
+    assert core._project_tv_ids(c, "fxproj-four") == ("FXTV_phase1",) and len(fake.reads) == 4
+    assert core._project_tv_ids(c, "fxproj-one") == ("FXTV_phase1",) and len(fake.reads) == 4, "读成的记着"
+
+
+# ── 接没接那一读排队、借卡的等待从进 borrow_lessons 算起(复审 on aw#187) ─────────────────────────────────────────────────
+# 原来那一读的池子是 2 个线程、2 个槽、不排队: 库好好的, 部署之后记忆全是冷的, 三个项目在一次库往返里同时头一次问, 第三个就
+# 直接当不知道、照单双号 —— 双号那天没接 TV 的项目一张卡都没拿到、记成 withhold。现在线程都占着的排队, 在自己那一份等待里等到
+# 线程就读; 线程数照样有上限。borrow_lessons 归属校验那一读原来在计时之前, 现在从那一份里扣。用的是模块里真的池子和槽。
+
+def test_cold_projects_asked_together_on_a_healthy_db_all_get_an_answer(monkeypatch):
+    """库好好的(一读 0.1 秒), 比线程还多的几个项目同时头一次问(记忆全是冷的): 个个都认得出(没接 TV 的都是 False), 不是
+    排不上就当不知道; 读的线程不超过 _PROJECT_TV_IDS_WORKERS 个。"""
+    n = core._PROJECT_TV_IDS_WORKERS + 4
+    names: set = set()
+    lock = threading.Lock()
+
+    def quick(sb, pid):
+        with lock:
+            names.add(threading.current_thread().name)
+        time.sleep(0.1)
+        return []
+    monkeypatch.setattr(store, "tv_projects_of", quick)
+    c = _unmapped_client()
+    got: dict = {}
+    barrier = threading.Barrier(n)
+
+    def ask(pid):
+        barrier.wait(5)
+        got[pid] = core._project_mapped(c, pid)
+    pids = [f"fxproj-cold-{i}" for i in range(n)]
+    threads = [threading.Thread(target=ask, args=(pid,)) for pid in pids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert got == {pid: False for pid in pids}, "排着的也在自己那一份等待里读到了"
+    assert 1 <= len(names) <= core._PROJECT_TV_IDS_WORKERS, names
+    assert all(name.startswith("tv-map-read") for name in names), names
+    assert _until(lambda: not core._project_tv_ids_running)
+    assert core._PROJECT_TV_IDS_PENDING > core._PROJECT_TV_IDS_WORKERS, "槽比线程多: 多出来的是排队的位置"
+
+
+def test_an_unmapped_borrow_behind_busy_read_threads_still_gets_cards_on_a_withhold_day(monkeypatch):
+    """双号那天、读的线程全被别的项目头一次的那一读占着(库好好的, 一读 0.4 秒): 没接 TV 的项目借卡时那一读排队, 等到线程
+    就读、在自己那一份等待里回来 —— 照常给卡、记 unmapped。原来槽一满就当不知道: 记成 withhold、一张卡都没有。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    gate = threading.Event()
+    reads: list = []
+
+    def slowish(sb, pid):
+        reads.append(pid)
+        if pid != PID:
+            gate.wait(0.4)
+        return []
+    monkeypatch.setattr(store, "tv_projects_of", slowish)
+    c = _unmapped_client()
+    busy = [f"fxproj-busy-{i}" for i in range(core._PROJECT_TV_IDS_WORKERS)]
+    for pid in busy:
+        assert core._project_tv_ids(c, pid, wait=0) is None         # 读起来了, 不等
+    assert _until(lambda: set(busy) <= set(reads)), "线程都占着"
+    sink: dict = {}
+    try:
+        out = _borrow(c, sink)
+    finally:
+        gate.set()
+    assert sink["w62"] == {"g": "unmapped"} and len(out["lessons"]) == len(CARDS), (sink.get("w62"), out["status"])
+    assert out["status"] == lib.BORROW_BORROWED and reads.count(PID) == 1
+    assert _until(lambda: not core._project_tv_ids_running), "别的项目那几读也收完, 不留到下一条用例"
+
+
+def test_the_access_check_counts_inside_the_borrow_lessons_wait(monkeypatch):
+    """borrow_lessons 那一份等待(BORROW_LESSONS_WAIT_SEC)从进这个工具算起: 归属校验那一读(同步读库)原来在计时之前, 库慢的
+    时候整次回包是那一读加上整整一份。现在从那一份里扣: 1 秒的一份、归属校验 0.6 秒, 1 秒左右就回(原来 1.6 秒)。到点那一份
+    回包不变, elapsed_ms 照旧是那一份。"""
+    _cover_reads(monkeypatch)
+    monkeypatch.setattr(config, "BORROW_LESSONS_WAIT_SEC", 1.0)
+    _librarian(monkeypatch, wait=True)
+    _at(monkeypatch, T_GIVE)
+    real = store.project_row
+    rows: list = []
+
+    def slow_row(sb, pid):
+        rows.append(pid)
+        time.sleep(0.6)
+        return real(sb, pid)
+    monkeypatch.setattr(store, "project_row", slow_row)
+    sink: dict = {}
+    t0 = time.monotonic()
+    out = _borrow(_client(), sink)
+    took = time.monotonic() - t0
+    assert rows == [PID] and sink["w62"] == {"g": "give"}
+    assert out["status"] == lib.BORROW_TIMEOUT and out["elapsed_ms"] == 1000
+    assert out["detail"] == core.BORROW_STILL_SELECTING_NOTE
+    assert 0.9 <= took < 1.45, f"归属校验 0.6 秒算在 1 秒里面, 不是 1.6 秒({took:.2f}s)"
+
+
+@pytest.mark.parametrize("when", [T_GIVE, T_WITHHOLD])
+def test_a_borrow_stamps_the_moment_its_group_was_fixed(monkeypatch, when):
+    """借卡那一处记组的同时记下组定下来的那一刻(w62_at, UTC epoch 秒; 复审 on aw#187), calllog 写成 meta.w62_at。组本身和
+    原来一样。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, when)
+    sink: dict = {}
+    _borrow(_client(), sink)
+    assert sink["w62"] == {"g": "give" if when == T_GIVE else "withhold"}
+    assert sink["w62_at"] == int(when.timestamp())
+    row = calllog.build({"tool": "borrow_lessons", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 5, "result": {}, "outcome": "ok"})
+    assert row["meta"]["w62_at"] == int(when.timestamp()) and row["meta"]["w62"] == sink["w62"]

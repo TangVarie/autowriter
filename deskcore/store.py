@@ -3412,16 +3412,19 @@ _REPORT_CALL_KEYS = ("tool", "outcome", "w62", "comments", "rules")
 # 调用留痕按调用的那一刻归(Codex on aw#187): 一行的 created_at 是 calllog 的后台线程把它写进库的那一刻, 在回包之后 —— 北京
 # 23:59:59 的一次 check_rules 记了 w62.g = give, 0 点之后才写进库, 按 created_at 就落进第二天(双号那天)那一组。calllog 从
 # 2026-12-01 起在 meta 里记 called_at(调用开始那一刻, UTC 的 epoch 秒): 窗口和按天归都按它, 没有它的旧行照旧按 created_at。
+# 记了 W-62 组的那几行另有 w62_at(那一组是哪一刻定的, 复审 on aw#187): comments_for 的组在调用最后一步才定, 23:59:58 开始、
+# 0 点之后才定组的一次记的是第二天的组 —— 按 called_at 归就把双号那天的「没给」记到单号那天。有 w62_at 就先按它。
 # 库里先按 created_at 筛, 上头多读 REPORT_CALL_INSERT_SLACK(调用之后这么久还没写进库的那几行, 和原来一样不在窗口里), 读回来
 # 再按调用的那一刻筛一遍。写进库不会早于调用, 下头不用多读。
 REPORT_CALL_INSERT_SLACK = timedelta(hours=1)
 
 
-def _call_at(created_at, called_at) -> tuple[datetime | None, bool]:
-    """一行调用留痕算哪一刻: ``(时刻, 是不是调用的那一刻)``。``meta.called_at``(epoch 秒)认得就用它, 否则 ``created_at``;
-    都认不出是 ``(None, False)``。"""
-    if isinstance(called_at, int) and not isinstance(called_at, bool) and 0 < called_at < 10 ** 11:
-        return datetime.fromtimestamp(called_at, timezone.utc), True
+def _call_at(created_at, called_at, w62_at=None) -> tuple[datetime | None, bool]:
+    """一行调用留痕算哪一刻: ``(时刻, 是不是调用里记下的那一刻)``。先认 ``meta.w62_at``(这一次的组定下来的那一刻), 再认
+    ``meta.called_at``(调用开始的那一刻), 都是 epoch 秒; 都没有(旧行)用 ``created_at``; 都认不出是 ``(None, False)``。"""
+    for v in (w62_at, called_at):
+        if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 10 ** 11:
+            return datetime.fromtimestamp(v, timezone.utc), True
     return _ts(created_at) if created_at else None, False
 
 
@@ -3456,9 +3459,9 @@ def report_edit_diffs(sb, version_ids) -> dict[str, dict] | None:
 def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None = None,
                       ceiling: int = REPORT_TOOL_CALL_CEILING) -> tuple[list[dict], bool] | None:
     """``[since, until)`` 里这几个工具的调用留痕(``batch_metrics``, ``meta.mode = 'tool_call'``, calllog): 回
-    ``(rows, truncated)``, rows 是 ``[{"at", "tool", "meta"}]``, 按写进库的先后。``at`` 是调用开始的那一刻(``meta.called_at``,
-    2026-12-01 起有; Codex on aw#187), 旧行没有就是写进库的那一刻(``created_at``, 原样的串); 窗口也按它算(见
-    REPORT_CALL_INSERT_SLACK)。``meta`` 只留 tool / outcome / w62 / comments / rules 这几块, 再过一遍 ``calllog._clean`` ——
+    ``(rows, truncated)``, rows 是 ``[{"at", "tool", "meta"}]``, 按写进库的先后。``at`` 是这一次的 W-62 组定下来的那一刻
+    (``meta.w62_at``; 复审 on aw#187), 没有就是调用开始的那一刻(``meta.called_at``, 2026-12-01 起有; Codex on aw#187), 旧行
+    都没有就是写进库的那一刻(``created_at``, 原样的串); 窗口也按它算(见 REPORT_CALL_INSERT_SLACK)。``meta`` 只留 tool / outcome / w62 / comments / rules 这几块, 再过一遍 ``calllog._clean`` ——
     只剩整数、布尔和 ASCII 的词。``project_id`` 给了只看这个项目(那一列只在调用成了的时候有)。读挂了回 None。
 
     翻页翻到窗口读完(同 ``fingerprints`` 回 ``(rows, truncated)``): 窗口里的行超过 ``ceiling``(安全上限)时只回最早的
@@ -3487,7 +3490,7 @@ def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None 
                 tool = meta.get("tool")
                 if meta.get("mode") != TOOL_CALL_MODE or tool not in names:
                     continue
-                at, called = _call_at(r.get("created_at"), meta.get("called_at"))
+                at, called = _call_at(r.get("created_at"), meta.get("called_at"), meta.get("w62_at"))
                 if at is None or (lo is not None and at < lo) or (hi is not None and at >= hi):
                     continue                            # 调用的那一刻不在窗口里(多读的那一段、或者调用在窗口开头之前)
                 clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})

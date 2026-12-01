@@ -1632,3 +1632,38 @@ def test_check_rules_with_the_switch_off_stays_off_on_the_judge_path(wired, monk
     out = calllog.collecting(sink, core.check_rules, _unmapped_full_client(), PROJ, [V1], user_id=ME)
     assert out["versions"][0]["judge_status"] == judge_client.JUDGE_NOT_CONFIGURED, "走到了发题之前那一读, 它说没映射"
     assert sink["w62"] == {"g": "off"}
+
+
+def test_check_rules_is_counted_on_the_day_core_fixed_its_group(wired, monkeypatch):
+    """复审 on aw#187: app 的计时比 core 定组早一次线程池的转手。北京 12-07(单号)23:59:59.999 进来、core 在 12-08(双号)
+    00:00:00.002 定组: 记 withhold, called_at 倒推出来是 12-07 23:59:59。core 同时记下组定下来那一刻(w62_at), 周报按它归:
+    必须改记在 12-08 不给的那一栏, 12-07 什么都没有。从真的 check_rules、calllog 真写出来的那一行、store 读回来一路到周报。"""
+    from datetime import datetime, timedelta, timezone
+
+    from deskcore import calllog, exposurereport, store
+    from tests.fakes import FakeClient
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    cn = timezone(timedelta(hours=8))
+    fixed = datetime(2026, 12, 8, 0, 0, 0, 2000, tzinfo=cn)
+    monkeypatch.setattr(core, "_utcnow", lambda: fixed.astimezone(timezone.utc))
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, full_client(), PROJ, [V1, V2], user_id=ME)
+    assert out["summary"]["must_fix"] == 2 and sink["w62"] == {"g": "withhold"}
+    midnight = int(datetime(2026, 12, 8, tzinfo=cn).timestamp())
+    assert sink["w62_at"] == midnight
+    assert "w62_at" not in json.dumps(out), "那一刻只进留痕, 不进回包"
+    monkeypatch.setattr(calllog, "_wall", lambda: midnight + 0.5)
+    called_at = calllog._called_at(501)                                 # 12-07 23:59:59.999 进来的
+    assert called_at == midnight - 1
+    row = calllog.build({"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 501, "result": out, "outcome": "ok", "called_at": called_at})
+    assert row["meta"]["w62_at"] == midnight and row["meta"]["called_at"] == midnight - 1
+    sb = FakeClient(rows={"batch_metrics": [{"id": "m-1", "project_id": PROJ, "created_at": "2026-12-07T16:00:01+00:00",
+                                             "meta": {**row["meta"], "mode": "tool_call"}}]})
+    calls, truncated = store.report_tool_calls(sb, "2026-12-06T16:00:00+00:00", "2026-12-08T16:00:00+00:00",
+                                               exposurereport.W62_TOOLS)
+    assert truncated is False and [c["at"] for c in calls] == ["2026-12-07T16:00:00+00:00"]
+    rep = exposurereport.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    d7, d8 = rep["days"]
+    assert d7["check_rules"] == {"calls": 0, "must_fix": 0} and d7["group"] == "none"
+    assert d8["group"] == "withhold" and d8["check_rules"] == {"calls": 1, "must_fix": 2}

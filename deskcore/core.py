@@ -4661,8 +4661,10 @@ def _note_comment_counts(cands: list[dict], earlier: list[str]) -> None:
             kinds[kind] = kinds.get(kind, 0) + 1
     extra: dict = {}
     try:
-        extra["w62"] = {"g": _learned_group_now()[0], "v": readernums.SHAPE_REV,
+        now = _utcnow()
+        extra["w62"] = {"g": _learned_group_now(now=now)[0], "v": readernums.SHAPE_REV,
                         **readernums.counts([c["text"] for c in cands])}
+        extra["w62_at"] = _w62_at(now)                  # 组定下来的那一刻(见 _w62_at)
     except Exception as exc:                            # noqa: BLE001 — 附带的几个数, 不能碰判评论
         logger.debug("w62 comment counts skipped (%s)", type(exc).__name__)
     calllog.note(n=len(cands), earlier=len(earlier), no_slot=sum(1 for c in cands if not c["slot"]), style=kinds,
@@ -5258,7 +5260,8 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
 def _reader_numbers_step(client, project: dict, out: dict) -> None:
     """comments_for(帖子对上了的那一路)最后一步: 按组和读者数的状态决定 next_step 末尾接不接那一句, 并记一笔留痕。**不抛**。"""
     try:
-        group = _learned_group_now()[0]
+        now = _utcnow()
+        group = _learned_group_now(now=now)[0]
         state, nums = readernums.numbers(client, project)
         rs = state
         if state == "ok":
@@ -5267,7 +5270,8 @@ def _reader_numbers_step(client, project: dict, out: dict) -> None:
             else:
                 out["next_step"] = out["next_step"] + readernums.format_note(nums)
                 rs = "given"
-        calllog.note(w62={"g": group, "rs": rs, "v": readernums.SHAPE_REV, **readernums.log_fields(nums)})
+        calllog.note(w62={"g": group, "rs": rs, "v": readernums.SHAPE_REV, **readernums.log_fields(nums)},
+                     w62_at=_w62_at(now))               # 组是在这里(调用最后一步)定的: 周报按这一刻归天, 不按调用开始那一刻
     except Exception as exc:                            # noqa: BLE001 — 只是少一句参考, 不能碰写评论
         logger.debug("reader numbers step skipped (%s)", type(exc).__name__)
 
@@ -10373,7 +10377,8 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     # _learned_group_now), 记进这一次的调用留痕。周报拿它当「这一天是哪一组」的凭据: 原来 check_rules 不记组, 一个项目
     # 那天只查了规则(没借卡、没写评论)时认不出组, 必须改的条数全算到「没有记录」那一栏。没接 TV 的项目过了归属闸改记
     # unmapped(下面)
-    calllog.note(w62={"g": _learned_group_now()[0]})
+    w62_now = _utcnow()
+    calllog.note(w62={"g": _learned_group_now(now=w62_now)[0]}, w62_at=_w62_at(w62_now))
     project = assert_project_access(client, project_id, user_id=user_id)
     # 没接 TV 的项目(D-188 补, 见 W62_UNMAPPED 那段): 过了归属闸再问一句接没接(同借卡那一处, 进程里记 10 分钟), 没接就把这一次
     # 改记 unmapped —— 周报把它的必须改单列, 不归到那天的组。开关关着不问(照记 off); 不知道(读挂了)照单双号
@@ -11194,15 +11199,28 @@ def learned_group(*, now: datetime | None = None, mapped: bool | None = None) ->
     return "give" if (now or _utcnow()).astimezone(_CN_TZ).day % 2 == 1 else "withhold"
 
 
-def _learned_group_now(*, mapped: bool | None = None) -> tuple[str, str]:
-    """借卡那一刻的 (组, 北京日期 YYYY-MM-DD)。``mapped`` 同 learned_group。**不抛**: 出了意外按单号那天照常给(和上线之前
-    一样), 记 give。"""
-    now = _utcnow()
+def _learned_group_now(*, mapped: bool | None = None, now: datetime | None = None) -> tuple[str, str]:
+    """借卡那一刻的 (组, 北京日期 YYYY-MM-DD)。``mapped`` 同 learned_group。``now``: 定组的那一刻(不传就是现在); 记留痕的
+    几处先取好它, 同一刻再记进 ``w62_at``(见 _w62_at)。**不抛**: 出了意外按单号那天照常给(和上线之前一样), 记 give。"""
+    if now is None:
+        now = _utcnow()
     try:
         return learned_group(now=now, mapped=mapped), now.astimezone(_CN_TZ).date().isoformat()
     except Exception as exc:                            # noqa: BLE001 — 留组只是附带的, 不能碰借卡
         logger.debug("w62 group fell back to give (%s)", type(exc).__name__)
         return "give", now.astimezone(_CN_TZ).date().isoformat()
+
+
+def _w62_at(now: datetime) -> int | None:
+    """组定下来的那一刻(``now``, 就是交给 _learned_group_now 的那一个)的 UTC epoch 秒, 往下取整。记进这一次调用留痕的
+    ``w62_at``(calllog.build 写成 meta.w62_at), W-62 周报按它归天(复审 on aw#187): calllog 记的 called_at 是调用开始的那一刻,
+    comments_for 的组却在最后一步才定(_reader_numbers_step), 跨了北京 0 点两头就不是同一天; check_rules 那一次也差一次
+    线程池的转手。北京 0 点是整秒: 往下取整, 23:59:59.6 定的组还落在它自己那天(四舍五入会推进第二天)。算不出来回 None
+    (那一行就没有 ``w62_at``, 周报退回 called_at)。"""
+    try:
+        return int(now.timestamp() // 1)
+    except Exception:                                   # noqa: BLE001 — 留痕附带的一个数, 不能碰调用
+        return None
 
 
 # 这个写作台项目接没接 TV(W-62 的 unmapped 组用; 见 W62_UNMAPPED 那段): tv_project_map 里它对着的 TV 项目号, 进程里记 10 分钟 ——
@@ -11214,12 +11232,19 @@ _project_tv_ids_lock = threading.Lock()
 # borrow_lessons 能被推过客户端约 22 秒那一刀, 双号那天本该马上回的也一样。现在这一读在后台线程里跑, 调用方最多等
 # ``wait`` 秒(借卡那一处是这一次还能等的那一份, 见 _borrow_for_brief_bounded), 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点
 # 不等了就是不知道(None, 照单双号, 同读挂了)。后台那一读不取消, 读成了照样记进 10 分钟的记忆, 下一次就用得上。
-# 线程有上限(同 _ISOLATION_POOL 那一套, _bounded_submit): 池子 2 个线程, 槽都占着(库卡住了)不排队, 直接当不知道;
-# 同一个项目正在读的那一次不再起第二次, 后来的并上去等同一个 future(同 _borrows_running)。
+# 线程有上限(同 _ISOLATION_POOL 那一套, _bounded_submit): 池子 _PROJECT_TV_IDS_WORKERS 个线程; 槽是在读的加上排着等线程的,
+# 一共 _PROJECT_TV_IDS_PENDING 个 —— 线程都占着时后来的排队, 在自己那一份等待里等到线程就读; 槽也都占着(库卡住了)才不排队、
+# 直接当不知道。原来是 2 个线程、2 个槽、不排队(复审 on aw#187): 库好好的, 部署之后记忆全是冷的, 三个项目在一次库往返里
+# 同时头一次问, 第三个就直接当不知道、照单双号 —— 双号那天没接 TV 的项目本该照常给卡, 却一张都没拿到、记成 withhold。
+# 时间本来就有那一道上限(最多等 _PROJECT_TV_IDS_WAIT_SEC), 要限的只是线程数; 排着的那几个只是队列里的一项, 不是线程。
+# 同一个项目正在读(或排着)的那一次不再起第二次, 后来的并上去等同一个 future(同 _borrows_running), 所以排着的最多是不同项目的
+# 那几读。
 _PROJECT_TV_IDS_WAIT_SEC = 1.0
-_PROJECT_TV_IDS_POOL = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="tv-map-read")
-_PROJECT_TV_IDS_SLOTS = threading.BoundedSemaphore(2)
-_project_tv_ids_running: dict[str, cf.Future] = {}      # 写作台项目 id → 正在读的那一次(读完在它自己线程里摘掉)
+_PROJECT_TV_IDS_WORKERS = 4
+_PROJECT_TV_IDS_PENDING = 32
+_PROJECT_TV_IDS_POOL = cf.ThreadPoolExecutor(max_workers=_PROJECT_TV_IDS_WORKERS, thread_name_prefix="tv-map-read")
+_PROJECT_TV_IDS_SLOTS = threading.BoundedSemaphore(_PROJECT_TV_IDS_PENDING)
+_project_tv_ids_running: dict[str, cf.Future] = {}      # 写作台项目 id → 正在读(或排着)的那一次(读完在它自己线程里摘掉)
 
 
 def _read_project_tv_ids(fut: cf.Future, client, pid: str) -> None:
@@ -11243,8 +11268,9 @@ def _read_project_tv_ids(fut: cf.Future, client, pid: str) -> None:
 
 def _project_tv_ids(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SEC) -> tuple[str, ...] | None:
     """这个写作台项目对着的 TV 项目号(``tv_project_map``, 排好序、去重)。``()`` = 一行都没有(没接 TV); None = 不知道
-    (没有库客户端 / 没有项目 id / 读挂了 / 等到点了 / 读的线程都占着)。记忆里有就直接回; 没有就在后台读, 最多等 ``wait``
-    秒(不超过 _PROJECT_TV_IDS_WAIT_SEC; 0 = 不等, 后台那一读照样记进记忆)。**不抛**, 日志只记异常类型。"""
+    (没有库客户端 / 没有项目 id / 读挂了 / 等到点了 / 读的线程和排队的槽都占着)。记忆里有就直接回; 没有就在后台读(线程都
+    占着就排队), 最多等 ``wait`` 秒(不超过 _PROJECT_TV_IDS_WAIT_SEC; 0 = 不等, 后台那一读照样记进记忆)。**不抛**, 日志只记
+    异常类型。"""
     pid = str(project_id or "").strip()
     if client is None or not pid:
         return None
@@ -11254,7 +11280,7 @@ def _project_tv_ids(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SE
         if hit is not None and now - hit[0] < _PROJECT_TV_IDS_TTL_SEC:
             return hit[1]
         fut = _project_tv_ids_running.get(pid)
-        if fut is None:                                 # 这个项目没有正在读的: 起一次, 登记上(锁着, 读完的线程摘不到前头)
+        if fut is None:                                 # 这个项目没有正在读(或排着)的: 投一次, 登记上(锁着, 读完的线程摘不到前头)
             fut = cf.Future()
             try:
                 queued = _bounded_submit(_PROJECT_TV_IDS_POOL, _PROJECT_TV_IDS_SLOTS, _read_project_tv_ids,
@@ -11263,7 +11289,8 @@ def _project_tv_ids(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SE
                 logger.debug("w62 mapping read not started (%s)", type(exc).__name__)
                 return None
             if queued is None:
-                logger.warning("w62 mapping read skipped: every read slot is busy; group falls back to the parity day")
+                logger.warning("w62 mapping read skipped: every read slot and queue place is taken; "
+                               "group falls back to the parity day")
                 return None
             _project_tv_ids_running[pid] = fut
     try:
@@ -11773,6 +11800,9 @@ def borrow_lessons(client, project_id: str, *, user_id: str | None = None,
     (品牌 / 定位 / 战术), 所以入口照样要校验归属 —— 否则它就成了一个"用别人的
     project_id 就能读出那个项目怎么定位"的接口。(审计 COR-015)
     """
+    # 等待那一份(BORROW_LESSONS_WAIT_SEC)从这里算起(复审 on aw#187): 下面归属校验那一读是同步读库, 原来在计时之前, 库慢的
+    # 时候整次回包是那一读加上整整一份等待。现在那一读用掉的从那一份里扣(同 open_project 的 started)
+    started = time.monotonic()
     project = assert_project_access(client, project_id, user_id=user_id)
     arm = _borrow_arm(project.get("id"), user_id, reuse=flywheel_arm)   # 这场已经有臂就沿用
     # 2026-11-11(审计 A3 / F-04): 原来直接调 _borrow_for_brief, 等满 LIBRARIAN_TIMEOUT_SEC(60 秒), 客户端约 22 秒就断。
@@ -11781,7 +11811,7 @@ def borrow_lessons(client, project_id: str, *, user_id: str | None = None,
     # F13: 这次实际交出去几条规律, 记在这个臂旁边; 沿用了简报里的臂 = 同一场接着借(carry), 和前面那次取大的;
     # A3: 这次带出去几张卡, 给存档那一行指标。到点没等到 = 这次交出去 0 条 / 0 张(后台之后选完的不算, 模型没看到)。
     out = _borrow_for_brief_bounded(project, delta, float(config.BORROW_LESSONS_WAIT_SEC), user_id=user_id,
-                                    arm=arm, carry=flywheel_arm == arm, followup=True, client=client)
+                                    started=started, arm=arm, carry=flywheel_arm == arm, followup=True, client=client)
     if out.get("validated_patterns"):       # 用法同简报那份(10-20): 每篇最多一条、轮换、有几篇不用
         out["validated_patterns_usage"] = _patterns_usage_for(project.get("id") or project_id, user_id,
                                                               len(out["validated_patterns"]))
@@ -12046,7 +12076,8 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     · ``borrow_lessons``(2026-11-11, 审计 A3): ``budget`` = ``BORROW_LESSONS_WAIT_SEC``, ``arm`` = 它已经定好的臂(沿用
       模型传回的那个; 这里不再发一次臂), ``carry`` = 这次是不是同一场接着借(记规律条数时和前面那次取大的, 见
       _note_patterns_shown), ``followup=True`` = 到点那句话换成 BORROW_STILL_SELECTING_NOTE, 存档那一行指标里记
-      LESSONS_FOLLOWUP_TIMEOUT。
+      LESSONS_FOLLOWUP_TIMEOUT。``started`` = 它自己进来的那一刻(复审 on aw#187): ``budget`` 从那一刻算起, 归属校验那一读
+      用掉的从里面扣; 不传就从进这一层算起。
 
     为什么要有这一层(TV 2026-10-08 审计 A-04): 借阅原来直接在 open_project 的同步路径上
     等满 ``LIBRARIAN_TIMEOUT_SEC``(60 秒), 而 MCP 客户端只容忍 ~22 秒 —— 超过的不是"少几张
@@ -12072,15 +12103,18 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     # 组也在这里定一次(W-62 ②): open_project 和 borrow_lessons 都走这里, 入库不重算。没接 TV 的项目记 unmapped、天天照常给
     # (D-188 补, 见 W62_UNMAPPED 那段); 接没接只在开关开着时才问(关着就是 off, 不多读库), 进程里记 10 分钟。放在算等多久之前:
     # 10 分钟里头一次要读一次库, 这一读算在等待里, 整次回包的目标不变 —— open_project 那一份按剩下的时间算
-    # (_brief_borrow_budget, 从 open_project 开始的时刻算起); borrow_lessons 那一份是固定的, 从进这一层算起, 读库用掉的从
-    # 里面扣(复审 on aw#187: 原来是加在固定的 18 秒外面, 慢的一读能把回包推过客户端约 22 秒那一刀)。回包里的 elapsed_ms
-    # 照旧写那一份(``budget``), 接了 TV 的项目超时那一份回包一个字不变。
+    # (_brief_borrow_budget, 从 open_project 开始的时刻算起); borrow_lessons 那一份是固定的, 从进 borrow_lessons 算起
+    # (``started``; 不传就从进这一层算起), 归属校验那一读和这一读用掉的都从里面扣(复审 on aw#187: 原来是加在固定的 18 秒外面,
+    # 慢的一读能把回包推过客户端约 22 秒那一刀; 归属校验那一读原来也在计时之前)。回包里的 elapsed_ms 照旧写那一份
+    # (``budget``), 接了 TV 的项目超时那一份回包一个字不变。
     # 这一读本身也限时(Codex on aw#187: 原来是同步读, 库卡住了照样能拖过那一刀, 双号那天也是): 最多等这一次还能等的那一份
     # (``limit``), 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点就是不知道, 照单双号(同读挂了), 后台那一读照样记进记忆
-    entered = time.monotonic()
-    limit = _brief_borrow_budget(started) if budget is None else float(budget)
-    group, day = _learned_group_now(
-        mapped=_project_mapped(client, project.get("id"), wait=limit) if learned_holdout_on() else None)
+    entered = time.monotonic() if budget is None or started is None else started
+    limit = (_brief_borrow_budget(started) if budget is None
+             else max(0.0, float(budget) - (time.monotonic() - entered)))
+    mapped = _project_mapped(client, project.get("id"), wait=limit) if learned_holdout_on() else None
+    group_at = _utcnow()                                # 组定下来的那一刻(接没接那一读之后), 留痕的 w62_at 记的就是它
+    group, day = _learned_group_now(mapped=mapped, now=group_at)
     if budget is None:
         budget = wait = _brief_borrow_budget(started)
     else:
@@ -12096,7 +12130,7 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         withhold = False
     if withhold:
         budget = wait = 0.0                             # 照常起 / 并上那次选卡, 只是不等(deadline 只给封面那句用, 这天不读)
-    calllog.note(w62={"g": group})                      # 这一次调用的留痕行里记是哪一组
+    calllog.note(w62={"g": group}, w62_at=_w62_at(group_at))    # 这一次调用的留痕行里记是哪一组、哪一刻定的
 
     def _shown(out: dict, *, status: str | None = None) -> dict:
         err = out.pop(_BORROW_ERR_KEY, None)            # 出错的码只进留痕(下面借卡那一块), 不进回包
