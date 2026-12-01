@@ -61,7 +61,9 @@ def test_empty_protocol_raises_instead_of_returning_success(tmp_path, monkeypatc
 # 加进这张表的条件钉在 test_tools_outside_the_protocol_have_a_landing_point 里, 不是「懒得写协议」的口子。
 #   set_comment_mix(2026-11-11): comments_for 的 comment_set 第一句、next_step 和 score_comments 的 set_next_step 都点它的名。
 #   set_delivery_tags(2026-11-28): 用户说「以后话题…」时模型先想到的 record_rule, 和列规则台账的 my_rules, 两个说明都点它的名。
-OUTSIDE_PROTOCOL = {"set_comment_mix", "set_delivery_tags"}
+#   project_context(2026-12-01, §3.45): 新项目建好时 create_project 回包里的 context_next(和 create_project 自己的说明)、简报里
+#     stable 那一条(open_project 的说明: 用户问写作台知道什么时调它)、用户贴来一整份 brief 时模型先想到的 record_rule 的说明。
+OUTSIDE_PROTOCOL = {"set_comment_mix", "set_delivery_tags", "project_context"}
 
 
 def test_protocol_mentions_every_tool():
@@ -79,7 +81,9 @@ def test_tools_outside_the_protocol_have_a_landing_point():
     from deskcore import core
     handed_out = {"set_comment_mix": (core.COMMENT_SET_HEAD, core.COMMENT_SET_NEXT_STEP, core.USER_MIX_NOTE,
                                       T.comments_for.__doc__, T.score_comments.__doc__),
-                  "set_delivery_tags": (T.record_rule.__doc__, T.my_rules.__doc__)}
+                  "set_delivery_tags": (T.record_rule.__doc__, T.my_rules.__doc__),
+                  "project_context": (T.CONTEXT_NEXT, T.create_project.__doc__, T.open_project.__doc__,
+                                      T.record_rule.__doc__)}
     assert set(handed_out) == OUTSIDE_PROTOCOL
     for name, texts in handed_out.items():
         doc = T.TOOLS[name][0].__doc__

@@ -1,8 +1,8 @@
 """deskcore/tools.py — MCP 工具面。
 
 按写稿的流程分组: 取协议 → 开项目 → 写稿前 → 写稿后(查重 → 存档 + 参考分 → 规则检查) → 收反馈,
-外加三个规则台账工具(my_rules / set_rule_state / reembed_my_rules)、改项目评论配比的 set_comment_mix 和改交付稿话题的
-set_delivery_tags。
+外加三个规则台账工具(my_rules / set_rule_state / reembed_my_rules)、改项目评论配比的 set_comment_mix、改交付稿话题的
+set_delivery_tags 和存项目背景资料的 project_context。
 设计原则是【一次调用拿全】—— 治员工反馈里那条「一个项目一般有 5 个提示词
 要重复操作 5 次, 我的工作台至少有几十个提示词」。
 
@@ -290,6 +290,8 @@ def create_project(name: str, brand: str = "",
     真的新建了(``created`` 是 true)时返回里带 ``judge_setup``: 新项目还没接上判定服务, 稿子照常能写, 打分、合规检查
     和规则检查暂时不跑。把它的 ``message`` **原样**告诉用户一次(负责人通没通知到, 那句话里已经分好了), 然后照常
     open_project 往下写; 不要自己去想办法接, 也不要因此不写。
+    真的新建了时返回里还带 ``context_next``: 照它问用户一次有没有这个项目的 brief、产品资料或策略方向, 有就原样交给
+    project_context(写作台会整理成这个项目的背景卡); 没有就照常写。
 
     参数:
       name  —— 项目名, 建议带上方向, 例如「途鸽-D8薪资谈判」而不是光「途鸽」。
@@ -300,7 +302,55 @@ def create_project(name: str, brand: str = "",
     # 故意不包 _safe: 这是【写】操作。建失败若降级成带 error 的"成功", 调用方
     # 会拿着一个不存在的 project_id 往下走, 后面每个工具都 404 而根因看不见。
     with _core_value_errors_as_input():
-        return core.create_project(core.sb(), name, brand=brand, user_id=_user_id)
+        out = core.create_project(core.sb(), name, brand=brand, user_id=_user_id)
+    if isinstance(out, dict) and out.get("created"):
+        out["context_next"] = CONTEXT_NEXT              # 项目背景卡(§3.45): 新项目问一次有没有资料
+    return out
+
+
+# 新项目建好之后那一句(2026-12-01, §3.45): 问一次有没有资料, 有就原样交给 project_context。协议冻结, 落点在这里和几个工具的说明里。
+CONTEXT_NEXT = ("新项目还没有背景卡。用户手上有这个项目的 brief、产品资料或策略方向的话, 问他一次要不要贴进来(这场对话里他已经"
+                "贴过的就不用问, 直接交); 贴来的原样交给 project_context: materials 放原文, 不改写、不摘要, 一段不超过 12000 字、"
+                "最多 4 段; 他单独说了策略方向的放 direction。没有资料就照常写, 不用再问。这一句是给你的, 不用念给用户。")
+
+
+def project_context(project_id: str, materials: str = "", direction: str = "",
+                    _user_id: str | None = None) -> dict:
+    """存这个项目的背景资料(brief / 产品资料 / 策略方向), 或者看写作台对这个项目知道什么(项目背景卡)。
+
+    写作台会在后台把贴进来的资料整理成这个项目的背景卡(几分钟): 背景、能说的事实、红线、内容方向、调性、人群和品类。
+    整理好之后每次 open_project 的 stable 里都带着它; 这一场不用等, 照用户贴的资料写。
+
+    什么时候调:
+      · 带 materials: create_project 的回包里有 context_next 时照它问用户一次; 用户贴来这个项目的 brief、产品资料、
+        策略方向(「这是这个项目的资料」「背景是这样的」)时, 原样交给这个工具 —— **原样贴, 不改写、不摘要、不挑着贴,
+        ≤12000 字一段, 最多 4 段**, 长的分几次调、每次一段; 用户单独说了策略方向的放 direction。
+      · 不带 materials: 用户问「写作台对这个项目知道什么」「背景卡里写了什么」时调, 把回包的 card 原样给用户看。
+    什么时候不调:
+      · 用户说的是一条以后都要守的写法或禁忌(「以后别用感叹号」「不能提价格」): 那是规则, 调 record_rule;
+      · 只是这一批要怎么写(「这批写得活泼点」): 不存, 照着写;
+      · 别的项目的资料、网上找来的东西、你自己总结的话: 不存。只存用户给的原文。
+
+    参数:
+      materials —— 用户贴来的资料原文, 一段不超过 12000 字。
+      direction —— 用户单独给的策略方向(不超过 2000 字), 没有就空着。
+
+    返回:
+      · 带 materials: ``received_chars``(收到几个字: 和用户贴的对一下, 少了很多说明没传全, 把漏的那段再交一次)、
+        ``part``(这一版里第几段)、``status``(queued 是收下了、排着整理; not_stored 是这次没存上)、``version``、``note``。
+        把 ``note`` 原样告诉用户一次, 接着照常写。``duplicate`` 是 true: 这一段之前收到过了, 不用再贴。
+      · 不带 materials: ``status``(none 还没有 / pending、building 在整理 / ready 有卡 / failed 没整理成 /
+        invalid 这一版没通过检查 / unavailable 这次读不到)、``version``、``card``(ready 时给人看的全文)、``gaps``
+        (资料里没写的几样, 写的时候别编, 要用就问)、``note``。
+    报错说一段太长、段数或字数超了的, 照报错拆开或删掉用不上的部分再调; 别的报错照实告诉用户资料这次没存上, 照常写,
+    不用重试。
+    """
+    # 故意不包 _safe: 带 materials 是【写】。存不上的两种(表还没建 / 同一个项目几次撞上)回 status=not_stored 并说清楚 ——
+    # 不是装成功; 别的故障照常抛(REST 500 / MCP 工具错误)。资料原文只进库, 不进日志、不进回包。
+    try:
+        return core.project_context(core.sb(), project_id, materials=materials, direction=direction, user_id=_user_id)
+    except core.store.ContextInputError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def list_projects(include_archived: bool = False, _user_id: str | None = None) -> dict:
@@ -417,7 +467,9 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     只贴了 brief、只点了别的 skill 也一样(不知道是哪个项目就先 list_projects)。写评论不走这里, 走 comments_for。返回:
       · desk_first —— 给你的一句(不用念给用户): 写作台排第一, 这场对话里别的 skill 只当参考, 四步(open_project →
         draw_angles → check_drafts → score_drafts)不能少, 交付照 score_drafts 的回包、用户没明说要就不自己生成文件。
-      · stable —— 项目人格/定位, 照抄进你的写作上下文
+      · stable —— 项目人格/定位, 照抄进你的写作上下文。项目有背景卡时(counts.context.status 是 ready)卡也在这里
+        (「项目背景卡 vN」开头那一段, 是团队给的资料整理出来的): 写每篇都当背景; 和 p0、p1、调校笔记、用户这次说的冲突时
+        以它们为准; 卡上没写的别编, 要用就问。用户问写作台对这个项目知道什么时调 project_context(不带 materials)。
       · p0 —— 【不可违反的硬约束】, 必须 100% 满足, 与任何偏好冲突时以它为准
       · p1 —— 项目调性偏好 + 调校笔记 + 正反案例, 理解意图后按适用性应用
       · tactics —— 这个项目配置好的战术方向清单
@@ -1443,6 +1495,8 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     说法不一样时以 comment_set 为准。用户明说这个项目以后都按新的, 调 set_comment_mix 改那几个数。
     有交付模板的项目, 每篇几个话题、带哪几个固定话题也是模板管的, 记成规则不生效: 用户明说以后要换, 调 set_delivery_tags 改;
     话题该写什么(跟正文、跟产品)照样记成规则。
+    一整份 brief、产品资料、策略方向不是规则: 原样交给 project_context(写作台会整理成这个项目的背景卡), 不要拆成很多条
+    record_rule; 用户从里面点出一条以后都要守的(「这个词不能用」), 那一条照样记成规则。
 
     severity:
       · "hard" —— 不可违反的硬约束, 以后每次生成都会顶在最前面要求 100% 满足。
@@ -1807,6 +1861,7 @@ TOOLS = {
     "score_comments": (score_comments, True),
     "set_comment_mix": (set_comment_mix, True),  # 用户明说要改项目的评论配比时才调(2026-11-11); 协议冻结, 说明全在 docstring
     "set_delivery_tags": (set_delivery_tags, True),  # 用户明说要改项目以后的话题个数或固定话题时才调(2026-11-28); 协议冻结, 说明全在 docstring
+    "project_context": (project_context, True),  # 存项目背景资料 / 看背景卡(2026-12-01, §3.45); 协议冻结, 落点在 create_project 的 context_next 和几个说明里
     "ingest_published": (ingest_published, True),
     "record_rule":    (record_rule,    True),
     "record_edit":    (record_edit,    True),

@@ -294,6 +294,12 @@ UNGATED_WITH_REASON = {
     "_rule_compile_meta":     "只被 _commit_side_meta 调: 读进程内存里这个项目最近一次编译的收场, 只回数和固定的词, 不读写库",
     "_commit_side_meta":      "只被 _record_commit_metrics(已过闸的 commit_drafts 调)用: 把上面两块和 tools 层传进来的 skill "
                               "版本计数拼进这一行指标, 自己不读写库",
+    # 项目背景卡(2026-12-01, docs/deskcore.md §3.45)
+    "_ctx_state":             "只被已过闸的 build_writing_brief(经 _ctx_brief_block)和 borrow_lessons(经 _ctx_prime_borrow)调: "
+                              "读这个项目的卡(store.current_context 按 project_id 过滤), 只读, 记进进程备忘",
+    "_ctx_mapped":            "只被 _ctx_prime_borrow 调(调用方 build_writing_brief / borrow_lessons 已过闸): 读这个项目在 "
+                              "tv_project_map 里有没有行, 只回布尔, 只读",
+    "_ctx_meta":              "只被 _commit_side_meta 调: 读进程内存里这个项目最近那次简报带的卡的 {v, level}, 不读写库",
 }
 
 

@@ -433,7 +433,7 @@ def test_chunks_split_on_newlines_and_hard_split_overlong_lines():
 # ══════════════════════════════════════════════════════════════════════
 
 CONTEXT_FILES = ("deskcore/context.py", "migrations/024_project_context.sql", "tests/test_project_context_card.py",
-                 "tests/test_project_context_store.py")
+                 "tests/test_project_context_store.py", "tests/test_project_context_brief.py")
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 

@@ -318,8 +318,13 @@ def _server_texts() -> dict[str, str]:
     # 2026-11-26 (§3.39): 每一轮都先查重; 仿写比参考原文的那几句
     for const in ("REFERENCE_REASON", "REFERENCE_REASON_STRONG", "REFERENCE_NOTE", "REFERENCE_NOTE_STRONG",
                   "REFERENCE_SKIPPED_NOTE", "CHECK_NEXT_STEP_WARN_REFERENCE",
-                  "DESK_FIRST_POSTS", "DESK_FIRST_COMMENTS", "ANGLES_NOT_DRAWN_NOTE"):
+                  "DESK_FIRST_POSTS", "DESK_FIRST_COMMENTS", "ANGLES_NOT_DRAWN_NOTE", "CONTEXT_NEXT"):
         texts[f"tools.{const}"] = getattr(T, const)
+    # 项目背景卡(2026-12-01, §3.45): project_context 回给模型的几句
+    for const in ("CONTEXT_STORED_NOTE", "CONTEXT_DUPLICATE_NOTE", "CONTEXT_NOT_STORED_NOTE", "CONTEXT_UPDATING_TAIL"):
+        texts[f"core.{const}"] = getattr(core, const)
+    for k, v in core.CONTEXT_READ_NOTES.items():
+        texts[f"core.CONTEXT_READ_NOTES[{k}]"] = v
     texts["core.JUDGE_TOOL_NOTE"] = core.JUDGE_TOOL_NOTE
     texts["core._angle_key_mismatch_note(all)"] = core._angle_key_mismatch_note(
         {store.ANGLE_KEY_UNKNOWN: 1, store.ANGLE_KEY_USED: 1, store.ANGLE_KEY_OTHER_PROJECT: 1,
