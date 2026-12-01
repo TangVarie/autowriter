@@ -42,6 +42,13 @@
                                                       回流闸(每篇已发的帖记来源和结论, 要 migrations/020)
                                                     ← 把已发出去、没走 commit 的稿子
                                                       从飞书表补进指纹库(不过闸)
+  python -m deskcore.cli context-submit --project <uuid> --file 资料.txt [--direction-file 方向.txt]
+                                                    ← 项目背景卡: 存一份资料(文件不许在任何 git 工作树里),
+                                                      等三省六部整理; 只打印段数和字数
+  python -m deskcore.cli context-show --project <uuid> [--version N] [--level full|compact|show] [--json]
+  python -m deskcore.cli context-list [--project <uuid>]     ← 各版的状态、版本、建议的品类(没有资料的字)
+  python -m deskcore.cli context-retire --project <uuid> --version N
+                                                    ← 退掉一版(简报回到上一版整理好的; 不删)
   python -m deskcore.cli tv-sync --all --rescore-misses [--rescore-days 60] [--dry-run]
                                                     ← 一次性: 给对不上的旧对照补 score(只写这一列, 不同步)
 
@@ -56,6 +63,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 
 def _print(obj) -> None:
@@ -1106,6 +1114,196 @@ def _lesson_exposure(sb, args) -> int:
     return 0
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 项目背景卡(migrations/024, docs/deskcore.md §3.45): 负责人存资料、看卡、退版本
+# ══════════════════════════════════════════════════════════════════════
+# 资料是客户的原文, 这几个命令的纪律:
+#   · context-submit 只读本地文件, 而且**文件不许在任何 git 工作树里**(本仓和 TV 都是公开仓, 放在工作树里的资料迟早被
+#     顺手 git add 进去)。打印的只有段数、字数、版本号, 没有资料的一个字;
+#   · context-show 只打到屏幕上(stdout), 不写任何文件;
+#   · context-list 只有状态、版本、建议的品类和计数。
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _inside_git_work_tree(path) -> bool:
+    """这个文件在不在 git 工作树里: 本仓里面一律算在; 别处问一次 git(去掉 GIT_* 环境变量, 免得被指到别的仓)。
+    没装 git 时只看本仓。"""
+    import os
+    import subprocess
+    p = Path(path).resolve()
+    try:
+        p.relative_to(REPO_ROOT)
+        return True
+    except ValueError:
+        pass
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        r = subprocess.run(["git", "-C", str(p.parent), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def _read_outside_repo(path: str, what: str) -> tuple[str | None, str | None]:
+    """(文件内容, 拒的原因)。不在工作树外、读不了、不是 UTF-8 都拒; 原因里没有文件内容。"""
+    p = Path(path)
+    if not p.is_file():
+        return None, f"{what}文件不存在: {path}"
+    if _inside_git_work_tree(p):
+        return None, (f"{what}文件在 git 工作树里: {path} —— 客户资料不放进任何仓库的目录(本仓和 TV 都是公开仓)。"
+                      "挪到工作树外面(比如 ~/背景资料/)再跑。")
+    try:
+        return p.read_text(encoding="utf-8"), None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"{what}文件读不了({type(exc).__name__}): {path} —— 要 UTF-8 的纯文本"
+
+
+def _context_chunks(text: str, cap: int) -> list[str]:
+    """一份资料按行切成每段不超过 ``cap`` 字的几段(一行本身超长的硬切)。不改字, 只是在换行处分开。"""
+    chunks, cur = [], ""
+    for line in text.strip().splitlines():
+        while len(line) > cap:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:cap])
+            line = line[cap:]
+        if cur and len(cur) + 1 + len(line) > cap:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur.strip():
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()]
+
+
+def _context_submit(core, sb, args) -> int:
+    from . import store
+    text, why = _read_outside_repo(args.file, "资料")
+    if why:
+        print(why)
+        return 1
+    direction = ""
+    if args.direction_file:
+        direction, why = _read_outside_repo(args.direction_file, "方向")
+        if why:
+            print(why)
+            return 1
+    chunks = _context_chunks(text or "", store.CONTEXT_PART_MAX_CHARS)
+    if not chunks:
+        print("资料文件是空的, 没有存。")
+        return 1
+    joined = len(store.CONTEXT_PART_SEP.join(chunks))
+    if len(chunks) > store.CONTEXT_PARTS_MAX or joined > store.CONTEXT_MATERIALS_MAX_CHARS:
+        print(f"资料太长: 切成 {len(chunks)} 段、{joined} 字, 一版最多 {store.CONTEXT_PARTS_MAX} 段、"
+              f"{store.CONTEXT_MATERIALS_MAX_CHARS} 字。一个字都没存; 删掉用不上的部分再跑。")
+        return 1
+    try:
+        if store.project_row(sb, args.project) is None:
+            print(f"项目不存在: {args.project}")
+            return 1
+        for chunk in chunks:
+            r = store.insert_context_part(sb, args.project, chunk, direction=direction or "", source="cli")
+            if r["duplicate"]:
+                print(f"v{r['version']}: 这一段({r['received_chars']} 字)已经在这一版里了, 没有再存({r['status']})")
+            else:
+                print(f"v{r['version']}: 第 {r['part']} 段 {r['received_chars']} 字已存"
+                      f"(这一版共 {r['parts']} 段、{r['total_chars']} 字, 其中 {r['carried']} 段是上一版带过来的)")
+    except store.ContextInputError as exc:
+        print(f"没存: {exc}")
+        return 1
+    except store.ContextBusy as exc:
+        print(f"没存: {exc}")
+        return 1
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    print(f"最后一段进来 {store.CONTEXT_DEBOUNCE_SEC} 秒之后, 三省六部的 worker 会把这一版整理成卡(几分钟); "
+          "context-show 看, context-list 看状态。")
+    return 0
+
+
+def _context_show(core, sb, args) -> int:
+    from . import context, store
+    try:
+        row = store.context_row(sb, args.project, args.version)
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    if row is None:
+        print("没有这一版。" if args.version is not None else "这个项目还没有整理好的背景卡(context-list 看各版状态)。")
+        return 1
+    card = row.get("card")
+    d = context.describe(card) if card is not None else {"valid": False}
+    print(f"v{row.get('version')}  {row.get('status')}  品类 {d.get('category') or '-'}({d.get('basis') or '-'})"
+          f"  事实 {d.get('facts', 0)}  红线 {d.get('red_lines', 0)}  方向 {d.get('directions', 0)}"
+          f"  资料没写的 {d.get('gaps', 0)}  整理好 {row.get('ready_at') or '-'}")
+    if card is None:
+        print(f"还没有卡(失败类别: {row.get('error_class') or '-'})")
+        return 0
+    if args.json:
+        _print(card)
+    problems = context.validate(card)
+    if problems:
+        print("⚠️ 这张卡不合格, 简报里不会带它(fail closed): " + ", ".join(problems[:20]))
+    else:
+        text = context.render(card, args.level, version=row.get("version"), built_at=row.get("ready_at"))
+        print(f"\n── {args.level} 版({len(text or '')} 字, 上限 {context.CAPS[args.level]}) ──\n{text}")
+    for key in ("review", "run"):
+        if row.get(key):
+            print(f"\n{key}: " + json.dumps(row[key], ensure_ascii=False, default=str))
+    return 0
+
+
+def _context_list(core, sb, args) -> int:
+    from . import context, store
+    try:
+        rows = store.list_contexts(sb, args.project, limit=args.limit)
+        counts = store.context_counts(sb) if not args.project else None
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    if counts:
+        print("各状态: " + "  ".join(f"{k} {v}" for k, v in counts["by_status"].items())
+              + f"  有整理好的卡的项目 {counts['projects_ready']} 个")
+    for r in rows:
+        d = context.describe(r.get("card")) if r.get("card") is not None else {}
+        parts = r.get("parts") if isinstance(r.get("parts"), list) else []
+        chars = sum(int(p.get("chars") or 0) for p in parts if isinstance(p, dict))
+        cat = d.get("category") or "-"
+        print(f"{r.get('project_id')}  v{r.get('version')}  {r.get('status'):8s}  品类 {cat}({d.get('basis') or '-'})"
+              f"{'' if d.get('valid', True) else ' 卡不合格'}  {len(parts)} 段 {chars} 字"
+              f"  建于 {str(r.get('created_at') or '')[:16]}  {r.get('error_class') or ''}".rstrip())
+    if not rows:
+        print("还没有任何一版。")
+    return 0
+
+
+def _context_retire(core, sb, args) -> int:
+    from . import store
+    try:
+        out = store.retire_context(sb, args.project, args.version)
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    if out is None:
+        print(f"没退: v{args.version} 不存在、已经退掉了, 或者刚被改了状态(context-list 看一眼)。")
+        return 1
+    print(f"v{out['version']} 退掉了(原来是 {out['was']})。简报最多十分钟后改用上一版整理好的卡(没有就不带卡)。")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="deskcore", description="写作台内核 CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1306,6 +1504,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project", default=None, help="只看这一个写作台项目(uuid); 不给就全部")
     p.add_argument("--json", action="store_true")
 
+    # 项目背景卡(migrations/024, §3.45): 运维命令, 同 delivery-format 不要 --user。资料只从本地文件读, 文件不许在 git 工作树里
+    p = sub.add_parser("context-submit", help="存一份资料成项目背景卡的一版, 等三省六部整理(只打印段数和字数)")
+    p.add_argument("--project", required=True)
+    p.add_argument("--file", required=True, help="资料: UTF-8 纯文本, 放在任何 git 工作树外面")
+    p.add_argument("--direction-file", default=None, help="策略方向(可选), 同样放在工作树外面")
+    p = sub.add_parser("context-show", help="打印一版背景卡(只打到屏幕上); 不给 --version 是简报现在用的那一版")
+    p.add_argument("--project", required=True)
+    p.add_argument("--version", type=int, default=None)
+    p.add_argument("--level", choices=("full", "compact", "show"), default="show")
+    p.add_argument("--json", action="store_true", help="另外打印卡的 JSON 原样")
+    p = sub.add_parser("context-list", help="背景卡各版的状态、版本、建议的品类(没有资料的字)")
+    p.add_argument("--project", default=None)
+    p.add_argument("--limit", type=int, default=50)
+    p = sub.add_parser("context-retire", help="退掉一版背景卡(简报回到上一版整理好的; 不删)")
+    p.add_argument("--project", required=True)
+    p.add_argument("--version", type=int, required=True)
+
     args = ap.parse_args(argv)
     # 命令行起的都没有 HTTP 调用方: 这期间建的 batch(ingest、每晚 tv-sync 的补录)记成 server_job(clientmark, docs/deskcore.md
     # §3.37)。进程级的默认、退出时还原 —— tv-sync 起的线程池拿不到 contextvar; 用例里连着调几次 main 也串不了
@@ -1372,6 +1587,14 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return _draw_report(sb, args)
     if args.cmd == "lesson-exposure":
         return _lesson_exposure(sb, args)
+    if args.cmd == "context-submit":
+        return _context_submit(core, sb, args)
+    if args.cmd == "context-show":
+        return _context_show(core, sb, args)
+    if args.cmd == "context-list":
+        return _context_list(core, sb, args)
+    if args.cmd == "context-retire":
+        return _context_retire(core, sb, args)
     if args.cmd == "projects":
         _print(core.list_projects(sb, user_id=args.user, include_archived=args.include_archived))
     elif args.cmd == "open":

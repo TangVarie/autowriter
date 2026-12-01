@@ -159,6 +159,46 @@ def payload(hs) -> str:
                         "title_embedding": None}], ensure_ascii=False)
 
 
+def _check_project_context() -> int:
+    """024: 同一个项目最多一行 pending、最多一行 building(两条部分唯一索引真的挡); error_class 存不进句子;
+    materials 超过 40000 字写不进去。全在一个事务里做、最后回滚, 不留行。"""
+    bad = 0
+    pid = "44444444-4444-4444-4444-444444444444"
+
+    def attempt(stmt: str) -> bool:
+        """这一句在一个回滚掉的事务里能不能执行成功(先建项目和一行 pending)。"""
+        body = ("BEGIN; "
+                f"INSERT INTO autowriter.projects (id, owner_id, name) VALUES ('{pid}', '{UID}', '背景卡'); "
+                "INSERT INTO autowriter.project_context (project_id, version, status, materials) "
+                f"VALUES ('{pid}', 1, 'pending', 'x'); " + stmt + " ROLLBACK;")
+        r = subprocess.run(_psql() + ["-q", "-c", body], capture_output=True, text=True)
+        return r.returncode == 0
+
+    cases = [
+        ("第二行 pending", f"INSERT INTO autowriter.project_context (project_id, version, status) VALUES ('{pid}', 2, 'pending');", False),
+        ("一行 pending + 一行 building", f"INSERT INTO autowriter.project_context (project_id, version, status) VALUES ('{pid}', 2, 'building');", True),
+        ("第二行 building", f"INSERT INTO autowriter.project_context (project_id, version, status) VALUES ('{pid}', 2, 'building'), ('{pid}', 3, 'building');", False),
+        ("同一个版本号", f"INSERT INTO autowriter.project_context (project_id, version, status) VALUES ('{pid}', 1, 'ready');", False),
+        ("error_class 是一句话", f"UPDATE autowriter.project_context SET error_class = 'Timeout: 资料 abc' WHERE project_id = '{pid}';", False),
+        ("error_class 是类别", f"UPDATE autowriter.project_context SET error_class = 'content_filter' WHERE project_id = '{pid}';", True),
+        ("状态不在五种里", f"UPDATE autowriter.project_context SET status = 'done' WHERE project_id = '{pid}';", False),
+        ("资料超过 40000 字", f"UPDATE autowriter.project_context SET materials = repeat('字', 40001) WHERE project_id = '{pid}';", False),
+        ("资料正好 40000 字", f"UPDATE autowriter.project_context SET materials = repeat('字', 40000) WHERE project_id = '{pid}';", True),
+        ("项目删了随项目级联删", f"DELETE FROM autowriter.projects WHERE id = '{pid}';", True),
+    ]
+    for why, stmt, want in cases:
+        if attempt(stmt) is not want:
+            print(f"  [FAIL] 024 project_context: {why} —— 期望{'能' if want else '不能'}写进去")
+            bad += 1
+    if sql(f"SELECT count(*) FROM autowriter.project_context WHERE project_id = '{pid}';") != "0":
+        print("  [FAIL] 024 的检查留下了行(该全回滚)")
+        bad += 1
+    if not bad:
+        print(f"  ✓ 024 project_context: {len(cases)} 种写法该挡的挡、该过的过(一个项目一行攒着、一行整理中; "
+              "失败只存类别; 资料 ≤ 40000 字; 随项目级联删)")
+    return bad
+
+
 def main() -> int:
     bad = 0
 
@@ -178,7 +218,8 @@ def main() -> int:
                 "draft_fingerprints", "angle_ledger",
                 "tv_project_map", "tv_note_links", "ingest_locks",    # 009
                 "rule_compiles",                                      # 015
-                "draft_snapshots"):                                   # 018
+                "draft_snapshots",                                    # 018
+                "project_context"):                                   # 024
         n = sql("SELECT count(*) FROM information_schema.tables "
                 f"WHERE table_schema='autowriter' AND table_name='{tbl}';")
         if n != "1":
@@ -364,6 +405,9 @@ def main() -> int:
     # 断言的是【不变量】而不是名单: 问"autowriter 下还有谁漏了", 不问"我列的这
     # 几张对不对"。以后加表忘了发 GRANT, 这条自己会红, 不需要谁想起来更新名单。
     needed = ("SELECT", "INSERT", "UPDATE", "DELETE")
+    # 024 的 project_context 存的是客户资料原文: 故意只给 SELECT / INSERT / UPDATE(不要的版本改成 retired, 项目删了随项目
+    # 级联删)。只有这一张例外, 而且反过来钉: 它必须有那三个、必须**没有** DELETE —— 谁顺手补了 DELETE, 这里一样红。
+    no_delete = ("project_context",)
     rows = sql(
         "SELECT c.relname || '|' || "
         + " || ',' || ".join(
@@ -371,6 +415,7 @@ def main() -> int:
             f" THEN '' ELSE '{p}' END)" for p in needed)
         + " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
           "WHERE n.nspname='autowriter' AND c.relkind='r' "
+          "AND c.relname NOT IN (" + ", ".join(f"'{t}'" for t in no_delete) + ") "
           "AND NOT (" + " AND ".join(
               f"has_table_privilege('service_role', c.oid, '{p}')"
               for p in needed) + ") ORDER BY c.relname;")
@@ -387,7 +432,19 @@ def main() -> int:
                     "ON n.oid=c.relnamespace WHERE n.nspname='autowriter' "
                     "AND c.relkind='r';")
         print(f"  ✓ autowriter 下全部 {n_tbl} 张表都对 service_role 有 "
-              "SELECT/INSERT/UPDATE/DELETE(建表 ≠ 能访问, 2026-08-26 的教训)")
+              "SELECT/INSERT/UPDATE/DELETE(建表 ≠ 能访问, 2026-08-26 的教训; "
+              f"{', '.join(no_delete)} 故意没有 DELETE, 下一条单独查)")
+    for tbl in no_delete:
+        got = sql("SELECT string_agg(p || '=' || has_table_privilege('service_role', 'autowriter." + tbl + "', p)::text, ',' "
+                  "ORDER BY p) FROM unnest(array['DELETE','INSERT','SELECT','UPDATE']) p;")
+        if got != "DELETE=false,INSERT=true,SELECT=true,UPDATE=true":
+            print(f"  [FAIL] autowriter.{tbl} 该是 SELECT/INSERT/UPDATE 有、DELETE 没有(024), 得到 {got!r}")
+            bad += 1
+        for role in ("anon", "authenticated"):
+            if sql(f"SELECT has_table_privilege('{role}', 'autowriter.{tbl}', 'SELECT');") != "f":
+                print(f"  [FAIL] {role} 能读 autowriter.{tbl}(客户资料原文)")
+                bad += 1
+    bad += _check_project_context()
 
     # ── ②' 每张表都要开 RLS ───────────────────────────────────────
     # 009 建了三张表, 发了 GRANT, 忘了 ENABLE ROW LEVEL SECURITY —— 本 schema 其他

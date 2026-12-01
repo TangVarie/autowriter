@@ -73,6 +73,7 @@ deskcore/
 ├── rulecheck.py    带 check 的规则逐篇代码查(纯函数, 2026-10-20, 见 docs/deskcore.md §3.10)
 ├── rulecompile.py  Jev 编译规则的结果: sha / 发给 Jev 的形状 / 拼题库 / 读答案(纯函数, 2026-10-20, D-121, 见 docs/deskcore.md §3.11)
 ├── structure.py    简报里的 recent_structure: 问哪几题、怎么算扎堆(纯函数, 2026-10-20, 见 docs/deskcore.md §3.1)
+├── context.py      项目背景卡 ctx_card_v1: 校验 / 渲染(full ≤1200, compact ≤500) / 给馆员的那一行(纯函数, 2026-12-01, §3.45)
 ├── vocab.py        闭集: essence 来自 vendor JSON, surface 引用 generator.py
 ├── identity.py     API key → user_id, 「个人风格私有」的前提
 ├── tools.py        MCP 工具面, docstring 是给模型看的
@@ -125,6 +126,7 @@ n-gram bottom-k 截断的内容稳定性、正例多样性上限、`angle_key` �
 | `lesson-exposure --days 90 [--project <uuid>] [--json]` | **只读。** 经验卡的曝光读数（2026-11-15）：每张卡、每条已验证规律被几批稿子看到过，那几批里发出去几篇、几篇起量；只有 id 和计数。是曝光不是归因，各行不能相加（`docs/deskcore.md` §3.33） |
 | `draw-report --days 28 [--project <uuid>] [--json]` | **只读。** 发牌的读数：来源 × 项目 × 周的写了 / 发了 / 留着 / 撞车、试新牌对比和健康度；2026-11-11 起多三项「牌面对不对得上」（牌面的内容形式、情绪杠杆对发出去那篇的 TV 标签，牌面的标题句式对 Jev 答的「标题是不是问句」），每个比例旁边带碰巧一样的比例（`docs/deskcore.md` §3.28）。只有计数和比率，不取标题和正文 |
 | `compile-rules (--project <uuid> \| --all) [--force] [--dry-run]` | 把规则池里还没编的规则交给 Jev 编成写后检查（`check_rules` 用），结果缓存进 `rule_compiles`；已编过的（规则 id + 原文 sha 都没变）不再发；`--all` 一次运行里 owner 的 global 规则只发一次（`--force` 也是）。先 `--dry-run` 看要编几条（和真编同一个结局：没接 tv-map / 没配 `JUDGE_*` 照样报 ✗）。后台也会自己补编，这个命令是上线时补一遍（先关 `RULE_COMPILE_AUTO`，见 runbook §1.11）、或 Jev 改了编译之后 `--force` 用。一个项目一行计数，有项目没编成退出码 1；一批读超时就不再发后面几批，`--all` 也不再试后面的项目（列出来），Jev 恢复后再跑（2026-10-20，D-121）。没编出来的规则当场拆成每次 ≤ 3 条各重发一次，重发还失败的才算失败（2026-11-11） |
+| `context-submit --project <uuid> --file 资料.txt [--direction-file 方向.txt]` / `context-show` / `context-list` / `context-retire --version N` | 项目背景卡（2026-12-01，`migrations/024`）：负责人存一份资料等三省六部整理、看卡、看各版状态、退掉一版。资料文件**不许在任何 git 工作树里**（本仓和 TV 都是公开仓）；`context-submit` 只打印段数和字数，`context-show` 只打到屏幕上，`context-list` 只有状态、版本、建议的品类和计数（`docs/deskcore.md` §3.45、runbook §1.20） |
 | `sync-skill [--check]` | **不连库。** 改了 `protocol.md` 之后跑，把正文接进 `skills/…/SKILL.md`；`--check` 只比对，给 CI 用。两边不一致时 `test_protocol_tool.py` 会红 |
 
 另有 `health` / `projects` / `open` / `draw` / `check` 几个只读的手动验证入口。完整参数与验收判据见 runbook §2。

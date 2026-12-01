@@ -5128,3 +5128,264 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
     if isinstance(data, list):
         data = data[0] if data else False
     return bool(data)
+
+
+# ── 项目背景卡(migrations/024, 2026-12-01 owner 定; docs/deskcore.md §3.45) ───────────────────────────────────────
+# 团队贴的资料一版一行存进 autowriter.project_context, 三省六部的 worker 整理成卡(deskcore/context.py 是卡的格式和渲染)。
+# 这里只存资料、读卡: 写作台一次模型都不调。几条规矩:
+#   · 资料原样存(只去掉首尾空白)。一段 ≤ CONTEXT_PART_MAX_CHARS; 一版最多 CONTEXT_PARTS_MAX 段、拼起来 ≤
+#     CONTEXT_MATERIALS_MAX_CHARS。超了整段不收(ContextInputError, 一行不写), 不截断 —— 截掉的那半可能正是红线;
+#   · 同一段(sha256)已经在最新那一版里(攒着的 / 整理中的 / 整理好的)就不再存, 回 duplicate: 写手换个对话把同一份 brief
+#     再贴一遍, 不该再花一次整理的钱。最新那一版是整理失败的, 再贴同一段算重试;
+#   · 有攒着的一版(pending)就并进去; 没有就开新的一版: 版本号 = 这个项目用过的最大版本号 + 1, 先把上一版(整理中 / 整理好的 /
+#     失败的, 不算退掉的)的资料带过来(carried), 再接上这一段 —— 只贴一段补充, 新卡也照全部资料整理。放不下时先丢最早
+#     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒;
+#   · 每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理;
+#   · 并进 pending 是比较并替换(materials_sha 没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
+#   · 日志里只有版本号、段数、字数、sha 的前 8 位, 没有资料的字。
+CONTEXT_TABLE = "project_context"
+CONTEXT_PART_MAX_CHARS = 12000
+CONTEXT_PARTS_MAX = 4
+CONTEXT_MATERIALS_MAX_CHARS = 40000
+CONTEXT_DIRECTION_MAX_CHARS = 2000
+CONTEXT_DEBOUNCE_SEC = 90
+CONTEXT_PART_SEP = "\n\n"
+CONTEXT_STATUSES = ("pending", "building", "ready", "failed", "retired")
+CONTEXT_OPEN = ("pending", "building")
+CONTEXT_LIVE = ("pending", "building", "ready", "failed")
+CONTEXT_SOURCES = ("tool", "cli")
+CONTEXT_RETRIES = 3
+_CONTEXT_SRC_COLS = "id, project_id, version, status, materials, parts, direction, materials_sha"
+_CONTEXT_READ_COLS = "id, project_id, version, status, card, error_class, created_at, ready_at"
+CONTEXT_LIST_COLS = ("id, project_id, version, status, parts, card, attempts, error_class, "
+                     "created_at, updated_at, ready_at, retired_at")
+CONTEXT_SHOW_COLS = ("id, project_id, version, status, parts, direction, card, review, run, attempts, error_class, "
+                     "created_at, updated_at, ready_at, retired_at")
+
+
+class ContextInputError(ValueError):
+    """贴来的资料不收(空 / 一段太长 / 一版的段数或字数超了 / 方向太长)。一行没写。工具层映成 400(InvalidInput)。
+    话是说给写手的, 不带资料原文。"""
+
+
+class ContextBusy(RuntimeError):
+    """同一个项目同时有几次在存资料, 重试 CONTEXT_RETRIES 次还是撞上。这一段没写进去, 稍后再贴一次。"""
+
+
+def context_table_missing(exc: Exception) -> bool:
+    """024 没跑(点名 project_context 的缺表报错)。只认这张表 —— 别的缺表 / 权限 / 连接错误照旧当故障。"""
+    msg = str(exc).lower()
+    return CONTEXT_TABLE in msg and ("pgrst205" in msg or "does not exist" in msg)
+
+
+def _unique_violation(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "23505" in msg or "duplicate key" in msg
+
+
+def _sha256(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _context_parts(row: dict | None) -> list[tuple[dict, str]]:
+    """一行的资料按段切回来: [(这一段的记录, 这一段的原文)]。记录和原文对不上(位置越界、字数不符、sha 不符)的那一段不要 ——
+    宁可少带一段, 不把拼错的字带进下一版。"""
+    if not row:
+        return []
+    materials = row.get("materials") or ""
+    parts = row.get("parts")
+    if isinstance(parts, str):
+        try:
+            parts = json.loads(parts)
+        except ValueError:
+            parts = []
+    out = []
+    for p in parts if isinstance(parts, list) else []:
+        if not isinstance(p, dict):
+            continue
+        try:
+            start, n = int(p.get("offset")), int(p.get("chars"))
+        except (TypeError, ValueError):
+            continue
+        text = materials[start:start + n] if 0 <= start and 0 < n else ""
+        if len(text) == n and _sha256(text) == p.get("sha"):
+            out.append((dict(p), text))
+    return out
+
+
+def _context_join(entries: list[tuple[dict, str]]) -> tuple[str, list[dict]]:
+    texts, parts, pos = [], [], 0
+    for meta, text in entries:
+        if texts:
+            pos += len(CONTEXT_PART_SEP)
+        parts.append({**{k: meta[k] for k in ("sha", "at", "src") if k in meta},
+                      "chars": len(text), "offset": pos, "carried": bool(meta.get("carried"))})
+        texts.append(text)
+        pos += len(text)
+    return CONTEXT_PART_SEP.join(texts), parts
+
+
+def _context_fit(entries: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
+    """放进一版的上限(段数、拼起来的字数)。先丢最早带过来的(carried); 这一次贴的放不下就拒。"""
+    def fits(es):
+        return (len(es) <= CONTEXT_PARTS_MAX
+                and len(CONTEXT_PART_SEP.join(t for _m, t in es)) <= CONTEXT_MATERIALS_MAX_CHARS)
+    entries = list(entries)
+    while not fits(entries):
+        i = next((k for k, (m, _t) in enumerate(entries) if m.get("carried")), None)
+        if i is None:
+            fresh = len(entries)
+            chars = len(CONTEXT_PART_SEP.join(t for _m, t in entries))
+            raise ContextInputError(
+                f"这一版的资料放不下了: 加上这一段一共 {fresh} 段、{chars} 字, 一版最多 {CONTEXT_PARTS_MAX} 段、"
+                f"{CONTEXT_MATERIALS_MAX_CHARS} 字。这一段没存; 已经存下的照样会整理成卡。还有要补的, 等这一版整理好"
+                "(几分钟)之后再贴, 那时会开新的一版。")
+        del entries[i]
+    return entries
+
+
+def _context_live_rows(sb, project_id: str) -> list[dict]:
+    return list((sb.table(CONTEXT_TABLE).select(_CONTEXT_SRC_COLS)
+                 .eq("project_id", project_id).in_("status", list(CONTEXT_LIVE))
+                 .order("version", desc=True).limit(6).execute()).data or [])
+
+
+def _context_max_version(sb, project_id: str) -> int:
+    rows = (sb.table(CONTEXT_TABLE).select("version").eq("project_id", project_id)
+            .order("version", desc=True).limit(1).execute()).data or []
+    try:
+        return int(rows[0]["version"]) if rows else 0
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", source: str = "tool",
+                        now: datetime | None = None) -> dict:
+    """存一段资料(见上面那段规矩)。回执只有数: ``{version, part, parts, received_chars, total_chars, carried, status,
+    duplicate}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) / building /
+    ready(重复的那一段已经在整理中 / 整理好的那一版里)。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛
+    (缺表由调用方用 context_table_missing 认)。"""
+    text = (text or "").strip()
+    direction = (direction or "").strip()
+    if not text:
+        raise ContextInputError("资料是空的, 没有存。")
+    if len(text) > CONTEXT_PART_MAX_CHARS:
+        raise ContextInputError(
+            f"这一段 {len(text)} 字, 一段最多 {CONTEXT_PART_MAX_CHARS} 字。这一段没存: 分成几段、每段不超过 "
+            f"{CONTEXT_PART_MAX_CHARS} 字, 一段一段原样贴(一版最多 {CONTEXT_PARTS_MAX} 段)。")
+    if len(direction) > CONTEXT_DIRECTION_MAX_CHARS:
+        raise ContextInputError(f"策略方向 {len(direction)} 字, 最多 {CONTEXT_DIRECTION_MAX_CHARS} 字。这一段没存: "
+                                "方向写短一点, 长的那部分当资料贴。")
+    source = source if source in CONTEXT_SOURCES else "tool"
+    sha = _sha256(text)
+    for _attempt in range(CONTEXT_RETRIES):
+        rows = _context_live_rows(sb, project_id)
+        newest = rows[0] if rows else None
+        if newest and newest.get("status") in ("pending", "building", "ready") and any(
+                m.get("sha") == sha for m, _t in _context_parts(newest)):
+            logger.info("context part duplicate (project=%s version=%s sha=%s)",
+                        project_id, newest.get("version"), sha[:8])
+            entries = _context_parts(newest)
+            return {"version": newest.get("version"), "part": None, "parts": len(entries),
+                    "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
+                    "carried": sum(1 for m, _t in entries if m.get("carried")),
+                    "status": "queued" if newest.get("status") == "pending" else newest.get("status"),
+                    "duplicate": True}
+        at = now or datetime.now(timezone.utc)
+        meta = {"sha": sha, "at": at.isoformat(timespec="seconds"), "src": source, "carried": False}
+        pending = newest if newest and newest.get("status") == "pending" else None
+        if pending:
+            entries = _context_fit(_context_parts(pending) + [(meta, text)])
+        else:
+            # 上一版里和这一段一样的那段不再带(失败之后原样再贴一次: 新的一版里只有一份)
+            carried = [({**m, "carried": True}, t) for m, t in _context_parts(newest) if m.get("sha") != sha]
+            entries = _context_fit(carried + [(meta, text)])
+        materials, parts = _context_join(entries)
+        fresh = [p for p in parts if not p.get("carried")]
+        payload = {"materials": materials, "parts": parts, "materials_sha": _sha256(materials),
+                   "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat(),
+                   "updated_at": at.isoformat()}
+        if pending:
+            if direction:
+                payload["direction"] = direction
+            res = (sb.table(CONTEXT_TABLE).update(payload)
+                   .eq("id", pending["id"]).eq("status", "pending")
+                   .eq("materials_sha", pending.get("materials_sha") or "").execute())
+            if not (res.data or []):
+                continue                                # 别人刚并进去一段, 或者 worker 刚领走: 重读再来
+            version = pending.get("version")
+        else:
+            version = max(_context_max_version(sb, project_id), 0) + 1
+            payload.update({"project_id": project_id, "version": version, "status": "pending",
+                            "direction": direction or ((newest or {}).get("direction") or "")})
+            try:
+                sb.table(CONTEXT_TABLE).insert(payload).execute()
+            except Exception as exc:                    # noqa: BLE001
+                if _unique_violation(exc):
+                    continue                            # 同一个项目同时开了一版(或者版本号撞了): 重读再来
+                raise
+        logger.info("context part stored (project=%s version=%s part=%d/%d chars=%d total=%d sha=%s)",
+                    project_id, version, len(fresh), len(parts), len(text), len(materials), sha[:8])
+        return {"version": version, "part": len(fresh), "parts": len(parts), "received_chars": len(text),
+                "total_chars": len(materials), "carried": len(parts) - len(fresh), "status": "queued",
+                "duplicate": False}
+    raise ContextBusy("这个项目同时有几次在存资料, 这一段没存上; 稍后原样再贴一次。")
+
+
+def current_context(sb, project_id: str) -> dict:
+    """这个项目现在的背景卡: ``{"ready": 最新的一版整理好的(不算退掉的) | None, "open": 攒着 / 整理中的那一版 | None,
+    "failed": 比 ready 新的那一版失败的 | None}``。每一项只有 id / 版本 / 状态 / 卡 / 失败类别 / 时刻, 不带资料原文。
+    异常原样上抛(缺表由调用方用 context_table_missing 认)。"""
+    rows = list((sb.table(CONTEXT_TABLE).select(_CONTEXT_READ_COLS)
+                 .eq("project_id", project_id).in_("status", list(CONTEXT_LIVE))
+                 .order("version", desc=True).limit(8).execute()).data or [])
+    ready = next((r for r in rows if r.get("status") == "ready"), None)
+    opened = next((r for r in rows if r.get("status") in CONTEXT_OPEN), None)
+    floor = int((ready or {}).get("version") or 0)
+    failed = next((r for r in rows if r.get("status") == "failed" and int(r.get("version") or 0) > floor), None)
+    return {"ready": ready, "open": opened, "failed": failed}
+
+
+def context_row(sb, project_id: str, version: int | None = None) -> dict | None:
+    """一版(不给版本号就是最新的一版整理好的)。CONTEXT_SHOW_COLS, 不带资料原文。没有回 None。"""
+    q = sb.table(CONTEXT_TABLE).select(CONTEXT_SHOW_COLS).eq("project_id", project_id)
+    q = q.eq("version", int(version)) if version is not None else q.eq("status", "ready")
+    rows = (q.order("version", desc=True).limit(1).execute()).data or []
+    return rows[0] if rows else None
+
+
+def retire_context(sb, project_id: str, version: int, *, now: datetime | None = None) -> dict | None:
+    """把一版改成 retired(退掉; 简报回到上一版整理好的)。比较并替换: 读到什么状态就只在还是那个状态时改。
+    回 ``{"version", "was"}``; 没有这一版 / 已经退掉 / 刚被改了状态 → None。不删行(这张表不授 DELETE)。"""
+    rows = (sb.table(CONTEXT_TABLE).select("id, version, status").eq("project_id", project_id)
+            .eq("version", int(version)).limit(1).execute()).data or []
+    if not rows or rows[0].get("status") == "retired":
+        return None
+    at = (now or datetime.now(timezone.utc)).isoformat()
+    res = (sb.table(CONTEXT_TABLE).update({"status": "retired", "retired_at": at, "updated_at": at})
+           .eq("id", rows[0]["id"]).eq("status", rows[0]["status"]).execute())
+    if not (res.data or []):
+        return None
+    logger.info("context retired (project=%s version=%s was=%s)", project_id, version, rows[0]["status"])
+    return {"version": int(version), "was": rows[0]["status"]}
+
+
+def list_contexts(sb, project_id: str | None = None, *, limit: int = 200) -> list[dict]:
+    """各版的清单(CONTEXT_LIST_COLS, 不带资料原文), 新的在前。``project_id`` 不给就是所有项目。"""
+    q = sb.table(CONTEXT_TABLE).select(CONTEXT_LIST_COLS)
+    if project_id:
+        q = q.eq("project_id", project_id)
+    return list((q.order("created_at", desc=True).limit(int(limit)).execute()).data or [])
+
+
+def context_counts(sb) -> dict:
+    """/health 和 CLI 用的计数: ``{"rows", "by_status": {状态: 行数}, "projects_ready": 有整理好的卡的项目数}``。只有数。"""
+    rows = _paged(lambda lo, n: sb.table(CONTEXT_TABLE).select("project_id, status")
+                  .order("created_at").range(lo, lo + n - 1), hard_cap=20000)
+    by = {s: 0 for s in CONTEXT_STATUSES}
+    for r in rows:
+        if r.get("status") in by:
+            by[r["status"]] += 1
+    return {"rows": len(rows), "by_status": by,
+            "projects_ready": len({r.get("project_id") for r in rows if r.get("status") == "ready"})}

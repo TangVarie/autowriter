@@ -33,9 +33,9 @@ open('deskcore/vendor/controlled_vocab_v0_2.json.sha256','w').write(hashlib.sha2
 git diff deskcore/vendor/controlled_vocab_v0_2.json
 ```
 
-`vocab.py` 是**硬取键**的：`sets` 下那八个集合（`emotional_lever` / `emotional_valence` /
+`vocab.py` 是**硬取键**的：`sets` 下那九个集合（`emotional_lever` / `emotional_valence` /
 `emotional_intensity` / `human_truth_archetype` / `trend_dependencies` / `content_format` /
-`target_audience` / `intent`）、`trend_dependencies.exclusive_value`、
+`target_audience` / `intent` / `category`，最后这个是项目背景卡用的品类）、`trend_dependencies.exclusive_value`、
 `derivations.lever_to_valence`、`boundary_rules.rules`——少任意一个，`import deskcore.vocab`
 当场 KeyError，服务、CLI、测试全起不来。所以上游动了结构就得同步改 `deskcore/vocab.py`
 （`surface_decay` 是 `.get` 取的，缺了不炸）。唯一一次真跑过这个流程（`cb2d340`）正是如此：

@@ -7893,6 +7893,8 @@ MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
 # 022 给 draft_snapshots 加 lesson_exposure(这次查重的那一场看到了哪几张经验卡、哪几条规律)。列探得到。
 MIGRATION_LESSON_EXPOSURE = "022_lesson_exposure.sql"
+# 024 建 project_context(项目背景卡: 团队贴的资料一版一行, 三省六部整理成卡)。表探得到。
+MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -8337,6 +8339,16 @@ def migration_state(client) -> dict:
          "可降级: check_drafts 记底稿时发现没有这一列就去掉它再写一次(服务日志里警告一次), 底稿和 022 之前一模一样; "
          "tv-sync 读底稿退回原来那几列。存档的批次照样在 batches.params 里记, 只有「只查了重、没存档就发出去」的稿子"
          "转正时带不上这一场看到了哪几张卡。跑了之后最多十分钟自动用上, 不用重新部署")
+
+    # ── 024: 项目背景卡(团队贴的资料 + 整理好的卡, 一版一行)。只读一行的几列, 不碰资料原文那一列 ──
+    state, note = _probe_ok(lambda: client.table("project_context")
+                            .select("id, project_id, version, status, card").limit(1).execute(),
+                            predicate=store.schema_object_missing)
+    if state == "denied":
+        state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 024(它自己带 GRANT, 不是 007)。" + note
+    _add(MIGRATION_PROJECT_CONTEXT, "表 project_context", state, note,
+         "可降级: 没有项目背景卡, 简报照旧(读不到这张表就当没有卡, 日志里警告一次); 资料存不进来, CLI 的 context-* "
+         "命令说表还没建、退出码 1。跑了之后不用重新部署")
 
     # ── 023: 查重的两个函数不许走全表顺序扫描。只加了函数的计划器开关, 调用侧看跑没跑过完全一样 —— 与 019 同类,
     #    如实报 unprobeable 并交出 SQL。缺席时结论不变, 但大一点的批会超时、查重报错(写手那边照协议停下)。

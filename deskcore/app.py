@@ -749,6 +749,38 @@ def _leak_cached() -> dict:
         _leak_inflight.release()
 
 
+# 项目背景卡的计数(migrations/024, §3.45): 各状态几版、几个项目有整理好的卡。只有数 —— /health 不鉴权, 不回项目、
+# 不回卡上的任何字。和漏斗同一套护栏: 成功缓存 60 秒、失败 30 秒, 同一时刻只扫一次。不进顶层 ok(表没建只是没有卡)。
+_context_health_cache: dict = {"at": 0.0, "value": None}
+_context_health_inflight = __import__("threading").Lock()
+
+
+def _context_health_cached() -> dict:
+    import time
+    from . import store
+    now = time.monotonic()
+    cached = _context_health_cache["value"]
+    if cached is not None and now - _context_health_cache["at"] < cached.get("_ttl", _LEAK_TTL_SEC):
+        return {k: v for k, v in cached.items() if k != "_ttl"}
+    if not _context_health_inflight.acquire(blocking=False):
+        return ({k: v for k, v in cached.items() if k != "_ttl"} if cached is not None
+                else {"ok": None, "note": "上一次计数还没回来, 本次不重复读"})
+    try:
+        try:
+            value = {"ok": True, **store.context_counts(_health_probe_client()), "_ttl": _LEAK_TTL_SEC}
+        except Exception as exc:  # noqa: BLE001
+            missing = store.context_table_missing(exc)
+            if not missing:
+                logger.warning("context counts probe failed: %s", type(exc).__name__)
+            value = {"ok": None, "_ttl": _LEAK_FAIL_TTL_SEC,
+                     "note": ("表还没建(migrations/024 没跑), 没有项目背景卡" if missing
+                              else f"读不到({type(exc).__name__}), {_LEAK_FAIL_TTL_SEC:g}s 内不再重试")}
+        _context_health_cache.update(at=time.monotonic(), value=value)
+        return {k: v for k, v in value.items() if k != "_ttl"}
+    finally:
+        _context_health_inflight.release()
+
+
 async def _collect_health() -> dict:
     """算出那份健康回显。``/health`` 与 ``/ready`` **共用这一份**。
 
@@ -810,6 +842,12 @@ async def _collect_health() -> dict:
             f"探不到(超时 >{_HEALTH_PROBE_TIMEOUT:g}s), 见日志"))
     else:
         pipeline = _leak_unavailable("库探测没过, 本次跳过漏斗")
+    # 项目背景卡的计数: 同一条纪律, 库探测没过就不读
+    if db_ok:
+        context_counts = await _probe(_context_health_cached, {
+            "ok": None, "note": f"读不到(超时 >{_HEALTH_PROBE_TIMEOUT:g}s), 见日志"})
+    else:
+        context_counts = {"ok": None, "note": "库探测没过, 本次跳过"}
 
     return {
         "ok": db_ok and vocab_ok and auth_ok,
@@ -863,6 +901,8 @@ async def _collect_health() -> dict:
             # 反映 ok 的, 用 ``/ready`` —— 它不 ready 时返 503。
             "auth": {"ok": auth_ok, "note": auth_note},
             "pipeline": pipeline,
+            # 项目背景卡(§3.45): 各状态几版、几个项目有整理好的卡。只有数; 不进顶层 ok
+            "project_context": context_counts,
             "anonymous_allowed": identity.anonymous_allowed(),
             # 这两条口径配错时的表现都是【客户端侧的传输层错误】, 服务端不留
             # 任何痕迹: origin 不在名单 → 浏览器报 fetch failed; host 不在名单
