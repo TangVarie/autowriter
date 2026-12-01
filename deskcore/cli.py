@@ -474,6 +474,27 @@ def _tv_resolve(core, sb, args) -> int:
     return 0 if out["resolved"] else 1
 
 
+# AU-F02b(2026-12, TV D-173 第 7 条): 改指之前配上的对照重对一次(core._repoint_selection)。默认 dry: 只读 audit_log、
+# 只报会挪哪几条, 一行都不因它多写 —— 合并后的第一个 cron 夜就只报数, 不用先改环境变量。看过清单、要挪的那一晚在 cron 服务上设
+# TV_SYNC_RECHECK_REPOINTED=apply(同 TV_SYNC_RELINK_MAX 的先例, 不改启动命令), 挪完删掉这个变量回到 dry; off = 一行 audit_log
+# 都不读。命令行 --recheck-repointed 比环境变量优先。
+TV_REPOINT_ENV = "TV_SYNC_RECHECK_REPOINTED"
+TV_REPOINT_CHOICES = ("off", "dry", "apply")
+TV_REPOINT_DEFAULT = "dry"
+
+
+def _tv_repoint_mode(args) -> str | None:
+    """这一次 tv-sync 的改指重对: None(off) / "dry" / "apply"。认不出的环境变量值按默认(dry, 不写)并提示一句。"""
+    import os
+    raw = getattr(args, "recheck_repointed", None)
+    if raw is None:
+        raw = (os.environ.get(TV_REPOINT_ENV) or "").strip().lower() or TV_REPOINT_DEFAULT
+        if raw not in TV_REPOINT_CHOICES:
+            print(f"⚠️ {TV_REPOINT_ENV}={raw!r} 认不出(只认 {' / '.join(TV_REPOINT_CHOICES)}), 按 {TV_REPOINT_DEFAULT}")
+            raw = TV_REPOINT_DEFAULT
+    return None if raw == "off" else raw
+
+
 def _tv_sync(core, sb, args) -> int:
     from . import store as S
     if not args.tv_project and not args.all:
@@ -487,10 +508,12 @@ def _tv_sync(core, sb, args) -> int:
     if getattr(args, "rescore_misses", False):
         return _tv_rescore_misses(core, sb, args, targets)
     rc = 0
+    repoint = _tv_repoint_mode(args)
     for tv in targets:
         try:
             out = core.tv_sync(sb, tv, dry_run=args.dry_run, write_tv=args.write_tv,
-                               since=args.since, rematch=args.rematch, gate_all=getattr(args, "gate_all", False))
+                               since=args.since, rematch=args.rematch, gate_all=getattr(args, "gate_all", False),
+                               recheck_repointed=repoint)
         except Exception as exc:                        # noqa: BLE001
             # 一个 TV 项目炸了(锁 / 库 / 映射), 别让 --all 把后面的项目一起跳掉: 这是
             # 每天只跑一次的 cron, 一个项目的错不该让其它项目当天一行对照都没有
@@ -619,6 +642,7 @@ def _tv_sync(core, sb, args) -> int:
                   "还会进每周摘要; 下一晚会再查。")
             rc = 1
         rc = max(rc, _print_tv_drift(out, tv))
+        rc = max(rc, _print_tv_repoint(out))
         rc = max(rc, _print_tv_gate(out))
         for smp in out["ambiguous_samples"]:
             print(f"  ? 分不出 {smp['note_id']} 「{smp['title']}」: "
@@ -636,6 +660,28 @@ def _tv_sync(core, sb, args) -> int:
                 print(f"\n查重底稿: 删了 {pruned} 行超过 {core.SNAPSHOT_RETAIN_DAYS} 天的")
         rc = max(rc, _tv_sync_reembed(core, sb))
     return rc
+
+
+def _print_tv_repoint(out: dict) -> int:
+    """改指重对(AU-F02b)的一行。没开、或这个 TV 项目一条都没选上就不提。读不到 audit_log 退出码 1(这晚没重对, 别的照常)。
+    dry 时会挪的每一条都在上面「正文核对」的 ↻ 样本里(预演全列)。"""
+    dr = out.get("drift") or {}
+    mode = dr.get("repoint_mode")
+    if not mode:
+        return 0
+    if dr.get("repoint_read_error"):
+        print(f"  ⚠️ 改指重对(AU-F02b, {mode})没做: {dr['repoint_read_error']} —— 这晚别的照常; 明晚再读。")
+        return 1
+    if not dr.get("repoint_selected"):
+        return 0
+    head = "预演, 一条都不挪" if mode == "dry" else "真挪"
+    print(f"  改指重对(AU-F02b, {head}): 改指之前配上的对照 {dr['repoint_selected']} 条, "
+          + (f"会挪 {dr.get('repoint_would_move', 0)}" if mode == "dry" else f"挪了 {dr.get('repoint_moved', 0)}")
+          + f", 不挪 {dr.get('repoint_kept', 0)}")
+    if mode == "dry" and dr.get("repoint_would_move", 0) > (dr.get("relink_max") or 0):
+        print(f"  ⚠️ apply 那晚会挪的 {dr['repoint_would_move']} 条超过每晚上限 {dr.get('relink_max')}(连同 W-34 要挪的): "
+              "一条都不会挪。看过清单都该挪, apply 那晚同时设 TV_SYNC_RELINK_MAX(runbook §1.13)。")
+    return 0
 
 
 def _print_tv_gate(out: dict) -> int:
@@ -725,7 +771,8 @@ def _print_tv_drift(out: dict, tv: str) -> int:
     """已对上的对照 TV 正文变了没有(W-34)。回这一段该给的退出码。"""
     dr = out.get("drift") or {}
     keys = ("seeded", "text_changed", "replaced", "weak_title", "kept_after_rematch", "relinked", "deferred", "blocked",
-            "clear_missed", "unverifiable", "no_body_kept", "over_cap", "fp_held", "ingested_text_changed", "ingested_seeded")
+            "clear_missed", "unverifiable", "no_body_kept", "over_cap", "fp_held", "ingested_text_changed", "ingested_seeded",
+            "repoint_would_move")
     if not any(dr.get(k) for k in keys) and not dr.get("clear_error") and not dr.get("fp_error"):
         return 0
     print(f"  正文核对: 第一次记指纹 {dr.get('seeded', 0)}, 改过字还是那一篇 {dr.get('text_changed', 0)}, "
@@ -743,8 +790,8 @@ def _print_tv_drift(out: dict, tv: str) -> int:
           + (f"; 补录的帖第一次记指纹 {dr['ingested_seeded']}" if dr.get("ingested_seeded") else "")
           + (f"; 记指纹 {dr['fp_written']} 行" if dr.get("fp_written") else ""))
     samples = dr.get("samples") or []
-    # 预演和超上限时一条不漏: 放行之前人要看全清单(review on aw#128); 平时最多 10 条
-    shown = samples if (out.get("dry_run") or dr.get("over_cap")) else samples[:10]
+    # 预演和超上限时一条不漏: 放行之前人要看全清单(review on aw#128); 改指重对的预演(AU-F02b)同样; 平时最多 10 条
+    shown = samples if (out.get("dry_run") or dr.get("over_cap") or dr.get("repoint_would_move")) else samples[:10]
     for smp in shown:
         ov = "?" if smp.get("overlap") is None else smp["overlap"]
         new = (f"{smp['new_kind']} {(smp.get('new_version') or '')[:8]}".rstrip() if smp.get("new_kind") else "—")
@@ -1177,6 +1224,10 @@ def main(argv: list[str] | None = None) -> int:
                         "(一次性; --dry-run 只算不写)")
     p.add_argument("--rescore-days", type=int, default=None,
                    help="配 --rescore-misses: 只补发布时间在近这么多天里的(不给就是全部)")
+    p.add_argument("--recheck-repointed", choices=["off", "dry", "apply"], default=None,
+                   help="AU-F02b: TV 里改指过的笔记, 改指之前配上的对照按现在的正文重对一次。dry 只报会挪哪几条(不给时按环境变量 "
+                        "TV_SYNC_RECHECK_REPOINTED, 再没有就是 dry); apply 挪(按内容的要 --write-tv, 受 TV_SYNC_RELINK_MAX 限); "
+                        "off 不读 audit_log")
     # 交付版式(2026-10-20): 模板存在 projects.default_params.delivery, score_drafts 存完档按它拼整批交付稿。
     # 运维命令, 同 backfill 不要 --user; 写手那边没有对应的工具 —— 版式是项目定的, 不该在对话里被模型改掉。只有话题那一块的
     # content / fixed 2026-11-28 起写手能在对话里改(set_delivery_tags, §3.41); tags.locked 锁住的固定话题写手去不掉, 只在这里设。

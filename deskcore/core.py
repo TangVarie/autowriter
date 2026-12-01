@@ -12498,9 +12498,54 @@ def _relink_max() -> int:
         return TV_SYNC_RELINK_MAX
 
 
+def _decision_pinned(link: dict) -> bool:
+    """人定过的对照: candidates 里有一句带 D-xxx 决策号或「人工判定」。改指重对(AU-F02b)也不碰它。"""
+    return any(isinstance(e, dict) and _PIN_RE.search(str(e.get("note") or "")) for e in (link.get("candidates") or []))
+
+
 def _pinned(link: dict) -> bool:
-    return link.get("match_kind") == "ingested" or any(
-        isinstance(e, dict) and _PIN_RE.search(str(e.get("note") or "")) for e in (link.get("candidates") or []))
+    return link.get("match_kind") == "ingested" or _decision_pinned(link)
+
+
+# ── AU-F02b(2026-12, TV D-173 第 7 条): 改指之前配上的对照重对一次 ─────────────────────────────────────────
+# 运营在飞书里把一行的发布链接和账号一起换成另一篇帖(「改指」, D-173 第 1 条), note_id 不变。改指之前配上的对照是按旧帖的文字配的,
+# 平时的同步重对不了它们: 补录的(ingested)是终态(_pinned), 字没变的按内容的对照每晚只记 already_linked。D-173 第 7 条把这几条
+# 排给 aw: 12-01 生产库 11 条(补录的 10 条, 按内容的 1 条), 改指时刻取 audit_log 里最后一次改指, 对照的 updated_at 早于它的才算。
+# tv_sync(recheck_repointed=…): "dry" 只算、报会挪哪几条(这一晚别的照常, 一行都不因它多写); "apply" 挪 ——
+# 按内容的走 W-34 挪对照那条路(每晚上限 TV_SYNC_RELINK_MAX、我们写回 TV 的旧血缘先撤回, 要 --write-tv); 补录的只在重对出按内容的
+# 四种之一、对上一个写作台版本时才挪(own=False: 补录的从来不回填 TV), 别的一行不写(补录副本不在对照索引里, 对不上它自己)。
+# 不带(None)就一行 audit_log 都不读, 和以前一样。挪走的那条在 candidates 前面记一句(TV_REPOINT_NOTE), 不带决策号, 不会钉死对照。
+_REPOINT_KINDS = _CONTENT_KINDS | {"ingested"}
+TV_REPOINT_MODES = ("dry", "apply")
+TV_REPOINT_NOTE = "AU-F02b {day}: 改指之后重对 (原来 {kind} {v8})"
+
+
+def _repoint_selection(client, existing: dict, notes_by_id: dict) -> dict:
+    """这个 TV 项目里要重对的对照: 有版本、是按内容的四种或补录的、不是人定的、这晚读到了笔记, 而且对照最后一次写
+    (updated_at)早于这篇最后一次改指(tvlink.repoint_times)。回 ``{"selected": frozenset, "error": str | None}``;
+    audit_log 或对照的 updated_at 读不到就一条都不选、记 error(这晚不重对, 别的照常)。"""
+    cand = sorted(nid for nid, l in existing.items()
+                  if nid in notes_by_id and l.get("version_id") and l.get("match_kind") in _REPOINT_KINDS
+                  and not _decision_pinned(l))
+    if not cand:
+        return {"selected": frozenset(), "error": None}
+    rows = store.tv_repoint_rows(client, cand)
+    if rows is None:
+        logger.warning("tv_sync: 改指重对读不到 truth_vault.audit_log, 这晚不重对")
+        return {"selected": frozenset(), "error": "读不到 truth_vault.audit_log"}
+    times = tvlink.repoint_times(rows)
+    if not times:
+        return {"selected": frozenset(), "error": None}
+    upd = store.tv_links_updated_at(client, sorted(times))
+    if upd is None:
+        logger.warning("tv_sync: 改指重对读不到对照的 updated_at, 这晚不重对")
+        return {"selected": frozenset(), "error": "读不到对照的 updated_at"}
+    sel = set()
+    for nid, t in times.items():
+        u = tvlink._as_dt(upd.get(nid))
+        if u is not None and u < t:
+            sel.add(nid)
+    return {"selected": frozenset(sel), "error": None}
 
 
 # ── 对照用的那一版对不上, 再对 item 存过的另一版(2026-11-26) ─────────────────────────────────────────
@@ -12615,16 +12660,16 @@ def _tv_text_state(prev: dict, n: tvlink.Note, fp_now: str, known: dict, linked_
 
 
 def _linked_versions_outside_index(client, existing: dict, notes: list, fp_now: dict, known: dict,
-                                   *, rematch: bool = False) -> dict:
+                                   *, rematch: bool = False, also: frozenset = frozenset()) -> dict:
     """指纹变了(或 --rematch)、连着的那一版又不在对照索引里(不是 best 的旧版 / 别处的版本)的, 按项目去库里取标题和正文,
     好判换没换。取不到的就没有 —— 那条记 unverifiable、明晚再核, 不当成"没换"。10-27 生产库 0 条, 留着兜底。
     外部审计 11-02 F04 复审: 存着的包含度不到 EDITED_FLOOR 的 title_exact(_weak_title_link)字没变也取 —— F04 复核以前按标题
-    连上的对照要那一版的正文, 那一版后来不是 best 了(改过稿)也得核得了。"""
+    连上的对照要那一版的正文, 那一版后来不是 best 了(改过稿)也得核得了。``also``: 改指重对(AU-F02b)挑出来的 note_id, 字没变也取。"""
     want: dict[str, set] = {}
     for n in notes:
         l = existing.get(n.note_id)
         if (l and l.get("version_id") and l.get("project_id")
-                and (rematch or l.get("tv_text_fp") != fp_now[n.note_id] or _weak_title_link(l))
+                and (rematch or l.get("tv_text_fp") != fp_now[n.note_id] or _weak_title_link(l) or n.note_id in also)
                 and not _pinned(l) and str(l["version_id"]) not in known):
             want.setdefault(str(l["project_id"]), set()).add(str(l["version_id"]))
     out: dict[str, tvlink.Version] = {}
@@ -13399,10 +13444,10 @@ def _gate_overlap_stale(row: dict, note) -> bool:
 
 def _tv_gate(client, tv_project_id: str, rows: dict[str, dict], notes_by_id: dict, index: tvlink.VersionIndex,
              snaps: list, snap_index, *, gate_all: bool = False, now: datetime | None = None, stop=None,
-             measure: bool = True) -> dict:
+             measure: bool = True, extra_scope: frozenset = frozenset()) -> dict:
     """判这个 TV 项目范围里的每一行对照, 写回流闸那四列(上面那段是纪律)。``rows`` = store.tv_links_gate 读回来的。
     回这一晚的计数(只有数): 范围、判了几行、改了几行、只刷新时间的几行、按来源 × 结论的分布。读不到要用的东西就抛,
-    由 _tv_gate_step 兜住。"""
+    由 _tv_gate_step 兜住。``extra_scope``: 这晚一定要重判的 note_id(改指重对挪了的, AU-F02b), 发布早于 60 天也判。"""
     now = now or _gate_now()
     stop = stop or (lambda: False)
     out: dict = {"applied": True, "scope": 0, "judged": 0, "changed": 0, "touched": 0, "kept_in_grace": 0,
@@ -13421,7 +13466,8 @@ def _tv_gate(client, tv_project_id: str, rows: dict[str, dict], notes_by_id: dic
             continue
         t = priors._ts(f.get("publish_time"))
         g = row.get("gate")
-        if (gate_all or g not in postgate.GATES or g in postgate.PENDING_GATES or (t is not None and t >= since)
+        if (gate_all or nid in extra_scope or g not in postgate.GATES or g in postgate.PENDING_GATES
+                or (t is not None and t >= since)
                 or postgate.REASON_UNSURE in postgate.reasons_of(row.get("gate_reasons"))
                 or postgate.overlap_pending(row.get("gate_reasons"))
                 or _gate_overlap_stale(row, notes_by_id.get(nid))
@@ -13563,7 +13609,7 @@ def _tv_gate(client, tv_project_id: str, rows: dict[str, dict], notes_by_id: dic
 
 def _tv_gate_step(client, tv_project_id: str, notes_by_id: dict, index: tvlink.VersionIndex, groups: dict, *,
                   dry_run: bool = False, gate_all: bool = False, now: datetime | None = None,
-                  snapshots_ok: bool = True) -> dict:
+                  snapshots_ok: bool = True, extra_scope: frozenset = frozenset()) -> dict:
     """tv_sync 的最后一步: 判回流闸。**不抛** —— 出什么错都只记在回的那个 dict 里(``error``), tv_sync
     已经写进库的对照、补录和它要回的结果一样不动。dry-run 不跑; 020 没跑回 ``{"applied": False}``。
     ``groups`` 是这晚读到的查重底稿(_snapshot_groups 归好的), ``index`` 是这晚的对照索引 —— 都是 tv_sync 手里现成的。
@@ -13583,7 +13629,7 @@ def _tv_gate_step(client, tv_project_id: str, notes_by_id: dict, index: tvlink.V
             return {"applied": False, "skipped": "020"}
         snaps = _gate_snapshots(groups, {v.version_id for v in index.versions})
         out = _tv_gate(client, tv_project_id, rows, notes_by_id, index, snaps, tvlink.VersionIndex(snaps),
-                       gate_all=gate_all, now=now, stop=stop, measure=snapshots_ok)
+                       gate_all=gate_all, now=now, stop=stop, measure=snapshots_ok, extra_scope=extra_scope)
     except Exception as exc:                            # noqa: BLE001 — 附加的一步, 绝不让 tv-sync 因它失败
         logger.exception("tv_sync: 回流闸这一步失败 (tv=%s) —— 对照照常写了, 各行留着上一晚的结论", tv_project_id)
         return {"applied": True, "error": f"{type(exc).__name__}: {exc}"[:200],
@@ -13634,7 +13680,8 @@ def tv_rescore_misses(client, tv_project_id: str, days: int | None = None, *, dr
 
 def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
             write_tv: bool = False, since: str | None = None,
-            rematch: bool = False, gate_all: bool = False) -> dict:
+            rematch: bool = False, gate_all: bool = False,
+            recheck_repointed: str | None = None) -> dict:
     """把一个 TV 项目的笔记对到写作台的版本; 对不上的补录进指纹库。
 
     ── 为什么是它, 不是让运营抄 ID ──────────────────────────────────
@@ -13667,7 +13714,11 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
          migrations/020 没跑就整步跳过。``gate_all``: 不看发布时间, 这个 TV 项目的对照全部重判一遍。
 
     ``dry_run``: 全部算、一行不写(对照不写、指纹不写、TV 不写), 报表照出。
+    ``recheck_repointed``(AU-F02b, 2026-12): None 不做(一行 audit_log 都不读); "dry" 挑出改指之前配上的对照、按现在的
+    正文重对、只报会挪哪几条; "apply" 真挪(见 _repoint_selection 上面那段)。结果在 ``drift`` 的 repoint_* 几个键里。
     """
+    if recheck_repointed is not None and recheck_repointed not in TV_REPOINT_MODES:
+        raise ValueError(f"recheck_repointed 只能是 None / {' / '.join(TV_REPOINT_MODES)}, 不是 {recheck_repointed!r}")
     maps = [m for m in store.tv_project_map(client) if m["tv_project_id"] == tv_project_id]
     if not maps:
         raise ValueError(f"tv_project_map 里没有 {tv_project_id!r} —— 先跑 "
@@ -13688,7 +13739,11 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
     existing = store.tv_links(client, tv_project_id)
     notes_by_id = {n.note_id: n for n in notes}
     fp_now = {n.note_id: tvlink.text_fp(n) for n in notes}
-    linked_text = _linked_versions_outside_index(client, existing, notes, fp_now, known, rematch=rematch)
+    # AU-F02b: 改指之前配上的对照(只在带了 recheck_repointed 时读 audit_log)。按内容的那几条连着的版本不在索引里也要取正文
+    rp = _repoint_selection(client, existing, notes_by_id) if recheck_repointed else None
+    rp_sel: frozenset = rp["selected"] if rp else frozenset()
+    rp_moves: set[str] = set()           # apply: 这晚排进 moved 的(补录的挪的时候不走底稿那一步, 见 _apply 的 hold_older)
+    linked_text = _linked_versions_outside_index(client, existing, notes, fp_now, known, rematch=rematch, also=rp_sel)
     ingested_text = _ingested_versions_to_check(client, existing, notes, fp_now)
     relink_max = _relink_max()
 
@@ -13705,6 +13760,10 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
                    "clear_missed": 0, "fp_written": 0, "fp_held": 0, "over_cap": 0, "relink_max": relink_max,
                    "ingested_text_changed": 0, "ingested_seeded": 0,
                    "clear_error": None, "fp_error": None, "samples": []}
+    if rp is not None:
+        # 不带 recheck_repointed 的晚上没有这几个键(drift 和以前一模一样)
+        drift.update(repoint_mode=recheck_repointed, repoint_selected=len(rp_sel), repoint_moved=0,
+                     repoint_would_move=0, repoint_kept=0, repoint_read_error=rp["error"])
     fp_set: dict[str, str] = {}          # 对照不重写、只记指纹的
     text_changed: set[str] = set()       # 改过字、还是那一篇: 差异按现在的正文重算
     blocked: set[str] = set()            # 整篇换了、这晚没挪成: 差异隔离
@@ -13844,10 +13903,48 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
         ingested_drift[nid] = (n, str(prev["project_id"]), vid)
         _sample(n, prev, None, "ingested_drift: 补录的帖正文改过了, 改后的文字记进指纹库; 对照、版本、血缘都不动")
 
+    def _repoint_recheck(n: tvlink.Note, prev: dict) -> bool:
+        """AU-F02b: 改指之前配上的这条对照, 按现在的正文重对一次(见 _repoint_selection 上面那段)。回 True = 排进了 moved
+        (apply), 这条不再往下走; 回 False = 不挪(或 dry 只报), 照没有这个开关时那样往下走 —— 补录的照旧核 F07, 按内容的
+        照旧核 W-34。按内容的同 --rematch: 还对回原来那版(或原来那版在分不出的候选里)就不挪; 原来那版不在对照索引里的,
+        取不到正文、或正文还是那一篇(still_same)也不挪。"""
+        old, kind = str(prev["version_id"]), prev.get("match_kind")
+        if not n.body:
+            drift["repoint_kept"] += 1
+            return False
+        if kind == "ingested":
+            own = False
+            m = _decide(n, trust_tv=False)
+            go = m.kind in _CONTENT_KINDS and m.version is not None and str(m.version.version_id) != old
+        else:
+            own = str(n.tv_version_id or "") == old
+            old_v = known.get(old) or linked_text.get(old)
+            if old not in known and (old_v is None or tvlink.still_same(n, old_v)):
+                drift["repoint_kept"] += 1
+                return False
+            m = _decide(n, trust_tv=not own)
+            mv = (str(m.version.version_id) if m.version is not None else
+                  str(n.tv_version_id) if m.kind == "tv_lineage" and n.tv_version_id else None)
+            go = not (mv == old or (m.kind == "ambiguous" and old in {
+                str(c.get("version_id")) for c in (m.candidates or []) if not c.get(tvlink.WEAK_TITLE_KEY)}))
+        if not go:
+            drift["repoint_kept"] += 1
+            return False
+        if recheck_repointed == "dry":
+            drift["repoint_would_move"] += 1
+            _sample(n, prev, m, "AU-F02b 预演: 改指之后重对会挪到这里, 这晚没挪", move=True)
+            return False
+        w34_note[n.note_id] = [{"note": TV_REPOINT_NOTE.format(day=now[:10], kind=kind, v8=old[:8])}]
+        rp_moves.add(n.note_id)
+        moved.append((n, m, prev, own))
+        return True
+
     for n in notes:
         prev = existing.get(n.note_id)
         if not (prev and prev.get("version_id")):
             _apply(n, _decide(n))
+            continue
+        if n.note_id in rp_sel and _repoint_recheck(n, prev):
             continue
         # ── 已经对上过的(W-34, 10-27) ──
         # ingested 的对照是终态, --rematch 也不重对(codex #83 P1): 它的版本就是从这条笔记复制出来的, 重对只能对上它
@@ -13972,9 +14069,15 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
             go = not drift["over_cap"] and (not own or n.note_id in cleared)
             if go:
                 drift["relinked"] += 1
-                _sample(n, prev, m, ("只有标题一样、正文不像(F04), 已按内容重对" if n.note_id in weak_ids else
+                rp_go = n.note_id in rp_moves
+                if rp_go:
+                    drift["repoint_moved"] += 1
+                _sample(n, prev, m, ("AU-F02b: 改指之前配上的, 已按现在的正文重对" if rp_go else
+                                     "只有标题一样、正文不像(F04), 已按内容重对" if n.note_id in weak_ids else
                                      "整篇换了, 已按内容重对" if not rematch else "--rematch 重对到别的判定"), move=True)
-                _apply(n, m, w34_note.get(n.note_id))
+                # 补录的挪走时直接连上重对出的那一版(不进补录名单让底稿再看一遍 —— 那样可能记成 ambiguous / unmatched,
+                # 改指重对对补录的只做「挪到一个写作台版本」这一件事)
+                _apply(n, m, w34_note.get(n.note_id), hold_older=not (rp_go and prev.get("match_kind") == "ingested"))
                 continue
             counts["already_linked"] += 1
             blocked.add(n.note_id)
@@ -14497,8 +14600,10 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
     matched = counts["body_exact"] + counts["title_exact"] + counts["fuzzy"] + counts["edited"]
     # 回流闸 v1: 放在最后, 前面的对照 / 补录 / 指纹都已经落库。不抛(见 _tv_gate_step)
     # 量「发布前写作台里的文字」时 item 存过的另一版也算(2026-11-26): 发布前存过的就是发布前写作台里的文字
+    # 改指重对挪了的(AU-F02b)来源变了: 发布早于 60 天的也重判(extra_scope)
+    rp_moved = frozenset(nid for nid in rp_moves if nid not in blocked)
     gate = _tv_gate_step(client, tv_project_id, notes_by_id, older.merged, groups, dry_run=dry_run, gate_all=gate_all,
-                         snapshots_ok=snap_read_ok)
+                         snapshots_ok=snap_read_ok, extra_scope=rp_moved)
     return {
         "tv_project_id": tv_project_id,
         "desk_projects": [m["project_id"] for m in maps],

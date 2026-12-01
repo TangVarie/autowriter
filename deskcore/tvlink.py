@@ -861,3 +861,38 @@ def link_key(url: str | None) -> tuple[str, str] | None:
             token = m.group(1).lower() if kind == "xhs" else m.group(1)
             return f"{kind}:{token}", token
     return None
+
+
+# ── AU-F02b(2026-12): TV 里「改指」过的笔记(TV D-173 第 1 条) ─────────────────────────────────────────────
+# 运营在飞书里把一行的发布链接和账号一起换成另一篇帖(note_id 不变)。改指之前配上的对照是按旧帖的文字配的, tv-sync 平时不会重对:
+# 补录的(ingested)是终态, 字没变的按内容的对照也不再看。core.tv_sync 的 recheck_repointed 拿这里算出的时刻挑出「对照最后一次
+# 写在改指之前」的那几条, 按现在的正文重对一次。
+REPOINT_WS = " \t\r\n"       # 同 TV 那边 SQL 的 btrim(x, E' \t\r\n'): 只差这几种首尾空白的不算改指
+
+
+def _url_side(v) -> str:
+    return "" if v is None else str(v).strip(REPOINT_WS)
+
+
+def repoint_times(rows: Iterable[dict] | None) -> dict[str, datetime]:
+    """truth_vault.audit_log 里 notes 的 UPDATE 行 → 每篇最后一次「改指」的时刻(UTC)。
+
+    D-173 第 1 条: 同一次 UPDATE 同时改了 publish_url 和 account_id; 链接去掉首尾空白之后前后都不空、不一样。只差空白的、
+    只换链接没换账号的、前后有一边是空的都不算。``rows`` 是 store.tv_repoint_rows 读回来的形状: 每行 ``row_id``、
+    ``occurred_at``(不带时区, 库的 TimeZone 是 UTC, 按 UTC 读)、``url`` = publish_url 的 [旧, 新]、``acct`` = account_id
+    的 [旧, 新](只看在不在, 不看值)。认不出的行跳过。"""
+    out: dict[str, datetime] = {}
+    for r in rows or ():
+        url, acct, nid = r.get("url"), r.get("acct"), r.get("row_id")
+        if not nid or acct is None or not isinstance(url, (list, tuple)) or len(url) != 2:
+            continue
+        old, new = _url_side(url[0]), _url_side(url[1])
+        if not old or not new or old == new:
+            continue
+        t = _as_dt(r.get("occurred_at"))
+        if t is None:
+            continue
+        nid = str(nid)
+        if nid not in out or t > out[nid]:
+            out[nid] = t
+    return out

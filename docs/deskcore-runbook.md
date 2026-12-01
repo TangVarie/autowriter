@@ -681,6 +681,63 @@ select l.note_id, l.match_kind, l.version_id, l.candidates->0->>'note' note, d.d
 等人看的那些：`select note_id, candidates from autowriter.tv_note_links where candidates::text like '%weak_title_since%' and match_kind = 'ambiguous'`；
 人看完确认对不上就 `tv-resolve --note … --ingest`，不处理的 7 天后自动补录。
 
+**AU-F02b（2026-12，TV D-173 第 7 条）：改指之前配上的对照重对一次。** 运营在飞书里把一行的发布链接和账号一起换成另一篇帖
+（「改指」，D-173 第 1 条：同一次 UPDATE 同时改了 `publish_url` 和 `account_id`，链接去掉首尾空白之后前后都不空、不一样），
+`note_id` 不变。改指之前配上的对照是按旧帖的文字配的，平时的同步重对不了：补录的（`ingested`）是终态，字没变的按内容的对照每晚只记
+`already_linked`。12-01 生产库只读数：这样的对照 11 条（补录的 10 条：HATHERINE 3、SPX 1、TUGE 4、XIWU_phase2 2；按内容的 1 条，
+SPX）。D-173 第 7 条记的是 12 条，那是按「配上的时刻」（`matched_at`）数的；其中途鸽那条 `title_exact` 改指之后 5 个多小时被当晚的
+tv-sync 写过（`updated_at` 晚于改指），不再挑。
+
+tv-sync 每晚先挑：有版本、是按内容的四种或补录的、不是人定的（candidates 里没有 D-xxx / 人工判定）、对照的 `updated_at` 早于这篇在
+`truth_vault.audit_log` 里最后一次改指（`occurred_at` 不带时区，按 UTC 读）。再按现在的正文重对：
+
+- 补录的：重对出按内容的四种之一、对上一个写作台版本才挪，直接连上那一版（不进补录名单、不让底稿再看一遍）；对不上就一行不写，
+  F07（补录的帖改过字）照旧核。
+- 按内容的：同 `--rematch`——还对回原来那版（或原来那版在分不出的候选里）就不挪；原来那版不在对照索引里、取不到正文或正文还是那一篇
+  也不挪；要挪的走上面 W-34 那条路（每晚上限 `TV_SYNC_RELINK_MAX`，我们写回 TV 的旧血缘先撤回，要 `--write-tv`，cron 带着）。
+- 挪走的那条在 candidates 第一条记「AU-F02b 日期: 改指之后重对 (原来 判定 版本前 8 位)」，不带决策号，不会钉死对照；回流闸这晚把它
+  重判一遍（发布早于 60 天也判）。补录的挪走之后，补录时建的那一版还留在指纹库里——那些字确实发出去过，留着无妨。
+
+**开关**：环境变量 `TV_SYNC_RECHECK_REPOINTED`（cron 服务上设，同 `TV_SYNC_RELINK_MAX` 的先例，不改启动命令；命令行
+`--recheck-repointed` 比它优先）：
+
+| 值 | 做什么 |
+|---|---|
+| 不设 / `dry`（默认） | 读 audit_log、挑、重对，只报：日志每个 TV 项目多一行「改指重对(AU-F02b, 预演, 一条都不挪): 改指之前配上的对照 N 条, 会挪 X, 不挪 Y」，会挪的每一条都在「正文核对」下面列一行 `↻ … AU-F02b 预演`。一行都不因它多写 |
+| `apply` | 真挪（规则见上） |
+| `off` | 一行 audit_log 都不读（同合并之前） |
+
+**顺序**：① 合并部署之后第一个 cron 夜（14:00 UTC）默认就是 dry，什么都不用设，第二天读日志（只读这一行和 ↻ 样本，只记数）。
+② 一条都不会挪：不用 apply，把读数记进 TV（D-173 补、OPEN-ITEMS AU-F02b）就结束。③ 有会挪的、人看过清单都该挪：在 cron 服务上设
+`TV_SYNC_RECHECK_REPOINTED=apply` 跑一晚（会挪的加上那晚 W-34 要挪的超过 5 条时，同一晚再设 `TV_SYNC_RELINK_MAX=N`，日志预演那行
+会提醒），第二天看日志「挪了 N」和下面的 SQL，然后删掉这两个变量（回到 dry）。不想每晚多读一次 audit_log 就设 `off`。
+读不到 audit_log（权限 / 网络）：日志「⚠️ 改指重对(AU-F02b, …)没做」、退出码 1，这晚别的照常，明晚再读。
+
+验收（SQL Editor，只数）：
+
+```sql
+-- 改指重对挪走的: candidates 第一条是 AU-F02b 的备注
+select tv_project_id, match_kind, count(*) from autowriter.tv_note_links
+ where candidates->0->>'note' like 'AU-F02b %' group by 1, 2 order by 1, 2;
+-- 还挑得出来的(同代码的挑法; dry 夜之后 = 「不挪」的那几条, apply 夜之后 = 选上的减去挪了的)
+with rp as (
+  select a.row_id as note_id, max(a.occurred_at) as last_rp
+    from truth_vault.audit_log a
+   where a.schema_name = 'truth_vault' and a.table_name = 'notes' and a.operation = 'UPDATE'
+     and a.changed_cols ? 'publish_url' and a.changed_cols ? 'account_id'
+     and btrim(coalesce(a.changed_cols->'publish_url'->>0, ''), E' \t\r\n') <> ''
+     and btrim(coalesce(a.changed_cols->'publish_url'->>1, ''), E' \t\r\n') <> ''
+     and btrim(a.changed_cols->'publish_url'->>0, E' \t\r\n') <> btrim(a.changed_cols->'publish_url'->>1, E' \t\r\n')
+   group by a.row_id)
+select l.tv_project_id, l.match_kind, count(*)
+  from rp join autowriter.tv_note_links l on l.note_id = rp.note_id
+ where l.version_id is not null
+   and l.match_kind in ('body_exact', 'title_exact', 'fuzzy', 'edited', 'ingested')
+   and coalesce(l.candidates::text, '') !~ '(?<![A-Za-z])D-\d{3}(?!\d)|人工判定'
+   and l.updated_at < (rp.last_rp at time zone 'UTC')
+ group by 1, 2 order by 1, 2;   -- 12-01: HATHERINE ingested 3 / SPX body_exact 1 / SPX ingested 1 / TUGE ingested 4 / XIWU_phase2 ingested 2
+```
+
 ### 1.12 `016_tv_notes_skip_vanished` —— tv-sync 不再读飞书里已删的篇（2026-10-26，I-22，生产库已执行，10-27 核对）
 
 TV 的 `truth_vault.notes` 只增不删：飞书里删掉或挪去别的表的篇，TV 那一行留着，进 `truth_vault.v_notes_vanished`（D-103）。

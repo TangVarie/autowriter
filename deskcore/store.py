@@ -3781,6 +3781,54 @@ def tv_links_upsert(sb, rows: list[dict]) -> int:
     return n
 
 
+# AU-F02b(2026-12, TV D-173 第 7 条): tv-sync 的 recheck_repointed 读 TV 的 audit_log, 挑出改指之前配上的对照。
+TV_REPOINT_CHUNK = 100
+TV_REPOINT_COLS = "row_id, occurred_at, url:changed_cols->publish_url, acct:changed_cols->account_id"
+
+
+def tv_repoint_rows(sb, note_ids) -> list[dict] | None:
+    """这几篇笔记在 truth_vault.audit_log 里同时改了 publish_url 和 account_id 的 UPDATE 行(TV D-173 第 1 条的前半;
+    后半「去掉首尾空白之后前后都不空、不一样」在 tvlink.repoint_times 里判)。
+
+    只取 ``TV_REPOINT_COLS``: 哪篇、什么时候、这两列的前后值 —— 不取别的列的前后值(正文的改动一个字不读)。按
+    (schema_name, table_name, row_id) 走 idx_tv_audit_row, 每次 ``TV_REPOINT_CHUNK`` 篇; 两个键在不在由服务端筛
+    (同 SQL 的 ``changed_cols ? 'publish_url'``: 键在, 取出来就不是 SQL 的 NULL)。service_role 能 SELECT 这张表。
+    读挂了回 None(不抛, 调用方这晚不重对); 日志只记错误, 不记链接。"""
+    out: list[dict] = []
+    ids = sorted({str(x) for x in note_ids or () if x})
+    try:
+        for chunk in db._in_chunks(ids, TV_REPOINT_CHUNK):
+            def _build(off, lim, chunk=chunk):
+                return (sb.schema("truth_vault").table("audit_log").select(TV_REPOINT_COLS)
+                        .eq("schema_name", "truth_vault").eq("table_name", "notes").eq("operation", "UPDATE")
+                        .in_("row_id", chunk)
+                        .not_.is_("changed_cols->publish_url", "null")
+                        .not_.is_("changed_cols->account_id", "null")
+                        .order("row_id").order("audit_id")
+                        .range(off, off + lim - 1))
+            out.extend(_paged(_build))
+    except Exception as exc:                            # noqa: BLE001
+        _tv_warn("tv repoint rows (truth_vault.audit_log)", exc)
+        return None
+    return out
+
+
+def tv_links_updated_at(sb, note_ids) -> dict[str, str] | None:
+    """这几条对照最后一次写的时刻: ``{note_id: updated_at}``。tv_links 不取这一列(每晚的同步用不着), recheck_repointed
+    只为改指过的那几篇读一次。读挂了回 None。"""
+    out: dict[str, str] = {}
+    ids = sorted({str(x) for x in note_ids or () if x})
+    try:
+        for chunk in db._in_chunks(ids, TV_REPOINT_CHUNK):
+            rows = (sb.table("tv_note_links").select("note_id, updated_at").in_("note_id", chunk)
+                    .execute()).data or []
+            out.update({str(r["note_id"]): r.get("updated_at") for r in rows if r.get("note_id")})
+    except Exception as exc:                            # noqa: BLE001
+        _tv_warn("tv links updated_at", exc)
+        return None
+    return out
+
+
 class PartialWriteError(RuntimeError):
     """分块写到一半失败。每块各自提交、不回滚, ``done`` 是失败前已经写进去的行数, 调用方照实报(codex review on aw#114)。
     第一块就失败的直接抛原来的错。"""
