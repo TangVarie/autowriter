@@ -1283,3 +1283,225 @@ def test_same_cat_reads_each_relation():
     assert sc(["fxa"], [None]) == sc(["fxa", "fxb"], ["外部"]) == (False, True)
     assert sc([], []) == (False, False), "没卡不算 no_rel"
     assert er._same_cat({"cards": ["fxa"]}) == (False, True), "12-01 之前的行(没有 card_rel)"
+
+
+# ── 调用留痕按调用的那一刻归(Codex on aw#187, 12-01) ─────────────────────────────────────────────────────────────
+# 一行留痕的 created_at 是后台把它写进库的那一刻(回包之后): 北京 23:59:59 的一次 check_rules 记了 give, 0 点之后才写进库,
+# 原来就落进第二天(双号那天)。calllog 现在在 meta 里记 called_at(调用开始那一刻, epoch 秒), 周报的窗口和按天归都按它;
+# 没有它的旧行照旧按 created_at。
+
+def _epoch(day: int, hh: int, mm: int = 0, ss: int = 0) -> int:
+    """北京时间 → UTC 的 epoch 秒(called_at 的样子)。"""
+    return int(datetime(2026, 12, day, hh, mm, ss, tzinfo=CN).timestamp())
+
+
+def _logged(tool: str, sink: dict, result: dict, *, called_at, created_at: str) -> dict:
+    """calllog.build 真写出来的那一行, 带着调用开始的那一刻(``called_at``)和写进库的那一刻(``created_at``)。"""
+    row = calllog.build({"tool": tool, "channel": "rest", "user_id": None, "args": {}, "sink": sink, "elapsed_ms": 900,
+                         "result": result, "outcome": "ok", "called_at": called_at})
+    return {"id": f"m-{created_at}", "created_at": created_at, "project_id": None,
+            "meta": {**row["meta"], "mode": "tool_call"}}
+
+
+RULES_OUT = {"status": "checked", "summary": {"must_fix": 3}}
+
+
+def test_submit_stamps_the_moment_the_call_started(monkeypatch):
+    """submit 交过来那一刻就算好调用开始的那一刻(墙上的钟减去耗时, epoch 秒往下取整), build 写进 meta.called_at —— 只是
+    一个整数, 过 _clean。没交、交的不是正整数: 没有这个键(旧行的样子)。行的形状版本还是 1。"""
+    from tests.test_flywheel_arm import ME
+    monkeypatch.setenv(calllog.ENV_SWITCH, "1")
+    calllog.reset()
+    written: list = []
+    monkeypatch.setattr(calllog, "_store", written.append)
+    monkeypatch.setattr(calllog, "_wall", lambda: _epoch(8, 0) + 0.7)          # 北京 12-08 00:00:00.7 交过来
+    try:
+        assert calllog.submit(tool="check_rules", channel="rest", user_id=ME, args={}, sink={"w62": {"g": "give"}},
+                              elapsed_ms=1500, result=RULES_OUT) is True
+        assert calllog.flush(5)
+    finally:
+        calllog.reset()
+    (row,) = written
+    assert row["meta"]["called_at"] == _epoch(7, 23, 59, 59), "1.5 秒之前开始的: 北京 12-07 23:59:59"
+    assert row["meta"]["w62"] == {"g": "give"} and row["meta"]["v"] == calllog.VERSION == 1
+    assert calllog._clean(row["meta"]) == row["meta"]
+    base = {"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": {}, "elapsed_ms": 9,
+            "result": {}, "outcome": "ok"}
+    assert "called_at" not in calllog.build(base)["meta"]
+    for bad in (None, "1765123199", True, 0, -5, 2e12):
+        assert "called_at" not in calllog.build({**base, "called_at": bad})["meta"], bad
+
+
+def test_a_call_just_before_midnight_written_after_it_counts_on_its_own_day():
+    """Codex 的例子: 北京 12-07(单号)23:59:59 的一次 check_rules 记了 give, 0 点之后才写进库。按调用的那一刻归: 必须改记在
+    12-07 给的那一组, 12-08 什么都没有。对照: 同一行没有 called_at(旧行)照旧按写进库的那一刻, 落进 12-08 不给的那一组。"""
+    row = _logged("check_rules", {"w62": {"g": "give"}}, RULES_OUT, called_at=_epoch(7, 23, 59, 59),
+                  created_at=_bj(8, 0, 1))
+    calls, truncated = store.report_tool_calls(FakeClient(rows={"batch_metrics": [row]}), _bj(7, 0), _bj(9, 0),
+                                               er.W62_TOOLS)
+    assert truncated is False and [c["at"] for c in calls] == ["2026-12-07T15:59:59+00:00"]
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    d7, d8 = _day(rep, "2026-12-07"), _day(rep, "2026-12-08")
+    assert d7["group"] == "give" and d7["g_seen"]["give"] == 1 and d7["check_rules"] == {"calls": 1, "must_fix": 3}
+    assert d8["group"] == "none" and d8["check_rules"] == {"calls": 0, "must_fix": 0}
+    assert rep["totals"]["check_rules"]["give"] == {"calls": 1, "must_fix": 3}
+    assert rep["totals"]["check_rules"]["withhold"] == {"calls": 0, "must_fix": 0}
+
+    old = {**row, "meta": {k: v for k, v in row["meta"].items() if k != "called_at"}}
+    calls, _ = store.report_tool_calls(FakeClient(rows={"batch_metrics": [old]}), _bj(7, 0), _bj(9, 0), er.W62_TOOLS)
+    assert [c["at"] for c in calls] == [_bj(8, 0, 1)]
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    assert _day(rep, "2026-12-08")["check_rules"] == {"calls": 1, "must_fix": 3}
+    assert rep["totals"]["check_rules"]["withhold"] == {"calls": 1, "must_fix": 3}, "旧行: 原来那个错, 只剩它们"
+
+
+def test_a_delayed_insert_is_read_back_and_counted_by_when_the_call_started():
+    """后台写得晚: 调用在窗口最后一天、写进库已过窗口末尾的, 库里多读的那一段(REPORT_CALL_INSERT_SLACK)把它读回来、按调用
+    的那一刻归进窗口; 调用在窗口开头之前、写进库落在窗口里的不收; 调用在窗口末尾之后的不收; 调用之后超过那一段才写进库的
+    读不到(同原来)。"""
+    give, withhold = {"w62": {"g": "give"}}, {"w62": {"g": "withhold"}}
+    rows = [
+        _logged("check_rules", give, RULES_OUT, called_at=_epoch(6, 23, 59, 30), created_at=_bj(7, 0, 1)),
+        _logged("check_rules", withhold, {"status": "checked", "summary": {"must_fix": 2}},
+                called_at=_epoch(8, 23, 50), created_at=_bj(9, 0, 20)),
+        _logged("check_rules", give, RULES_OUT, called_at=_epoch(9, 0, 5), created_at=_bj(9, 0, 30)),
+        _logged("check_rules", withhold, RULES_OUT, called_at=_epoch(8, 22), created_at=_bj(9, 1, 30)),
+    ]
+    sb = FakeClient(rows={"batch_metrics": rows})
+    calls, truncated = store.report_tool_calls(sb, _bj(7, 0), _bj(9, 0), er.W62_TOOLS)
+    assert truncated is False and [c["at"] for c in calls] == ["2026-12-08T15:50:00+00:00"]
+    call = next(c for c in sb.calls if c["table"] == "batch_metrics")
+    assert ("gte", "created_at", _bj(7, 0)) in call["filters"], "写进库不会早于调用: 下头不多读"
+    assert ("lt", "created_at", _bj(9, 1)) in call["filters"], "上头多读一小时"
+    assert store.REPORT_CALL_INSERT_SLACK == timedelta(hours=1)
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    assert _day(rep, "2026-12-08")["check_rules"] == {"calls": 1, "must_fix": 2}
+    assert _day(rep, "2026-12-07")["check_rules"] == {"calls": 0, "must_fix": 0}
+
+
+def test_old_rows_without_the_call_moment_read_exactly_as_before():
+    """12-01 之前写的行没有 called_at(或者认不出的): at 是原样的 created_at, 窗口照旧是 [since, until) —— 库里多读的那一段
+    里的旧行不收。和新行混着读, 各按各的。"""
+    rows = [
+        _metric(_bj(8, 23, 59), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 1}}),
+        _metric(_bj(8, 23, 58), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 4},
+                                 "called_at": "1765123199"}),
+        _metric(_bj(9, 0, 30), {"mode": "tool_call", "tool": "check_rules", "rules": {"must_fix": 5}}),
+        _logged("check_rules", {"w62": {"g": "withhold"}}, RULES_OUT, called_at=_epoch(8, 23, 59, 50),
+                created_at=_bj(9, 0, 2)),
+    ]
+    sb = FakeClient(rows={"batch_metrics": rows})
+    calls, truncated = store.report_tool_calls(sb, _bj(7, 0), _bj(9, 0), er.W62_TOOLS)
+    assert truncated is False
+    assert [c["at"] for c in calls] == [_bj(8, 23, 58), _bj(8, 23, 59), "2026-12-08T15:59:50+00:00"]
+    assert [c["meta"]["rules"]["must_fix"] for c in calls] == [4, 1, 3]
+    assert all(set(c["meta"]) <= {"tool", "outcome", "w62", "comments", "rules"} for c in calls), "meta 只留那几块"
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    assert _day(rep, "2026-12-08")["check_rules"] == {"calls": 3, "must_fix": 8}
+
+
+# ── 按组定下来的那一刻归(复审 on aw#187) ──────────────────────────────────────────────────────────────────────────
+# called_at 是调用开始的那一刻; comments_for 的组却在调用最后一步(_reader_numbers_step)才定, check_rules 的也晚一次线程池的
+# 转手。跨了北京 0 点两头就不是同一天: 23:59:58 开始、0 点之后定组的 comments_for 记的是第二天的组, 按 called_at 归就把它
+# 那一句「没给」放进单号那天。记了组的几处同时记下那一刻(w62_at, calllog 写成 meta.w62_at), 周报有它就先按它。往下取整:
+# 北京 0 点是 UTC 的整秒, 23:59:59.6 还在它自己那天(四舍五入会推进第二天)。
+
+def test_called_at_floors_a_start_in_the_last_half_second_before_midnight(monkeypatch):
+    """北京 12-08 00:00:00.4 交过来、耗时 800 毫秒: 调用是 12-07 23:59:59.6 开始的, called_at 记 23:59:59, 归 12-07 给的那一组。
+    四舍五入会记成 00:00:00、推进 12-08(另一组) —— 上面那条用例的 23:59:59.2 两种取法一样, 钉不住。"""
+    monkeypatch.setattr(calllog, "_wall", lambda: _epoch(8, 0) + 0.4)
+    called_at = calllog._called_at(800)
+    assert called_at == _epoch(7, 23, 59, 59)
+    row = _logged("check_rules", {"w62": {"g": "give"}}, RULES_OUT, called_at=called_at, created_at=_bj(8, 0, 1))
+    calls, _ = store.report_tool_calls(FakeClient(rows={"batch_metrics": [row]}), _bj(7, 0), _bj(9, 0), er.W62_TOOLS)
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    assert _day(rep, "2026-12-07")["check_rules"] == {"calls": 1, "must_fix": 3}
+    assert _day(rep, "2026-12-08")["check_rules"] == {"calls": 0, "must_fix": 0}
+
+
+def test_the_group_stamp_floors_too():
+    """core._w62_at: 组定下来那一刻的 epoch 秒, 往下取整(23:59:59.6 → 23:59:59, 还是 12-07); 认不出的回 None。"""
+    from deskcore import core
+    at = datetime(2026, 12, 7, 23, 59, 59, 600000, tzinfo=CN)
+    assert core._w62_at(at) == _epoch(7, 23, 59, 59)
+    assert core._w62_at(datetime(2026, 12, 8, 0, 0, 0, tzinfo=CN)) == _epoch(8, 0)
+    assert core._w62_at(None) is None
+
+
+def test_build_writes_the_group_stamp_only_next_to_a_group():
+    """calllog.build: sink 里有 w62 又有正整数的 w62_at 才写 meta.w62_at(一个整数, 过 _clean); 没有 w62、或者 w62_at 不是
+    正整数的都不写。"""
+    base = {"tool": "comments_for", "channel": "rest", "user_id": None, "args": {}, "elapsed_ms": 9, "result": {},
+            "outcome": "ok"}
+    stamp = _epoch(8, 0, 0, 1)
+    meta = calllog.build({**base, "sink": {"w62": {"g": "withhold"}, "w62_at": stamp}})["meta"]
+    assert meta["w62_at"] == stamp and meta["w62"] == {"g": "withhold"} and calllog._clean(meta) == meta
+    assert "w62_at" not in calllog.build({**base, "sink": {"w62_at": stamp}})["meta"], "没有组就没有那一刻"
+    for bad in (None, str(stamp), True, 0, -5, 2e12):
+        assert "w62_at" not in calllog.build({**base, "sink": {"w62": {"g": "give"}, "w62_at": bad}})["meta"], bad
+
+
+def _comments_for_row(monkeypatch, fixed_bj: datetime, started_bj: datetime, created_at: str, post8: str) -> dict:
+    """真的 _reader_numbers_step(读者数是 ok 的那一份)在 ``fixed_bj`` 那一刻定组; 调用是 ``started_bj`` 开始的(calllog 按交过来
+    那一刻减耗时倒推); 0 点之后才写进库(``created_at``)。回 calllog.build 真写出来的那一行。"""
+    from deskcore import core, readernums
+    nums = {"reader": {"n": 40, "len": 9, "emoji": 3, "ask": 2}}
+    monkeypatch.setattr(readernums, "numbers", lambda client, project: ("ok", nums))
+    monkeypatch.setattr(core, "_utcnow", lambda: fixed_bj.astimezone(timezone.utc))
+    sink: dict = {"source": "tv", "post8": post8}
+    out = {"next_step": "照常写。", "resolved": True}
+    calllog.collecting(sink, core._reader_numbers_step, None, {"id": "fxproj-cf"}, out)
+    handed = fixed_bj.timestamp() + 0.25                                  # 回包定下来就交(0.25 秒: 浮点里是准的)
+    monkeypatch.setattr(calllog, "_wall", lambda: handed)
+    called_at = calllog._called_at(int(round((handed - started_bj.timestamp()) * 1000)))
+    assert called_at == int(started_bj.timestamp())
+    assert sink["w62_at"] == int(fixed_bj.timestamp() // 1)
+    return _logged("comments_for", sink, out, called_at=called_at, created_at=created_at)
+
+
+def test_comments_for_counts_on_the_day_its_group_was_fixed(monkeypatch):
+    """复审 on aw#187: 12-07(单号)23:59:58 开始、读者数那一步在 12-08(双号)00:00:01 才跑的 comments_for 记 withhold / withheld,
+    按组定下来那一刻归 12-08 —— 12-07 那一行没有「没给」, 给的那天也不多一个双号的凭据。反过来那种(12-08 23:59:58 开始、
+    12-09 00:00:01 定组, give / given)归 12-09, 不把「给了」放进双号那天那一行。对照: 同样的行去掉 w62_at, 按调用开始那一刻
+    归, 就是原来那个错。窗口末尾也按它: 窗口到 12-08 时, 12-09 才定组的那一次不收。"""
+    from deskcore import core
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    a = _comments_for_row(monkeypatch, datetime(2026, 12, 8, 0, 0, 1, tzinfo=CN),
+                          datetime(2026, 12, 7, 23, 59, 58, tzinfo=CN), _bj(8, 0, 1), "fxpost71")
+    b = _comments_for_row(monkeypatch, datetime(2026, 12, 9, 0, 0, 1, tzinfo=CN),
+                          datetime(2026, 12, 8, 23, 59, 58, tzinfo=CN), _bj(9, 0, 1), "fxpost72")
+    assert a["meta"]["w62"]["g"] == "withhold" and a["meta"]["w62"]["rs"] == "withheld"
+    assert b["meta"]["w62"]["g"] == "give" and b["meta"]["w62"]["rs"] == "given"
+    calls, truncated = store.report_tool_calls(FakeClient(rows={"batch_metrics": [a, b]}), _bj(7, 0), _bj(10, 0),
+                                               er.W62_TOOLS)
+    assert truncated is False
+    assert [c["at"] for c in calls] == ["2026-12-07T16:00:01+00:00", "2026-12-08T16:00:01+00:00"]
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-09")
+    d7, d8, d9 = (_day(rep, f"2026-12-0{d}") for d in (7, 8, 9))
+    assert d7["comments_for"]["withheld"] == 0 and d7["g_seen"]["withhold"] == 0 and d7["group"] == "none"
+    assert d8["comments_for"]["withheld"] == 1 and d8["comments_for"]["given"] == 0 and d8["group"] == "withhold"
+    assert d9["comments_for"]["given"] == 1 and d9["group"] == "give"
+    assert rep["totals"]["leaks"]["comments"] == 0
+
+    old = [{**r, "meta": {k: v for k, v in r["meta"].items() if k != "w62_at"}} for r in (a, b)]
+    calls, _ = store.report_tool_calls(FakeClient(rows={"batch_metrics": old}), _bj(7, 0), _bj(10, 0), er.W62_TOOLS)
+    assert [c["at"] for c in calls] == ["2026-12-07T15:59:58+00:00", "2026-12-08T15:59:58+00:00"]
+    rep = er.w62([], {}, {}, calls, "2026-12-07", "2026-12-09")
+    assert _day(rep, "2026-12-07")["comments_for"]["withheld"] == 1, "按调用开始那一刻: 原来那个错"
+    assert _day(rep, "2026-12-08")["comments_for"]["given"] == 1
+
+    sb = FakeClient(rows={"batch_metrics": [a, b]})
+    calls, _ = store.report_tool_calls(sb, _bj(7, 0), _bj(9, 0), er.W62_TOOLS)
+    assert [c["at"] for c in calls] == ["2026-12-07T16:00:01+00:00"], "12-09 才定组的那一次不在到 12-08 的窗口里"
+
+
+def test_score_comments_stamps_the_moment_it_fixed_its_group(monkeypatch):
+    """score_comments 记组(调用开头那一步, _note_comment_counts)的同时记下那一刻; 组和那几个数和原来一样。"""
+    from deskcore import core
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    at = datetime(2026, 12, 7, 23, 59, 59, 700000, tzinfo=CN)
+    monkeypatch.setattr(core, "_utcnow", lambda: at.astimezone(timezone.utc))
+    sink: dict = {}
+    calllog.collecting(sink, core._note_comment_counts, [{"text": "示例评论一句", "slot": "s1"}], [])
+    assert sink["w62"]["g"] == "give" and sink["w62"]["n"] == 1
+    assert sink["w62_at"] == _epoch(7, 23, 59, 59)
