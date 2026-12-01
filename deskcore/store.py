@@ -3400,7 +3400,7 @@ def report_exposure_batches(sb, days: int, project_id: str | None = None,
     return out, truncated
 
 
-# ── W-62 两组的周报(docs/deskcore.md §3.43, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────
+# ── W-62 两组的周报(docs/deskcore.md §3.44, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────
 # 两样新读的都只回整数、布尔和 ASCII 的词: 改稿差异只取几个计数列(不取标题、原句), 调用留痕只取 meta 里那几块、再过一遍
 # calllog._clean。读挂了回 None(周报里那一层写「读不到」), 日志只记异常类型 —— PostgREST 的报错原文里可能带着行的内容。
 # 调用留痕那两读翻页翻到窗口读完为止(Codex on aw#187: 原来到 2 万行就静默停下、回最早的那一段, 周报当成读全了 —— 后面

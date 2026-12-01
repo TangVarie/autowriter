@@ -238,7 +238,7 @@ def test_comment_tools_leave_rows_with_per_check_counts_and_no_text(log, monkeyp
 
 
 def test_the_w62_block_is_only_ints_and_ascii_words_and_the_row_version_stays_one(log, monkeypatch, wired):
-    """W-62 ②③(docs/deskcore.md §3.43): core 记的 w62 那一块原样(过 _clean)进 meta.w62 —— 组名、读者数那一句的结局、
+    """W-62 ②③(docs/deskcore.md §3.44): core 记的 w62 那一块原样(过 _clean)进 meta.w62 —— 组名、读者数那一句的结局、
     几个整数; 评论那一块(上面那条用例钉死的形状)一个键不多。这一行的形状版本还是 1(TV 的用上率读数认 v=1)。"""
     from datetime import datetime, timezone
 

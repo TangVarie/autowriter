@@ -5248,7 +5248,7 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
     return out
 
 
-# ── comments_for 末尾那一句读者数(W-62 ③, D-188, deskcore/readernums.py, docs/deskcore.md §3.43) ──────────────────────
+# ── comments_for 末尾那一句读者数(W-62 ③, D-188, deskcore/readernums.py, docs/deskcore.md §3.44) ──────────────────────
 # 这个项目帖子下读者自己写的评论一半不超过几个字、几成带表情或贴纸、几成带问号(库里我们铺的够多时也说我们铺的那一半)。
 # 只接在 next_step 最后, 不进 style / comment_rules / hard_rules / slots / comment_set / existing_comments; 只是参考。
 #   · 组在这次调用这一刻定(learned_group): 单号(give)和开关关着(off)给, 双号(withhold)不给 —— 数照样记进留痕;
@@ -11142,7 +11142,7 @@ def flywheel_arm(project_id, user_id, *, now: datetime | None = None) -> str:
     return "explore" if h % 100 < FLYWHEEL_EXPLORE_PCT else "patterns"
 
 
-# ── 北京日单号给、双号不给经验卡和已验证规律(W-62 ②, D-188, docs/deskcore.md §3.43) ─────────────────────────────────
+# ── 北京日单号给、双号不给经验卡和已验证规律(W-62 ②, D-188, docs/deskcore.md §3.44) ─────────────────────────────────
 # 量的是「卡加规律」这一份学到的东西有没有让稿子变好: 看北京日期的「日」, 单号那天照常给(give), 双号那天不给(withhold)。
 # 所有项目、所有身份、所有客户端同一天同一组; 不哈希、不随机, 谁都能一眼核今天是哪组。边界是 UTC 16:00(北京 0 点);
 # 月底 31 号接 1 号连着两天都给, 2027-02-28 不给、03-01 给。
@@ -11508,7 +11508,7 @@ def _groups_lost_in_restart(now: datetime) -> set[str]:
     借了几次服务端不知道。那一段落在哪几个北京日, 回那几天各是哪一组 —— 调用方把它们算进 12 小时里的组, 和重启后记下的
     组不一样就标 mixed。不这样的话, 单号那天晚上开的一场跨过一次重启、过了 0 点在双号那天补借, 这一批就只剩重启后那一次,
     记成干净的双号那组(模型手里其实还有重启前拿到的卡和规律)。同 W-31 的 _arm_maybe_issued_before_restart 一个思路。
-    组按现在的开关算: 改开关的那次重启(上线、撤)前后组的意思不一样, 那天照「部署那天」剔掉(§3.43)。纯函数, 不读写库。"""
+    组按现在的开关算: 改开关的那次重启(上线、撤)前后组的意思不一样, 那天照「部署那天」剔掉(§3.44)。纯函数, 不读写库。"""
     start, end = now - _ARM_REPORT_TTL, min(_ARMS_SINCE, now)
     if end <= start:
         return set()
