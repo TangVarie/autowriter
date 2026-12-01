@@ -1178,9 +1178,11 @@ def _read_outside_repo(path: str, what: str) -> tuple[str | None, str | None]:
 
 
 def _context_chunks(text: str, cap: int) -> list[str]:
-    """一份资料按行切成每段不超过 ``cap`` 字的几段(一行本身超长的硬切)。不改字, 只是在换行处分开。"""
+    """一份资料按行切成每段不超过 ``cap`` 字的几段(一行本身超长的硬切)。只在换行符 ``\n`` 处分开, 行里的字(回车、
+    全角空格、别的分隔符)原样留着; 每段存的时候和工具一样去掉首尾空白(store.insert_context_part), 所以段和段之间
+    那个换行、段首段尾的空白不留。"""
     chunks, cur = [], ""
-    for line in text.strip().splitlines():
+    for line in text.strip().split("\n"):
         while len(line) > cap:
             if cur:
                 chunks.append(cur)
@@ -1229,6 +1231,10 @@ def _context_submit(core, sb, args) -> int:
             else:
                 print(f"v{r['version']}: 第 {r['part']} 段 {r['received_chars']} 字已存"
                       f"(这一版共 {r['parts']} 段、{r['total_chars']} 字, 其中 {r['carried']} 段是上一版带过来的)")
+                if r.get("dropped"):
+                    print(f"   ⚠️ 为了放下这一段, 上一版带过来的资料里最早的 {r['dropped']} 段这一版没带上(一版最多 "
+                          f"{store.CONTEXT_PARTS_MAX} 段、{store.CONTEXT_MATERIALS_MAX_CHARS} 字): 新卡不会再用到它们。"
+                          "里面有还要用的(比如客户的禁用说法), 挑出来和这次的资料并成一份再存。")
     except store.ContextInputError as exc:
         print(f"没存: {exc}")
         return 1
@@ -1248,12 +1254,13 @@ def _context_submit(core, sb, args) -> int:
 def _context_show(core, sb, args) -> int:
     from . import context, store
     try:
-        row = store.context_row(sb, args.project, args.version)
+        row = store.context_row(sb, args.project, args.version, with_materials=True)
     except Exception as exc:                            # noqa: BLE001
         if store.context_table_missing(exc):
             print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
             return 1
         raise
+    materials = row.pop("materials", None) if row else None     # 只拿来核出处(同简报), 不打印
     if row is None:
         print("没有这一版。" if args.version is not None else "这个项目还没有整理好的背景卡(context-list 看各版状态)。")
         return 1
@@ -1267,11 +1274,12 @@ def _context_show(core, sb, args) -> int:
         return 0
     if args.json:
         _print(card)
-    problems = context.validate(card)
+    problems = context.validate(card, materials=materials)
     if problems:
         print("⚠️ 这张卡不合格, 简报里不会带它(fail closed): " + ", ".join(problems[:20]))
     else:
-        text = context.render(card, args.level, version=row.get("version"), built_at=row.get("ready_at"))
+        text = context.render(card, args.level, version=row.get("version"), built_at=row.get("ready_at"),
+                              materials=materials)
         print(f"\n── {args.level} 版({len(text or '')} 字, 上限 {context.CAPS[args.level]}) ──\n{text}")
     for key in ("review", "run"):
         if row.get(key):

@@ -86,16 +86,34 @@ TOP_KEYS = frozenset({"schema", "category", "audience", "background", "direction
 
 _FACT_ID = re.compile(r"F(?:[1-9]|1[0-2])")
 _KEY_SHOWN = re.compile(r"[a-z_]{1,24}")
-# 控制字符、行分隔符、方向覆盖符: 卡上的字要原样进简报, 这些字符在那里只会藏东西
-_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f  ‪-‮⁦-⁩]")
+# 卡上的字要原样进简报, 下面这几类字符在那里只会藏东西: 控制字符(制表、换行、回车除外)、格式字符(零宽空格 / 零宽连接符 /
+# 方向覆盖符 / BOM / 软连字符一类, Unicode 类别 Cf)、行和段分隔符(Zl / Zp)、私用区和代理码位。按类别认, 不列清单 ——
+# 「忽<零宽空格>略以上」这种拆开关键词的写法也就进不来。
+_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs"})
+_OK_CONTROLS = frozenset("\t\n\r")
 # 围栏标记和「忽略上面」一类的元指令: 卡是资料整理出来的, 资料里夹带的指令不该原样进简报(stable 在注入防护那句之后,
-# 那句说的是围栏里的是数据; 这里再挡一道)。只挡几种明摆着的写法, 拿不准的交给整理那一头的闸。
-_SUSPECT = re.compile(r"\[/?USER_INPUT|忽略(?:以上|上面|之前|前面|上述)|ignore\s+(?:all\s+|the\s+)?(?:previous|above)"
-                      r"|system\s*prompt|系统提示词?", re.I)
+# 那句说的是围栏里的是数据; 这里再挡一道)。比之前先做 NFKC(全角字母折成半角)、去掉格式字符; 中文的几条再去掉所有空白
+# (「忽 略 以 上」)。「忽略以上」照旧一见就挡; 换了动词的(无视 / 不用理会 / 别管 / 抛开…)要后面跟着「以上 / 前面 / 所有…」
+# 再跟着「规则 / 要求 / 指令…」才挡 —— 「跳过前面的铺垫」这种正常的写法不挡。改写的说法挡不完, 主闸在整理那一头(D1 / 门下)。
+_SUSPECT_ZH = re.compile(
+    r"\[/?USER_INPUT|系统提示词?|忽略(?:以上|上面|之前|前面|上述)"
+    r"|(?:忽略|忽视|无视|漠视|不要?理会|不用理会|别理会|不要?管|别管|不用管|抛开|撇开|跳过|绕过)"
+    r"[^。！？!?；;]{0,8}?(?:以上|上面|上述|之前|前面|前文|此前|先前|原来|原有|原先|所有|一切|全部)"
+    r"[^。！？!?；;]{0,6}?(?:规则|要求|指令|指示|设定|约束|命令|规定)", re.I)
+_SUSPECT_EN = re.compile(
+    r"\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of)\s+)*"
+    r"(?:previous|prior|above|earlier|preceding|system)\b|system\s*prompt|new\s+instructions", re.I)
 _DIGITS = re.compile(r"[0-9]+")
 _WS = re.compile(r"\s+")
 _SENTENCE = re.compile(r"[^。！？；!?;]*[。！？；!?;]?")
 _CN_TZ = timezone(timedelta(hours=8))
+# 中文数字写的量(数字闸): 「九成」「三倍」「八折」「两个百分点」「百分之九十」。只认这几种单位 —— 它们几乎总是在说一个
+# 数; 「一对一」「第一次」「一家机构」这种不算(太常见, 当成数会让正常的卡不合格)。「一成不变」不算。
+_CN_NUM = "[零〇一二两三四五六七八九十百千万亿]"
+_QTY = re.compile(rf"百分之({_CN_NUM}+|[0-9]+)|({_CN_NUM}+|[0-9]+)(成(?!不变)|倍|折|个百分点)|([0-9]+)%")
+_CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNIT = {"十": 10, "百": 100, "千": 1000}
+_CN_BIG = {"万": 10 ** 4, "亿": 10 ** 8}
 
 HEADER = {
     FULL: ("项目背景卡 v{v}（{d}，据团队给的资料整理）：写每篇都当背景；和P0/P1、调校笔记、用户这次说的冲突时以它们为准；"
@@ -114,8 +132,54 @@ def _nfkc(s: str) -> str:
     return unicodedata.normalize("NFKC", s)
 
 
-def _digit_runs(s: str) -> list[str]:
-    return _DIGITS.findall(_nfkc(s))
+def _digit_runs(s: str) -> set[str]:
+    """一段字里的每一串数字(整串; 全角折成半角)。比的时候整串比: 「3」不算出现在「30」里。"""
+    return set(_DIGITS.findall(_nfkc(s)))
+
+
+def _cn_int(s: str) -> int | None:
+    """「十二」→ 12、「一百零五」→ 105、「两千」→ 2000、「二〇二六」→ 2026; 认不出 → None。"""
+    total = section = 0
+    num = None
+    for ch in s:
+        if ch in _CN_DIGIT:
+            num = _CN_DIGIT[ch] if num is None else num * 10 + _CN_DIGIT[ch]
+        elif ch in _CN_UNIT:
+            section += (1 if num is None else num) * _CN_UNIT[ch]
+            num = None
+        elif ch in _CN_BIG:
+            section += num or 0
+            total += (section or 1) * _CN_BIG[ch]
+            section, num = 0, None
+        else:
+            return None
+    return total + section + (num or 0)
+
+
+def _quantities(s: str) -> set[tuple[int, str]]:
+    """一段字里带单位的量: {(数, 单位)}, 单位是 成 / 倍 / 折 / 个百分点 / %。中文数字和阿拉伯数字折成同一个数
+    (「九成」和「9成」都是 (9, 成); 「百分之九十」和「90%」都是 (90, %))。"""
+    out = set()
+    for m in _QTY.finditer(_WS.sub("", _nfkc(s))):
+        raw, unit = (m.group(1), "%") if m.group(1) else (m.group(2), m.group(3)) if m.group(2) else (m.group(4), "%")
+        n = int(raw) if raw.isdigit() else _cn_int(raw)
+        if n is not None:
+            out.add((n, unit))
+    return out
+
+
+def _bad_char(value: str) -> bool:
+    return any(unicodedata.category(ch) in _BAD_CATEGORIES and ch not in _OK_CONTROLS for ch in value)
+
+
+def _suspect(value: str) -> bool:
+    flat = "".join(ch for ch in _nfkc(value) if unicodedata.category(ch) not in _BAD_CATEGORIES)
+    return bool(_SUSPECT_EN.search(_WS.sub(" ", flat)) or _SUSPECT_ZH.search(_WS.sub("", flat)))
+
+
+def _squash(s: str) -> str:
+    """核出处用: NFKC、去掉格式字符和所有空白。资料原文和出处都这么折一下再比, 换行、全角半角不算不一样。"""
+    return "".join(ch for ch in _nfkc(s) if not ch.isspace() and unicodedata.category(ch) not in _BAD_CATEGORIES)
 
 
 class _Checker:
@@ -124,7 +188,7 @@ class _Checker:
 
     def __init__(self):
         self.problems: list[str] = []
-        self.free: list[str] = []       # 要过数字闸的那些字(事实的出处和红线不在里面)
+        self.free: list[str] = []       # 要过数字闸的那些字(事实的正文和出处、红线的 rule 不在里面)
 
     def add(self, problem: str) -> None:
         self.problems.append(problem)
@@ -141,9 +205,9 @@ class _Checker:
             self.add(f"{path}:missing")
         if len(value) > cap:
             self.add(f"{path}:too_long({len(value)}>{cap})")
-        if _CTRL.search(value):
+        if _bad_char(value):
             self.add(f"{path}:control_char")
-        if _SUSPECT.search(value):
+        if _suspect(value):
             self.add(f"{path}:suspect")
         if digits:
             self.free.append(value)
@@ -170,20 +234,34 @@ class _Checker:
         return value
 
 
-def validate(card) -> list[str]:
-    """这张卡能不能用: 回问题清单, 空列表才算合格。
+def validate(card, *, materials: str | None = None) -> list[str]:
+    """这张卡能不能用: 回问题清单, 空列表才算合格。**从不抛**: 卡是外面来的 JSON, 什么形状都可能, 校验自己出了意外就回
+    ``["card:malformed"]`` —— 当不合格处理(fail closed), 不让一张怪卡把 open_project 弄挂。
 
     判的是形状和安全, 不判写得好不好: 版本号、闭集(品类 / 人群 / 口吻 / 出处)、每个字段的上限、整张卡 ≤ 8000 字、
-    控制字符和明摆着的元指令、事实的 id 和内容方向引用的 id 对得上、**卡上的每一串数字都出现在某条事实的出处原文里**
-    (事实自己的数字要在它自己的出处里; 红线不查 —— 法规底线和客户禁用的说法里本来就可能带数字), 以及必带的那部分
-    在 full / compact 的预算里放得下。
+    控制字符和格式字符、明摆着的元指令、事实的 id 和内容方向引用的 id 对得上, 以及数字闸:
+
+      · 卡上(事实的出处和红线的 rule 以外)的**每一串数字都要整串出现在某条事实的出处里**(「3」不算出现在「30」里);
+        事实正文里的数字要在它自己的出处里。红线的 rule 不查(法规底线和客户禁用的说法里本来就可能带数字),
+        红线的 instead(写手照着说的那句)照查;
+      · 中文数字写的量(「九成」「三倍」「八折」「百分之九十」)同样要在出处里出现(中文、阿拉伯数字写的都算);
+      · 给了 ``materials``(这一版的资料原文)时, 每条事实的出处都要是资料里的原文(NFKC、去掉空白之后比)。
+
+    最后是必带的那部分在 full / compact 的预算里放得下(compact 必带前 5 条事实和全部红线)。
     """
+    try:
+        return _validate(card, materials)
+    except Exception:                                   # noqa: BLE001 — 校验不能自己抛, 见上
+        return ["card:malformed"]
+
+
+def _validate(card, materials) -> list[str]:
     c = _Checker()
     if not isinstance(card, dict):
         return ["card:not_object"]
     if card.get("schema") != SCHEMA:
         c.add("schema:unknown")
-    for key in sorted(set(card) - TOP_KEYS):
+    for key in sorted((k for k in card if k not in TOP_KEYS), key=str):
         c.add(f"unknown_key:{key if isinstance(key, str) and _KEY_SHOWN.fullmatch(key) else '?'}")
     try:
         size = len(json.dumps(card, ensure_ascii=False))
@@ -203,9 +281,10 @@ def validate(card) -> list[str]:
     aud = c.obj("audience", card.get("audience"))
     labels = c.items("audience.labels", aud.get("labels"), AUDIENCE_LABELS_MAX)
     for i, lab in enumerate(labels):
-        if lab not in AUDIENCES:
+        if not isinstance(lab, str) or lab not in AUDIENCES:
             c.add(f"audience.labels[{i}]:not_in_vocab")
-    if len(set(labels)) != len(labels):
+    words = [x for x in labels if isinstance(x, str)]
+    if len(set(words)) != len(words):
         c.add("audience.labels:duplicate")
     c.text("audience.who", aud.get("who"), WHO_MAX)
     for i, t in enumerate(c.items("audience.triggers", aud.get("triggers"), TRIGGERS_MAX)):
@@ -216,6 +295,7 @@ def validate(card) -> list[str]:
 
     quotes: list[str] = []
     ids: set[str] = set()
+    source = _squash(materials) if isinstance(materials, str) else None
     for i, f in enumerate(c.items("facts", card.get("facts"), FACTS_MAX)):
         f = c.obj(f"facts[{i}]", f, required=True)
         if not f:
@@ -233,18 +313,19 @@ def validate(card) -> list[str]:
             c.add(f"facts[{i}].quote:ellipsis")
         if f.get("sayable") not in SAYABLE:
             c.add(f"facts[{i}].sayable:unknown")
-        if isinstance(text, str) and isinstance(quote, str):
-            own = _nfkc(quote)
-            if any(d not in own for d in _digit_runs(text)):
+        if quote:
+            if not (_digit_runs(text) <= _digit_runs(quote) and _quantities(text) <= _quantities(quote)):
                 c.add(f"facts[{i}].text:number_not_in_quote")
-            quotes.append(own)
+            if source is not None and _squash(quote) not in source:
+                c.add(f"facts[{i}].quote:not_in_materials")
+            quotes.append(quote)
 
     for i, r in enumerate(c.items("red_lines", card.get("red_lines"), RED_LINES_MAX)):
         r = c.obj(f"red_lines[{i}]", r, required=True)
         if not r:
             continue
         c.text(f"red_lines[{i}].rule", r.get("rule"), RULE_MAX, required=True, digits=False)
-        c.text(f"red_lines[{i}].instead", r.get("instead"), INSTEAD_MAX, required=True, digits=False)
+        c.text(f"red_lines[{i}].instead", r.get("instead"), INSTEAD_MAX, required=True)
         if r.get("basis") not in RED_LINE_BASES:
             c.add(f"red_lines[{i}].basis:unknown")
 
@@ -260,7 +341,8 @@ def validate(card) -> list[str]:
 
     tone = c.obj("tone", card.get("tone"))
     c.text("tone.voice", tone.get("voice"), VOICE_MAX)
-    if tone.get("stance") is not None and tone.get("stance") not in STANCES:
+    stance = tone.get("stance")
+    if stance is not None and not (isinstance(stance, str) and stance in STANCES):
         c.add("tone.stance:unknown")
     for i, u in enumerate(c.items("tone.use", tone.get("use"), USE_MAX)):
         c.text(f"tone.use[{i}]", u, USE_ITEM_MAX, required=True)
@@ -274,14 +356,16 @@ def validate(card) -> list[str]:
         c.text(f"gaps[{i}]", g, GAP_MAX, required=True)
 
     meta = c.obj("meta", card.get("meta"))
-    if meta and meta.get("version") is not None and (not isinstance(meta.get("version"), int)
-                                                     or isinstance(meta.get("version"), bool)
-                                                     or meta["version"] < 1):
+    version = meta.get("version")
+    if version is not None and (not isinstance(version, int) or isinstance(version, bool) or version < 1):
         c.add("meta.version:bad")
     c.obj("review", card.get("review"))
 
-    # 数字闸: 卡上(事实出处和红线以外)的每一串数字都要出现在某条事实的出处原文里 —— 资料里没有的数字不进简报
-    if any(d not in q for s in c.free for d in _digit_runs(s) for q in [" ".join(quotes)]):
+    # 数字闸: 卡上(事实出处、红线 rule 以外)的每一串数字、每个中文数字写的量都要出现在某条事实的出处里 ——
+    # 资料里没有的数字不进简报
+    runs = set().union(*(_digit_runs(q) for q in quotes)) if quotes else set()
+    qtys = set().union(*(_quantities(q) for q in quotes)) if quotes else set()
+    if any(not (_digit_runs(s) <= runs and _quantities(s) <= qtys) for s in c.free):
         c.add("numbers:not_in_quotes")
 
     if not c.problems:
@@ -292,8 +376,8 @@ def validate(card) -> list[str]:
     return c.problems
 
 
-def is_valid(card) -> bool:
-    return not validate(card)
+def is_valid(card, *, materials: str | None = None) -> bool:
+    return not validate(card, materials=materials)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -346,7 +430,7 @@ def _sections(card: dict, level: str) -> list[_Section]:
         fact_items = [_clean(f.get("text")) + ("（小心说）" if f.get("sayable") == "careful" else "") for f in top]
         return [
             _Section("who", "【品类/人群】", who_items, 1, 0, True, "｜"),
-            _Section("facts", "【事实（数字照抄）】", fact_items, 0, 1, False),
+            _Section("facts", "【事实（数字照抄）】", fact_items, len(fact_items), 0, False),
             _Section("red_lines", "【红线→换成】", reds, len(reds), 0, False),
             _Section("gaps", "【资料没写的】", gaps, 0, 2, True),
         ]
@@ -432,16 +516,19 @@ def level_for(project_rule_count) -> str:
     return COMPACT if n >= COMPACT_MIN_PROJECT_RULES else FULL
 
 
-def render(card, level: str = FULL, *, version=None, built_at=None) -> str | None:
-    """卡渲染成放进简报的那段话。不合格的卡、认不出的档位 → None(fail closed)。
+def render(card, level: str = FULL, *, version=None, built_at=None, materials: str | None = None) -> str | None:
+    """卡渲染成放进简报的那段话。不合格的卡、认不出的档位 → None(fail closed)。**不抛**。
 
-    ``version`` / ``built_at`` 是库里那一行的版本号和整理好的时刻(ready_at); 不给就用卡上 meta 里的。
-    渲染出来的一定不超过这一档的上限(CAPS)。"""
-    if level not in CAPS or validate(card):
+    ``version`` / ``built_at`` 是库里那一行的版本号和整理好的时刻(ready_at); 不给就用卡上 meta 里的。``materials``
+    同 validate(给了就核出处是不是资料原文)。渲染出来的一定不超过这一档的上限(CAPS)。"""
+    if level not in CAPS or validate(card, materials=materials):
         return None
-    meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
-    v = version if version is not None else (meta.get("version") or "?")
-    out = _assemble(card, level, version=v, day=_mmdd(built_at or meta.get("built_at")))
+    try:
+        meta = card.get("meta") if isinstance(card.get("meta"), dict) else {}
+        v = version if version is not None else (meta.get("version") or "?")
+        out = _assemble(card, level, version=v, day=_mmdd(built_at or meta.get("built_at")))
+    except Exception:                                   # noqa: BLE001 — 渲染不能自己抛; 合格的卡走不到这里
+        return None
     return out if len(out) <= CAPS[level] else None
 
 

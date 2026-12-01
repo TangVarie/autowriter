@@ -5139,7 +5139,8 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
 #     再贴一遍, 不该再花一次整理的钱。最新那一版是整理失败的, 再贴同一段算重试;
 #   · 有攒着的一版(pending)就并进去; 没有就开新的一版: 版本号 = 这个项目用过的最大版本号 + 1, 先把上一版(整理中 / 整理好的 /
 #     失败的, 不算退掉的)的资料带过来(carried), 再接上这一段 —— 只贴一段补充, 新卡也照全部资料整理。放不下时先丢最早
-#     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒;
+#     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒。丢了几段记在回执的 ``dropped`` 里(工具和 CLI 都
+#     照实说, 那几段里可能有客户的禁用说法);
 #   · 每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理;
 #   · 并进 pending 是比较并替换(materials_sha 没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
 #   · 日志里只有版本号、段数、字数、sha 的前 8 位, 没有资料的字。
@@ -5227,7 +5228,8 @@ def _context_join(entries: list[tuple[dict, str]]) -> tuple[str, list[dict]]:
 
 
 def _context_fit(entries: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
-    """放进一版的上限(段数、拼起来的字数)。先丢最早带过来的(carried); 这一次贴的放不下就拒。"""
+    """放进一版的上限(段数、拼起来的字数)。先丢最早带过来的(carried); 这一次贴的放不下就拒。丢了几段 = 进来的段数 -
+    回去的段数(调用方自己数)。"""
     def fits(es):
         return (len(es) <= CONTEXT_PARTS_MAX
                 and len(CONTEXT_PART_SEP.join(t for _m, t in es)) <= CONTEXT_MATERIALS_MAX_CHARS)
@@ -5263,8 +5265,8 @@ def _context_max_version(sb, project_id: str) -> int:
 def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", source: str = "tool",
                         now: datetime | None = None) -> dict:
     """存一段资料(见上面那段规矩)。回执只有数: ``{version, part, parts, received_chars, total_chars, carried, status,
-    duplicate}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) / building /
-    ready(重复的那一段已经在整理中 / 整理好的那一版里)。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛
+    duplicate, dropped}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) /
+    building / ready(重复的那一段已经在整理中 / 整理好的那一版里), ``dropped`` 是为了放下这一段丢掉了几段早先带过来的。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛
     (缺表由调用方用 context_table_missing 认)。"""
     text = (text or "").strip()
     direction = (direction or "").strip()
@@ -5291,16 +5293,18 @@ def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", 
                     "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
                     "carried": sum(1 for m, _t in entries if m.get("carried")),
                     "status": "queued" if newest.get("status") == "pending" else newest.get("status"),
-                    "duplicate": True}
+                    "duplicate": True, "dropped": 0}
         at = now or datetime.now(timezone.utc)
         meta = {"sha": sha, "at": at.isoformat(timespec="seconds"), "src": source, "carried": False}
         pending = newest if newest and newest.get("status") == "pending" else None
         if pending:
-            entries = _context_fit(_context_parts(pending) + [(meta, text)])
+            before = _context_parts(pending) + [(meta, text)]
         else:
             # 上一版里和这一段一样的那段不再带(失败之后原样再贴一次: 新的一版里只有一份)
-            carried = [({**m, "carried": True}, t) for m, t in _context_parts(newest) if m.get("sha") != sha]
-            entries = _context_fit(carried + [(meta, text)])
+            before = [({**m, "carried": True}, t) for m, t in _context_parts(newest) if m.get("sha") != sha]
+            before.append((meta, text))
+        entries = _context_fit(before)
+        dropped = len(before) - len(entries)
         materials, parts = _context_join(entries)
         fresh = [p for p in parts if not p.get("carried")]
         payload = {"materials": materials, "parts": parts, "materials_sha": _sha256(materials),
@@ -5325,31 +5329,40 @@ def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", 
                 if _unique_violation(exc):
                     continue                            # 同一个项目同时开了一版(或者版本号撞了): 重读再来
                 raise
-        logger.info("context part stored (project=%s version=%s part=%d/%d chars=%d total=%d sha=%s)",
-                    project_id, version, len(fresh), len(parts), len(text), len(materials), sha[:8])
+        logger.info("context part stored (project=%s version=%s part=%d/%d chars=%d total=%d dropped=%d sha=%s)",
+                    project_id, version, len(fresh), len(parts), len(text), len(materials), dropped, sha[:8])
         return {"version": version, "part": len(fresh), "parts": len(parts), "received_chars": len(text),
                 "total_chars": len(materials), "carried": len(parts) - len(fresh), "status": "queued",
-                "duplicate": False}
+                "duplicate": False, "dropped": dropped}
     raise ContextBusy("这个项目同时有几次在存资料, 这一段没存上; 稍后原样再贴一次。")
 
 
 def current_context(sb, project_id: str) -> dict:
     """这个项目现在的背景卡: ``{"ready": 最新的一版整理好的(不算退掉的) | None, "open": 攒着 / 整理中的那一版 | None,
-    "failed": 比 ready 新的那一版失败的 | None}``。每一项只有 id / 版本 / 状态 / 卡 / 失败类别 / 时刻, 不带资料原文。
-    异常原样上抛(缺表由调用方用 context_table_missing 认)。"""
+    "failed": 比 ready 新的那一版失败的 | None}``。
+
+    ``ready`` 单读一次(最新的那一行 ready): 后面再失败多少版都盖不住它。``ready`` 那一行**多带 ``materials``**(这一版的
+    资料原文), 只给调用方核卡上的出处是不是资料原文(context.validate 的 ``materials``), 不进日志、不进回包、不进备忘;
+    ``open`` / ``failed`` 只有 id / 版本 / 状态 / 卡 / 失败类别 / 时刻。异常原样上抛(缺表由调用方用 context_table_missing 认)。"""
+    ready_rows = (sb.table(CONTEXT_TABLE).select(_CONTEXT_READ_COLS + ", materials")
+                  .eq("project_id", project_id).eq("status", "ready")
+                  .order("version", desc=True).limit(1).execute()).data or []
+    ready = ready_rows[0] if ready_rows else None
+    # 攒着 / 整理中的最多各一行(两条部分唯一索引), 而且总是最新的那几版(有攒着的那一版时新贴的都并进去, 不开新版)
     rows = list((sb.table(CONTEXT_TABLE).select(_CONTEXT_READ_COLS)
-                 .eq("project_id", project_id).in_("status", list(CONTEXT_LIVE))
+                 .eq("project_id", project_id).in_("status", ["pending", "building", "failed"])
                  .order("version", desc=True).limit(8).execute()).data or [])
-    ready = next((r for r in rows if r.get("status") == "ready"), None)
     opened = next((r for r in rows if r.get("status") in CONTEXT_OPEN), None)
     floor = int((ready or {}).get("version") or 0)
     failed = next((r for r in rows if r.get("status") == "failed" and int(r.get("version") or 0) > floor), None)
     return {"ready": ready, "open": opened, "failed": failed}
 
 
-def context_row(sb, project_id: str, version: int | None = None) -> dict | None:
-    """一版(不给版本号就是最新的一版整理好的)。CONTEXT_SHOW_COLS, 不带资料原文。没有回 None。"""
-    q = sb.table(CONTEXT_TABLE).select(CONTEXT_SHOW_COLS).eq("project_id", project_id)
+def context_row(sb, project_id: str, version: int | None = None, *, with_materials: bool = False) -> dict | None:
+    """一版(不给版本号就是最新的一版整理好的)。CONTEXT_SHOW_COLS, 不带资料原文; ``with_materials`` 才多带 ``materials``
+    (context-show 拿它核出处, 不打印)。没有回 None。"""
+    cols = CONTEXT_SHOW_COLS + (", materials" if with_materials else "")
+    q = sb.table(CONTEXT_TABLE).select(cols).eq("project_id", project_id)
     q = q.eq("version", int(version)) if version is not None else q.eq("status", "ready")
     rows = (q.order("version", desc=True).limit(1).execute()).data or []
     return rows[0] if rows else None

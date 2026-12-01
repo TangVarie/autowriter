@@ -13,7 +13,11 @@
 --   · 写作台(deskcore)只存资料、只读卡, 一次模型都不调: project_context 工具 / CLI context-submit 把贴来的原文存进
 --     materials(一段 ≤ 12000 字, 一版最多 4 段、合计 ≤ 40000 字; 按 sha 去重), 开一行 pending(或并进已有的 pending);
 --     最后一段进来 90 秒(claimable_at)之后才轮得到整理, 分几段贴的资料攒成一版。
---   · 三省六部的 worker 把 pending 原子地改成 building(CAS)、整理、写回 card / review / run, 改成 ready 或 failed。
+--   · 三省六部的 worker 把 pending 原子地改成 building(CAS: 只改 status 还是 pending、claimable_at 已到的那一行, 同时写
+--     claimed_at)、整理、写回 card / review / run, 改成 ready 或 failed。写回也是 CAS: 只在 status 还是 building、
+--     claimed_at 还是自己领的那个时刻时才写(UPDATE … WHERE id = … AND status = 'building' AND claimed_at = <自己的>),
+--     写不进去就丢掉这次的结果 —— 负责人在整理中途 context-retire 退掉了这一版, 或者心跳停了被别的 worker 重领了,
+--     都不能被旧的结果改回 ready。
 --   · 简报读最新的一版 ready(retired 的不算); 一版不合适, 负责人 context-retire 退掉它, 简报回到上一版。
 --   · 一个项目同一时刻最多一行 pending、最多一行 building(两条部分唯一索引): 资料并进 pending; worker 想把第二行改成
 --     building 会撞唯一索引, 所以同一个项目不会两版同时整理。

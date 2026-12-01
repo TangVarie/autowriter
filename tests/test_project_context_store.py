@@ -1,9 +1,11 @@
 """项目背景卡的存取(deskcore/store.py 末尾那一段)和负责人的四个命令(docs/deskcore.md §3.45, runbook §1.20)。
 
 钉住:
-  · 存资料: 一段 / 并进攒着的那一版 / 开新的一版带上一版的资料 / 同一段不再存 / 上限整段不收、一行不写 / 放不下先丢带过来的;
+  · 存资料: 一段 / 并进攒着的那一版 / 开新的一版带上一版的资料 / 同一段不再存 / 上限整段不收、一行不写 / 放不下先丢带过来的,
+    丢了几段照实报(回执的 dropped、CLI 的输出);
   · 并发: 并进 pending 是比较并替换, 撞上了重读再来; 新开一版撞唯一索引重读再来; 几次都撞上报 ContextBusy;
-  · 读: 最新的一版 ready(退掉的不算)、攒着 / 整理中的、比 ready 新的失败那一版; 退版本; 计数;
+  · 读: 最新的一版 ready(退掉的不算; 后面失败多少版都盖不住它, 那一行多带资料原文给调用方核出处)、攒着 / 整理中的、
+    比 ready 新的失败那一版; 退版本; 计数;
   · 缺表(024 没跑)认得出, 别的错照旧上抛;
   · CLI: 资料文件在任何 git 工作树里就拒; 只打印段数和字数; 资料的标记串不出现在日志和输出里; 缺表说清楚、退出码 1;
   · 新加的这几个文件里没有登记过的真品牌、没有非合成的 UUID(仓库是公开的)。
@@ -55,7 +57,7 @@ def test_first_part_opens_a_pending_version_and_stores_the_text_verbatim():
     r = store.insert_context_part(c, PID, "  " + CANARY + "第一段资料\n第二行  ", direction=" 先讲适合谁 ", now=T0)
     n = len(CANARY + "第一段资料\n第二行")
     assert r == {"version": 1, "part": 1, "parts": 1, "received_chars": n,
-                 "total_chars": n, "carried": 0, "status": "queued", "duplicate": False}
+                 "total_chars": n, "carried": 0, "status": "queued", "duplicate": False, "dropped": 0}
     [row] = _rows(c)
     assert row["status"] == "pending" and row["version"] == 1
     assert row["materials"] == CANARY + "第一段资料\n第二行", "只去首尾空白, 中间一个字不改"
@@ -161,8 +163,22 @@ def test_total_chars_cap_drops_carried_parts_first_and_never_this_paste():
     assert len(v2["materials"]) <= store.CONTEXT_MATERIALS_MAX_CHARS
     assert [p["carried"] for p in v2["parts"]] == [True, True, False], "最早带过来的那一段先丢"
     assert v2["materials"].endswith(_text(9000, "新")) and r["carried"] == 2
+    assert r["dropped"] == 1, "丢了上一版最早的那一段: 回执照实报(复审 12-01: 原来不说, 那一段可能正是客户的禁用说法)"
     assert [p["sha"] for p in v2["parts"][:2]] == [p["sha"] for p in _rows(c)[0]["parts"][1:]]
     assert context_parts_roundtrip(v2)
+
+
+def test_a_full_pending_version_drops_carried_parts_and_says_so(caplog):
+    caplog.set_level(logging.INFO)
+    c = _client()
+    for i in range(4):
+        store.insert_context_part(c, PID, _text(9000 + i, CANARY), now=T0)
+    c.rows["project_context"][0]["status"] = "ready"
+    r = store.insert_context_part(c, PID, "短的一段补充", now=T0 + timedelta(days=1))
+    assert (r["version"], r["parts"], r["carried"], r["dropped"]) == (2, 4, 3, 1)
+    r = store.insert_context_part(c, PID, "又一段补充", now=T0 + timedelta(days=1, seconds=10))
+    assert (r["version"], r["parts"], r["carried"], r["dropped"]) == (2, 4, 2, 1), "并进攒着的那一版时丢的也照实报"
+    assert "dropped=1" in caplog.text and CANARY not in caplog.text
 
 
 def context_parts_roundtrip(row) -> bool:
@@ -253,18 +269,27 @@ def _row(version, status, **kw):
             "created_at": f"2026-12-0{version}T00:00:00+00:00", "ready_at": kw.pop("ready_at", None), **kw}
 
 
-def test_current_context_picks_latest_ready_open_and_newer_failure_without_materials():
+def test_current_context_picks_latest_ready_open_and_newer_failure():
     c = _client([_row(1, "ready", card=card()), _row(2, "retired", card=card()), _row(3, "failed", error_class="budget"),
                  _row(4, "pending"), _row(1, "ready", pid=OTHER)])
     cur = store.current_context(c, PID)
     assert cur["ready"]["version"] == 1 and cur["open"]["version"] == 4 and cur["failed"]["version"] == 3
-    assert "materials" not in cur["ready"], "读卡不带资料原文"
-    sel = [x for x in c.calls if x["table"] == "project_context"][-1]
-    assert "materials" not in sel["cols"]
+    ready_sel, other_sel = [x for x in c.calls if x["table"] == "project_context"][-2:]
+    assert "materials" in ready_sel["cols"] and ("eq", "status", "ready") in ready_sel["filters"], \
+        "整理好的那一行多带资料原文: 调用方拿它核出处"
+    assert "materials" not in other_sel["cols"], "别的几行不带资料原文"
     c2 = _client([_row(1, "failed"), _row(2, "ready", card=card())])
     assert store.current_context(c2, PID) == {"ready": store.current_context(c2, PID)["ready"], "open": None,
                                               "failed": None}, "比 ready 旧的失败不算"
     assert store.current_context(_client(), PID) == {"ready": None, "open": None, "failed": None}
+
+
+def test_many_newer_failures_never_hide_the_ready_card():
+    """复审 12-01: 原来只读最新的 8 行, 整理好的 v1 后面连着失败 8 版(余额用完 / 月上限 / 内容过滤, 每贴一次开一版),
+    ready 就读不到了, 简报丢了一张好好的卡。"""
+    c = _client([_row(1, "ready", card=card())] + [_row(v, "failed", error_class="budget") for v in range(2, 12)])
+    cur = store.current_context(c, PID)
+    assert cur["ready"]["version"] == 1 and cur["failed"]["version"] == 11 and cur["open"] is None
 
 
 def test_retire_is_a_compare_and_swap_and_never_deletes():
@@ -375,6 +400,16 @@ def test_submit_prints_only_numbers_and_splits_long_files(cli_client, capsys, tm
     assert "已经在这一版里了" in capsys.readouterr().out and len(cli_client.rows["project_context"]) == 1
 
 
+def test_submit_says_when_carried_parts_were_dropped(cli_client, capsys, tmp_path_factory):
+    for i in range(4):
+        store.insert_context_part(cli_client, PID, _text(9000 + i, CANARY), now=T0)
+    cli_client.rows["project_context"][0]["status"] = "ready"
+    p = _outside(tmp_path_factory, "补充的一段资料")
+    assert cli.main(["context-submit", "--project", PID, "--file", str(p)]) == 0
+    out = capsys.readouterr().out
+    assert "最早的 1 段这一版没带上" in out and CANARY not in out
+
+
 def test_submit_refuses_oversized_files_unknown_projects_and_says_when_the_table_is_missing(
         cli_client, capsys, tmp_path_factory, monkeypatch):
     big = _outside(tmp_path_factory, "\n".join("字" * 11000 for _ in range(5)))
@@ -397,13 +432,16 @@ def test_submit_refuses_oversized_files_unknown_projects_and_says_when_the_table
         assert "024_project_context.sql" in capsys.readouterr().out
 
 
+MATERIALS = "栖木课堂的资料：一对一课程共12节，每节60分钟。所有新学员可以免费试听一次。"
+
+
 def test_show_list_and_retire(cli_client, capsys):
     good = card(background="栖木课堂是一家虚构的机构。" + CANARY)
     bad = card(category={"tv": "宠物", "basis": "model"}, background=CANARY)
     cli_client.rows["project_context"] = [
-        _row(1, "ready", card=good, ready_at="2026-12-08T07:00:00+00:00",
+        _row(1, "ready", card=good, ready_at="2026-12-08T07:00:00+00:00", materials=MATERIALS,
              parts=[{"sha": "x", "chars": 900, "offset": 0}]),
-        _row(2, "ready", card=bad), _row(3, "pending")]
+        _row(2, "ready", card=bad, materials=MATERIALS), _row(3, "pending")]
     assert cli.main(["context-show", "--project", PID, "--version", "1", "--level", "full"]) == 0
     out = capsys.readouterr().out
     assert "v1  ready  品类 教育(model)" in out and "项目背景卡 v1（12-08" in out and CANARY in out, \
@@ -420,12 +458,20 @@ def test_show_list_and_retire(cli_client, capsys):
     assert cli.main(["context-retire", "--project", PID, "--version", "2"]) == 1
     assert cli.main(["context-show", "--project", PID, "--version", "7"]) == 1
     assert cli.main(["context-show", "--project", OTHER]) == 1
+    # 出处不是这一版资料里的原文: context-show 照简报的口径判不合格(资料原文只拿来核, 不打印)
+    cli_client.rows["project_context"] = [_row(1, "ready", card=good, materials="栖木课堂的资料：一对一课程共12节。")]
+    assert cli.main(["context-show", "--project", PID]) == 0
+    out = capsys.readouterr().out
+    assert "不合格" in out and "facts[1].quote:not_in_materials" in out and "栖木课堂的资料" not in out
 
 
 def test_chunks_split_on_newlines_and_hard_split_overlong_lines():
     assert cli._context_chunks("甲\n乙\n丙", 3) == ["甲\n乙", "丙"]
     assert cli._context_chunks("一" * 7, 3) == ["一一一", "一一一", "一"]
     assert cli._context_chunks("  \n\n ", 3) == []
+    # 只在 \n 处分开: 回车、行分隔符一类留在原文里(复审 12-01: 原来 splitlines 把它们都换成了 \n)
+    assert cli._context_chunks("甲\r\n乙", 100) == ["甲\r\n乙"]
+    assert cli._context_chunks("甲\u2028乙\x0c丙", 100) == ["甲\u2028乙\x0c丙"]
 
 
 # ══════════════════════════════════════════════════════════════════════
