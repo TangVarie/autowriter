@@ -74,7 +74,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from logger_utils import SecretMaskingFormatter
 
-from . import calllog, clientmark, core, identity, skillcheck, tools, viewpage, vocab
+from . import calllog, clientmark, core, dshindex, identity, skillcheck, tools, viewpage, vocab
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -446,7 +446,10 @@ app = FastAPI(title="deskcore · 写作台内核", version=VERSION,
 # ⚠️ 它们的返回体是有信息量的(库连通、鉴权配没配、词表校验和)。这是刻意的
 # 取舍: 配错要当场可见。但**不许**再往里加任何业务数据或租户信息 —— 这两条
 # 路径没有调用者身份, 加什么就等于对全世界公开什么。
-_UNAUTHENTICATED_PATHS = frozenset({"/health", "/ready", ""})
+#
+# 2026-12-01 多一条 ``/dsh/index.json``: DeepSeek Harness 的插件索引 (deskcore/dshindex.py)。DSH 读索引不带钥匙;
+# 里面只有两个插件的公开信息 (名字、说明、图标、版本、GitHub 上的提交号), GitHub 上本来就公开, 没有业务数据。
+_UNAUTHENTICATED_PATHS = frozenset({"/health", "/ready", "", "/dsh/index.json"})
 
 # 排好版的页面(2026-11-12, viewpage.py): 写手在浏览器里点开链接, 带不了钥匙 —— 链接里那一串令牌自己就是凭据(签了名、会过期、
 # 只认得那 1~4 个 batch)。免鉴权的**只有** ``GET /v/<一段>`` 这一种形状: 别的动词、``/v``、``/v/``、``/v/a/b`` 照旧要钥匙。
@@ -905,6 +908,15 @@ async def ready():
     if payload.get("ok"):
         return payload
     return JSONResponse(payload, status_code=503)
+
+
+@app.get("/dsh/index.json")
+def dsh_plugin_index():
+    """DeepSeek Harness 插件页「发现」的索引: 写作台插件 + 芭梧主题 (deskcore/dshindex.py)。不要钥匙。
+
+    原来的索引只在 raw.githubusercontent.com 上, 国内常连不上 (12-01); 写作台的地址写手连得上, 所以从这里也给一份。
+    每个版本的 source 原样照抄 (还是 GitHub 上那次提交), 装了的机器照样认得出更新。"""
+    return JSONResponse(dshindex.combined_index(), headers={"Cache-Control": "public, max-age=300"})
 
 
 # ══════════════════════════════════════════════════════════════════════

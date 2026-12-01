@@ -6,18 +6,28 @@ DeepSeek Harness 桌面端的「插件索引」：一份 JSON，列出写作台�
 
 ## 索引地址
 
+**写手用这个**（2026-12-01 起，写作台服务器给的，国内连得上）：
+
+```
+https://autowriter-production.up.railway.app/dsh/index.json
+```
+
+它是一份合起来的索引：本目录的 `index.json`（随写作台部署走，合并后部署才生效）加上芭梧主题（服务器去 `TangVarie/dsh-bywood` 的 `index.json` 取，缓存 10 分钟，取不到就用上一次取到的，一次都没取到就只有写作台）。所以写手添加这一个地址，「发现」里写作台和芭梧主题都有。每个版本的 `source` 原样照抄，用 Git 地址装过的机器照样认得出更新。代码在 `deskcore/dshindex.py`，见 `docs/deskcore.md` §3.43。
+
+原来的地址留着（GitHub 上的原件，负责人自己用、核对用）：
+
 ```
 https://raw.githubusercontent.com/TangVarie/autowriter/claude/xhs-content-workstation-BSEuH/clients/dsh-plugin-index/index.json
 ```
 
-地址里那段是默认分支的名字。默认分支改名，这个地址就失效，运营那边要换一次。
+地址里那段是默认分支的名字。默认分支改名，这个地址就失效。**GitHub 的这个域名国内常连不上**：2026-12-01 负责人在国内添加时「无法读取此索引」（Connect Timeout），所以才有上面那个地址。
 
-GitHub 的这个域名在国内不一定稳定。运营读不到的话，退路是让 deskcore 服务器提供同一份文件（要加一条只读路由并部署），那是另一件事，没做。
+**只解决「读索引」。** 装插件时 DeepSeek Harness 还是按每个版本的 `source` 去 GitHub 取那次提交的代码（pnpm 的 `git+https://github.com/…`）。哪天写手那边索引读得到、点「安装」却一直失败，下一步是把插件发到 npm（索引里的 `source` 改成 `npm`；DSH 找 npm 包时会退到国内镜像 `registry.npmmirror.com`），那是另一件事，没做。
 
 ## 运营一次性要做的
 
 1. 侧栏「插件」→「实验性插件」里把「自定义插件索引」打开。
-2. 插件页出现「发现」页签 →「添加索引源」→ 粘贴上面的地址。
+2. 插件页出现「发现」页签 →「添加索引源」→ 粘贴上面写手用的那个地址。
 3. 在「发现」里找到「写作台」→ 安装。已经用 Git 地址装过的，这里会直接显示已安装或有可用更新。
 
 之后有新版，插件页上会提示，点「更新」即可。

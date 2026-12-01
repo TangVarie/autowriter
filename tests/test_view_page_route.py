@@ -163,7 +163,7 @@ def test_the_public_path_shape_is_one_segment_under_v_for_get_only():
                          ("GET", "/v/a/b"), ("GET", "/v/a/"), ("GET", "/mcp/v/abc"), ("GET", "/tool/v/abc"),
                          ("GET", "v/abc"), ("GET", "")):
         assert not A._is_view_request(_Req(method, path)), (method, path)
-    assert A._UNAUTHENTICATED_PATHS == frozenset({"/health", "/ready", ""}), "免鉴权的固定路径没有多出来"
+    assert A._UNAUTHENTICATED_PATHS == frozenset({"/health", "/ready", "", "/dsh/index.json"}), "免鉴权的固定路径没有多出来"
 
 
 def test_a_key_in_the_request_is_neither_needed_nor_counted(client, db, monkeypatch):

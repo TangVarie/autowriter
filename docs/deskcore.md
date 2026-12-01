@@ -2784,6 +2784,22 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **回归**：`tests/test_check_drafts_revision.py` 第 4 节（两条实现各跑一遍：两篇同一次改、新稿和改稿同一次，查重和存档结论一样；彼此照抄的照旧本批内拦；没被替换的存档稿照旧拦；11-30 那次标题 warn 的形状，同一次改不再 warn、只改第 2 篇照旧 warn；正文空 / 只有空白 / 自带 id 核不上的改稿，它的旧版照旧拦同批照抄的；被拒的改稿的旧版照旧拦同批照抄的；拉不全时新稿留着全量的命中、不报截断）、`tests/test_style_distillation_safety.py` 末尾（560 字的稿结尾的改动进得了材料、两边超了都标还剩几个字、上限盖得住一篇完整的笔记）、`tests/test_external_shelf_note.py`（只认三个词、降级照读、status dict 传第二次不留上一次的；没登记 / 读不了才有那句、一张卡都没借到 / TV 降级时照样有、念给写手不带工程指令；登记了、老 TV、超时都没有；简报裁完那句还在；工具说明）。TV `scripts/check_external_shelf.py` §9。
 
+### 3.43 DeepSeek Harness 的插件索引从写作台的地址上给：`GET /dsh/index.json`（2026-12-01）
+
+**起因。** 插件页「发现」读的索引原来只在 `raw.githubusercontent.com` 上（`clients/dsh-plugin-index/README.md`）。12-01 负责人在国内添加索引源，DSH 报「无法读取此索引」：Connect Timeout（185.199.x.133:443，10 秒）。写作台的地址写手天天在连，连得上，那份 README 早就写过「退路是让 deskcore 服务器提供同一份文件」。
+
+**做了什么。** `deskcore/dshindex.py` + `app.py` 一条 `GET /dsh/index.json`，**不要钥匙**（`_UNAUTHENTICATED_PATHS` 多这一条；DSH 读索引不带钥匙，里面只有两个插件在 GitHub 上本来就公开的信息，没有业务数据）。回的是一份合起来的 format 1 索引：
+
+- 写作台插件：本仓 `clients/dsh-plugin-index/index.json`，随部署走、每次请求现读，条目原样（版本、`source`、`engines` 一个字不改：DSH 判「有可用更新」靠 `source` 和安装时一致）。那份索引顶层的 `metadata` 原样带上。
+- 芭梧主题：服务器去 `TangVarie/dsh-bywood` 的 `index.json` 取，缓存 10 分钟；取失败之后 1 分钟内不再试，期间用上一份；一份都没取到就只给写作台，不报错。只收形状对的：插件名是 `bywood-dsh-theme`、每个版本都是 `https://github.com/TangVarie/dsh-bywood` 上 40 位提交号的 git 源，有一处不对整份不用。搬过来时去掉条目的 `metadata`（它引用芭梧索引自己顶层声明的分类，搬过来没有那些声明，DSH 会整份拒掉）和相对路径的图标（会按写作台的地址解析）。规则照 `@deepseek-ai/dsh-plugin-market-index` 0.2.2-rc.5 的源码核过。
+- `Cache-Control: public, max-age=300`。
+
+**没解决的。** 装插件的代码还是 DSH 按 `source` 去 GitHub 取（pnpm `git+https://github.com/…`）。写手那边索引读得到、安装却失败的话，下一步是把两个插件发到 npm、`source` 改成 `npm`（DSH 找 npm 包会退到 `registry.npmmirror.com`）。
+
+**测试。** `tests/test_dsh_index.py`：不要钥匙、两条都在、写作台条目逐字相同、只开这一条路径、上游挂了只给写作台、缓存和失败重试的间隔、刚启动时会去取、七种形状不对都不转发（且确实取过）、去 `metadata` 和相对图标、同名不顶掉写作台。`tests/test_view_page_route.py` 钉的免鉴权路径多一条。
+
+**协议不动**（`00ff79b30fcc`），写手不用重导；写作台的行为没变，只多一个只读地址。
+
 ## 4. 接入
 
 ### 4.1 部署
