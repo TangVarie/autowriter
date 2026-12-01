@@ -32,9 +32,11 @@
   python -m deskcore.cli draw-report --days 28 [--project <uuid>] [--json]
                                                     ← 发牌 v2 的读数(只读): 来源 × 项目 × 周的 M1/M2/M3/D1/M5/M6、
                                                       MH 比较、配额内均匀乱抽和杠杆提升(都只用试新牌)、健康指标
-  python -m deskcore.cli lesson-exposure --days 90 [--since YYYY-MM-DD --until YYYY-MM-DD] [--project <uuid>] [--json]
+  python -m deskcore.cli lesson-exposure --days 90 [--since YYYY-MM-DD --until YYYY-MM-DD] [--project <uuid>]
+                                        [--stages <本地名单.json>] [--json]
                                                     ← 经验卡曝光(只读), 末尾一段「W-62 两组」(北京日一天一行, 只有计数;
-                                                      --since / --until 是北京日, 两头都含, 给了就不看 --days)
+                                                      --since / --until 是北京日, 两头都含, 给了就不看 --days;
+                                                      --stages 是 12-14 那一份项目阶段名单, 给了才按阶段分层)
   python -m deskcore.cli tv-sync --all [--dry-run] [--write-tv] [--gate-all]
                                                     ← TV 的笔记按内容对到写作台的版本,
                                                       对不上的补进指纹库(每天跑一次); --all 跑完
@@ -1037,7 +1039,12 @@ def _lesson_exposure(sb, args) -> int:
     整篇不进)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。调用留痕翻页读到窗口读完; 超过
     store.REPORT_TOOL_CALL_CEILING 行时印一句没读全, 靠调用算的那几层标「不全」(Codex on aw#187)。批次那一读同样: 超过
     store.REPORT_EXPOSURE_BATCH_CEILING 个时印一句没读全, 曝光表和 W-62 两组里靠批次算的那几层标「不全」, 往下那几读
-    (版本、对上 TV、笔记、改稿差异)不读了(W-62 复核 on aw#187)。"""
+    (版本、对上 TV、笔记、改稿差异)不读了(W-62 复核 on aw#187)。
+
+    ``--stages``(D-188 补, 12-01): 12-14 那一份项目阶段名单的本地 JSON(``{"base": [...], "own": [...]}``, 每项是写作台项目
+    id 或前 8 位; 不进仓库)。给了才有「单号那组、基础阶段的项目带了同品类卡的批次」和按阶段分层; 读不了、形状不对就不跑。"""
+    import pathlib
+
     from . import exposurereport, store
     since, until = getattr(args, "since", None), getattr(args, "until", None)
     try:
@@ -1045,6 +1052,15 @@ def _lesson_exposure(sb, args) -> int:
     except (TypeError, ValueError) as exc:
         print(f"lesson-exposure: --since / --until 要写成 YYYY-MM-DD(北京日), since 不能晚于 until ({type(exc).__name__})")
         return 2
+    stages = None
+    if getattr(args, "stages", None):
+        try:
+            stages = exposurereport.load_stages(json.loads(pathlib.Path(args.stages).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            # 只报异常类型: 名单里是项目 id
+            print('lesson-exposure: --stages 那份名单读不了, 要写成 {"base": [...], "own": [...]}, 每项是写作台项目 id '
+                  f"或它的前 8 位, 同一个项目不能两边都有 ({type(exc).__name__})")
+            return 2
     bceiling = store.REPORT_EXPOSURE_BATCH_CEILING
     if win["explicit"]:
         got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling, since=win["since_ts"],
@@ -1104,7 +1120,8 @@ def _lesson_exposure(sb, args) -> int:
         print("lesson-exposure: 更早的 score_comments 留痕读不到(或超过安全上限没读全), W-62 两组里「每篇帖第一次」这次不算")
     rep["w62"] = exposurereport.w62(batches, versions, edits, calls, win["since"], win["until"],
                                     adoption=adoption, notes=notes, scored_before=scored_before,
-                                    calls_truncated=calls_truncated, batches_truncated=batches_truncated)
+                                    calls_truncated=calls_truncated, batches_truncated=batches_truncated,
+                                    stages=stages)
     if args.json:
         _print(rep)
     else:
@@ -1502,6 +1519,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--since", default=None, help="W-62 周报的窗口开头, 北京日 YYYY-MM-DD(含); 给了就不看 --days")
     p.add_argument("--until", default=None, help="窗口结尾, 北京日 YYYY-MM-DD(含); 不给是今天")
     p.add_argument("--project", default=None, help="只看这一个写作台项目(uuid); 不给就全部")
+    p.add_argument("--stages", default=None,
+                   help='12-14 那一份项目阶段名单(本地 JSON: {"base": [...], "own": [...]}, 项目 id 或前 8 位); '
+                        "给了才按阶段分层")
     p.add_argument("--json", action="store_true")
 
     # 项目背景卡(migrations/024, §3.45): 运维命令, 同 delivery-format 不要 --user。资料只从本地文件读, 文件不许在 git 工作树里

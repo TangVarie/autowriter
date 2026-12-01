@@ -61,3 +61,78 @@ def test_old_contract_without_status_is_unchanged(monkeypatch):
     assert got == [] and st["state"] == lib.BORROW_EMPTY
     got, st = _borrow_with(monkeypatch, {"selected": [{"source_note_id": "n1"}], "status": "ok"})
     assert len(got) == 1 and st["state"] == lib.BORROW_BORROWED
+
+
+# ── 出错时的 ASCII 码(2026-12-01, 写作台调用留痕的 lessons 块): 只有固定的几个词, 数得清是哪一种 ─────────────────
+
+@pytest.mark.parametrize("payload, err", [
+    ({"selected": [], "status": "degraded"}, "tv_degraded"),
+    ({"selected": [], "status": "error"}, "tv_error"),
+    ({"no_selected": 1}, "bad_payload"),
+    ([], "bad_payload"),
+    ({"selected": "不是列表"}, "bad_payload"),
+])
+def test_error_results_carry_an_ascii_code(monkeypatch, payload, err):
+    got, st = _borrow_with(monkeypatch, payload)
+    assert got == [] and st["state"] == lib.BORROW_ERROR and st["err"] == err
+    assert lib.BORROW_ERR_CODE.fullmatch(st["err"])
+
+
+def _http_error(code: int):
+    import requests
+    resp = requests.Response()
+    resp.status_code = code
+    return requests.HTTPError(f"{code} 示例", response=resp)
+
+
+def _raising(exc):
+    def post(*_a, **_k):
+        raise exc
+    return post
+
+
+@pytest.mark.parametrize("make, state, err", [
+    (lambda r: r.ReadTimeout("示例"), lib.BORROW_TIMEOUT, "timeout"),
+    (lambda r: r.ConnectTimeout("示例"), lib.BORROW_TIMEOUT, "timeout"),
+    (lambda r: r.ConnectionError("示例"), lib.BORROW_ERROR, "connect"),
+    (lambda r: _http_error(503), lib.BORROW_ERROR, "http_503"),
+    (lambda r: _http_error(401), lib.BORROW_ERROR, "http_401"),
+    (lambda r: r.JSONDecodeError("示例", "<html>", 0), lib.BORROW_ERROR, "bad_payload"),
+    (lambda r: RuntimeError("示例"), lib.BORROW_ERROR, "other"),
+])
+def test_request_failures_carry_an_ascii_code(monkeypatch, make, state, err):
+    import requests
+    monkeypatch.setattr(requests, "post", _raising(make(requests)))
+    st: dict = {}
+    assert lib.fetch_flywheel_lessons({"project_id": "p"}, status=st) == []
+    assert (st["state"], st["err"]) == (state, err)
+    assert lib.BORROW_ERR_CODE.fullmatch(st["err"]) and "示例" in st["detail"], "原文只在 detail 里"
+
+
+def test_a_bad_json_body_from_the_response_is_bad_payload(monkeypatch):
+    import requests
+
+    class _Bad(_Resp):
+        def json(self):
+            raise requests.JSONDecodeError("示例", "<html>", 0)
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Bad(None))
+    st: dict = {}
+    lib.fetch_flywheel_lessons({"project_id": "p"}, status=st)
+    assert (st["state"], st["err"]) == (lib.BORROW_ERROR, "bad_payload")
+
+
+def test_success_empty_and_not_configured_have_no_code_and_a_reused_dict_drops_the_old_one(monkeypatch):
+    import requests
+    st: dict = {}
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp({"selected": [], "status": "degraded"}))
+    lib.fetch_flywheel_lessons({"project_id": "p"}, status=st)
+    assert st["err"] == "tv_degraded"
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp({"selected": [{"source_note_id": "n1"}]}))
+    lib.fetch_flywheel_lessons({"project_id": "p"}, status=st)
+    assert st["state"] == lib.BORROW_BORROWED and "err" not in st, "同一个 dict 传第二次, 上一次的码不留"
+    _, st2 = _borrow_with(monkeypatch, {"selected": [], "status": "no_match"})
+    assert st2["state"] == lib.BORROW_EMPTY and "err" not in st2
+    monkeypatch.setattr(config, "LIBRARIAN_URL", "")
+    st3: dict = {"err": "timeout"}
+    lib.fetch_flywheel_lessons({"project_id": "p"}, status=st3)
+    assert st3["state"] == lib.BORROW_NOT_CONFIGURED and "err" not in st3

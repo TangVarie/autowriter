@@ -681,6 +681,8 @@ project_id 同样没过归属校验：那一列只认回包里的 `project_id`�
 | `check8` | `check_drafts` / `record_edit`，记了底稿才有 | 这次记的底稿的 `check_id` 前 8 位（2026-11-17，§3.37）：底稿转正建的 batch（`params.via = 'snapshot'` / `'record_edit'`）拿 `params.check_id` 的前 8 位对回这一行，就知道当初是哪个客户端查的重。2026-11-26 起（§3.40）查重报错、照样记了底稿的那一行（`outcome` 不是 `ok`）和 `record_edit` 那一行也带 |
 | `rules` | `check_rules` | 回包里的数（§3.11 的 2026-11-11 那一版回包）：`status`（`checked` / `nothing_to_check` / `no_versions` / `error`）；`versions`、`must_fix`、`suggest`、`unsure`、`unjudged`、`evidence_not_found`（Jev 怀疑有问题、指不出是哪一句的，算在 `unjudged` 里）、`not_finished`、`empty_body`、`code_unchecked`、`more`，都是整次的合计（同回包的 `summary`，有才带）；`flagged`（有要动手的那几篇）、`judged`（规则题判回来了的那几篇）；`unsure_rules` / `unsure_rules_hard`（最外层列出来的偏向没守住的规则几条、其中硬约束几条，最多 3）；`excluded` / `remaining`（不是这个项目的、留到下一次的各几版）；`pool` 是规则池里各几条（同回包的 `rules`，只取数：`pool` / `by_jev` / `by_code` / `uncompiled` / `partial` / `code_unavailable` / `code_withdrawn` / `not_compilable` …）。规则 id、版本 id、题面和 Jev 指出的句子都不取 |
 | `comments` | `comments_for` / `score_comments` | `resolved`（帖子对上没有；没对上带 `need` = 还缺几样；帖子根本没查成的那两种超时没有这个键，看 `judge_status = timeout`）、`source`（`tv` / `tv_by_text` / `pasted`）、`post8`（这篇帖子的 8 位代号：对上 TV 笔记的按笔记号、没对上的按贴来的正文算的 sha256 前 8 位，同一篇帖子的几次调用是同一个，还原不出原文）。`comments_for` 另有 `existing` / `comment_rules` / `hard_rules`（各几条）、`has_set`。`score_comments` 另有 `n`（这一组几条）、`earlier`（带了几条前面判过的）、`no_slot`（几条没带评论位）、`existing`、`judge_status`、`passed`（整组）、`passed_n`、`needs_review`、`delivery_lines`（那一格拼了几行）和 `checks`。**TV 在读**（2026-11-26，DESK_USE_RATE 灯「写作台判过的评论」那一行）：`score_comments` 行的 `v`、`outcome`、`project_id` 列和 `comments` 里的 `post8` / `source` / `resolved` / `n` / `earlier` / `judge_status`——改这几个键的意思，TV 那边要跟着改 |
+| `w62` | `open_project` / `borrow_lessons` / `check_rules` / `comments_for` / `score_comments` | W-62 这一次落在哪一组（2026-11-30，§3.44）：`g` 是 `give` / `withhold` / `off`，没接 TV 的项目是 `unmapped`（只在借卡和 `check_rules` 里记）；`comments_for` 另有读者数那一句的结局和数，`score_comments` 另有交上来那一组评论的数，键见 §3.44「记在哪」 |
+| `lessons` | `open_project` / `borrow_lessons` | 借卡那一块（2026-12-01，§3.44）：`st` 这一次交出去的结局（协议列的五种之一，或者只在服务端的 `withheld` / `followup_timeout`，不认得的记 `other`）、`n` 几张卡、出错时 `err` 一个 ASCII 码（`timeout` / `connect` / `http_NNN` / `bad_payload` / `tv_degraded` / `tv_error` / `other` / `crash` / `no_thread`）。`detail` 那一句不进 |
 | `comments.checks` | `score_comments` | `style` 是写法底线每样打回几条（`period` 句号 / `dialect` 方言语气词 / `contact` 像要联系方式 / `post_ref` 提了帖子 / `vague` 含糊指代）；`brand_over`（提品牌超出几条）、`repeats`（说法或开头重复的几条）、`endings_over`（品牌收尾超出几条）、`short_by` / `neutral_by`（短评、中性还差几条；项目没定这一项、或中性没判成时没有这个键）；`fix` / `style_fix`（带这两样的各几条）、`thread_fix` / `thread_hints`（整组的各几句） |
 
 它说得出一场走到了哪一步、每一步多久、评论判了几轮，说不出一场为什么停、是谁在打字。
@@ -1233,7 +1235,7 @@ CLI 和服务进程不共用锁（见上），补编那一阵写手一 `open_pro
 别的场自己那条还在、条数对不上，照样 `null`。所以 L-07 / G-05 读到的 `null` 也可能是**几场叠在一起**，不只是重启 / 重算；
 整数是这 12 小时里每一场都给了这么多条。
 
-> **W-62（2026-11-30，§3.44）起双号那天不给卡和规律**：从上线那天起，拿探索臂比规律（F13 / W-31 / L-07 / G-05）只看单号那几天的批次（`lesson_exposure.holdout.group` 是 `give`、没有 `mixed`）。臂怎么分、`flywheel_patterns_shown` 的意思都没变。
+> **W-62（2026-11-30，§3.44）起双号那天不给卡和规律**：从上线那天起，拿探索臂比规律（F13 / W-31 / L-07 / G-05）只看单号那几天的批次（`lesson_exposure.holdout.group` 是 `give`、没有 `mixed`）；没接 TV 的项目天天照常给（组是 `unmapped`，12-01 D-188 补），它的批次哪天的都能算进去。臂怎么分、`flywheel_patterns_shown` 的意思都没变。
 
 **全拒也留原因。** `batch_metrics.meta` 有被拒的才多几个键，只留数和字段名，不留标题、正文、撞上的是哪篇：
 `rejected_by`（gate → 篇数：`pre_commit` / `atomic_recheck` / `replace_lookup` / `empty_body` / `version_lookup`）、`rejected_signals`
@@ -2294,7 +2296,7 @@ owner 11-12 定的：投流起量的帖，它的经验卡照旧借给写作台�
 的篇数；另有一行「一张卡都没拿到的批次」。只有 id 和计数，不给比率（11-12 全库才 38 次借卡）。一批的结果同时记在它看到的
 每张卡名下，各行不能相加，也不能拿两行相减当成「这张卡的效果」。批次翻页读到窗口读完；超过安全上限（`store.REPORT_EXPOSURE_BATCH_CEILING`）时整张表写「不全」，见 §3.44。
 
-> **W-62（2026-11-30，§3.44）**：`lesson_exposure` 多了 `holdout` / `card_v` / `pattern_v` / `rules`，双号那天借的那一次记空的卡和规律；读数里双号那组（`withheld`）和两组都有的（`mixed`）不算进「一张卡都没拿到」，末尾多一段「W-62 两组」。拿探索臂比规律从上线那天起只看单号那几天。
+> **W-62（2026-11-30，§3.44）**：`lesson_exposure` 多了 `holdout` / `card_v` / `pattern_v` / `rules`，双号那天借的那一次记空的卡和规律；读数里双号那组（`withheld`）和两组都有的（`mixed`）不算进「一张卡都没拿到」，末尾多一段「W-62 两组」。拿探索臂比规律从上线那天起只看单号那几天（没接 TV 的项目 `unmapped` 天天给，哪天的都算）。12-01 起另有 `card_rel`（每张卡和项目的关系，TV 给的），批次多一类 `unmapped`。
 
 **回归**：`tests/test_lesson_exposure.py`。
 
@@ -2820,6 +2822,17 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
   - `score_comments` 记下调用那一刻的组，周报再按同一篇帖归组（见下面「周报」）。
 - 算组出了意外按单号那天处理（照常给），只记一行 debug。
 
+**没接 TV 的项目（2026-12-01，D-188 补，12-14 之前登记）。** `tv_project_map` 里一行都没有的写作台项目，单号双号都照常给卡和规律，组记 `unmapped`，周报只列着、不进两组的比较。
+
+- 为什么：这种项目给不出 ② 的任何一个数。人改了多少要 TV 的笔记链接，`check_rules` 编规则要映射，读者数也要 TV 项目号。双号那天扣下它的卡什么都量不到，只让新项目少了起步的参照（owner 12-01：既不要每次从零开始，也不要每个项目都长成一样）。12-01 只读计数：近 30 天 9 个写稿的项目里 3 个没接 TV，138 批里 8 批是它们的。
+- 单号那天也记 `unmapped`，不记 `give`：不然给的那组今天多几个新项目、明天少几个，两组就不是同一批项目了。
+- 认法：`core._project_tv_ids`，读 `tv_project_map`，进程里记 10 分钟。`tv-map add` 之后最多 10 分钟才认成接上；读挂了的不记，下一次再读。只在开关开着时才问（关着照旧记 `off`，不多读库）。借卡时这一读（10 分钟里头一次，一次库往返）算在等待里，不另加：`open_project` 那一份本来就从整次 20 秒的回包目标里按剩下的算，`borrow_lessons` 那一份（`BORROW_LESSONS_WAIT_SEC`，18 秒）从进来那一刻算起、读库用掉的从里面扣，回包里的 `elapsed_ms` 照旧写那一份（复审 on aw#187：原来是加在 18 秒外面，慢的一读能把回包推过客户端约 22 秒那一刀）。
+- 认不出接没接（读挂了、没有库客户端）：照单双号，宁可扣，和没有这一条时一样。
+- 借卡（`open_project` / `borrow_lessons`）：回包和单号那天、和开关关着一字不差，曝光的 `holdout.group`、留痕的 `w62.g` 都是 `unmapped`。重启丢掉的那一段也按没接算，不因为重启标 `mixed`；12 小时里先没接、后接上了，两种都有，照旧标 `mixed`。
+- `check_rules`：调用一开头照旧记单双号（归属闸没过的那一次也是）；过了归属闸问一句接没接，没接就改记 `unmapped`。发题之前那一读（`_judge_project_context`）说没有映射时也改记（10 分钟里刚撤掉映射的那种）。
+- `comments_for` / `score_comments` 不动：读者数本来就要 TV 项目号，没接的项目没有那一句（`thin`）。它们留痕里的 `w62.g` 照记单双号、不记 `unmapped`，所以周报里 `comments_for` / `score_comments` 那几栏含没接 TV 的项目；读 ③ 时按项目剔（见下面「先定好的比法」第 2 条）。
+- 接了 TV 的项目：回包和原来一字不差，组也和原来一样（单双号）。记录里多的两样所有项目都有：曝光多一个 `card_rel`、留痕多一块 `lessons`（见下面「记在哪」）；另外 10 分钟读一次 `tv_project_map`，读挂了记一行 debug。
+
 **双号那天少了什么、没少什么。** 只有馆员配好了（`LIBRARIAN_URL` 和 `LIBRARIAN_API_KEY` 都设了）才扣；没配的部署和原来一模一样，回 `not_configured`。
 
 | 双号那天不给 | 两组都照给 |
@@ -2857,16 +2870,18 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
   - `holdout`：`{rev: 1, group, day}`，是 12 小时里最近一次借卡的组和北京日期；12 小时里两组都有时多一个 `mixed: true`。进程在这 12 小时里重启过、重启之前那一段落在另一组的日子里，也标 `mixed`：那一段借过什么随重启丢了，可能有（见下面「出了错会怎样」）。
   - `card_v`：和 `cards` 一一对上（同顺序、同截断），每张卡内容的 8 位短哈希。只算 `hook_type`、`structure`、`why_it_worked`、`transferable_tactic`、`excerpt`、`tier`、`synthetic`、`external`。馆员每次现写的 `why_relevant`、`borrow_what`，跟着臂走的 `validated_hits`，`paid_boost`，外部卡天天变的那几个数，都不算。`paid_boost` 是 true、`why_it_worked` 以「注意:」开头时，去掉到第一个「。」为止那一截（TV 拼投流那一句的写法）。同一张卡借过两次，取最近那次的。
   - `pattern_v`：和 `patterns` 一一对上，`label` 和 `instruction` 的 8 位短哈希，不算 `evidence`。
+  - `card_rel`（2026-12-01）：也和 `cards` 一一对上，每张卡和这个项目是什么关系，照抄 TV 卡上的 `rel`：`own` 本品牌、`same` 同品类别的客户、`other` 别的品类；TV 没给（分层上线之前的 TV）或者不是这三个词，记 `null`。不算进 `card_v`（`_CARD_VERSION_FIELDS` 不变）。周报拿它数基础阶段的项目拿没拿到同品类的卡。
   - `rules`：12 小时里最近那次 `open_project` 给的规则的版本，`{v: 12 位, n: 几条, ids: 规则 id 前 8 位（排好序、最多 60 个）, calib: 调校笔记的 8 位哈希或 null}`。算不出来、或者 12 小时里没开过项目，就没有这个键。
   - 双号那天借的那一次记的是空的卡和规律（`latest` 是 0 / 0）。
   - `phrases` 留给 ①，现在不出。
 - 读的时候：`null` = 不知道（借卡之后进程重启过、重启之后没再借过，或者 12 小时里没借过卡）；没有 `holdout` 的 dict = W-62 之前记的；`record_edit` 的批次和改稿照旧不带曝光。
 - `batch_metrics.meta.flywheel_lessons.statuses`（存档那一行）：双号那天的借卡记成 `withheld`。只在服务端，回包里还是 `empty`。
 - 调用留痕（§3.8 末尾，`batch_metrics`，`meta.mode = 'tool_call'`）多一块 `meta.w62`：
-  - `open_project`、`borrow_lessons`：`{g}`，这次是哪一组；
+  - `open_project`、`borrow_lessons`：`{g}`，这次是哪一组（没接 TV 的项目是 `unmapped`）；
   - `check_rules`：`{g}`，调用这一刻是哪一组（调用一开头定，同一个 `_learned_group_now`；参数不对、早早报错的那一次也记）。周报拿它认那一天是哪一组（见下面「周报」）。原来 `check_rules` 不记组：一个项目那天只查了规则、没借卡也没写评论时，那天认不出组，必须改的条数全算进「没有记录」那一栏（例：12-08 查出 3 条必须改，不给那一栏记 0、没有记录记 3；Codex on aw#187）；
   - `comments_for`：`{g, rs, v}`，`rs` 是那一句的结局（`given` 给了 / `withheld` 双号没给 / `cold` 缓存冷 / `thin` 读者不够数 / `off` 读者数关着）；知道的时候再加 `r_n`、`r_len`、`r_emoji`、`r_ask`（读者）和 `o_n`、`o_len`、`o_emoji`、`o_ask`（我们铺的）。双号那天不给，数照记；
   - `score_comments`：`{g, v, n, len_med, len_sum, emoji, ask}`，交上来那一组几条、可见字数的中位和合计、几条带表情或贴纸、几条带问号。
+- 借卡那一块（2026-12-01）：`open_project`、`borrow_lessons` 的留痕多一块 `meta.lessons`：`{st, n, err?}`。`st` 是这一次交出去的结局，服务端那个词：协议的五种之一，双号那天 `withheld`，`borrow_lessons` 自己等到点 `followup_timeout`；`n` 是几张卡；出错时 `err` 是一个 ASCII 码：`timeout` 读超时或连超时、`connect` 连不上、`http_NNN` 馆员回了 4xx / 5xx、`bad_payload` 回了 200 但不是契约的形状、`tv_degraded` / `tv_error` 馆员回了 200 但 TV 侧选卡失败、`other` 别的异常（这几个是 `librarian_client` 填的 `status["err"]`），`crash` 借阅体抛了、`no_thread` 选卡线程起不来（写作台自己的）。`detail` 那一句（带异常原文）不进；码在选卡那一头随结果走，交给模型之前摘掉，回包一个键不多。用处：数得清 `borrow_lessons` 那些 `error` 到底是哪一种。
 - `flywheel_arm` 和所有 `flywheel_arm_*`、`flywheel_patterns_shown` 的意思不变。单号那天探索臂还是 15%。
 
 **开关**（默认都开；`0` / `false` / `off` / `no` 关；每次调用现读，改了重启就生效）：
@@ -2884,12 +2899,14 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **周报**（`python -m deskcore.cli lesson-exposure --days N [--since YYYY-MM-DD --until YYYY-MM-DD] [--project <uuid>] [--json]`）。只读，工程在周一核对时手动跑，没有定时任务。`--since` / `--until` 是北京日，两头都含；给了就不看 `--days`。不给时取 `--days` 那段里完整的那几天到今天。
 
-- 曝光表（§3.33）多两类批次：`withheld`（双号那组、没混的）和 `mixed`（两组都有的）。「一张卡都没拿到」只算单号那组、开关关着的和 W-62 之前的批次。
+- 曝光表（§3.33）多三类批次：`withheld`（双号那组、没混的）、`mixed`（两组都有的）和 `unmapped`（没接 TV 的项目）。「一张卡都没拿到」只算单号那组、开关关着的、没接 TV 的和 W-62 之前的批次（没接 TV 的天天照常给，没拿到就是没拿到）。
 - 末尾一段「W-62 两组」（JSON 是 `rep["w62"]`），一天一行（北京日）：
   - 日期、星期、星期分层（周一 / 周二到四 / 其他）、单双号、那天的组（那天记下的组里有给或不给就按单双号，只有 `off` 就是开关关着，什么都没记下就是没有记录）。记下的组：批次的 `holdout`（借卡那天），和那天每一次 `check_rules` / `comments_for` / `score_comments` 留痕里的 `w62.g`；
   - 批次按类各几个：给 / 不给 / 混了 / 开关关着 / 不知道 / W-62 之前。批次按建的那一刻落在哪天，组看 `holdout`，不按建的那天重算；
   - 漏了几个，**都该是 0**：双号那组（没混的）批次带了卡或规律的；双号那天 `comments_for` 给了读者数的；
   - 单号那组带了卡的批次 x/n；那天有探索臂批次的项目数；
+  - 没接 TV 的项目（`unmapped`）：批次几个、其中带了卡的几个（`unmapped_batches` / `unmapped_with_cards`），只列着。它们不进「漏了」、不进单号带卡、不进人改了多少和发出去 / 起量；它们的 `check_rules` 单列在 `check_rules_unmapped`，不归到那天的组。那天记下的 `unmapped` 也算开关开着的凭据，那天照单双号；
+  - 单号那组、基础阶段的项目带了至少一张同品类卡的批次 x/n（`base_same`，2026-12-01）：同品类 = `card_rel` 是 `same`，外部参考卡（id 以 `ext:` 开头）不算，它们在 TV 分层之前就按品类给；有卡、卡上一个关系标记都没有的另数（`no_rel`，分层上线之前的 TV）。哪些项目是基础阶段看 12-14 那一份名单（下面「按阶段分层」）；没给名单就不算；
   - 人改了多少：`tv_edit_diffs` 只认当前口径（`tvlink.DIFF_REV`），发出去对上的版数、其中改过的、句子删 + 加 + 改了几处，记到那一版所在批次的组；
   - `check_rules` 的必须改：按调用的那天，归到那天的组。`check_rules` 自己记的组也算那天的凭据，那天只查了规则也认得出组（这之前记的 `check_rules` 行没有 `w62`，那天别的凭据也没有就还是没有记录，不按单双号猜）；
   - `comments_for` 按结局各几篇帖；
@@ -2897,6 +2914,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
   - 稿里用词的占比：空着，写「用词清单还没接上」；
   - 发出去几篇、起量几篇（`priors.HIT_TIERS`）：照列，标着**两组不可比**。D-181 的主指标不变。
 - 最后合计：每组几天（再按星期分层）、上面每一列的合计。
+- 按阶段分层（`--stages <本地名单.json>`，2026-12-01，D-188 补）：名单是 12-14 那天按只读计数定的一份，`{"base": [...], "own": [...]}`，每项是写作台项目 id 或它的前 8 位（只比前 8 位）。`base` = 基础阶段（TV 书架上本品牌的卡少于 12 张，分层给同品类的卡，q > 0），`own` = 自己的卡够了（q = 0）；不在名单里的记 `unlisted`。名单放在本地、不进仓库，周报里也不印 id。合计里多一块 `by_stage`：每层的批次按类各几个、单号带卡 x/n、带同品类卡几批、人改了多少（读不到是 `null`）。名单读不了、形状不对、同一个项目两边都有，CLI 印一句、不跑（退出码 2），一行库都不读。只给接了 TV 的项目分层；没接的照旧单列。
 - 只有计数和 x/n，不给比率、不给 p 值。读不到的那一层写「读不到」（JSON 里是 `null`），不是 0。
 - 调用留痕一律翻页读到窗口读完（Codex on aw#187：原来 `store.report_tool_calls` 到 2 万行就静默停下、回最早的那一段，周报当成读全了——`read.calls` / `read.first_scores` 都是 true，后面几天看着一次调用都没有，双号那天给了读者数这种漏也看不出来）。`store.REPORT_TOOL_CALL_CEILING`（10 万行）只是防跑飞的安全上限：
   - `store.report_tool_calls` 回 `(rows, truncated)`，多要一行来判断后面还有没有，窗口里的行比上限多时只回最早的那一段、`truncated` 是 true，日志记一句碰到了上限（不带行的内容）；
@@ -2912,19 +2930,21 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 **看数之前先定好的比法**（12-14 之前写下，之后不改）：
 
 1. 按分到的组比（分到哪组算哪组，不管那一场实际拿没拿到）。稿子一个项目一天算一份，评论一篇帖算一份。只在同一个项目里比。星期几分三层：周一 / 周二到四 / 其他。
-2. 单列、照报条数、不进比较的：不知道、混了、开关关着、W-62 之前、部署那天（记在 W-62 那一行）、`record_edit` 的批次。
-3. 先拿上线前的旧数据按日期单双号分一次（两组其实都给了），比出来的差就是两组本来就差多少，当噪声底。
+2. 单列、照报条数、不进比较的：不知道、混了、开关关着、W-62 之前、部署那天（记在 W-62 那一行）、`record_edit` 的批次、没接 TV 的项目（`unmapped`，批次和 `check_rules` 都是；D-188 补）。一个项目接上 TV 之后，从它第一批落进单双号那组的那天的下一个整北京日起才进比较；一个项目一天里两种都有（接上的那一天）整天剔掉，同 `mixed`。③ 也只看那天已经接了 TV 的项目：`comments_for` / `score_comments` 的 `w62.g` 不记 `unmapped`，没接的项目那一句读者数两组都没有（`thin`），留着只会把 ③ 拉向 0；读 ③ 时按项目剔（`lesson-exposure --project` 一个项目一个项目跑，哪天接上的看 `tv_project_map.created_at`，同上从下一个整北京日起才进）。
+3. 先拿上线前的旧数据按日期单双号分一次（两组其实都给了），比出来的差就是两组本来就差多少，当噪声底。没接 TV 的项目这一步也剔掉。
 4. 主指标：
    - ③：同项目里，每篇帖第一次 `score_comments` 那一组评论的可见字数中位。表情是次要的，问号只描述；
    - ②：先看操作检查（双号没漏、单号拿到了卡），再看人改了多少（改过的占几成、句子动了几处）；`check_rules` 必须改几条是「变差」那一侧的安全数。
 5. 只在星期几摆平的窗口里比：12-14～12-27 只比 ③，12-28 读；12-14～02-07 比 ② 和 ③，02-08 读。每周的周报只看数，不下结论。
 6. 不自动停、不自动关（D-166 Rejected）。要停就是人决定、改开关。
+7. 按 12-14 那一份名单分两层（D-188 补，只给接了 TV 的项目）：基础阶段（q > 0）和自己的卡够了（q = 0），② 在每层里各看一次。操作检查多一条：单号那组、基础阶段的项目带了同品类卡的批次 x/n。名单定下之后不改；之后新接上的项目不在名单里，记 `unlisted`。
 
 **它量不出来的。**
 
 - 同一天所有项目同一组，那天发生的别的事（某个客户突然加量、TV 同步失败、节假日、部署）都跟着组走。单看一周星期几也摆不平，31 号和 1 号还连着同组。只能在先定好的窗口里比、同项目里比，拿噪声底压。
 - 两组会互相渗，量出来只会偏小：同一个对话跨了天、最近标题把前一天的稿带进来、写手记住了卡上的写法、同一篇帖跨天写评论（约六分之一的帖两种日子都写过）、改稿挂回旧批次就算旧批次那一组。上线前一个月里约三分之二的存档前借卡等超时了，给的那组本身就不纯。
 - 团队共用一个身份（D-136），12 小时里几场并在一起；两组都有的标 `mixed`、单列。
+- 没接 TV 的项目单号双号都给，所以给的那组从上线那天起就只是「接了 TV 的项目」；新接上的项目进来时它前几天在别的组里，前 10 分钟还可能记成 `unmapped`（接没接的记忆），这几天按上面第 2 条剔掉。评论那两样（`comments_for` / `score_comments`）的留痕分不出接没接，周报里 ③ 那几栏的合计含没接 TV 的项目，只能按第 2 条一个项目一个项目剔。`card_rel` 只是 TV 说的关系，TV 分层上线之前的行都是 `null`，`base_same` 的 x 在那之前一直是 0（看 `no_rel`）。
 - 两组都还拿到正例、起量标题、发牌先验，量的是「卡加规律」这一份，不是学到的全部。
 - 封面那一句、投流那一句只在单号那天有：首图那条线（I-36 / I-37）的读数要按组分开看。TV 馆员的缓存里双号那天也记了借出，借出多少以写作台记的 `lesson_exposure` 为准。拿探索臂比规律（F13 / W-31 / L-07 / G-05）从上线那天起只看单号那几天。
 - 读者数的口径：`is_scripted` 只认关键词，有些我们铺的会被算成读者；明细只有首页那一屏；有读者明细的 TV 项目不多；一个写作台项目对着两个 TV 项目时两边合在一起算；巡检停了，旧数会一直留着。模型可能照着数乱加 `[xx]` 贴纸：看 `score_comments` 带表情的条数和「写法要改」按组的数，不对就单关 ③。
@@ -2934,7 +2954,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **怎么撤。** 把开关设成 `off` 部署一次（重启那一段记「不知道」；放在北京晚上、避开 UTC 14:00 的 tv-sync），或者 revert 那个合并提交。记下的键留着不碍事，不用 SQL、不用迁移，写手不用重导。撤掉本身也是写手看得见的改动。
 
-**回归**：`tests/test_w62_holdout.py`（分组和边界、`check_rules` 记调用那一刻的组（三组都是，报错的那一次也记——参数不对的、项目不存在的、别人的项目、认不出调用者的都记，只进留痕）、和 §3.42 那句「为什么没有外部参考卡」放在一起（双号那天 core 和工具两层都不带，选卡已经回来、带着书架也一样；双号的键仍是单号的子集；单号那天连那句和开关关着一字不差、键的先后也一样；那两句话和带着它们的回包都过一遍单双号的词表）、组在调用开头定一次（等的时候过了 0 点也不变，单号那天真的超时、到点时已过 0 点也照样 WARNING）、双号那天的回包（两个臂都照常发给馆员、选卡已经回来了也换成空的）、跨 0 点并到同一次选卡谁也不取消谁、状态只在五种里、单号和开关关着一字不差、曝光的几个键和版本（截断后还对得上、规则版本和简报给的条数对得上）、`mixed` 看整个 12 小时、接着单号那一场补借照旧取大的、重启（之后没借过记 `null`；之后又借过、丢掉的那一段伸进另一组的日子的标 `mixed`，同一天的不标）、底稿转正、分臂不动、回包里没有单双号这些字、新路的日志只有异常类型）、`tests/test_reader_numbers.py`（形状只有整数、读者和我们铺的怎么筛、缓存冷热（2 小时内不重建；过了 2 小时旧的照给、同时重建；读不到时 72 小时内的旧数照给，过了就是 cold）、门槛、只在 `next_step` 最后、评论原文不进回包 / 留痕 / 日志、没有 `source` 列不退回、说明里没有数）、`tests/test_w62_report.py`（批次的类、一天一行、漏了的认法、`mixed` 不算、每篇帖第一次（更早判过的整篇不进）和它的归组、星期和单双号、读不到是 None、没有小数和比率、三个新读法只回整数和词、读挂了日志只有类型、CLI 只读；那天只有 `check_rules` 时按它自己记的组归（12-08 的 3 条必须改记在不给那一栏），没有 `w62` 的旧行照旧是没有记录；调用留痕 2 万多行一行不少、服务端钳短每一页也翻到底、超过上限标 `truncated`（正好拿满不算超）、更早判过的那一读找到了就停、认不全回 None（正好拿满、读完了没找到的不算认不全），没读全时那几层是 None、正文写「不全」、读到的那几行照样认得出那天的组（那天没有批次也一样）、CLI 印那一句也不再往前查（读到的那一段里就有 `score_comments`；同一个上限正好拿满的照常往前查）；批次 5000 多个一个不少、超过上限标 `truncated`（正好拿满不算超）、没读全时曝光表和 W-62 两组里靠批次算的那几层是 None、正文写「不全」、读到的那几批照样认得出组、CLI 印那一句也不往下读）、`tests/test_check_rules.py` 末尾（真的 `check_rules` 回包、calllog 真写出来的那一行、store 读回来，一路到周报：双号那天只查了规则，必须改记在不给那一栏）、`tests/test_lesson_exposure.py`、`tests/test_tool_call_log.py`。全是合成数据。
+**回归**：`tests/test_w62_holdout.py`（分组和边界、`check_rules` 记调用那一刻的组（三组都是，报错的那一次也记——参数不对的、项目不存在的、别人的项目、认不出调用者的都记，只进留痕）、和 §3.42 那句「为什么没有外部参考卡」放在一起（双号那天 core 和工具两层都不带，选卡已经回来、带着书架也一样；双号的键仍是单号的子集；单号那天连那句和开关关着一字不差、键的先后也一样；那两句话和带着它们的回包都过一遍单双号的词表）、组在调用开头定一次（等的时候过了 0 点也不变，单号那天真的超时、到点时已过 0 点也照样 WARNING）、双号那天的回包（两个臂都照常发给馆员、选卡已经回来了也换成空的）、跨 0 点并到同一次选卡谁也不取消谁、状态只在五种里、单号和开关关着一字不差、曝光的几个键和版本（截断后还对得上、规则版本和简报给的条数对得上）、`mixed` 看整个 12 小时、接着单号那一场补借照旧取大的、重启（之后没借过记 `null`；之后又借过、丢掉的那一段伸进另一组的日子的标 `mixed`，同一天的不标）、底稿转正、分臂不动、回包里没有单双号这些字、新路的日志只有异常类型）、`tests/test_reader_numbers.py`（形状只有整数、读者和我们铺的怎么筛、缓存冷热（2 小时内不重建；过了 2 小时旧的照给、同时重建；读不到时 72 小时内的旧数照给，过了就是 cold）、门槛、只在 `next_step` 最后、评论原文不进回包 / 留痕 / 日志、没有 `source` 列不退回、说明里没有数）、`tests/test_w62_report.py`（批次的类、一天一行、漏了的认法、`mixed` 不算、每篇帖第一次（更早判过的整篇不进）和它的归组、星期和单双号、读不到是 None、没有小数和比率、三个新读法只回整数和词、读挂了日志只有类型、CLI 只读；那天只有 `check_rules` 时按它自己记的组归（12-08 的 3 条必须改记在不给那一栏），没有 `w62` 的旧行照旧是没有记录；调用留痕 2 万多行一行不少、服务端钳短每一页也翻到底、超过上限标 `truncated`（正好拿满不算超）、更早判过的那一读找到了就停、认不全回 None（正好拿满、读完了没找到的不算认不全），没读全时那几层是 None、正文写「不全」、读到的那几行照样认得出那天的组（那天没有批次也一样）、CLI 印那一句也不再往前查（读到的那一段里就有 `score_comments`；同一个上限正好拿满的照常往前查）；批次 5000 多个一个不少、超过上限标 `truncated`（正好拿满不算超）、没读全时曝光表和 W-62 两组里靠批次算的那几层是 None、正文写「不全」、读到的那几批照样认得出组、CLI 印那一句也不往下读）、`tests/test_check_rules.py` 末尾（真的 `check_rules` 回包、calllog 真写出来的那一行、store 读回来，一路到周报：双号那天只查了规则，必须改记在不给那一栏；没接 TV 的项目记 `unmapped`、必须改单列在 `check_rules_unmapped`，发题之前那一读说没映射时也改记）、`tests/test_lesson_exposure.py`、`tests/test_tool_call_log.py`（借卡那一块只剩整数和 ASCII 词）、`tests/test_librarian_degraded_status.py`（出错的 ASCII 码，同一个 dict 传第二次不留上一次的）。12-01 的补充（`tests/test_w62_holdout.py` 末尾那一段）：没接 TV 的项目单双号都给、回包和开关关着一字不差、组记 `unmapped`；同一天接了的照旧不给；接没接 10 分钟读一次、读挂了不记；认不出照单双号；开关关着不问；重启不标 `mixed`、12 小时里接上了才标；`check_rules` 改记；留痕借卡那一块；`card_rel` 对齐、不算进版本、截断之后还对得上；周报（`tests/test_w62_report.py` 末尾）：`unmapped` 那一类、单列的几栏、那天照单双号、原来的行一个数不变、`base_same` 和按阶段分层、名单读不了不跑。复审 on aw#187 补钉的：认不出接没接时 `check_rules` 照记单双号（读挂了、不知道、接了 TV 的项目发题之前那一读出错或超时，`tests/test_check_rules.py` 末尾）；开关关着压过 `unmapped`（`learned_group` 和发题之前那一读）；接没接那一读算在 `borrow_lessons` 的等待里、`elapsed_ms` 不变；`_same_cat` 每种关系（只有 `other` 的卡不算 `no_rel`）。上面那些用例的项目都接了 TV（`TV_MAP`），钉的是接了 TV 的项目和原来一字不差。全是合成数据。
 
 
 ### 3.45 项目背景卡：团队给的资料整理成这个项目自己的底（2026-12-01，owner 定，`024`）

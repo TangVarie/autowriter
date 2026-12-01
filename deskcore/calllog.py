@@ -310,6 +310,10 @@ def build(job: dict) -> dict:
         meta["client_mark"] = job["client"]             # 这一次是哪个客户端(clientmark, §3.37): 固定的词 + 洗过的短串, _clean 再筛一遍
     if isinstance(notes.get("w62"), dict):
         meta["w62"] = notes["w62"]                      # W-62(§3.44): 这一次落在哪一组、读者数那一句给没给和几个数; 只有整数和 ASCII 词, _clean 再筛一遍
+    if isinstance(notes.get("lessons"), dict):
+        # 借卡那两个工具(open_project / borrow_lessons, 2026-12-01, §3.44 末尾): 这一次交出去的结局、几张卡、出错时的 ASCII 码
+        # (core._lessons_log)。detail 那一句不进; _clean 再筛一遍, 只剩整数和 ASCII 词
+        meta["lessons"] = notes["lessons"]
     return {"project_id": column, "user_id": job.get("user_id"), "phase_ms": {"total": elapsed}, "counters": {},
             "meta": _clean(meta)}
 
