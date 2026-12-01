@@ -11210,11 +11210,41 @@ def _learned_group_now(*, mapped: bool | None = None) -> tuple[str, str]:
 _PROJECT_TV_IDS_TTL_SEC = 600.0
 _project_tv_ids_memo: dict[str, tuple[float, tuple[str, ...]]] = {}     # 写作台项目 id → (读到的时刻 monotonic, TV 项目号)
 _project_tv_ids_lock = threading.Lock()
+# 那一读限时(Codex on aw#187): 原来是在调用线程里同步读 —— 库卡住了, 借卡的等待还没开始算就先被它拖住, open_project /
+# borrow_lessons 能被推过客户端约 22 秒那一刀, 双号那天本该马上回的也一样。现在这一读在后台线程里跑, 调用方最多等
+# ``wait`` 秒(借卡那一处是这一次还能等的那一份, 见 _borrow_for_brief_bounded), 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点
+# 不等了就是不知道(None, 照单双号, 同读挂了)。后台那一读不取消, 读成了照样记进 10 分钟的记忆, 下一次就用得上。
+# 线程有上限(同 _ISOLATION_POOL 那一套, _bounded_submit): 池子 2 个线程, 槽都占着(库卡住了)不排队, 直接当不知道;
+# 同一个项目正在读的那一次不再起第二次, 后来的并上去等同一个 future(同 _borrows_running)。
+_PROJECT_TV_IDS_WAIT_SEC = 1.0
+_PROJECT_TV_IDS_POOL = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="tv-map-read")
+_PROJECT_TV_IDS_SLOTS = threading.BoundedSemaphore(2)
+_project_tv_ids_running: dict[str, cf.Future] = {}      # 写作台项目 id → 正在读的那一次(读完在它自己线程里摘掉)
 
 
-def _project_tv_ids(client, project_id) -> tuple[str, ...] | None:
+def _read_project_tv_ids(fut: cf.Future, client, pid: str) -> None:
+    """后台那一读(池子里跑, 只由 _project_tv_ids 投): 读成了记进 10 分钟的记忆; 读挂了交 None、不记(下一次再读)。先记、
+    先把自己从 _project_tv_ids_running 里摘掉, 再把结果交给等的人(同 _run_borrow: 等的人一拿到结果, 记忆里就已经有了)。
+    **不抛**, 日志只记异常类型。"""
+    ids = None
+    try:
+        ids = tuple(sorted({str(m["tv_project_id"]) for m in store.tv_projects_of(client, pid)
+                            if isinstance(m, dict) and m.get("tv_project_id")}))
+    except Exception as exc:                            # noqa: BLE001 — 认不出就是不知道, 照单双号
+        logger.debug("w62 mapping read failed (%s)", type(exc).__name__)
+    finally:
+        with _project_tv_ids_lock:
+            if ids is not None:
+                _project_tv_ids_memo[pid] = (time.monotonic(), ids)
+            if _project_tv_ids_running.get(pid) is fut:
+                del _project_tv_ids_running[pid]
+        fut.set_result(ids)
+
+
+def _project_tv_ids(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SEC) -> tuple[str, ...] | None:
     """这个写作台项目对着的 TV 项目号(``tv_project_map``, 排好序、去重)。``()`` = 一行都没有(没接 TV); None = 不知道
-    (没有库客户端 / 没有项目 id / 读挂了)。**不抛**, 日志只记异常类型。"""
+    (没有库客户端 / 没有项目 id / 读挂了 / 等到点了 / 读的线程都占着)。记忆里有就直接回; 没有就在后台读, 最多等 ``wait``
+    秒(不超过 _PROJECT_TV_IDS_WAIT_SEC; 0 = 不等, 后台那一读照样记进记忆)。**不抛**, 日志只记异常类型。"""
     pid = str(project_id or "").strip()
     if client is None or not pid:
         return None
@@ -11223,20 +11253,36 @@ def _project_tv_ids(client, project_id) -> tuple[str, ...] | None:
         hit = _project_tv_ids_memo.get(pid)
         if hit is not None and now - hit[0] < _PROJECT_TV_IDS_TTL_SEC:
             return hit[1]
+        fut = _project_tv_ids_running.get(pid)
+        if fut is None:                                 # 这个项目没有正在读的: 起一次, 登记上(锁着, 读完的线程摘不到前头)
+            fut = cf.Future()
+            try:
+                queued = _bounded_submit(_PROJECT_TV_IDS_POOL, _PROJECT_TV_IDS_SLOTS, _read_project_tv_ids,
+                                         fut, client, pid)
+            except Exception as exc:                    # noqa: BLE001 — 池子关了(进程在退)之类: 不知道
+                logger.debug("w62 mapping read not started (%s)", type(exc).__name__)
+                return None
+            if queued is None:
+                logger.warning("w62 mapping read skipped: every read slot is busy; group falls back to the parity day")
+                return None
+            _project_tv_ids_running[pid] = fut
     try:
-        ids = tuple(sorted({str(m["tv_project_id"]) for m in store.tv_projects_of(client, pid)
-                            if isinstance(m, dict) and m.get("tv_project_id")}))
-    except Exception as exc:                            # noqa: BLE001 — 认不出就是不知道, 照单双号
+        limit = min(max(float(wait), 0.0), _PROJECT_TV_IDS_WAIT_SEC)
+    except (TypeError, ValueError):
+        limit = _PROJECT_TV_IDS_WAIT_SEC
+    try:
+        return fut.result(timeout=limit)
+    except cf.TimeoutError:
+        logger.warning("w62 mapping read exceeded %.2fs; group falls back to the parity day, read left running", limit)
+        return None
+    except Exception as exc:                            # noqa: BLE001 — _read_project_tv_ids 不抛; 真抛了也是不知道
         logger.debug("w62 mapping read failed (%s)", type(exc).__name__)
         return None
-    with _project_tv_ids_lock:
-        _project_tv_ids_memo[pid] = (time.monotonic(), ids)
-    return ids
 
 
-def _project_mapped(client, project_id) -> bool | None:
-    """接了 TV → True; 一行都没有 → False; 不知道 → None。见 _project_tv_ids。"""
-    ids = _project_tv_ids(client, project_id)
+def _project_mapped(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SEC) -> bool | None:
+    """接了 TV → True; 一行都没有 → False; 不知道 → None。``wait`` 和别的都见 _project_tv_ids。"""
+    ids = _project_tv_ids(client, project_id, wait=wait)
     return None if ids is None else bool(ids)
 
 
@@ -12028,10 +12074,13 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     # 10 分钟里头一次要读一次库, 这一读算在等待里, 整次回包的目标不变 —— open_project 那一份按剩下的时间算
     # (_brief_borrow_budget, 从 open_project 开始的时刻算起); borrow_lessons 那一份是固定的, 从进这一层算起, 读库用掉的从
     # 里面扣(复审 on aw#187: 原来是加在固定的 18 秒外面, 慢的一读能把回包推过客户端约 22 秒那一刀)。回包里的 elapsed_ms
-    # 照旧写那一份(``budget``), 接了 TV 的项目超时那一份回包一个字不变
+    # 照旧写那一份(``budget``), 接了 TV 的项目超时那一份回包一个字不变。
+    # 这一读本身也限时(Codex on aw#187: 原来是同步读, 库卡住了照样能拖过那一刀, 双号那天也是): 最多等这一次还能等的那一份
+    # (``limit``), 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点就是不知道, 照单双号(同读挂了), 后台那一读照样记进记忆
     entered = time.monotonic()
+    limit = _brief_borrow_budget(started) if budget is None else float(budget)
     group, day = _learned_group_now(
-        mapped=_project_mapped(client, project.get("id")) if learned_holdout_on() else None)
+        mapped=_project_mapped(client, project.get("id"), wait=limit) if learned_holdout_on() else None)
     if budget is None:
         budget = wait = _brief_borrow_budget(started)
     else:

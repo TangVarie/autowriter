@@ -1586,7 +1586,7 @@ def test_check_rules_also_notes_unmapped_when_the_judge_read_finds_no_map(wired,
     from deskcore import calllog
     monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
     monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 7, 2, tzinfo=timezone.utc))   # 北京单号那天
-    monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid: ("FXTV_stale",))
+    monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid, **_kw: ("FXTV_stale",))
     sink: dict = {}
     calllog.collecting(sink, core.check_rules, _unmapped_full_client(), PROJ, [V1], user_id=ME)
     assert sink["w62"] == {"g": "unmapped"}

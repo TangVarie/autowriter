@@ -1547,7 +1547,7 @@ def test_the_mapping_is_asked_once_per_borrow_and_remembered(monkeypatch):
     _at(monkeypatch, T_WITHHOLD)
     asked: list = []
     real = core._project_tv_ids
-    monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid: asked.append(pid) or real(client, pid))
+    monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid, **kw: asked.append(pid) or real(client, pid, **kw))
     reads: list = []
     real_read = store.tv_projects_of
     monkeypatch.setattr(store, "tv_projects_of", lambda sb, pid: reads.append(pid) or real_read(sb, pid))
@@ -1743,7 +1743,7 @@ def test_check_rules_with_an_unknown_mapping_keeps_the_parity_group(monkeypatch,
     if how == "read_fails":
         monkeypatch.setattr(store, "tv_projects_of", _raise)
     else:
-        monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid: None)
+        monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid, **_kw: None)
     sink: dict = {}
     calllog.collecting(sink, core.check_rules, _unmapped_client(), PID, ["fxver-a"], user_id=ME)
     assert sink["w62"] == {"g": want}
@@ -1772,3 +1772,126 @@ def test_the_mapping_read_counts_inside_the_borrow_lessons_wait(monkeypatch):
     assert out["status"] == lib.BORROW_TIMEOUT and out["elapsed_ms"] == 1000
     assert out["detail"] == core.BORROW_STILL_SELECTING_NOTE
     assert 0.9 <= took < 1.45, f"读库 0.8 秒算在 1 秒里面, 不是 1.8 秒({took:.2f}s)"
+
+
+# ── 接没接那一读限时(Codex on aw#187) ─────────────────────────────────────────────────────────────────────────────
+# 原来 10 分钟里头一次是在调用线程里同步读 tv_project_map: 库卡住了, 借卡的等待还没开始算就先被它拖住(Codex 的复现: 等待
+# 20 毫秒、那一读 300 毫秒 → 303 毫秒才回), 双号那天本该马上回的也一样。现在这一读在后台线程里, 最多等这一次还能等的那一份,
+# 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点就是不知道、照单双号; 后台那一读照样记进记忆。线程有上限, 同一个项目只读一次。
+
+class _StalledMap:
+    """替身 tv_projects_of: 等放行(``gate``, 最多 3 秒)才回 ``rows``。``reads`` 记下读了哪几个项目。"""
+
+    def __init__(self, rows=()):
+        self.rows = [dict(r) for r in rows]
+        self.gate, self.reads = threading.Event(), []
+
+    def __call__(self, sb, pid):
+        self.reads.append(pid)
+        self.gate.wait(3)
+        return [dict(r) for r in self.rows]
+
+
+@pytest.fixture
+def stalled_map(monkeypatch):
+    """接没接那一读卡住(等放行才回): 自己的池子和槽(不占别的用例的), 用例结束时放行、等后台那几读收完。"""
+    pool = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="tv-map-read-test")
+    monkeypatch.setattr(core, "_PROJECT_TV_IDS_POOL", pool)
+    monkeypatch.setattr(core, "_PROJECT_TV_IDS_SLOTS", threading.BoundedSemaphore(2))
+    fakes: list[_StalledMap] = []
+
+    def make(rows=()):
+        fake = _StalledMap(rows)
+        fakes.append(fake)
+        monkeypatch.setattr(store, "tv_projects_of", fake)
+        return fake
+    yield make
+    for fake in fakes:
+        fake.gate.set()
+    pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("tool", ["borrow_lessons", "open_project"])
+def test_a_slow_mapping_read_stays_inside_the_wait_and_falls_back_to_parity(monkeypatch, stalled_map, tool):
+    """Codex 的复现: 等待只剩 20 毫秒, 那一读要 300 毫秒(这里是卡住): 20 毫秒左右就回, 不是等那一读回来; 认不出接没接,
+    照单双号(单号那天 give, 回包是到点的那一份)。后台那一读回来之后记进记忆, 下一次直接认得(没接 TV → unmapped)。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch, wait=True)
+    _at(monkeypatch, T_GIVE)
+    fake = stalled_map([])                                  # 这个项目其实没接 TV(读回来是 unmapped)
+    project = _unmapped_client().rows["projects"][0]
+    c = _unmapped_client()
+    kw = {"started": time.monotonic() - (float(config.OPEN_PROJECT_RESPONSE_BUDGET_SEC) - core.OPEN_PROJECT_TAIL_RESERVE_SEC
+                                         - 0.02)} if tool == "open_project" else {"budget": 0.02, "followup": True}
+    sink: dict = {}
+    t0 = time.monotonic()
+    out = calllog.collecting(sink, core._borrow_for_brief_bounded, project, dict(TOPIC), user_id=ME, client=c, **kw)
+    took = time.monotonic() - t0
+    assert took < 0.25, f"等待只剩 20 毫秒, 卡住的那一读不能把它拖长({took:.3f}s)"
+    assert fake.reads == [PID] and sink["w62"] == {"g": "give"}, "认不出接没接: 照单双号"
+    assert out["status"] == lib.BORROW_TIMEOUT and out["lessons"] == []
+    fake.gate.set()
+    assert _until(lambda: PID in core._project_tv_ids_memo and not core._project_tv_ids_running), "后台那一读照样记进记忆"
+    assert core._project_tv_ids(c, PID, wait=0) == () and fake.reads == [PID], "下一次直接用记忆, 不再读"
+
+
+@pytest.mark.parametrize("tool", ["borrow_lessons", "open_project"])
+def test_a_withhold_day_returns_at_once_even_when_the_mapping_read_stalls(monkeypatch, stalled_map, tool):
+    """双号那天、接了 TV 的项目、那一读卡住: 最多等 _PROJECT_TV_IDS_WAIT_SEC 就照单双号, 交空的那一份马上回 —— 不等那一读,
+    也不等选卡(那一份本来就是 0)。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch, wait=True)
+    _at(monkeypatch, T_WITHHOLD)
+    monkeypatch.setattr(core, "_PROJECT_TV_IDS_WAIT_SEC", 0.05)
+    fake = stalled_map(TV_MAP)
+    c = _client()
+    sink: dict = {}
+    t0 = time.monotonic()
+    if tool == "borrow_lessons":
+        out = _borrow(c, sink)                              # 自己那一份是 5 秒(BORROW_LESSONS_WAIT_SEC, 见 _fresh)
+    else:
+        out = calllog.collecting(sink, core._borrow_for_brief_bounded, c.rows["projects"][0], dict(TOPIC), user_id=ME,
+                                 started=time.monotonic(), client=c)
+    took = time.monotonic() - t0
+    assert took < 0.5, f"双号那天不等卡住的那一读({took:.3f}s)"
+    assert fake.reads == [PID] and sink["w62"] == {"g": "withhold"}
+    assert out["lessons"] == [] and out["detail"] == core.HOLDOUT_DETAIL and out["status"] == lib.BORROW_EMPTY
+
+
+@pytest.mark.parametrize("rows, want_group, want_cards", [([], "unmapped", len(CARDS)), (TV_MAP, "withhold", 0)])
+def test_a_mapping_read_that_answers_in_time_is_unchanged(monkeypatch, rows, want_group, want_cards):
+    """那一读在时限里回来了: 和原来一样(没接 TV 的双号那天照常给、记 unmapped; 接了的不给、记 withhold)。读在后台线程里,
+    调用线程只等它的结果。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    threads: list = []
+
+    def quick(sb, pid):
+        threads.append(threading.current_thread().name)
+        time.sleep(0.05)
+        return [dict(r) for r in rows]
+    monkeypatch.setattr(store, "tv_projects_of", quick)
+    sink: dict = {}
+    out = _borrow(_client(tv_project_map=[dict(r) for r in rows]), sink)
+    assert sink["w62"] == {"g": want_group} and len(out["lessons"]) == want_cards
+    assert len(threads) == 1 and threads[0].startswith("tv-map-read"), threads
+    assert core._project_tv_ids_memo[PID][1] == tuple(sorted(r["tv_project_id"] for r in rows))
+
+
+def test_the_mapping_reads_are_bounded_and_one_per_project(monkeypatch, stalled_map):
+    """库卡住时线程不越攒越多: 同一个项目正在读的那一次不再起第二次(并上去等); 两个槽都占着时别的项目不排队、直接当不知道
+    (不起线程)。放行之后读成的都记进记忆, 没读的那个下一次照常读。"""
+    monkeypatch.setattr(core, "_PROJECT_TV_IDS_WAIT_SEC", 0.03)
+    fake = stalled_map(TV_MAP)
+    c = _client()
+    assert core._project_tv_ids(c, "fxproj-one") is None and core._project_tv_ids(c, "fxproj-one") is None
+    assert fake.reads == ["fxproj-one"], "同一个项目只读一次"
+    assert core._project_tv_ids(c, "fxproj-two") is None and fake.reads == ["fxproj-one", "fxproj-two"]
+    assert core._project_tv_ids(c, "fxproj-three", wait=5) is None, "槽都占着: 马上当不知道"
+    assert fake.reads == ["fxproj-one", "fxproj-two"] and set(core._project_tv_ids_running) == {"fxproj-one", "fxproj-two"}
+    fake.gate.set()
+    assert _until(lambda: not core._project_tv_ids_running)
+    assert set(core._project_tv_ids_memo) == {"fxproj-one", "fxproj-two"}
+    assert core._project_tv_ids(c, "fxproj-three") == ("FXTV_phase1",) and len(fake.reads) == 3
+    assert core._project_tv_ids(c, "fxproj-one") == ("FXTV_phase1",) and len(fake.reads) == 3, "读成的记着"

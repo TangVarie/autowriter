@@ -98,6 +98,7 @@ def _w62_off(monkeypatch):
     # 接没接 TV 的进程记忆(core._project_tv_ids, 10 分钟; W-62 的 unmapped 组): 每条用例从空的开始, 前一条的项目映射不串进来
     from deskcore import core
     monkeypatch.setattr(core, "_project_tv_ids_memo", {})
+    monkeypatch.setattr(core, "_project_tv_ids_running", {})     # 正在后台读的那几次(限时那一读, Codex on aw#187)也从空的开始
     yield
 
 
