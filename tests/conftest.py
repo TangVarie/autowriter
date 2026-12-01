@@ -95,6 +95,9 @@ def _tool_call_log_off(monkeypatch):
 def _w62_off(monkeypatch):
     monkeypatch.setenv("DESKCORE_W62_HOLDOUT", "off")
     monkeypatch.setenv("DESKCORE_W62_READER_NUMBERS", "off")
+    # 接没接 TV 的进程记忆(core._project_tv_ids, 10 分钟; W-62 的 unmapped 组): 每条用例从空的开始, 前一条的项目映射不串进来
+    from deskcore import core
+    monkeypatch.setattr(core, "_project_tv_ids_memo", {})
     yield
 
 

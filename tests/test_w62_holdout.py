@@ -14,7 +14,11 @@
     重启过、之后没再借 → null; 之后又借过、重启丢掉的那一段伸进另一组的日子 → mixed(同一天的不标); 底稿转正的 batch
     带着 holdout; 单号那天真的超时、到点时已过 0 点, 照样 WARNING;
   · 卡和规律的版本只跟内容走(馆员每次现写的批注、投流那句、外部卡天天变的数不算); 规则版本跟规则原文走, 原文不进库;
-  · 飞轮分臂一点不动(W-31 的纠正 / 核对不了在双号那天照旧)。
+  · 飞轮分臂一点不动(W-31 的纠正 / 核对不了在双号那天照旧);
+  · 没接 TV 的项目(D-188 补, 12-01; 文件末尾那一段): 单号双号都照常给, 组记 unmapped(曝光、留痕、check_rules 都是), 回包和
+    开关关着一字不差; 接没接进程里记 10 分钟、读挂了不记; 认不出接没接照单双号; 重启不让它变成 mixed, 12 小时里接上了才 mixed;
+    开关关着不问。接了 TV 的项目(上面那些用例的项目, TV_MAP)和原来一字不差;
+  · 留痕里借卡那一块 {st, n, err}: 只有整数和固定的词, 出错的码不进回包; 曝光的 card_rel 和 cards / card_v 一一对上、不算进版本。
 
 【被禁止的形态】(STEP 12 的 ② 那几条): 回包里出现协议之外的 status; flywheel_arm 被换成组名; batches.params 多出顶层键;
 双号回包里有单号那天没有的键、或者带着卡和规律的 id; 回包里出现单号 / 双号 / 对照 / 留组 / holdout / withheld / w62;
@@ -84,13 +88,17 @@ def _mem(r: dict) -> dict:
             "rule_payload": None, "created_at": "2026-11-01T00:00:00+00:00", "frequency": 1, "applicability": None}
 
 
+# 这个项目接了 TV(tv_project_map 有一行): 这一份用例钉的都是接了 TV 的项目的单双号(没接的另记 unmapped, 见文件末尾那一段)
+TV_MAP = [{"tv_project_id": "FXTV_phase1", "project_id": PID, "ingest_target": True}]
+
+
 def _client(*, rules=RULES, calibration=CALIB, **rows) -> FakeClient:
     c = FakeClient(rows={"projects": [{"id": PID, "name": "示例项目", "brand": "示例品", "owner_id": ME,
                                        "system_prompt": "你是示例文案", "calibration_notes": calibration,
                                        "tactics": "[]", "custom_roles": [], "default_params": "{}"}],
                          "memories": [_mem(r) for r in rules], "user_calibration_notes": [], "items": [],
                          "versions": [], "batches": [], "draft_fingerprints": [], "draft_snapshots": [],
-                         "angle_ledger": [], "style_edits": [], **rows})
+                         "angle_ledger": [], "style_edits": [], "tv_project_map": [dict(m) for m in TV_MAP], **rows})
     c.rpc_impl["deskcore_commit_fingerprints"] = lambda args: [
         {"idx": i, "status": core.COMMIT_STATUS_INSERTED, "collided_with": None, "detail": None}
         for i in range(len(args.get("_rows") or []))]
@@ -99,12 +107,12 @@ def _client(*, rules=RULES, calibration=CALIB, **rows) -> FakeClient:
 
 class _Librarian:
     """替身馆员: 记下收到的 brief; ``wait`` 时等放行(``gate``, 最多 3 秒)才回。``state`` 是这次的结局。
-    ``shelf``: TV 回包里的 external_shelf(aw#186, TV D-189; None = 老 TV 没说)。"""
+    ``shelf``: TV 回包里的 external_shelf(aw#186, TV D-189; None = 老 TV 没说)。``err``: 出错时的 ASCII 码(12-01)。"""
 
     def __init__(self, *, state=lib.BORROW_BORROWED, cards=CARDS, patterns=PATTERNS, wait=False, raises=False,
-                 shelf=None):
+                 shelf=None, err=None):
         self.state, self.cards, self.patterns, self.raises = state, list(cards), list(patterns), raises
-        self.shelf = shelf
+        self.shelf, self.err = shelf, err
         self.gate, self.started = threading.Event(), threading.Event()
         self.briefs: list[dict] = []
         if not wait:
@@ -122,6 +130,8 @@ class _Librarian:
                            "patterns": [] if brief.get("explore") else [dict(p) for p in self.patterns]})
             if self.shelf is not None:
                 status["external_shelf"] = self.shelf
+            if self.err is not None:
+                status["err"] = self.err                # librarian_client 出错时那个 ASCII 码(12-01)
         return cards
 
 
@@ -174,7 +184,8 @@ class _InlinePool:
 
 def _reset_memory(monkeypatch) -> None:
     """同一条用例里比两次回包之前: 进程内存里的记录和发牌先验的缓存都回到空的(第一次的预热不让第二次的 project_now 变样)。"""
-    for name in ("_borrowed_arms", "_patterns_shown", "_lessons_shown", "_lesson_exposure", "_borrows_running"):
+    for name in ("_borrowed_arms", "_patterns_shown", "_lessons_shown", "_lesson_exposure", "_borrows_running",
+                 "_project_tv_ids_memo"):
         monkeypatch.setattr(core, name, {})
     priors.reset_cache()
     priors._POOL[0] = _InlinePool()
@@ -248,11 +259,12 @@ def test_the_switch_is_on_by_default(monkeypatch, value):
 
 def test_the_group_is_the_same_for_every_project_and_identity_and_uses_the_server_clock(monkeypatch):
     import inspect
-    assert list(inspect.signature(core.learned_group).parameters) == ["now"], "不看项目、身份、客户端: 同一天同一组"
+    # 不看项目 id、身份、客户端: 接了 TV 的项目同一天同一组。只多一个「接没接 TV」(D-188 补): 没接的另记 unmapped, 不进两组
+    assert list(inspect.signature(core.learned_group).parameters) == ["now", "mapped"]
     _at(monkeypatch, T_WITHHOLD)
-    assert core.learned_group() == "withhold"
+    assert core.learned_group() == core.learned_group(mapped=True) == core.learned_group(mapped=None) == "withhold"
     _at(monkeypatch, T_GIVE)
-    assert core.learned_group() == "give"
+    assert core.learned_group() == core.learned_group(mapped=True) == "give"
 
 
 def test_the_detail_line_does_not_name_the_experiment():
@@ -1347,9 +1359,14 @@ def _h_reader_numbers(monkeypatch):
     assert readernums.numbers(_client(), {"id": PID}) == ("cold", None)
 
 
+def _h_mapping_read(monkeypatch):
+    monkeypatch.setattr(store, "tv_projects_of", _raise)
+    assert core._project_tv_ids(_client(), PID) is None and core._project_mapped(_client(), PID) is None
+
+
 @pytest.mark.parametrize("handler", [_h_note_exposure, _h_lesson_exposure, _h_reader_step, _h_comment_counts,
                                      _h_rules_version_in_brief, _h_card_version, _h_pattern_version, _h_rules_version,
-                                     _h_group, _h_reader_numbers], ids=lambda f: f.__name__[3:])
+                                     _h_group, _h_reader_numbers, _h_mapping_read], ids=lambda f: f.__name__[3:])
 def test_every_new_handler_logs_the_exception_type_only(monkeypatch, caplog, handler):
     """新路上的每一个 except 都只记异常类型, 不记原文、不带 traceback(原文里可能有行的内容或卡、规则的字)。"""
     caplog.set_level(logging.DEBUG)
@@ -1369,3 +1386,338 @@ def test_this_file_has_no_uuid_shaped_strings():
     """STEP 12-12: 公开仓库, 用例里只用合成的短 id(项目和身份的 id 从别的用例文件里拿)。"""
     text = pathlib.Path(__file__).read_text(encoding="utf-8")
     assert not re.search(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", text)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 没接 TV 的项目(D-188 补, 12-01; docs/deskcore.md §3.44「没接 TV 的项目」): 单号双号都照常给卡和规律, 组记 unmapped,
+# 周报只列着、不进两组的比较。接了 TV 的项目和原来一字不差(上面那些用例的项目都接了 TV, 见 TV_MAP)
+# ══════════════════════════════════════════════════════════════════════
+
+def _unmapped_client(**kw) -> FakeClient:
+    return _client(tv_project_map=[], **kw)
+
+
+@pytest.mark.parametrize("when, day", [(T_GIVE, "2026-12-07"), (T_WITHHOLD, "2026-12-08")])
+def test_an_unmapped_project_gets_cards_and_patterns_on_both_days(monkeypatch, when, day):
+    _cover_reads(monkeypatch)
+    fake = _librarian(monkeypatch)
+    _at(monkeypatch, when)
+    c = _unmapped_client()
+    open_sink: dict = {}
+    borrow_sink: dict = {}
+    brief = _open(c, open_sink)
+    out = _borrow(c, borrow_sink, flywheel_arm=brief["flywheel_arm"])
+    want = [x["source_note_id"] for x in CARDS]
+    assert [x["source_note_id"] for x in brief["lessons"]] == want and brief["validated_patterns"]
+    assert [x["source_note_id"] for x in out["lessons"]] == want and out["validated_patterns"]
+    assert brief["lessons_status"]["status"] == out["status"] == lib.BORROW_BORROWED
+    assert core.HOLDOUT_DETAIL not in _text(brief) + _text(out), "双号那天也没有「这一场不带卡」那一句"
+    assert len(fake.briefs) >= 1
+    assert open_sink["w62"] == borrow_sink["w62"] == {"g": "unmapped"}
+    assert calllog._clean(open_sink["w62"]) == open_sink["w62"]
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["holdout"] == {"rev": 1, "group": "unmapped", "day": day}, "单号那天也记 unmapped, 不记 give"
+    assert exp["cards"] == want and exp["latest"]["cards"] == len(CARDS)
+    for reply in (brief, out):
+        for word in FORBIDDEN_WORDS + ("unmapped",):
+            assert word not in _text(reply), word
+
+
+@pytest.mark.parametrize("tool", ["open_project", "borrow_lessons"])
+@pytest.mark.parametrize("when", [T_GIVE, T_WITHHOLD])
+def test_an_unmapped_reply_is_byte_identical_to_the_switch_off(monkeypatch, tool, when):
+    """没接 TV 的项目: 单号双号的回包都和开关关着(上线之前)一字不差; 只有留痕里的组不一样。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, when)
+    call = _open if tool == "open_project" else _borrow
+    on_sink: dict = {}
+    on = call(_unmapped_client(), on_sink)
+    _reset_memory(monkeypatch)
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    off_sink: dict = {}
+    off = call(_unmapped_client(), off_sink)
+    assert _text(on) == _text(off)
+    assert (on_sink["w62"], off_sink["w62"]) == ({"g": "unmapped"}, {"g": "off"})
+    assert on_sink["lessons"] == off_sink["lessons"] == {"st": "borrowed", "n": len(CARDS)}
+
+
+def test_a_mapped_project_on_a_withhold_day_is_still_withheld_next_to_an_unmapped_one(monkeypatch):
+    """同一天(双号): 接了 TV 的照旧不给, 没接的照常给 —— unmapped 只认这个项目自己接没接。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    mapped_sink: dict = {}
+    mapped = _borrow(_client(), mapped_sink)
+    assert mapped["lessons"] == [] and mapped["detail"] == core.HOLDOUT_DETAIL and mapped_sink["w62"] == {"g": "withhold"}
+    assert mapped_sink["lessons"] == {"st": "withheld", "n": 0}
+    _reset_memory(monkeypatch)                          # 连接没接 TV 的记忆一起清掉(同一个项目 id 换成没接的那一份)
+    loose_sink: dict = {}
+    loose = _borrow(_unmapped_client(), loose_sink)
+    assert len(loose["lessons"]) == len(CARDS) and loose_sink["w62"] == {"g": "unmapped"}
+
+
+def test_a_commit_of_an_unmapped_project_records_the_cards_and_the_unmapped_group(monkeypatch):
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    c = _unmapped_client()
+    _open(c)
+    _, params, meta = _commit(c)
+    exp = params["lesson_exposure"]
+    assert exp["holdout"] == {"rev": 1, "group": "unmapped", "day": "2026-12-08"}
+    assert exp["cards"] == [x["source_note_id"] for x in CARDS] and exp["card_v"] == [core._card_version(x) for x in CARDS]
+    assert meta["flywheel_lessons"]["statuses"] == {"borrowed": 1}, "没接 TV 的不记 withheld"
+    assert params["flywheel_patterns_shown"] == len(PATTERNS)
+    # 顶层键和接了 TV 的项目单号那天一模一样
+    _reset_memory(monkeypatch)
+    _at(monkeypatch, T_GIVE)
+    c2 = _client()
+    _open(c2)
+    _, params_give, _ = _commit(c2)
+    assert set(params) == set(params_give) and set(exp) == set(params_give["lesson_exposure"])
+
+
+def test_the_switch_off_never_asks_whether_the_project_is_mapped(monkeypatch):
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    _at(monkeypatch, T_WITHHOLD)
+    asked: list = []
+    monkeypatch.setattr(core, "_project_mapped", lambda *a, **k: asked.append(a) or False)
+    sinks = [{}, {}, {}]
+    c = _unmapped_client()
+    _open(c, sinks[0])
+    _borrow(c, sinks[1])
+    calllog.collecting(sinks[2], core.check_rules, c, PID, ["fxver-a"], user_id=ME)
+    assert asked == [], "开关关着: 一次都不问(不多读库)"
+    assert [s["w62"] for s in sinks] == [{"g": "off"}] * 3
+
+
+def test_the_mapping_is_read_once_per_ten_minutes_and_a_failed_read_is_not_kept(monkeypatch):
+    reads: list = []
+    state = {"rows": [], "boom": False}
+
+    def fake(sb, pid):
+        reads.append(pid)
+        if state["boom"]:
+            raise RuntimeError("示例读挂了")
+        return [dict(r) for r in state["rows"]]
+    monkeypatch.setattr(store, "tv_projects_of", fake)
+    c = _client()
+    assert core._project_tv_ids(c, PID) == () and core._project_mapped(c, PID) is False
+    assert core._project_tv_ids(c, PID) == () and len(reads) == 1, "10 分钟里不再读"
+    state["rows"] = [{"tv_project_id": "FXTV_b", "project_id": PID}, {"tv_project_id": "FXTV_a", "project_id": PID},
+                     {"tv_project_id": None, "project_id": PID}]
+    assert core._project_mapped(c, PID) is False, "接上之后 10 分钟里还是记着的那个"
+    at, ids = core._project_tv_ids_memo[PID]
+    core._project_tv_ids_memo[PID] = (at - core._PROJECT_TV_IDS_TTL_SEC - 1, ids)          # 过了 10 分钟
+    assert core._project_tv_ids(c, PID) == ("FXTV_a", "FXTV_b") and core._project_mapped(c, PID) is True
+    assert len(reads) == 2
+    at, ids = core._project_tv_ids_memo[PID]
+    core._project_tv_ids_memo[PID] = (at - core._PROJECT_TV_IDS_TTL_SEC - 1, ids)
+    state["boom"] = True
+    assert core._project_tv_ids(c, PID) is None and core._project_tv_ids(c, PID) is None
+    assert len(reads) == 4, "读挂了的不记, 下一次再读"
+    assert core._project_tv_ids(None, PID) is None and core._project_tv_ids(c, "") is None and len(reads) == 4
+
+
+@pytest.mark.parametrize("how", ["read_fails", "no_client"])
+def test_an_unknown_mapping_falls_back_to_the_parity_group(monkeypatch, how):
+    """认不出接没接(读挂了 / 没有库客户端): 照单双号 —— 宁可扣, 和没有这一条时一样。"""
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    sink: dict = {}
+    if how == "read_fails":
+        c = _unmapped_client()
+        monkeypatch.setattr(core.store, "tv_projects_of", _raise)
+        out = calllog.collecting(sink, core.borrow_lessons, c, PID, user_id=ME, **TOPIC)
+    else:
+        project = _unmapped_client().rows["projects"][0]
+        out = calllog.collecting(sink, core._borrow_for_brief_bounded, project, dict(TOPIC), 5.0, user_id=ME,
+                                 client=None)
+    assert out["lessons"] == [] and out["detail"] == core.HOLDOUT_DETAIL
+    assert sink["w62"] == {"g": "withhold"}
+
+
+def test_the_mapping_is_asked_once_per_borrow_and_remembered(monkeypatch):
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    asked: list = []
+    real = core._project_tv_ids
+    monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid: asked.append(pid) or real(client, pid))
+    reads: list = []
+    real_read = store.tv_projects_of
+    monkeypatch.setattr(store, "tv_projects_of", lambda sb, pid: reads.append(pid) or real_read(sb, pid))
+    c = _unmapped_client()
+    _borrow(c)
+    _borrow(c, draft_topic="另一个示例选题")
+    assert asked == [PID, PID], "每次借卡问一次"
+    assert reads == [PID], "10 分钟里只读一次库"
+
+
+@pytest.mark.parametrize("commit, restart", [(_z(8, 2), _z(8, 1)), (_z(8, 2), _z(7, 15, 5))])
+def test_a_restart_does_not_make_an_unmapped_project_mixed(monkeypatch, commit, restart):
+    """同样的重启, 接了 TV 的项目标 mixed(丢掉的那一段伸进了单号那天); 没接的那一段天天都是 unmapped, 不标。"""
+    _librarian(monkeypatch)
+    _clock(monkeypatch, commit)
+    monkeypatch.setattr(core, "_ARMS_SINCE", restart)
+    c = _unmapped_client()
+    _open(c)
+    _, params, _ = _commit(c)
+    assert params["lesson_exposure"]["holdout"] == {"rev": 1, "group": "unmapped", "day": "2026-12-08"}
+    _reset_memory(monkeypatch)
+    c2 = _client()
+    _open(c2)
+    _, params2, _ = _commit(c2)
+    assert params2["lesson_exposure"]["holdout"] == {"rev": 1, "group": "withhold", "day": "2026-12-08", "mixed": True}, \
+        "对照: 接了 TV 的项目同样的重启照旧标 mixed(这条用例没有空转)"
+
+
+def test_groups_lost_in_a_restart_follow_the_mapping():
+    now, since = _z(8, 2), _z(7, 15, 5)
+    saved = core._ARMS_SINCE
+    try:
+        core._ARMS_SINCE = since
+        # 丢掉的那一段是北京 12-07 22:00 ~ 23:05: 单号那天
+        assert core._groups_lost_in_restart(now) == core._groups_lost_in_restart(now, mapped=True) == {"give"}
+        assert core._groups_lost_in_restart(now, mapped=False) == {"unmapped"}
+        core._ARMS_SINCE = _z(8, 1)                     # 北京 12-08 09:00 重启: 丢掉的从 12-07 22:00 起, 跨了两天
+        assert core._groups_lost_in_restart(now) == {"give", "withhold"}
+        assert core._groups_lost_in_restart(now, mapped=False) == {"unmapped"}
+    finally:
+        core._ARMS_SINCE = saved
+
+
+def test_a_project_mapped_inside_the_twelve_hours_is_mixed(monkeypatch):
+    """12 小时里先是没接(照常给)、接上之后(10 分钟的记忆过了)双号那天不给: 两种都有, 标 mixed, 读数时单列。"""
+    _librarian(monkeypatch)
+    now = _clock(monkeypatch, T_WITHHOLD)
+    c = _unmapped_client()
+    first = _borrow(c)
+    assert len(first["lessons"]) == len(CARDS)
+    c.rows["tv_project_map"] = [dict(m) for m in TV_MAP]               # tv-map add
+    core._project_tv_ids_memo.clear()                                   # 10 分钟过了
+    now[0] = T_WITHHOLD + timedelta(minutes=20)
+    second = _borrow(c, draft_topic="另一个示例选题")
+    assert second["lessons"] == [] and second["detail"] == core.HOLDOUT_DETAIL
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["holdout"] == {"rev": 1, "group": "withhold", "day": "2026-12-08", "mixed": True}
+
+
+@pytest.mark.parametrize("when", [T_GIVE, T_WITHHOLD])
+def test_check_rules_on_an_unmapped_project_records_unmapped(monkeypatch, when):
+    _at(monkeypatch, when)
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, _unmapped_client(), PID, ["fxver-a"], user_id=ME)
+    assert sink["w62"] == {"g": "unmapped"} and calllog._clean(sink["w62"]) == sink["w62"]
+    assert "unmapped" not in _text(out), "组只进留痕"
+    # 归属校验没过的那一次: 记的是调用一开头的组(那时还没问接没接)
+    denied: dict = {}
+    with pytest.raises(PermissionError):
+        calllog.collecting(denied, core.check_rules, _unmapped_client(), PID, ["fxver-a"], user_id="fxuser-other")
+    assert denied["w62"] == {"g": "give" if when is T_GIVE else "withhold"}
+
+
+# ── 留痕里借卡那一块(B 4d, 12-01): 结局、几张卡、出错的码 —— 只有整数和固定的词 ─────────────────────────────
+
+@pytest.mark.parametrize("outcome, want", [
+    ("borrowed", {"st": "borrowed", "n": len(CARDS)}),
+    ("empty", {"st": "empty", "n": 0}),
+    ("error", {"st": "error", "n": 0, "err": "tv_degraded"}),
+    ("raises", {"st": "error", "n": 0, "err": "crash"}),
+    ("thread_failed", {"st": "error", "n": 0, "err": "crash"}),
+    ("cannot_start", {"st": "error", "n": 0, "err": "no_thread"}),
+    ("timeout", {"st": "timeout", "n": 0}),
+    ("not_configured", {"st": "not_configured", "n": 0}),
+])
+def test_the_call_log_lessons_block_has_numbers_and_fixed_words_only(monkeypatch, outcome, want):
+    _cover_reads(monkeypatch)
+    fake = _outcome(monkeypatch, outcome)
+    if outcome == "error":
+        fake.err = "tv_degraded"
+    _at(monkeypatch, T_GIVE)
+    sink: dict = {}
+    brief = _open(_client(), sink)
+    assert sink["lessons"] == want and calllog._clean(sink["lessons"]) == sink["lessons"]
+    borrow_sink: dict = {}
+    out = _borrow(_client(), borrow_sink, flywheel_arm=brief["flywheel_arm"])
+    assert borrow_sink["lessons"]["st"] in (want["st"], "followup_timeout")
+    assert borrow_sink["lessons"].get("err") == want.get("err")
+    for text in (_text(brief), _text(out)):
+        assert core._BORROW_ERR_KEY not in text and "tv_degraded" not in text and '"err"' not in text, "码只进留痕, 不进回包"
+    row = calllog.build({"tool": "open_project", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 5, "result": brief, "outcome": "ok"})
+    assert row["meta"]["lessons"] == want
+    assert not re.search(r"[^\x00-\x7f]", json.dumps(row["meta"]["lessons"], ensure_ascii=False)), "detail 那一句不进"
+
+
+def test_the_lessons_block_says_withheld_and_followup_timeout(monkeypatch):
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    sink: dict = {}
+    _borrow(_client(), sink)
+    assert sink["lessons"] == {"st": "withheld", "n": 0}
+    _reset_memory(monkeypatch)
+    _outcome(monkeypatch, "timeout")
+    _at(monkeypatch, T_GIVE)
+    sink = {}
+    out = _borrow(_client(), sink)
+    assert out["status"] == lib.BORROW_TIMEOUT and sink["lessons"] == {"st": "followup_timeout", "n": 0}
+
+
+def test_lessons_log_keeps_only_known_words():
+    assert core._lessons_log("borrowed", 3, None) == {"st": "borrowed", "n": 3}
+    assert core._lessons_log("别的说法", True, "http_503") == {"st": "other", "n": 0, "err": "http_503"}
+    assert core._lessons_log("error", 0, "连不上 detail 原文") == {"st": "error", "n": 0}
+    assert core._lessons_log("error", 0, "http_999") == {"st": "error", "n": 0}
+
+
+# ── card_rel(A, 12-01): 和 cards、card_v 一一对上, TV 没给就是 null; 不算进 card_v ───────────────────────────
+
+def test_card_rel_follows_the_cards_and_is_null_without_a_tv_rel(monkeypatch):
+    _cover_reads(monkeypatch)
+    cards = [dict(CARDS[0], rel="own"), dict(CARDS[1], rel="same"), dict(CARDS[2], rel="外部")]
+    _librarian(monkeypatch, cards=cards)
+    _at(monkeypatch, T_GIVE)
+    c = _client()
+    brief = _open(c)
+    assert [x.get("rel") for x in brief["lessons"]] == ["own", "same", "外部"], "回包里的卡原样给(不动)"
+    _, params, _ = _commit(c)
+    exp = params["lesson_exposure"]
+    assert exp["card_rel"] == ["own", "same", None], "只认 own / same / other"
+    assert len(exp["card_rel"]) == len(exp["cards"]) == len(exp["card_v"])
+    assert exp["card_v"] == [core._card_version(x) for x in CARDS], "rel 不算进版本"
+    assert core._CARD_VERSION_FIELDS == ("hook_type", "structure", "why_it_worked", "transferable_tactic", "excerpt",
+                                         "tier", "synthetic", "external")
+
+
+def test_card_rel_is_null_for_cards_from_a_tv_without_tiers_and_empty_on_a_withhold_day(monkeypatch):
+    _cover_reads(monkeypatch)
+    _librarian(monkeypatch)
+    _at(monkeypatch, T_GIVE)
+    c = _client()
+    _open(c)
+    _, params, _ = _commit(c)
+    assert params["lesson_exposure"]["card_rel"] == [None] * len(CARDS)
+    _reset_memory(monkeypatch)
+    _at(monkeypatch, T_WITHHOLD)
+    c2 = _client()
+    _open(c2)
+    _, params2, _ = _commit(c2)
+    assert params2["lesson_exposure"]["card_rel"] == []
+
+
+def test_card_rel_stays_aligned_when_truncated_and_takes_the_latest_borrow(monkeypatch):
+    _at(monkeypatch, T_GIVE)
+    cards = [dict(CARDS[1], source_note_id=f"fxcard-{i:02d}", rel=("own", "same", "other")[i % 3]) for i in range(45)]
+    core._note_lesson_exposure(PID, ME, {"lessons": cards}, group="give", day="2026-12-07")
+    exp = core.lesson_exposure(PID, ME)
+    assert len(exp["card_rel"]) == len(exp["cards"]) == core._EXPOSURE_MAX_CARDS
+    assert exp["card_rel"] == [x["rel"] for x in cards[:core._EXPOSURE_MAX_CARDS]]
+    core._note_lesson_exposure(PID, ME, {"lessons": [dict(cards[0], rel="same")]}, group="give", day="2026-12-07")
+    exp = core.lesson_exposure(PID, ME)
+    assert exp["cards"][0] == "fxcard-00" and exp["card_rel"][0] == "same", "同一张卡借过两次, 取最近那次的"

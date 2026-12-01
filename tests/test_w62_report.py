@@ -12,7 +12,12 @@
   · check_rules 的必须改按调用那天归到那天的组; comments_for 按结局数帖;
   · 读不到的那一层是 None; 结果里没有小数、没有比率、没有 p 值;
   · 几个新的读法只回整数、布尔和 ASCII 的词, 只取计数列; 读挂了回 None、日志只有异常类型(批次那一读也是);
-  · CLI: --since / --until 按北京日, 只读, 印出「W-62 两组」, JSON 里有 rep["w62"]。
+  · CLI: --since / --until 按北京日, 只读, 印出「W-62 两组」, JSON 里有 rep["w62"];
+  · 没接 TV 的项目(D-188 补, 12-01): 批次类 unmapped, 单列(unmapped_batches / unmapped_with_cards), 不进漏了、单号带卡、
+    人改了多少、发出去 / 起量; 它的 check_rules 单列(check_rules_unmapped); 那天只有它也算开关开着、照单双号; 曝光表里没拿到
+    卡的照算「没拿到」; 原来的行一个数不变;
+  · 单号那组、基础阶段的项目带了同品类卡的批次 x/n(外部卡不算, 没有关系标记的另数)和按 12-14 名单分层(--stages, 本地文件,
+    读不了就不跑、不印 id)。
 
 全部是合成数据(批次号、版本号、笔记号、帖子代号都是现编的短串, 记号 READERMARK甲 只是用来查它漏没漏出来)。
 """
@@ -194,11 +199,14 @@ def test_the_day_boundary_is_beijing_midnight():
 
 def test_batches_by_class_per_day_and_outside_the_window_left_out():
     rep = _rep()
-    assert _day(rep, "2026-12-07")["batches"] == {"give": 3, "withhold": 0, "mixed": 0, "off": 0, "unknown": 0, "before": 0}
+    assert _day(rep, "2026-12-07")["batches"] == {"give": 3, "withhold": 0, "mixed": 0, "off": 0, "unmapped": 0,
+                                                  "unknown": 0, "before": 0}
     assert _day(rep, "2026-12-08")["batches"]["withhold"] == 3
-    assert _day(rep, "2026-12-09")["batches"] == {"give": 0, "withhold": 0, "mixed": 1, "off": 0, "unknown": 1, "before": 2}
+    assert _day(rep, "2026-12-09")["batches"] == {"give": 0, "withhold": 0, "mixed": 1, "off": 0, "unmapped": 0,
+                                                  "unknown": 1, "before": 2}
     assert _day(rep, "2026-12-10")["batches"]["off"] == 1
-    assert rep["totals"]["batches"] == {"give": 3, "withhold": 3, "mixed": 1, "off": 1, "unknown": 1, "before": 2}
+    assert rep["totals"]["batches"] == {"give": 3, "withhold": 3, "mixed": 1, "off": 1, "unmapped": 0, "unknown": 1,
+                                        "before": 2}
 
 
 # ── 漏了 / 带卡 / 探索臂 ────────────────────────────────────────────────────────────────────────────────────────
@@ -425,7 +433,7 @@ def _keys(obj):
 
 
 def test_no_floats_ratios_or_p_values_anywhere():
-    for rep in (_rep(), _rep(calls=None), _rep(versions=None)):
+    for rep in (_rep(), _rep(calls=None), _rep(versions=None), _same_rep(), _same_rep(edits=None)):
         for path, v in _leaves(rep):
             assert v is None or isinstance(v, (bool, int, str)), path
         assert not [k for k in _keys(rep) if re.search(r"ratio|rate|share|pct|percent|p_?val|signif|lift", k, re.I)]
@@ -1058,6 +1066,200 @@ def test_cli_parser_takes_since_and_until(monkeypatch):
     monkeypatch.setattr(config, "RULE_COMPILE_AUTO", config.RULE_COMPILE_AUTO)   # main 会把它关掉; 用例完了还原
     assert cli.main(["lesson-exposure", "--since", "2026-12-14", "--until", "2026-12-27"]) == 0
     assert seen == {"since": "2026-12-14", "until": "2026-12-27", "days": 90}
+
+
+# ── 没接 TV 的项目(D-188 补, 12-01): 单列, 不进两组的比较 ─────────────────────────────────────────────────────
+
+def _cr_g2(at, must_fix, g) -> dict:
+    row = _cr(at, must_fix)
+    row["meta"]["w62"] = {"g": g}
+    return row
+
+
+UNMAPPED_BATCHES = [
+    _batch("u-1", 8, 10, _exp("unmapped", cards=["fxc5"], patterns=["fxp5"], day="2026-12-08"), project="fxproj-u"),
+    _batch("u-2", 8, 11, _exp("unmapped", day="2026-12-08"), project="fxproj-u"),
+    _batch("u-3", 9, 10, _exp("unmapped", cards=["fxc5"], day="2026-12-09"), project="fxproj-u"),
+]
+
+
+def test_batch_class_knows_unmapped():
+    assert er.batch_class(_exp("unmapped")) == "unmapped"
+    assert er.batch_class(_exp("unmapped", mixed=True)) == "mixed", "接上的那 12 小时里两种都有: 照旧是 mixed"
+    assert "unmapped" in er.W62_GROUPS and "unmapped" in er.W62_CLASSES
+    assert "unmapped" not in er.W62_OUTCOME_CLASSES and "unmapped" not in er.DAY_GROUPS
+
+
+def test_unmapped_batches_are_listed_apart_and_never_leaks_or_give():
+    edits = {"vu1": {"rev": CUR, "changed": True, "title_changed": False, "removed": 4, "added": 4, "edited": 4}}
+    rep = er.w62(UNMAPPED_BATCHES, {"u-1": ["vu1"]}, edits, [], "2026-12-08", "2026-12-09",
+                 adoption={"by_version": {"vu1": {"note_id": "tu1"}}}, notes={"tu1": {"tier": "爆"}})
+    d8, d9 = _day(rep, "2026-12-08"), _day(rep, "2026-12-09")
+    assert d8["group"] == "withhold" and d9["group"] == "give", "那天只有没接 TV 的批次: 开关开着, 照单双号"
+    assert d8["batches"]["unmapped"] == 2 and d8["batches"]["withhold"] == 0
+    assert d8["leaks"]["batches"] == 0, "双号那天带着卡和规律, 不是漏"
+    assert (d8["unmapped_with_cards"], d8["unmapped_batches"]) == (1, 2)
+    assert (d9["give_with_cards"], d9["give_batches"]) == (0, 0), "单号那天也不算进单号那组"
+    t = rep["totals"]
+    assert (t["unmapped_with_cards"], t["unmapped_batches"]) == (2, 3) and t["batches"]["unmapped"] == 3
+    assert t["leaks"]["batches"] == 0 and (t["give_with_cards"], t["give_batches"]) == (0, 0)
+    assert set(t["edits"]) == {"give", "withhold", "mixed", "off"} and all(v["pairs"] == 0 for v in t["edits"].values())
+    assert all(v == {"posts": 0, "hits": 0} for v in t["outcomes"].values()), "发出去 / 起量也不进"
+    text = er.format_w62(rep)
+    assert "没接 TV 的项目(不分组, 单双号都照常给, 只列着不比): 批次 3 个、其中带了卡的 2 个" in text
+    assert "没接TV(不分组) 3" in text
+
+
+def test_check_rules_of_an_unmapped_project_go_to_their_own_cell():
+    calls = [_cr_g2(_bj(8, 10), 3, "unmapped"), _cr_g2(_bj(8, 11), 1, "withhold")]
+    rep = er.w62([], {}, {}, calls, "2026-12-08", "2026-12-08")
+    d8 = _day(rep, "2026-12-08")
+    assert d8["group"] == "withhold"
+    assert d8["check_rules"] == {"calls": 1, "must_fix": 1} and d8["check_rules_unmapped"] == {"calls": 1, "must_fix": 3}
+    assert rep["totals"]["check_rules"]["withhold"] == {"calls": 1, "must_fix": 1}
+    assert rep["totals"]["check_rules_unmapped"] == {"calls": 1, "must_fix": 3}
+    only = er.w62([], {}, {}, calls[:1], "2026-12-08", "2026-12-08")
+    assert _day(only, "2026-12-08")["group"] == "withhold", "只有没接 TV 的那一次: 也说明那天开关开着"
+    cr = only["totals"]["check_rules"]
+    assert cr["withhold"] == cr["none"] == {"calls": 0, "must_fix": 0}, "不归到那天的组, 也不进「没有记录」"
+    text = er.format_w62(only)
+    assert "check_rules 1 次 3 条必须改" in text and "不给的日子 0 次 0 条" in text
+    assert er.w62([], {}, {}, None, "2026-12-08", "2026-12-08")["totals"]["check_rules_unmapped"] is None
+
+
+def test_the_exposure_table_counts_unmapped_batches_without_cards_as_no_cards():
+    rep = er.report(UNMAPPED_BATCHES)
+    assert rep["batches"]["unmapped"] == 3 and rep["batches"]["no_cards"] == 1 and rep["no_cards"]["batches"] == 1
+    assert "没接 TV 的项目天天照常给, 它的 3 个照算" in er.format_report(rep)
+
+
+def test_old_rows_read_exactly_as_before():
+    """12-01 之前的行(没有 unmapped、没有 card_rel): 原来那几栏的数一个不变, 新的几栏是 0。"""
+    rep = _rep()
+    t = rep["totals"]
+    assert t["batches"] == {"give": 3, "withhold": 3, "mixed": 1, "off": 1, "unmapped": 0, "unknown": 1, "before": 2}
+    assert t["leaks"] == {"batches": 2, "comments": 1} and (t["give_with_cards"], t["give_batches"]) == (1, 3)
+    assert (t["unmapped_batches"], t["unmapped_with_cards"]) == (0, 0)
+    assert t["check_rules_unmapped"] == {"calls": 0, "must_fix": 0}
+    assert t["base_same"] is None and t["by_stage"] is None, "没给名单"
+    assert er.STAGES_MISSING_LINE in er.format_w62(rep)
+
+
+# ── 单号那组、基础阶段的项目带了同品类卡的批次 x/n, 按 12-14 名单分层(D-188 补, 12-01) ────────────────────────
+
+BASE8, OWN8 = "a1b2c3d4", "e5f6a7b8"                  # 合成的项目 id 前 8 位
+
+
+def _exp_rel(group, cards, rels, day, **kw) -> dict:
+    e = _exp(group, cards=cards, day=day, **kw)
+    e["card_rel"] = list(rels)
+    return e
+
+
+SAME_BATCHES = [
+    _batch("s-1", 7, 10, _exp_rel("give", ["fxs1", "fxs2"], ["same", "other"], "2026-12-07"), project=BASE8),
+    _batch("s-2", 7, 11, _exp_rel("give", ["ext:fxe1"], ["same"], "2026-12-07"), project=BASE8),    # 外部卡不算
+    _batch("s-3", 7, 12, _exp_rel("give", ["fxs3"], [None], "2026-12-07"), project=BASE8),          # 没有关系标记
+    _batch("s-4", 7, 13, _exp("give", cards=["fxs4"], day="2026-12-07"), project=BASE8),             # 12-01 之前的行
+    _batch("s-5", 7, 14, _exp("give", day="2026-12-07"), project=BASE8 + "ffff"),                    # 没拿到卡
+    _batch("s-6", 8, 10, _exp_rel("withhold", [], [], "2026-12-08"), project=BASE8),
+    _batch("s-7", 7, 15, _exp_rel("give", ["fxs7"], ["same"], "2026-12-07"), project=OWN8),
+    _batch("s-8", 7, 16, _exp_rel("give", ["fxs8"], ["same"], "2026-12-07"), project="fxproj-z"),
+    _batch("s-9", 7, 17, _exp_rel("unmapped", ["fxs9"], ["same"], "2026-12-07"), project=BASE8),
+    _batch("s-10", 7, 18, _exp_rel("give", ["fxs10"], ["same"], "2026-12-07", mixed=True), project=BASE8),
+]
+SAME_VERSIONS = {"s-1": ["vs1"], "s-6": ["vs6"], "s-7": ["vs7"]}
+SAME_EDITS = {"vs1": {"rev": CUR, "changed": True, "title_changed": False, "removed": 1, "added": 1, "edited": 0},
+              "vs6": {"rev": CUR, "changed": False, "title_changed": False, "removed": 0, "added": 0, "edited": 0},
+              "vs7": {"rev": CUR, "changed": True, "title_changed": True, "removed": 0, "added": 3, "edited": 0}}
+
+
+def _same_rep(*, edits=SAME_EDITS, **kw):
+    return er.w62(SAME_BATCHES, SAME_VERSIONS, edits, [], "2026-12-07", "2026-12-08",
+                  stages=er.load_stages({"base": [BASE8], "own": [OWN8.upper()]}), **kw)
+
+
+def test_base_stage_give_batches_with_a_same_category_card():
+    rep = _same_rep()
+    want = {"x": 1, "n": 5, "no_rel": 2}
+    assert _day(rep, "2026-12-07")["base_same"] == want and rep["totals"]["base_same"] == want
+    assert _day(rep, "2026-12-08")["base_same"] == {"x": 0, "n": 0, "no_rel": 0}, "双号那组不数"
+    text = er.format_w62(rep)
+    assert ("单号那组、基础阶段的项目带了至少一张同品类卡的批次(外部参考卡不算; 名单是 12-14 那一份): 1/5"
+            "(有卡、卡上一个关系标记都没有的 2 个)") in text
+
+
+def test_the_stage_split_counts_batches_cards_and_edits_per_stage():
+    by = _same_rep()["totals"]["by_stage"]
+    assert set(by) == {"base", "own", "unlisted"}
+    base = by["base"]
+    assert base["batches"]["give"] == 5 and base["batches"]["withhold"] == 1
+    assert base["batches"]["unmapped"] == 1 and base["batches"]["mixed"] == 1
+    assert (base["give_with_cards"], base["give_with_same"], base["give_batches"]) == (4, 1, 5), "外部卡也是卡"
+    assert base["edits"]["give"] == {"pairs": 1, "changed": 1, "ops": 2}
+    assert base["edits"]["withhold"] == {"pairs": 1, "changed": 0, "ops": 0}
+    own = by["own"]
+    assert (own["give_with_cards"], own["give_with_same"], own["give_batches"]) == (1, 1, 1)
+    assert own["edits"]["give"] == {"pairs": 1, "changed": 1, "ops": 3}
+    assert by["unlisted"]["give_batches"] == 1 and by["unlisted"]["batches"]["give"] == 1
+    assert _same_rep(edits=None)["totals"]["by_stage"]["base"]["edits"] is None
+    text = er.format_w62(_same_rep())
+    assert "按 12-14 的项目阶段分层: 基础阶段: 批次 5/1/1(给/不给/混), 单号带卡 4/5、带同品类卡 1" in text
+    assert "名单外: " in text and "fxproj" not in text and BASE8 not in text
+
+
+def test_the_stage_split_is_none_when_the_batches_are_truncated():
+    rep = _same_rep(batches_truncated=True)
+    assert rep["totals"]["base_same"] is None and rep["totals"]["by_stage"] is None
+    assert all(r["base_same"] is None for r in rep["days"])
+    assert "基础阶段的项目带了同品类卡的批次: 不全" in er.format_w62(rep)
+
+
+def test_load_stages_takes_ids_or_prefixes():
+    assert er.load_stages({"base": [BASE8 + "ffff", BASE8.upper()], "own": [OWN8]}) == {BASE8: "base", OWN8: "own"}
+    assert er.load_stages({}) == {} and er.load_stages({"own": []}) == {}
+    assert er.stage_of(BASE8 + "0000", {BASE8: "base"}) == "base" and er.stage_of("fxproj-z", {BASE8: "base"}) == "unlisted"
+
+
+@pytest.mark.parametrize("bad", [[], {"base": BASE8}, {"base": ["zzzzzzzz"]}, {"base": [7]}, {"later": []},
+                                 {"base": [BASE8], "own": [BASE8.upper()]}, {"base": ["a1b2"]}])
+def test_load_stages_rejects_bad_lists_without_echoing_ids(bad):
+    with pytest.raises(ValueError) as e:
+        er.load_stages(bad)
+    assert BASE8 not in str(e.value).lower()
+
+
+def test_cli_reads_a_local_stage_list(tmp_path, capsys):
+    c = _cli_client()
+    for b in c.rows["batches"]:
+        b["project_id"] = BASE8
+    path = tmp_path / "stages.json"
+    path.write_text(json.dumps({"base": [BASE8]}), encoding="utf-8")
+
+    class Args(_Args):
+        stages = str(path)
+    assert cli._lesson_exposure(c, Args) == 0
+    out = capsys.readouterr().out
+    w = json.loads(out[out.index("{"):])["w62"]
+    assert w["totals"]["base_same"] == {"x": 0, "n": 1, "no_rel": 1}
+    assert w["totals"]["by_stage"]["base"]["give_batches"] == 1 and w["totals"]["by_stage"]["own"]["give_batches"] == 0
+    assert BASE8 not in out, "名单里的 id 不印出来"
+    assert not [x for x in c.calls if x["op"] != "select"], "只读"
+
+
+@pytest.mark.parametrize("content", ["不是 JSON", json.dumps({"base": ["zzzzzzzz"]}), None])
+def test_cli_refuses_a_bad_stage_list(tmp_path, capsys, content):
+    path = tmp_path / "stages.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+
+    class Args(_Args):
+        stages = str(path)
+    c = _cli_client()
+    assert cli._lesson_exposure(c, Args) == 2
+    out = capsys.readouterr().out
+    assert "--stages 那份名单读不了" in out and "zzzzzzzz" not in out
+    assert not c.calls, "名单读不了就不读库"
 
 
 def test_the_protocol_and_the_call_log_version_are_untouched():

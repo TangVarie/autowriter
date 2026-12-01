@@ -10371,9 +10371,14 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     started = time.monotonic()
     # W-62(D-188; Codex on aw#187): 这一次调用落在哪一组, 调用这一刻定一次(同 comments_for / score_comments, 同一个
     # _learned_group_now), 记进这一次的调用留痕。周报拿它当「这一天是哪一组」的凭据: 原来 check_rules 不记组, 一个项目
-    # 那天只查了规则(没借卡、没写评论)时认不出组, 必须改的条数全算到「没有记录」那一栏
+    # 那天只查了规则(没借卡、没写评论)时认不出组, 必须改的条数全算到「没有记录」那一栏。没接 TV 的项目过了归属闸改记
+    # unmapped(下面)
     calllog.note(w62={"g": _learned_group_now()[0]})
     project = assert_project_access(client, project_id, user_id=user_id)
+    # 没接 TV 的项目(D-188 补, 见 W62_UNMAPPED 那段): 过了归属闸再问一句接没接(同借卡那一处, 进程里记 10 分钟), 没接就把这一次
+    # 改记 unmapped —— 周报把它的必须改单列, 不归到那天的组。开关关着不问(照记 off); 不知道(读挂了)照单双号
+    if learned_holdout_on() and _project_mapped(client, project_id) is False:
+        calllog.note(w62={"g": W62_UNMAPPED})
     ids, rest = _check_rules_ids(version_ids)
     canon = {raw: str(uuid.UUID(raw)) for raw in ids if _is_uuid(raw)}
     found = store.versions_in_project(client, project_id, sorted(set(canon.values()))) if canon else {}
@@ -10647,6 +10652,10 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
                 if ctx["project"] is None:
                     jev_detail = ctx["detail"]
                     jev = {vid: {"judge_status": ctx["status"]} for vid, _ in targets}
+                    if ctx.get("status") == judge_client.JUDGE_NOT_CONFIGURED and learned_holdout_on():
+                        # 发题之前这一读说没接 TV(_judge_project_context 只有没映射那一路回 not_configured; 10 分钟里刚撤掉
+                        # 映射的也在这里认出来): 同上, 这一次记 unmapped
+                        calllog.note(w62={"g": W62_UNMAPPED})
                 elif _left() <= 0.5:
                     jev_detail = f"查库用完了 {budget:g}s 的预算, 规则题没来得及发"
                     jev = {vid: {"judge_status": judge_client.JUDGE_TIMEOUT} for vid, _ in targets}
@@ -11155,7 +11164,13 @@ def flywheel_arm(project_id, user_id, *, now: datetime | None = None) -> str:
 # 只有借卡那一路在馆员配好了(librarian_client.configured)时才扣; 没配的部署和原来一模一样(回 not_configured)。
 W62_HOLDOUT_ENV = "DESKCORE_W62_HOLDOUT"
 W62_REV = 1                               # 扣的东西变了(比如用词清单接进来)就加一
-LEARNED_GROUPS = ("give", "withhold", "off")
+# 没接 TV 的项目(tv_project_map 里一行都没有)另记一组 unmapped(D-188 补, 12-14 之前登记; §3.44「没接 TV 的项目」): 单号双号
+# 都照常给卡和规律, 记 unmapped, 周报单列、只列着不比。这种项目给不出 ② 的任何一个数(人改了多少要 TV 的笔记链接, check_rules
+# 编规则要映射), 双号那天扣下它的卡什么都量不到, 只让新项目少了起步的参照(owner 12-01: 既不要每次从零开始)。单号那天也记
+# unmapped, 不记 give: 不然给的那组今天多几个新项目、明天少几个, 两组就不是同一批项目了。接没接看 _project_tv_ids(进程里
+# 记 10 分钟); 读挂了 / 没有库客户端 → 不知道, 照单双号(和没有这一条时一样, 宁可扣)。开关关着时照旧是 off, 不查。
+W62_UNMAPPED = "unmapped"
+LEARNED_GROUPS = ("give", "withhold", "off", W62_UNMAPPED)
 # 存档那一行指标(batch_metrics.meta.flywheel_lessons.statuses)里双号那天的结局名。只在服务端: 回包里的 status 还是 empty
 LESSONS_WITHHELD = "withheld"
 # 双号那天 lessons_status.detail 那一句(念给模型的)。不提单双号、不提对照: 写手模型照常写, 不用补借, 也不用主动提
@@ -11168,21 +11183,61 @@ def learned_holdout_on() -> bool:
     return (os.environ.get(W62_HOLDOUT_ENV) or "1").strip().lower() not in ("0", "false", "off", "no")
 
 
-def learned_group(*, now: datetime | None = None) -> str:
-    """这一刻落在哪一组: ``"give"``(北京日单号) | ``"withhold"``(北京日双号) | ``"off"``(开关关着)。纯函数, 不读写库。"""
+def learned_group(*, now: datetime | None = None, mapped: bool | None = None) -> str:
+    """这一刻落在哪一组: ``"give"``(北京日单号) | ``"withhold"``(北京日双号) | ``"off"``(开关关着) | ``"unmapped"``
+    (开关开着、``mapped`` 是 False: 这个项目没接 TV, 天天照常给, 见 W62_UNMAPPED 那段)。``mapped`` 是 True 或 None(不知道)
+    都按单双号。纯函数, 不读写库。"""
     if not learned_holdout_on():
         return "off"
+    if mapped is False:
+        return W62_UNMAPPED
     return "give" if (now or _utcnow()).astimezone(_CN_TZ).day % 2 == 1 else "withhold"
 
 
-def _learned_group_now() -> tuple[str, str]:
-    """借卡那一刻的 (组, 北京日期 YYYY-MM-DD)。**不抛**: 出了意外按单号那天照常给(和上线之前一样), 记 give。"""
+def _learned_group_now(*, mapped: bool | None = None) -> tuple[str, str]:
+    """借卡那一刻的 (组, 北京日期 YYYY-MM-DD)。``mapped`` 同 learned_group。**不抛**: 出了意外按单号那天照常给(和上线之前
+    一样), 记 give。"""
     now = _utcnow()
     try:
-        return learned_group(now=now), now.astimezone(_CN_TZ).date().isoformat()
+        return learned_group(now=now, mapped=mapped), now.astimezone(_CN_TZ).date().isoformat()
     except Exception as exc:                            # noqa: BLE001 — 留组只是附带的, 不能碰借卡
         logger.debug("w62 group fell back to give (%s)", type(exc).__name__)
         return "give", now.astimezone(_CN_TZ).date().isoformat()
+
+
+# 这个写作台项目接没接 TV(W-62 的 unmapped 组用; 见 W62_UNMAPPED 那段): tv_project_map 里它对着的 TV 项目号, 进程里记 10 分钟 ——
+# 借卡和 check_rules 每次都要问一句, 不每次都读库。接上(tv-map add)之后最多 10 分钟才认; 读挂了的不记, 下一次再读。
+_PROJECT_TV_IDS_TTL_SEC = 600.0
+_project_tv_ids_memo: dict[str, tuple[float, tuple[str, ...]]] = {}     # 写作台项目 id → (读到的时刻 monotonic, TV 项目号)
+_project_tv_ids_lock = threading.Lock()
+
+
+def _project_tv_ids(client, project_id) -> tuple[str, ...] | None:
+    """这个写作台项目对着的 TV 项目号(``tv_project_map``, 排好序、去重)。``()`` = 一行都没有(没接 TV); None = 不知道
+    (没有库客户端 / 没有项目 id / 读挂了)。**不抛**, 日志只记异常类型。"""
+    pid = str(project_id or "").strip()
+    if client is None or not pid:
+        return None
+    now = time.monotonic()
+    with _project_tv_ids_lock:
+        hit = _project_tv_ids_memo.get(pid)
+        if hit is not None and now - hit[0] < _PROJECT_TV_IDS_TTL_SEC:
+            return hit[1]
+    try:
+        ids = tuple(sorted({str(m["tv_project_id"]) for m in store.tv_projects_of(client, pid)
+                            if isinstance(m, dict) and m.get("tv_project_id")}))
+    except Exception as exc:                            # noqa: BLE001 — 认不出就是不知道, 照单双号
+        logger.debug("w62 mapping read failed (%s)", type(exc).__name__)
+        return None
+    with _project_tv_ids_lock:
+        _project_tv_ids_memo[pid] = (time.monotonic(), ids)
+    return ids
+
+
+def _project_mapped(client, project_id) -> bool | None:
+    """接了 TV → True; 一行都没有 → False; 不知道 → None。见 _project_tv_ids。"""
+    ids = _project_tv_ids(client, project_id)
+    return None if ids is None else bool(ids)
 
 
 # 入库记的是【这场写作借卡时】的臂, 不是入库这一刻重算的 (codex review on #104): 一次写作跨了北京 0 点, 两天的
@@ -11377,6 +11432,9 @@ def _lessons_meta(project_id, user_id) -> dict:
 #     12 小时里重启过、重启之前那一段落在另一组的日子里, 也标: 那一段的记录丢了, 可能有, 见 _groups_lost_in_restart);
 #   · ``card_v`` / ``pattern_v``: 和 ``cards`` / ``patterns`` 一一对上(同顺序、同截断), 见 _card_version / _pattern_version;
 #     同一张卡借过两次, 取最近那次的;
+#   · ``card_rel``(2026-12-01, D-188 补): 也和 ``cards`` 一一对上, 每张卡和这个项目是什么关系 —— TV 卡上的 ``rel``:
+#     own 本品牌 / same 同品类别的客户 / other 别的品类; TV 没给(分层上线之前的 TV、外部卡以外认不出的)记 null。只记 TV
+#     给的那个词, 不算进 card_v(_CARD_VERSION_FIELDS 不变)。周报拿它数「单号那组、基础阶段的项目拿到了几批带同品类卡的」;
 #   · ``rules``: 12 小时里最近那次 open_project 的 {v, n, ids, calib}(_rules_version); 那次没算出来、或者 12 小时里没开过
 #     项目就没有这个键;
 #   · ``phrases`` 留给 ①(用词清单), 现在不出。
@@ -11389,8 +11447,8 @@ _RULES_IDS_MAX = 60
 
 
 class _ExposureRec(NamedTuple):
-    """一次借卡交出去的那一份(进程内存)。``card_v`` / ``pattern_v`` 和 ``cards`` / ``patterns`` 一一对上; ``rules``:
-    None = 不是 open_project(borrow_lessons 补借); {} = open_project 但规则版本没算出来; 否则 _rules_version 的结果。"""
+    """一次借卡交出去的那一份(进程内存)。``card_v`` / ``card_rel`` / ``pattern_v`` 和 ``cards`` / ``patterns`` 一一对上;
+    ``rules``: None = 不是 open_project(borrow_lessons 补借); {} = open_project 但规则版本没算出来; 否则 _rules_version 的结果。"""
     at: datetime
     cards: tuple
     patterns: tuple
@@ -11399,6 +11457,7 @@ class _ExposureRec(NamedTuple):
     card_v: tuple = ()
     pattern_v: tuple = ()
     rules: dict | None = None
+    card_rel: tuple = ()
 
 
 _lesson_exposure: dict[tuple[str, str], list[_ExposureRec]] = {}
@@ -11410,6 +11469,14 @@ _lesson_exposure: dict[tuple[str, str], list[_ExposureRec]] = {}
 _CARD_VERSION_FIELDS = ("hook_type", "structure", "why_it_worked", "transferable_tactic", "excerpt", "tier",
                         "synthetic", "external")
 _PAID_PREFIX = "注意:"
+# 卡和项目的关系(card_rel, 见 _lesson_exposure 上面那段): 只认 TV 卡上 ``rel`` 的这三个词, 别的都记 null
+CARD_RELS = ("own", "same", "other")
+
+
+def _card_rel(card) -> str | None:
+    """这张卡和项目的关系: TV 卡上的 ``rel`` 是 own / same / other 之一就是它, 别的(没给、别的词、不是卡)都是 None。"""
+    rel = card.get("rel") if isinstance(card, dict) else None
+    return rel if rel in CARD_RELS else None
 
 
 def _card_version(card) -> str | None:
@@ -11484,9 +11551,13 @@ def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None =
         now = _utcnow()
         key = (str(project_id), str(user_id or ""))
         card_v: dict[str, str | None] = {}
+        card_rel: dict[str, str | None] = {}
         for c in out.get("lessons") or []:
             if isinstance(c, dict) and c.get("source_note_id") not in (None, "") and str(c["source_note_id"]).strip():
-                card_v.setdefault(str(c["source_note_id"]).strip()[:_EXPOSURE_ID_MAX], _card_version(c))
+                cid = str(c["source_note_id"]).strip()[:_EXPOSURE_ID_MAX]
+                if cid not in card_v:
+                    card_v[cid] = _card_version(c)
+                    card_rel[cid] = _card_rel(c)
         pattern_v: dict[str, str | None] = {}
         for p in out.get("validated_patterns") or []:
             k = _pattern_key(p)
@@ -11494,7 +11565,7 @@ def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None =
                 pattern_v.setdefault(k, _pattern_version(p))
         rec = _ExposureRec(now, tuple(card_v), tuple(pattern_v), group if group in LEARNED_GROUPS else None, day,
                            tuple(card_v.values()), tuple(pattern_v.values()),
-                           dict(rules) if isinstance(rules, dict) else None)
+                           dict(rules) if isinstance(rules, dict) else None, tuple(card_rel[c] for c in card_v))
         with _borrowed_arms_lock:
             kept = [r for r in _lesson_exposure.get(key, ()) if now - r.at <= _ARM_REPORT_TTL]
             _lesson_exposure[key] = kept + [rec]
@@ -11503,19 +11574,21 @@ def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None =
         logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s): %s", project_id, type(exc).__name__)
 
 
-def _groups_lost_in_restart(now: datetime) -> set[str]:
+def _groups_lost_in_restart(now: datetime, mapped: bool | None = None) -> set[str]:
     """进程起来还不到 _ARM_REPORT_TTL 时, 这一批的 12 小时里起来之前那一段的借卡记录随重启丢了(W-62 复审): 那一段借没借过、
     借了几次服务端不知道。那一段落在哪几个北京日, 回那几天各是哪一组 —— 调用方把它们算进 12 小时里的组, 和重启后记下的
     组不一样就标 mixed。不这样的话, 单号那天晚上开的一场跨过一次重启、过了 0 点在双号那天补借, 这一批就只剩重启后那一次,
     记成干净的双号那组(模型手里其实还有重启前拿到的卡和规律)。同 W-31 的 _arm_maybe_issued_before_restart 一个思路。
-    组按现在的开关算: 改开关的那次重启(上线、撤)前后组的意思不一样, 那天照「部署那天」剔掉(§3.44)。纯函数, 不读写库。"""
+    组按现在的开关算: 改开关的那次重启(上线、撤)前后组的意思不一样, 那天照「部署那天」剔掉(§3.44)。
+    ``mapped`` 同 learned_group: 没接 TV 的项目(False)那一段天天都是 unmapped, 重启不让它变成 mixed(D-188 补)。
+    纯函数, 不读写库。"""
     start, end = now - _ARM_REPORT_TTL, min(_ARMS_SINCE, now)
     if end <= start:
         return set()
     groups: set[str] = set()
     day, last = start.astimezone(_CN_TZ).date(), end.astimezone(_CN_TZ).date()
     while day <= last:
-        groups.add(learned_group(now=datetime(day.year, day.month, day.day, 12, tzinfo=_CN_TZ)))
+        groups.add(learned_group(now=datetime(day.year, day.month, day.day, 12, tzinfo=_CN_TZ), mapped=mapped))
         day += timedelta(days=1)
     return groups
 
@@ -11528,7 +11601,7 @@ def lesson_exposure(project_id, user_id) -> dict | None:
     的前 m 个正好是【最近一次借卡】带出去的 —— 共用一个身份的几场并在一起之后, 这是唯一还分得出来的一层, 只有这一刻
     知道。超过上限截掉的带 ``truncated: true``。只有 id、短哈希和数, 没有卡、规律、规则的文字。**不抛**。
 
-    W-62 起另有 ``holdout`` / ``card_v`` / ``pattern_v`` / ``rules``(见 _lesson_exposure 上面那段)。"""
+    W-62 起另有 ``holdout`` / ``card_v`` / ``pattern_v`` / ``rules``, 12-01 起另有 ``card_rel``(见 _lesson_exposure 上面那段)。"""
     try:
         now = _utcnow()
         with _borrowed_arms_lock:
@@ -11537,10 +11610,13 @@ def lesson_exposure(project_id, user_id) -> dict | None:
         if not recs:
             return None
         card_v: dict[str, str | None] = {}
+        card_rel: dict[str, str | None] = {}
         pattern_v: dict[str, str | None] = {}
-        for r in reversed(recs):                        # 最近的排前面; 同一张卡借过两次, 版本取最近那次的
+        for r in reversed(recs):                        # 最近的排前面; 同一张卡借过两次, 版本和关系取最近那次的
             for c, v in zip(r.cards, r.card_v):
                 card_v.setdefault(c, v)
+            for c, rel in zip(r.cards, r.card_rel):
+                card_rel.setdefault(c, rel)
             for k, v in zip(r.patterns, r.pattern_v):
                 pattern_v.setdefault(k, v)
         cards = list(dict.fromkeys(c for r in reversed(recs) for c in r.cards))
@@ -11554,10 +11630,13 @@ def lesson_exposure(project_id, user_id) -> dict | None:
         if len(cards) > _EXPOSURE_MAX_CARDS or len(patterns) > _EXPOSURE_MAX_PATTERNS:
             out["truncated"] = True
         out["card_v"] = [card_v.get(c) for c in out["cards"]]
+        out["card_rel"] = [card_rel.get(c) for c in out["cards"]]
         out["pattern_v"] = [pattern_v.get(k) for k in out["patterns"]]
         if recs[-1].group is not None:
             holdout = {"rev": W62_REV, "group": recs[-1].group, "day": recs[-1].day}
-            groups = {r.group for r in recs if r.group is not None} | _groups_lost_in_restart(now)
+            # 最近一次是 unmapped(没接 TV): 重启丢掉的那一段也按没接算(那一段天天都是 unmapped, 不因为重启标 mixed)
+            groups = ({r.group for r in recs if r.group is not None}
+                      | _groups_lost_in_restart(now, mapped=False if recs[-1].group == W62_UNMAPPED else None))
             if len(groups) > 1:
                 # 12 小时里两组都有(跨了北京 0 点 / 共用身份的几场), 或者可能有(重启丢掉的那一段落在另一组的日子里): 分析时剔掉
                 holdout["mixed"] = True
@@ -11732,6 +11811,26 @@ _BORROW_NEEDS_ATTENTION = frozenset({
 
 _BORROW_DELTA_KEYS = ("tactic", "draft_topic", "key_messages", "target_audience", "tone", "extra_instructions")
 
+# 调用留痕里借卡那一块(2026-12-01, §3.44 末尾「借卡那一块」): open_project / borrow_lessons 这一次交出去的结局(服务端那个词:
+# 五种之一, 双号那天 withheld, borrow_lessons 自己等到点 followup_timeout)、几张卡、出错时的 ASCII 码。只有整数和固定的词,
+# detail 那一句(带异常原文)不进。码在选卡那一头随结果走(私有键 _BORROW_ERR_KEY), 交给模型之前摘掉, 回包一个键不多。
+# 这边自己的两种: 借阅体抛了(crash)、选卡线程起不来(no_thread); 别的见 librarian_client.BORROW_ERR_CODE。
+_BORROW_ERR_KEY = "_err"
+BORROW_ERR_CRASH = "crash"
+BORROW_ERR_NO_THREAD = "no_thread"
+
+
+def _lessons_log(state, n, err) -> dict:
+    """借卡那一块: ``{"st": 结局, "n": 几张卡, "err"?: 码}``。不认得的结局记 other, 不认得的码不记。"""
+    known = {librarian_client.BORROW_BORROWED, librarian_client.BORROW_EMPTY, librarian_client.BORROW_NOT_CONFIGURED,
+             librarian_client.BORROW_TIMEOUT, librarian_client.BORROW_ERROR, LESSONS_WITHHELD, LESSONS_FOLLOWUP_TIMEOUT}
+    block: dict = {"st": state if state in known else "other",
+                   "n": n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0}
+    if isinstance(err, str) and (err in (BORROW_ERR_CRASH, BORROW_ERR_NO_THREAD)
+                                 or librarian_client.BORROW_ERR_CODE.fullmatch(err)):
+        block["err"] = err
+    return block
+
 
 def _borrow_request(project: dict, delta: dict | None, arm: str) -> dict:
     """发给馆员的那份 brief: 项目行 + 本次 delta(多余的键丢掉, librarian_client.build_brief 只认契约里那几个)+ 臂。
@@ -11765,7 +11864,7 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
     except Exception as exc:  # noqa: BLE001 — 增强项, 失败不能拖垮简报
         logger.exception("flywheel borrow crashed (project_id=%s)", project.get("id"))
         st = {"state": librarian_client.BORROW_ERROR, "count": 0,
-              "elapsed_ms": 0, "detail": f"{type(exc).__name__}: {exc}"[:300]}
+              "elapsed_ms": 0, "detail": f"{type(exc).__name__}: {exc}"[:300], "err": BORROW_ERR_CRASH}
         selected = []
     if not isinstance(selected, list):
         selected = []
@@ -11783,6 +11882,8 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
            "flywheel_arm": arm}
     if st.get("external_shelf"):
         out["external_shelf"] = st["external_shelf"]    # TV D-189: 品牌在不在外部参考书架上; _shown 换成一句话
+    if st.get("err"):
+        out[_BORROW_ERR_KEY] = st["err"]                # 出错的 ASCII 码(librarian_client.BORROW_ERR_*): _shown 摘下来只进留痕
     return out
 
 
@@ -11918,15 +12019,19 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     选卡照常起或者并上去(同一份 _borrow_request、同一个臂、照样登记进 _borrows_running), 只是 ``budget`` 记成 0, 一秒都不等;
     交出去的(选卡回来的、到点的、出错的都一样)换成空的那一份(status empty, detail 是 HOLDOUT_DETAIL), 没有投流那句、
     封面那句(也就不读 TV 的封面表)。三笔账照记: 规律 0 条、卡 0 张(结局记 LESSONS_WITHHELD)、曝光是空的加上这一组。
-    单号那天、开关关着、馆员没配: 和原来一字不差。``rules``: open_project 传这一场规则的版本(见 _rules_version; 没算出来
+    单号那天、开关关着、馆员没配: 和原来一字不差。没接 TV 的项目(D-188 补, 见 W62_UNMAPPED 那段): 单双号都和单号那天
+    一样给, 只是记的组是 unmapped(曝光、留痕都是)。``rules``: open_project 传这一场规则的版本(见 _rules_version; 没算出来
     传 {}), borrow_lessons 不传。
     """
+    # 组也在这里定一次(W-62 ②): open_project 和 borrow_lessons 都走这里, 入库不重算。没接 TV 的项目记 unmapped、天天照常给
+    # (D-188 补, 见 W62_UNMAPPED 那段); 接没接只在开关开着时才问(关着就是 off, 不多读库), 进程里记 10 分钟。放在算等多久之前:
+    # 10 分钟里头一次要读一次库, open_project 那一份等待按剩下的时间算(_brief_borrow_budget), 整次回包的目标不变
+    group, day = _learned_group_now(
+        mapped=_project_mapped(client, project.get("id")) if learned_holdout_on() else None)
     budget = _brief_borrow_budget(started) if budget is None else float(budget)
     deadline = time.monotonic() + budget
     # 臂在这里先定: 借阅超时 / 线程起不来, 简报也要带着臂交出去 (入库时原样传回)。调用方定好了的原样用
     arm = arm or _borrow_arm(project.get("id"), user_id)
-    # 组也在这里定一次(W-62 ②): open_project 和 borrow_lessons 都走这里, 入库不重算
-    group, day = _learned_group_now()
     try:
         withhold = group == "withhold" and librarian_client.configured()
     except Exception as exc:                            # noqa: BLE001 — 认不出配没配就照原来借
@@ -11937,6 +12042,7 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     calllog.note(w62={"g": group})                      # 这一次调用的留痕行里记是哪一组
 
     def _shown(out: dict, *, status: str | None = None) -> dict:
+        err = out.pop(_BORROW_ERR_KEY, None)            # 出错的码只进留痕(下面借卡那一块), 不进回包
         if withhold:
             # 双号那天: 不管选卡回来了什么(卡、到点、出错), 交出去的都是这一份 —— 空的, status 还是协议列的五种之一
             out = {"lessons": [], "count": 0, "status": librarian_client.BORROW_EMPTY, "elapsed_ms": 0,
@@ -11949,6 +12055,8 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         _note_lessons_shown(project.get("id"), user_id, out, status=status)
         # 是哪几张卡、哪几条规律(2026-11-15): 查重 / 存档时写到底稿和 batch 上(见 _lesson_exposure 那段); W-62 起带上组
         _note_lesson_exposure(project.get("id"), user_id, out, group=group, day=day, rules=rules)
+        # 这一次调用的留痕行里借卡那一块(结局、几张、出错的码; 见 _lessons_log)
+        calllog.note(lessons=_lessons_log(status or out.get("status"), len(out.get("lessons") or []), err))
         if withhold:
             return out
         note = _paid_boost_note(out.get("lessons"))
@@ -11964,11 +12072,11 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
             calllog.note(cover_note=True)               # 这一次调用的留痕行里记一个布尔: 这句话发出去了(只在发了的时候记)
         return out
 
-    def _failed(detail: str) -> dict:
+    def _failed(detail: str, err: str) -> dict:
         return _shown({"lessons": [], "count": 0,
                        "status": librarian_client.BORROW_ERROR,
                        "elapsed_ms": 0, "detail": detail[:300],
-                       "validated_patterns": [], "flywheel_arm": arm})
+                       "validated_patterns": [], "flywheel_arm": arm, _BORROW_ERR_KEY: err})
 
     ex = None
     try:
@@ -11988,7 +12096,7 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
             # (codex review on #93)。按借阅出错回, 简报照交。没起来的那次不登记。
             logger.warning("flywheel borrow could not start (project_id=%s): %s: %s",
                            project.get("id"), type(exc).__name__, exc)
-            return _failed(f"借阅线程起不来: {type(exc).__name__}: {exc}")
+            return _failed(f"借阅线程起不来: {type(exc).__name__}: {exc}", BORROW_ERR_NO_THREAD)
         try:
             # 拷一份: 同一个 future 可能有几个人在等, 各拿各的(调用方会往里加键)
             return _shown(copy.deepcopy(fut.result(timeout=budget)))
@@ -12007,7 +12115,7 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         except Exception as exc:  # noqa: BLE001 — 选卡那一头抛了(不该发生): 等它的每个人都按借阅出错回, 不往外抛
             logger.warning("flywheel borrow thread failed (project_id=%s): %s: %s",
                            project.get("id"), type(exc).__name__, exc)
-            return _failed(f"{type(exc).__name__}: {exc}")
+            return _failed(f"{type(exc).__name__}: {exc}", BORROW_ERR_CRASH)
     finally:
         if ex is not None:
             ex.shutdown(wait=False)

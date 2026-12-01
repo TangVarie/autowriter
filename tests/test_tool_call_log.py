@@ -540,3 +540,16 @@ def test_the_history_page_reader_only_sees_rows_with_a_batch_id():
     assert [r["id"] for r in got] == ["gen-1", "gen-0"]
     (call,) = c.calls
     assert ("isnot", "batch_id", "null") in call["filters"], "筛在库里做, 不是读回来再丢"
+
+
+def test_the_lessons_block_keeps_only_ints_and_ascii_words():
+    """借卡那两个工具的 lessons 块(2026-12-01, docs/deskcore.md §3.44 末尾): 结局、几张卡、出错的 ASCII 码原样进 meta.lessons;
+    混进来的文字(detail 那一句、中文)被 _clean 筛掉; 没记就没有这个键。行的形状版本还是 1。"""
+    sink = {"lessons": {"st": "error", "n": 0, "err": "http_503", "detail": "馆员回了 503 这一句原文", "x": 1.5}}
+    row = calllog.build({"tool": "borrow_lessons", "channel": "mcp", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 9, "result": {"lessons": [], "status": "error"}, "outcome": "ok"})
+    assert row["meta"]["lessons"] == {"st": "error", "n": 0, "err": "http_503"}
+    assert "原文" not in json.dumps(row, ensure_ascii=False)
+    plain = calllog.build({"tool": "open_project", "channel": "rest", "user_id": None, "args": {}, "sink": {},
+                           "elapsed_ms": 9, "result": {}, "outcome": "ok"})
+    assert "lessons" not in plain["meta"] and plain["meta"]["v"] == calllog.VERSION == 1
