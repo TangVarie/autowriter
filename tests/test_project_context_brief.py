@@ -3,13 +3,16 @@
 钉住:
   · 没有卡(一版都没有 / 表还没建 / 开关关着): 简报和这一节之前一个字节都不差;
   · 有卡: stable = 注入防护那句 + 项目原来的 system_prompt + 渲染好的卡; 项目自己的规则 ≥ 10 条用精简版; counts.context;
-    不合格的卡不进简报(fail closed); 读挂了简报照给;
+    不合格的卡不进简报(fail closed; 出处不是那一版资料里的原文也算); 什么形状的怪卡都不会让 open_project 挂掉、
+    project_context 读卡也不会; 读挂了简报照给;
   · 一个新项目带满一张卡的回包(按 JSON 字符数算)不到 8192, 卡整段落在头 4096 里(DSH 裁大结果留头 4096 + 尾 1024);
   · 发给馆员的: 只有空着的 system_prompt 那一格多一行词表里的词, 只给没接 TV 的项目(2027-02-08 之前), 接了 TV 的、认不出
-    接没接的、原来有 system_prompt 的、品类是「其他」的一个字节都不变; 卡上的事实、背景、调性一个字都不出去;
-    open_project 和接着那次 borrow_lessons 发出去的 brief 摘要一样;
-  · 存档那一行指标里的 context {v, level};
-  · project_context 工具: 存 / 重复 / 超长 400 / 存不上说清楚 / 读卡; 归属照常校验; 资料原文不进日志、不进回包;
+    接没接的、原来有 system_prompt 的、品类是「其他」的、开关没开(默认关)的一个字节都不变; 卡上的事实、背景、调性一个字
+    都不出去; 接没接 TV 看 W-62 那份备忘(_project_tv_ids), 和定组用的是同一个答案; open_project 和接着那次 borrow_lessons
+    发出去的 brief 摘要一样; borrow_lessons 不为这一行读库(慢的库不会把它推过等待的上限);
+  · 存档那一行指标里的 context {v, level}; 最近那次简报没带卡就没有;
+  · project_context 工具: 存 / 重复 / 超长 400 / 存不上说清楚 / 只给方向也存 / 丢了上一版的几段照实说 / 读卡; 归属照常校验;
+    资料原文不进日志、不进回包;
   · create_project 新建时带 context_next; 协议版本不动(00ff79b30fcc), 工具在 OUTSIDE_PROTOCOL 里、落点都在。
 
 全部是合成数据: 「栖木课堂」是虚构的品牌。
@@ -40,7 +43,7 @@ SYNTHETIC_PROMPT = "你是一个写文案的助手。"
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     monkeypatch.setattr(core, "_ctx_memo", {})
-    monkeypatch.setattr(core, "_ctx_mapped_memo", {})
+    monkeypatch.setattr(core, "_project_tv_ids_memo", {})
     monkeypatch.setattr(core, "_ctx_shown", {})
     monkeypatch.setattr(core, "_ctx_missing_warned", {"warned": False})
     monkeypatch.setattr(core, "_borrowed_arms", {})
@@ -51,7 +54,8 @@ def fresh(monkeypatch):
     monkeypatch.setattr(config, "RULE_COMPILE_AUTO", False)
     monkeypatch.setattr(core, "flywheel_arm", lambda pid, uid, **kw: "patterns")
     monkeypatch.delenv(core.CONTEXT_CARD_ENV, raising=False)
-    monkeypatch.delenv(core.CONTEXT_LIBRARIAN_ENV, raising=False)
+    # 给馆员那一行的开关默认关(前提是 TV 的成熟度 #4 上线); 这里的用例大多要看它开着时的样子, 关着的单独测
+    monkeypatch.setenv(core.CONTEXT_LIBRARIAN_ENV, "1")
     monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 20, 6, tzinfo=timezone.utc))
     # 发牌先验的预热会在两次简报之间把 project_now 从 warming 变成 ok(带时刻): 这里比的是卡, 不让它掺进来
     monkeypatch.setattr(core.priors, "warm", lambda *a, **k: None)
@@ -82,11 +86,17 @@ def _rule(i: int, scope: str = "project") -> dict:
             "frequency": 1, "applicability": None, "rule_kind": None, "rule_payload": None, "muted_until": None}
 
 
+def _materials_for(c) -> str:
+    """一份合成的「资料原文」: 卡上每条事实的出处都在里面(简报要核出处是不是资料原文)。"""
+    quotes = [f.get("quote") for f in (c or {}).get("facts") or [] if isinstance(f, dict) and isinstance(f.get("quote"), str)]
+    return "栖木课堂的资料。\n" + "\n".join(quotes)
+
+
 def _ctx_row(version=1, status="ready", c=None, **kw):
     return {"id": f"ctx{version}", "project_id": PID, "version": version, "status": status,
             "card": c, "error_class": None, "created_at": "2026-12-08T06:00:00+00:00",
-            "ready_at": "2026-12-08T07:00:00+00:00" if status == "ready" else None, "materials": "", "parts": [],
-            **kw}
+            "ready_at": "2026-12-08T07:00:00+00:00" if status == "ready" else None,
+            "materials": kw.pop("materials", _materials_for(c if isinstance(c, dict) else None)), "parts": [], **kw}
 
 
 def _client(*, ctx=(), rules=0, system_prompt="", mapped=False, tables=None) -> FakeClient:
@@ -204,6 +214,44 @@ def test_an_invalid_card_fails_closed(librarian, caplog):
     assert "system_prompt" in librarian.briefs[-1] and not librarian.briefs[-1]["system_prompt"]
 
 
+@pytest.mark.parametrize("path,value", [("tone.stance", ["stealth"]), ("audience.labels", [{"x": 1}]),
+                                        ("facts", [{"id": "F1", "text": ["一"], "quote": {"q": 1}}]),
+                                        ("category", ["教育"]), ("meta", {"version": [1]})])
+def test_a_malformed_card_fails_closed_and_never_breaks_open_project(librarian, monkeypatch, path, value):
+    """复审 12-01: tone.stance 是个列表、人群词是个 dict 时 validate 抛 TypeError, open_project 每次都挂(异常不进备忘),
+    project_context 读卡回 500。现在只是这一版不合格。"""
+    bad = card()
+    node = bad
+    keys = path.split(".")
+    for k in keys[:-1]:
+        node = node[k]
+    node[keys[-1]] = value
+    c = _client(ctx=[_ctx_row(1, "ready", bad, materials="栖木课堂的资料。")])
+    out = _brief(c)
+    assert out["counts"]["context"] == {"status": "invalid", "v": 1, "level": None}
+    assert out["stable"] == memory._PROMPT_INJECTION_GUARD and "p0" in out
+    assert not librarian.briefs[-1]["system_prompt"]
+    monkeypatch.setattr(core, "sb", lambda: c)
+    read = tools.project_context(PID, _user_id=ME)
+    assert read["status"] == "invalid" and read["card"] is None and read["version"] == 1
+
+
+def test_a_card_whose_quotes_are_not_in_its_materials_fails_closed(librarian, caplog, monkeypatch):
+    caplog.set_level(logging.WARNING)
+    c = _client(ctx=[_ctx_row(1, "ready", card(), materials="栖木课堂的资料：一对一课程共12节，每节60分钟。")])
+    out = _brief(c)
+    assert out["counts"]["context"] == {"status": "invalid", "v": 1, "level": None}
+    assert "facts[2].quote:not_in_materials" in caplog.text and "栖木课堂的资料" not in caplog.text
+    monkeypatch.setattr(core, "sb", lambda: c)
+    assert tools.project_context(PID, _user_id=ME)["status"] == "invalid"
+
+
+def test_an_unusable_row_is_invalid_not_an_error(librarian, monkeypatch):
+    monkeypatch.setattr(store, "current_context", lambda sb, pid: {"ready": ["不是一行"], "open": None, "failed": None})
+    out = _brief(_client())
+    assert out["counts"]["context"] == {"status": "invalid", "v": None, "level": None}
+
+
 def test_pending_failed_and_unreadable_states_are_counted_without_a_card(librarian, monkeypatch):
     out = _brief(_client(ctx=[_ctx_row(1, "pending")]))
     assert out["counts"]["context"] == {"status": "pending", "v": None, "level": None}
@@ -229,7 +277,7 @@ def test_the_card_is_read_once_per_ten_minutes(librarian, monkeypatch):
     monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
     _brief(c)
     _brief(c)
-    reads = [x for x in c.calls if x["table"] == "project_context"]
+    reads = [x for x in c.calls if x["table"] == "project_context" and ("eq", "status", "ready") in x["filters"]]
     assert len(reads) == 1
     c.rows["project_context"].append(_ctx_row(2, "ready", card()))
     clock[0] += core.CONTEXT_MEMO_TTL_SEC + 1
@@ -326,6 +374,32 @@ def test_after_the_w62_window_mapped_projects_get_the_line_too(librarian, monkey
     assert librarian.briefs[-1]["system_prompt"] == "品类：教育；人群：学生党、年轻女性"
 
 
+def test_the_line_is_off_by_default(librarian, monkeypatch):
+    """前提是 TV 的成熟度计划 #4(别的客户的卡只给结构)已经上线, 写作台看不见 TV 那边: 默认不给, 负责人确认了再打开。"""
+    monkeypatch.delenv(core.CONTEXT_LIBRARIAN_ENV)
+    assert core.context_librarian_on() is False
+    out = _brief(_client(ctx=[_ctx_row(1, "ready", card())]))
+    assert out["counts"]["context"]["status"] == "ready", "卡照样进简报"
+    assert not librarian.briefs[-1]["system_prompt"]
+
+
+def test_the_line_follows_the_w62_mapping_memo(librarian, monkeypatch):
+    """接没接 TV 看的是 W-62 自己那份备忘(_project_tv_ids), 定组和这一行用同一个答案(复审 12-01: 原来另起一份,
+    tv-map add 之后两份最多能差 10 分钟)。过期了、读挂了 = 不知道 = 不给。"""
+    project = {"id": PID, "system_prompt": ""}
+    now = core.time.monotonic()
+    core._ctx_memo[PID] = (now, {"status": "ready", "v": 1, "card": card()})
+    core._project_tv_ids_memo[PID] = (now, ())
+    assert core._ctx_librarian_line(project) == "品类：教育；人群：学生党、年轻女性"
+    core._project_tv_ids_memo[PID] = (now, ("TV_SAMPLE_1",))
+    assert core._ctx_librarian_line(project) is None, "接了 TV"
+    core._project_tv_ids_memo[PID] = (now - core._PROJECT_TV_IDS_TTL_SEC - 1, ())
+    assert core._ctx_librarian_line(project) is None, "过期了: 借卡那一层定组时会重读, 这里不拿旧的"
+    del core._project_tv_ids_memo[PID]
+    assert core._ctx_librarian_line(project) is None, "不知道"
+    assert not hasattr(core, "_ctx_mapped") and not hasattr(core, "_ctx_mapped_memo"), "只有一份接没接 TV 的备忘"
+
+
 def test_the_mapping_read_happens_only_when_the_line_is_possible(librarian):
     def maps(c):
         return len([x for x in c.calls if x["table"] == "tv_project_map"])
@@ -356,10 +430,48 @@ def test_open_project_and_the_follow_up_borrow_send_the_same_brief(librarian):
         core._borrow_running_key(project, {"tactic": "试听", "draft_topic": "第一次试听"}, "patterns")
 
 
-def test_borrow_lessons_alone_reads_the_card_itself(librarian):
+def test_borrow_lessons_never_reads_the_card_table(librarian, monkeypatch):
+    """复审 12-01: borrow_lessons 原来在备忘过期时为这一行读两次库(卡、接没接 TV), 加在 BORROW_LESSONS_WAIT_SEC 外面。
+    现在它不碰 project_context; 接没接 TV 由借卡那一层在等待里读(W-62 开关开着时本来就读), 卡用同一场 open_project
+    读到的那份(12 小时内)。"""
+    monkeypatch.setenv("DESKCORE_W62_HOLDOUT", "on")
     c = _client(ctx=[_ctx_row(1, "ready", card())])
     core.borrow_lessons(c, PID, user_id=ME)
-    assert librarian.briefs[-1]["system_prompt"] == "品类：教育；人群：学生党、年轻女性"
+    assert not [x for x in c.calls if x["table"] == "project_context"]
+    assert not librarian.briefs[-1]["system_prompt"], "这个进程里还没开过这个项目: 不读库, 不给"
+    clock = [core.time.monotonic()]
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    out = _brief(c, tactic="试听")
+    opened = librarian.briefs[-1]
+    assert opened["system_prompt"]
+    clock[0] += core.CONTEXT_MEMO_TTL_SEC + 60                  # 11 分钟以后才接着借: 两份备忘都过期了
+    n = len([x for x in c.calls if x["table"] == "project_context"])
+    core.borrow_lessons(c, PID, user_id=ME, flywheel_arm=out["flywheel_arm"], tactic="试听")
+    assert len([x for x in c.calls if x["table"] == "project_context"]) == n, "不为这一行读卡"
+    assert librarian.briefs[-1] == opened, "和 open_project 那次发的一样(接没接 TV 在借卡那一层的等待里重读了)"
+
+
+def test_slow_reads_do_not_push_borrow_lessons_past_its_wait(librarian, monkeypatch):
+    """复审 12-01 的那个量法: 卡和接没接 TV 两次读各慢 1 秒, 等待上限 0.1 秒。原来 borrow_lessons 要 2 秒多(两次读都加在
+    等待外面); 现在只剩 W-62 那一读(aw#187: 算在等待里), 1 秒出头。"""
+    import time as _time
+    monkeypatch.setenv("DESKCORE_W62_HOLDOUT", "on")
+    monkeypatch.setattr(config, "BORROW_LESSONS_WAIT_SEC", 0.1)
+    real_cur, real_map = store.current_context, store.tv_projects_of
+
+    def slow_cur(*a, **k):
+        _time.sleep(1.0)
+        return real_cur(*a, **k)
+
+    def slow_map(*a, **k):
+        _time.sleep(1.0)
+        return real_map(*a, **k)
+    monkeypatch.setattr(store, "current_context", slow_cur)
+    monkeypatch.setattr(store, "tv_projects_of", slow_map)
+    c = _client(ctx=[_ctx_row(1, "ready", card())])
+    t0 = _time.monotonic()
+    core.borrow_lessons(c, PID, user_id=ME)
+    assert _time.monotonic() - t0 < 1.8
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -373,6 +485,24 @@ def test_commit_meta_records_which_card_the_brief_carried(librarian, monkeypatch
     clock = core.time.monotonic() + core.CONTEXT_SHOWN_TTL_SEC + 1
     monkeypatch.setattr(core.time, "monotonic", lambda: clock)
     assert "context" not in core._commit_side_meta(PID, ME, None), "12 小时以前的不算"
+
+
+@pytest.mark.parametrize("how", ["retired", "invalid", "switch_off"])
+def test_commit_meta_is_cleared_when_the_latest_brief_carried_no_card(librarian, monkeypatch, how):
+    """复审 12-01: 原来只在带了卡时记, 从不清; 退掉那一版之后 12 小时里存的批次还记着带过卡。"""
+    c = _client(ctx=[_ctx_row(1, "ready", card())])
+    _brief(c)
+    assert core._ctx_meta(PID) == {"v": 1, "level": "full"}
+    core._ctx_memo.clear()
+    if how == "retired":
+        c.rows["project_context"][0]["status"] = "retired"
+    elif how == "invalid":
+        c.rows["project_context"][0]["card"] = card(category={"tv": "宠物", "basis": "model"})
+    else:
+        monkeypatch.setenv(core.CONTEXT_CARD_ENV, "0")
+    out = _brief(c)
+    assert "context" not in out["counts"] or out["counts"]["context"]["level"] is None
+    assert core._ctx_meta(PID) is None and "context" not in core._commit_side_meta(PID, ME, None)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -397,6 +527,28 @@ def test_tool_stores_a_paste_and_answers_with_numbers_only(tool_client, caplog):
     again = tools.project_context(PID, materials=text, _user_id=ME)
     assert again["status"] == "duplicate" and again["duplicate"] is True and len(tool_client.rows["project_context"]) == 1
     assert CANARY not in caplog.text and CANARY not in json.dumps([out, again], ensure_ascii=False)
+
+
+def test_tool_stores_a_direction_given_on_its_own(tool_client):
+    """复审 12-01: 只给了 direction 时原来走成「读卡」, 方向悄悄丢了。现在方向当一段资料存, 同时记进 direction。"""
+    out = tools.project_context(PID, direction="先讲适合谁，再讲方法", _user_id=ME)
+    assert out["status"] == "queued" and out["received_chars"] == 10 and "策略方向收到10字" in out["note"]
+    [row] = tool_client.rows["project_context"]
+    assert row["materials"] == "先讲适合谁，再讲方法" and row["direction"] == "先讲适合谁，再讲方法"
+    out = tools.project_context(PID, materials="栖木课堂的课程资料。", _user_id=ME)
+    assert out["part"] == 2 and len(tool_client.rows["project_context"]) == 1, "并进同一版"
+
+
+def test_tool_says_when_carried_parts_were_dropped(tool_client):
+    for i in range(4):
+        store.insert_context_part(tool_client, PID, f"第{i}段" + CANARY + "资" * 9000, source="tool")
+    tool_client.rows["project_context"][0]["status"] = "ready"
+    out = tools.project_context(PID, materials="补充的一段资料", _user_id=ME)
+    assert out["status"] == "queued" and out["version"] == 2 and out["dropped_parts"] == 1
+    assert "最早的 1 段这一版没带上" in out["note"] and "record_rule" in out["note"]
+    assert CANARY not in json.dumps(out, ensure_ascii=False)
+    out = tools.project_context(PID, materials="再补充一段", _user_id=ME)
+    assert out["dropped_parts"] == 1
 
 
 def test_tool_rejects_an_overlong_part_as_input(tool_client):

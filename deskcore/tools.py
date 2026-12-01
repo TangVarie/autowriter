@@ -324,7 +324,8 @@ def project_context(project_id: str, materials: str = "", direction: str = "",
     什么时候调:
       · 带 materials: create_project 的回包里有 context_next 时照它问用户一次; 用户贴来这个项目的 brief、产品资料、
         策略方向(「这是这个项目的资料」「背景是这样的」)时, 原样交给这个工具 —— **原样贴, 不改写、不摘要、不挑着贴,
-        ≤12000 字一段, 最多 4 段**, 长的分几次调、每次一段; 用户单独说了策略方向的放 direction。
+        ≤12000 字一段, 最多 4 段**, 长的分几次调、每次一段; 用户单独说了策略方向的放 direction(只说了方向、没有别的
+        资料, 也照样调: materials 空着, 方向放 direction, 写作台会按它重新整理)。
       · 不带 materials: 用户问「写作台对这个项目知道什么」「背景卡里写了什么」时调, 把回包的 card 原样给用户看。
     什么时候不调:
       · 用户说的是一条以后都要守的写法或禁忌(「以后别用感叹号」「不能提价格」): 那是规则, 调 record_rule;
@@ -333,12 +334,13 @@ def project_context(project_id: str, materials: str = "", direction: str = "",
 
     参数:
       materials —— 用户贴来的资料原文, 一段不超过 12000 字。
-      direction —— 用户单独给的策略方向(不超过 2000 字), 没有就空着。
+      direction —— 用户单独给的策略方向(不超过 2000 字, 原话), 没有就空着。
 
     返回:
       · 带 materials: ``received_chars``(收到几个字: 和用户贴的对一下, 少了很多说明没传全, 把漏的那段再交一次)、
         ``part``(这一版里第几段)、``status``(queued 是收下了、排着整理; not_stored 是这次没存上)、``version``、``note``。
-        把 ``note`` 原样告诉用户一次, 接着照常写。``duplicate`` 是 true: 这一段之前收到过了, 不用再贴。
+        把 ``note`` 原样告诉用户一次, 接着照常写。``duplicate`` 是 true: 这一段之前收到过了, 不用再贴。有
+        ``dropped_parts``: 一版放不下, 上一版资料里最早的几段这一版没带上 —— ``note`` 里说了怎么办, 照它告诉用户。
       · 不带 materials: ``status``(none 还没有 / pending、building 在整理 / ready 有卡 / failed 没整理成 /
         invalid 这一版没通过检查 / unavailable 这次读不到)、``version``、``card``(ready 时给人看的全文)、``gaps``
         (资料里没写的几样, 写的时候别编, 要用就问)、``note``。

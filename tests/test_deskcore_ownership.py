@@ -300,10 +300,8 @@ UNGATED_WITH_REASON = {
                               "只给服务端定这一次记哪一组, 不进回包",
     "_project_mapped":        "同 _project_tv_ids(它的布尔版), 调用方同上",
     # 项目背景卡(2026-12-01, docs/deskcore.md §3.45)
-    "_ctx_state":             "只被已过闸的 build_writing_brief(经 _ctx_brief_block)和 borrow_lessons(经 _ctx_prime_borrow)调: "
-                              "读这个项目的卡(store.current_context 按 project_id 过滤), 只读, 记进进程备忘",
-    "_ctx_mapped":            "只被 _ctx_prime_borrow 调(调用方 build_writing_brief / borrow_lessons 已过闸): 读这个项目在 "
-                              "tv_project_map 里有没有行, 只回布尔, 只读",
+    "_ctx_state":             "只被已过闸的 build_writing_brief 经 _ctx_brief_block 调: 读这个项目的卡(store.current_context "
+                              "按 project_id 过滤), 只读, 记进进程备忘",
     "_ctx_meta":              "只被 _commit_side_meta 调: 读进程内存里这个项目最近那次简报带的卡的 {v, level}, 不读写库",
 }
 

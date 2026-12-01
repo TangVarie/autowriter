@@ -2963,7 +2963,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **分工。** 写作台（deskcore）只存资料、只读卡，**一次模型都不调**（§4 那条「不需要 `ANTHROPIC_API_KEY`」不变）。整理在三省六部的 worker 上跑（另一个仓，用它已有的两家模型的钥匙）：太子抽事实和出处，代码闸核出处是不是资料原文，中书写卡（吏礼户刑兵几部的活并进卡的几段），代码闸再核数字和别家品牌，门下换另一家模型复核，最多改一轮。三省六部那一半另起一个 PR，不在本仓。
 
-**数据边界。** 客户资料原文和卡只在 `autowriter.project_context` 这一张表里（`024`：只授 `service_role` 的 `SELECT, INSERT, UPDATE`，不给 `DELETE`；开 RLS、不建 policy）。三省六部不往它自己的 `public.*` 表里写这些。日志、`/health`、CLI 清单只有版本号、段数、字数、sha 的前 8 位、状态和失败类别（`error_class` 的 CHECK 只许小写字母和下划线，存不进报错原文）。发给 TV 馆员的最多是一行品类词和人群词（上线那一步，另一个合并），卡上的事实、调性、资料原文都不出去。仓里只有通用的格式、上限和合成的例子。
+**数据边界。** 客户资料原文和卡只在 `autowriter.project_context` 这一张表里（`024`：只授 `service_role` 的 `SELECT, INSERT, UPDATE`，不给 `DELETE`；开 RLS、不建 policy）。三省六部不往它自己的 `public.*` 表里写这些。日志、`/health`、CLI 清单只有版本号、段数、字数、sha 的前 8 位、状态和失败类别（`error_class` 的 CHECK 只许小写字母和下划线，存不进报错原文）。发给 TV 馆员的最多是一行品类词和人群词（§3.45（二）），卡上的事实、调性、资料原文都不出去。仓里只有通用的格式、上限和合成的例子。
 
 **表和规矩（`deskcore/store.py` 末尾那一段）。**
 
@@ -2985,7 +2985,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **负责人的四个命令**（runbook §1.20）：`context-submit`（资料只从本地文件读，文件不许在任何 git 工作树里；只打印段数和字数）、`context-show`（只打到屏幕上）、`context-list`（状态、版本、建议的品类、段数字数）、`context-retire`（退掉一版，简报回到上一版整理好的；不删）。`/health` 的 `config.project_context` 是各状态几版、几个项目有卡，只有数、不进顶层 `ok`。
 
-**这一步（`024` + 存取 + 渲染 + 命令）写手看不见**：简报一个字没变，没有新工具，协议没动（`00ff79b30fcc`）。卡进简报、写手能贴资料是下一步（另一个合并，上线时在这一节后面补「上线」那一段）。
+**这一步（`024` + 存取 + 渲染 + 命令）写手看不见**：简报一个字没变，没有新工具，协议没动（`00ff79b30fcc`）。卡进简报、写手能贴资料是下一步（另一个合并，见 §3.45（二））。
 
 **回归**：`tests/test_project_context_card.py`（卡的校验：闭集、上限、数字闸（整串比、中文数字写的量、红线的 `instead`）、出处要是资料原文、元指令（全角、零宽字符、换了动词的说法）、fail closed；什么形状的怪卡 `validate` 和 `render` 都不抛；三档的上限，大卡也放得下必带的那部分、放不下就判不合格；`compact` 只带品类人群、前 5 条事实（一条不少）、红线和资料没写的；给馆员的那一行只有词表里的词）、`tests/test_project_context_store.py`（存一段 / 并进攒着的 / 开新的一版带上一版的资料 / 去重 / 上限整段不收、丢了几段带过来的照实报 / 比较并替换撞上了重读 / 新开一版撞唯一索引重读 / 后面失败八版也盖不住整理好的那一版 / 退版本 / 计数；CLI 拒工作树里的文件、只打印数、资料的标记串不出现在日志和输出里；缺表时说清楚、退出码 1；新加的这几个文件里没有登记过的真品牌、没有非合成的 UUID），`tests/sql_parity_check.py`（024 在真 PostgreSQL 上：表在、四个权限里 `DELETE` 没有、两条部分唯一索引真的挡第二行 `pending` / `building`、`error_class` 存不进句子）。全是合成数据（一个虚构的品牌）。
 
@@ -2998,8 +2998,9 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **`project_context`（新工具，协议冻结期间加的，和 `set_comment_mix` / `set_delivery_tags` 一样进 `OUTSIDE_PROTOCOL`）。**
 
-- 带 `materials`：原样存（§3.45 的表和规矩），不到一秒回 `{status: queued, received_chars, part, version, note}`；`note` 是「资料收到N字，背景卡几分钟后整理好，以后打开这个项目会带上；这一场照你贴的资料写」，模型原样告诉用户一次。同一段之前收到过回 `status: duplicate`。一段超过 12000 字、一版的段数或字数超了是 400（照报错拆开再调）。存不上的两种——表还没建、同一个项目几次撞上——回 `status: not_stored` 并说清楚，写手照常写；别的故障照常报错。
-- 不带 `materials`：现读这个项目的卡，回 `status`（none / pending / building / ready / failed / invalid / unavailable）、`version`、`card`（ready 时给人看的全文，≤ 4000 字）、`gaps`（资料没写的几样）和一句 `note`。
+- 带 `materials`：原样存（§3.45 的表和规矩），不到一秒回 `{status: queued, received_chars, part, version, note}`；`note` 是「资料收到N字，背景卡几分钟后整理好，以后打开这个项目会带上；这一场照你贴的资料写」，模型原样告诉用户一次。同一段之前收到过回 `status: duplicate`。为了放下这一段丢了上一版最早的几段时多一个 `dropped_parts`，`note` 里照实说，并请用户把里面以后都要守的（比如客户的禁用说法）记成规则、还要用的资料挑出来再贴。
+- 只带 `direction`（用户只说了策略方向）：方向本身就是用户的原话，当一段资料存、同时记进 `direction`，回包同上（`note` 说「策略方向收到N字」）。不会被当成「读卡」悄悄丢掉。一段超过 12000 字、一版的段数或字数超了是 400（照报错拆开再调）。存不上的两种——表还没建、同一个项目几次撞上——回 `status: not_stored` 并说清楚，写手照常写；别的故障照常报错。
+- 两样都不带：现读这个项目的卡，回 `status`（none / pending / building / ready / failed / invalid / unavailable）、`version`、`card`（ready 时给人看的全文，≤ 4000 字）、`gaps`（资料没写的几样）和一句 `note`。和简报同一个口径（出处要是那一版资料里的原文）；怪卡是 `invalid`，不报错。
 - 归属照常校验（`assert_project_access`），认不出调用者照常拒。资料原文只进库，不进回包、不进日志。
 - 落点（`tests/test_protocol_tool.py` 钉着）：`create_project` 的 `context_next` 和它自己的说明、`open_project` 说明里 `stable` 那一条、`record_rule` 的说明（一整份 brief 不是规则，原样交给 `project_context`；用户从里面点出一条以后都要守的，照样记成规则）。
 
@@ -3007,25 +3008,25 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 - `stable` = 注入防护那句 + 项目原来的 `system_prompt`（写作台的项目都是空的）+ 渲染好的卡。项目自己的规则（`scope=project`，硬的软的都算，过滤和封顶之前）≥ 10 条用精简版：规则多的项目回包本来就长（近 30 天 DSH 的 `open_project` 回包 17 次里 10 次超过 8192），卡太长会把 `p0` 挤出 DSH 留的头 4096。
 - `counts.context = {status, v, level}`：`status` 是 ready / invalid / pending / building / failed / unavailable，`v` 是用的那一版，`level` 是 full / compact（没带卡是 null）。**一版都没有、表还没建、开关关着时不带这个键，简报和这一节之前一个字节都不差**（`tests/test_project_context_brief.py` 逐字节比）。
-- 卡不合格（`context.validate` 报问题）一个字都不进简报，`status` 记 invalid，日志里只有问题清单（字段路径和固定的词）；也不悄悄退回上一版——那一版要不要用是负责人的事（`context-retire` 退掉不合格的那一版，简报就回到上一版）。新的一版在整理时照用旧的。
+- 卡不合格（`context.validate` 报问题，出处不是那一版资料里的原文也算）一个字都不进简报，`status` 记 invalid，日志里只有问题清单（字段路径和固定的词）；也不悄悄退回上一版——那一版要不要用是负责人的事（`context-retire` 退掉不合格的那一版，简报就回到上一版）。新的一版在整理时照用旧的。**什么形状的怪卡都只会是 invalid**（`validate` 从不抛，读回来的行理不清也按 invalid），不会让 `open_project` 挂掉。
 - 卡在进程里记 10 分钟（`CONTEXT_MEMO_TTL_SEC`）：新整理好的卡最多 10 分钟后进简报；同一场里 `open_project` 和接着那次 `borrow_lessons` 用的是同一份。读挂了只记异常类型、`status` 记 unavailable，简报照给。
 - 优先级：P0/P1、调校笔记、用户这次说的都压过卡（卡的头一句就这么说）；卡从不被改写，写手的更正照旧走 `record_rule`。
 
 **馆员（`_borrow_request`）。** 项目原来的 `system_prompt` 空着、有一版合格的卡、品类不是「其他」时，brief 里空着的 `system_prompt` 那一格填一行词表里的词（`context.librarian_line`：「品类：教育；人群：学生党、年轻女性」）。TV 那边的 `_affinity` 认得出品类词和人群词，成熟度那份计划的 A 在「word」那一步也用它；TV 一行不改，brief 的键一个不加（`_BRIEF_DIGEST_KEYS` 不变）。**卡上的事实、背景、调性、资料原文一个字都不出去**（馆员那一路经海外的中转站）。
 
-- **2027-02-08（北京日）之前只给没接 TV 的项目**（`tv_project_map` 里一行都没有）：接了 TV 的项目在 W-62 两组里比，它们发给馆员的 brief 在窗口里一个字节都不能变（D-188 补）；接没接认不出（读挂了）就不给。02-08 起原来没有 `system_prompt` 的接了 TV 的项目也给。
-- 接没接 TV 也在进程里记 10 分钟（W-62 那边的 `_project_tv_ids` 还没进这条分支；它进来之后可以并成一份），只在这一行给得出来时才读。`_borrow_request` 只看备忘、不碰库：`build_writing_brief` 和 `borrow_lessons` 在借卡之前读好（`_ctx_prime_borrow`），所以 `open_project` 和接着那次 `borrow_lessons` 发出去的 brief 摘要一样，TV 的缓存键、并到同一次选卡的键都不变。
-- 前提：成熟度那份计划的 #4（别的客户的卡只给结构）已经上线——这一行会让同品类的卡多借一些。#4 拖过 02-07 的话，这一节照常上线、把 `DESKCORE_CONTEXT_LIBRARIAN=0` 设上。
+- **2027-02-08（北京日）之前只给没接 TV 的项目**（`tv_project_map` 里一行都没有）：接了 TV 的项目在 W-62 两组里比，它们发给馆员的 brief 在窗口里一个字节都不能变（D-188 补）。接没接看的是 W-62 自己那份备忘（`_project_tv_ids`，10 分钟），和借卡那一刻定组用的是同一个答案；不知道（读挂了、备忘过期了）就不给。02-08 起原来没有 `system_prompt` 的接了 TV 的项目也给。
+- `_borrow_request` 只看备忘、不碰库。`open_project` 在借卡之前读好（`_ctx_prime_borrow`：卡的状态简报那一步刚读过；接没接 TV 读一次，只在这一行给得出来时才读，算在 `open_project` 的回包目标里）。**`borrow_lessons` 不为这一行读库**：卡用 12 小时里最近读到的那份（同一场 `open_project` 读的），接没接 TV 用借卡那一层在等待里读好的那份（W-62 开关开着时本来就读，算在 `BORROW_LESSONS_WAIT_SEC` 里，aw#187）。所以 `open_project` 和接着那次 `borrow_lessons` 发出去的 brief 摘要一样，TV 的缓存键、并到同一次选卡的键都不变；进程重启过、或者 W-62 开关关着又过了 10 分钟，`borrow_lessons` 那一次就不带这一行。
+- **开关默认关**（`DESKCORE_CONTEXT_LIBRARIAN`，=1 才给）：这一行会让同品类的卡多借一些，前提是成熟度那份计划的 #4（别的客户的卡只给结构）已经在 TV 上线——TV 那边的事写作台看不见，所以默认关着，负责人确认 #4 上线了再设 =1 部署一次。#4 拖过 02-07 就一直关着上线。
 
-**W-62。** 卡在 `stable` 里，算项目的配置：单号双号两组都有，不是要比的东西。给馆员的那一行只给没接 TV 的项目（那一组只列着、不比）。存档那一行指标（`batch_metrics.meta`）多一块 `context: {v, level}`（12 小时里最近那次简报带的卡；没带过就没有这一块），接了 TV 的项目在窗口里中途有了卡的，读数时按它分层。
+**W-62。** 卡在 `stable` 里，算项目的配置：单号双号两组都有，不是要比的东西。给馆员的那一行只给没接 TV 的项目（那一组只列着、不比）。存档那一行指标（`batch_metrics.meta`）多一块 `context: {v, level}`（12 小时里最近那次简报带的卡；最近那次简报没带卡——退掉了、不合格了、开关关了——或者没开过就没有这一块，不拿上一场的充数），接了 TV 的项目在窗口里中途有了卡的，读数时按它分层。
 
-**两个开关（默认开）。** `DESKCORE_CONTEXT_CARD=0`：简报不带卡、不给馆员那一行（和这一节之前一字不差；`project_context` 照样能存）；`DESKCORE_CONTEXT_LIBRARIAN=0`：只关馆员那一行。
+**两个开关。** `DESKCORE_CONTEXT_CARD`（默认开）=0：简报不带卡、不给馆员那一行（和这一节之前一字不差；`project_context` 照样能存）；`DESKCORE_CONTEXT_LIBRARIAN`（**默认关**，见上）=1 才给馆员那一行。
 
 **怎么撤。** 设开关部署一次，或者 revert 这个合并提交（表和存下的资料留着不碍事；`024` 不用回滚）。撤掉本身也是写手看得见的改动，照 D-184 找一个晚上。
 
 **这一步量什么（只读计数，周报里另起一段）**：建了卡和没建卡的新项目各自到第一次存档隔了几天、头 14 天的 `record_edit` / `record_rule` 条数、`check_drafts` 的 warn 占比，以及稿子里有没有和卡上某条事实重合的 6 字串（量的是用上了，不只是看到了）。
 
-**回归**：`tests/test_project_context_brief.py`（没有卡时逐字节不变（一版都没有 / 只有退掉的 / 表还没建 / 开关关着），有卡时 `stable` 的拼法、规则 ≥ 10 条换精简版（global 的不算）、不合格的不渲染也不退回上一版、pending / failed / 读挂了的计数、十分钟只读一次；一个新项目带一张接近上限的卡回包不到 8192、卡整段在头 4096 里；给馆员的只有词表里的词、接了 TV / 认不出 / 原来有 `system_prompt` / 品类是「其他」/ 两个开关 / 没有卡时发出去的和以前逐字节一样、02-08 那一刻起接了 TV 的也给、`open_project` 和接着的 `borrow_lessons` 摘要一样；存档指标里的 `{v, level}` 和 12 小时；工具的存、重复、超长 400、存不上说清楚、读卡的几种状态、归属；`create_project` 只在新建时带 `context_next`；协议版本不动、工具在 `OUTSIDE_PROTOCOL` 里、写操作不包 `_safe`），`tests/test_protocol_tool.py`（`OUTSIDE_PROTOCOL` 和落点）。全是合成数据。
+**回归**：`tests/test_project_context_brief.py`（没有卡时逐字节不变（一版都没有 / 只有退掉的 / 表还没建 / 开关关着），有卡时 `stable` 的拼法、规则 ≥ 10 条换精简版（global 的不算）、不合格的不渲染也不退回上一版、怪卡（不可哈希的值、理不清的行）和出处不在资料里的卡都是 invalid、`open_project` 和读卡不报错、pending / failed / 读挂了的计数、十分钟只读一次；一个新项目带一张接近上限的卡回包不到 8192、卡整段在头 4096 里；给馆员的只有词表里的词、接了 TV / 认不出 / 原来有 `system_prompt` / 品类是「其他」/ 两个开关（馆员那一行默认关）/ 没有卡时发出去的和以前逐字节一样、02-08 那一刻起接了 TV 的也给、接没接 TV 只认 W-62 那份备忘里没过期的答案、`open_project` 和接着的 `borrow_lessons` 摘要一样、`borrow_lessons` 不读卡（两次读各慢 1 秒也不把它推过等待上限）；存档指标里的 `{v, level}`、12 小时、最近那次没带卡就清掉；工具的存、重复、超长 400、存不上说清楚、只给方向也存、丢了上一版几段照实说、读卡的几种状态、归属；`create_project` 只在新建时带 `context_next`；协议版本不动、工具在 `OUTSIDE_PROTOCOL` 里、写操作不包 `_safe`），`tests/test_protocol_tool.py`（`OUTSIDE_PROTOCOL` 和落点）。全是合成数据。
 
 ## 4. 接入
 
