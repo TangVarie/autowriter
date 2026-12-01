@@ -1226,8 +1226,14 @@ def _context_submit(core, sb, args) -> int:
             return 1
         for chunk in chunks:
             r = store.insert_context_part(sb, args.project, chunk, direction=direction or "", source="cli")
-            if r["duplicate"]:
+            if r["duplicate"] and not r.get("new_direction"):
                 print(f"v{r['version']}: 这一段({r['received_chars']} 字)已经在这一版里了, 没有再存({r['status']})")
+            elif r["duplicate"]:
+                print(f"v{r['version']}: 这一段({r['received_chars']} 字)已经收到过了, 没有再存; 这次的策略方向"
+                      f"({len(direction.strip())} 字)记下了, 这一版按它整理")
+                if r.get("dropped"):
+                    print(f"   ⚠️ 为了放下这段方向, 上一版带过来的资料里最早的 {r['dropped']} 段这一版没带上(一版最多 "
+                          f"{store.CONTEXT_PARTS_MAX} 段、{store.CONTEXT_MATERIALS_MAX_CHARS} 字): 新卡不会再用到它们。")
             else:
                 print(f"v{r['version']}: 第 {r['part']} 段 {r['received_chars']} 字已存"
                       f"(这一版共 {r['parts']} 段、{r['total_chars']} 字, 其中 {r['carried']} 段是上一版带过来的)")

@@ -5153,13 +5153,15 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
     return bool(data)
 
 
-# ── 项目背景卡(migrations/024, 2026-12-01 owner 定; docs/deskcore.md §3.45) ───────────────────────────────────────
+# ── 项目背景卡(migrations/024, 2026-12-01 owner 定, D-193; docs/deskcore.md §3.45) ──────────────────────────────────
 # 团队贴的资料一版一行存进 autowriter.project_context, 三省六部的 worker 整理成卡(deskcore/context.py 是卡的格式和渲染)。
 # 这里只存资料、读卡: 写作台一次模型都不调。几条规矩:
 #   · 资料原样存(只去掉首尾空白)。一段 ≤ CONTEXT_PART_MAX_CHARS; 一版最多 CONTEXT_PARTS_MAX 段、拼起来 ≤
 #     CONTEXT_MATERIALS_MAX_CHARS。超了整段不收(ContextInputError, 一行不写), 不截断 —— 截掉的那半可能正是红线;
 #   · 同一段(sha256)已经在最新那一版里(攒着的 / 整理中的 / 整理好的)就不再存, 回 duplicate: 写手换个对话把同一份 brief
-#     再贴一遍, 不该再花一次整理的钱。最新那一版是整理失败的, 再贴同一段算重试;
+#     再贴一遍, 不该再花一次整理的钱。最新那一版是整理失败的, 再贴同一段算重试。**同一段带着新的策略方向再来**(和那一版记的
+#     不一样; 复审 r2 12-01: 原来回 duplicate、方向悄悄丢了): 那一版还攒着就把方向改进去(比较并替换, 去抖从这一刻重新算);
+#     已经在整理 / 整理好了就开新的一版, 方向当一段存、同时记进 direction(同只给方向那一路), 回执 ``new_direction`` 是 True;
 #   · 有攒着的一版(pending)就并进去; 没有就开新的一版: 版本号 = 这个项目用过的最大版本号 + 1, 先把上一版(整理中 / 整理好的 /
 #     失败的, 不算退掉的)的资料带过来(carried), 再接上这一段 —— 只贴一段补充, 新卡也照全部资料整理。放不下时先丢最早
 #     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒。丢了几段记在回执的 ``dropped`` 里(工具和 CLI 都
@@ -5288,9 +5290,10 @@ def _context_max_version(sb, project_id: str) -> int:
 def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", source: str = "tool",
                         now: datetime | None = None) -> dict:
     """存一段资料(见上面那段规矩)。回执只有数: ``{version, part, parts, received_chars, total_chars, carried, status,
-    duplicate, dropped}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) /
-    building / ready(重复的那一段已经在整理中 / 整理好的那一版里), ``dropped`` 是为了放下这一段丢掉了几段早先带过来的。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛
-    (缺表由调用方用 context_table_missing 认)。"""
+    duplicate, dropped, new_direction}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) /
+    building / ready(重复的那一段已经在整理中 / 整理好的那一版里), ``dropped`` 是为了放下这一段丢掉了几段早先带过来的,
+    ``new_direction`` 是这一段重复了、但带来的新策略方向记下了(改进攒着的那一版, 或者当一段开了新的一版; 那时 ``status`` 是
+    queued)。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛(缺表由调用方用 context_table_missing 认)。"""
     text = (text or "").strip()
     direction = (direction or "").strip()
     if not text:
@@ -5307,25 +5310,45 @@ def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", 
     for _attempt in range(CONTEXT_RETRIES):
         rows = _context_live_rows(sb, project_id)
         newest = rows[0] if rows else None
+        part, part_sha, new_direction = text, sha, False
         if newest and newest.get("status") in ("pending", "building", "ready") and any(
                 m.get("sha") == sha for m, _t in _context_parts(newest)):
-            logger.info("context part duplicate (project=%s version=%s sha=%s)",
-                        project_id, newest.get("version"), sha[:8])
             entries = _context_parts(newest)
-            return {"version": newest.get("version"), "part": None, "parts": len(entries),
-                    "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
-                    "carried": sum(1 for m, _t in entries if m.get("carried")),
-                    "status": "queued" if newest.get("status") == "pending" else newest.get("status"),
-                    "duplicate": True, "dropped": 0}
+            at = now or datetime.now(timezone.utc)
+            if not direction or direction == (newest.get("direction") or "").strip():
+                logger.info("context part duplicate (project=%s version=%s sha=%s)",
+                            project_id, newest.get("version"), sha[:8])
+                return {"version": newest.get("version"), "part": None, "parts": len(entries),
+                        "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
+                        "carried": sum(1 for m, _t in entries if m.get("carried")),
+                        "status": "queued" if newest.get("status") == "pending" else newest.get("status"),
+                        "duplicate": True, "dropped": 0, "new_direction": False}
+            if newest.get("status") == "pending":
+                # 资料一样、方向是新的, 那一版还攒着: 只把方向改进去(比较并替换: 还攒着、资料没被别人并过)
+                res = (sb.table(CONTEXT_TABLE)
+                       .update({"direction": direction, "updated_at": at.isoformat(),
+                                "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat()})
+                       .eq("id", newest["id"]).eq("status", "pending")
+                       .eq("materials_sha", newest.get("materials_sha") or "").execute())
+                if not (res.data or []):
+                    continue                            # 别人刚并进去一段, 或者 worker 刚领走: 重读再来
+                logger.info("context direction updated on a duplicate part (project=%s version=%s sha=%s chars=%d)",
+                            project_id, newest.get("version"), sha[:8], len(direction))
+                return {"version": newest.get("version"), "part": None, "parts": len(entries),
+                        "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
+                        "carried": sum(1 for m, _t in entries if m.get("carried")), "status": "queued",
+                        "duplicate": True, "dropped": 0, "new_direction": True}
+            # 已经在整理 / 整理好了: 开新的一版, 方向当一段存、同时记进 direction(同只给方向那一路)
+            part, part_sha, new_direction = direction, _sha256(direction), True
         at = now or datetime.now(timezone.utc)
-        meta = {"sha": sha, "at": at.isoformat(timespec="seconds"), "src": source, "carried": False}
+        meta = {"sha": part_sha, "at": at.isoformat(timespec="seconds"), "src": source, "carried": False}
         pending = newest if newest and newest.get("status") == "pending" else None
         if pending:
-            before = _context_parts(pending) + [(meta, text)]
+            before = _context_parts(pending) + [(meta, part)]
         else:
             # 上一版里和这一段一样的那段不再带(失败之后原样再贴一次: 新的一版里只有一份)
-            before = [({**m, "carried": True}, t) for m, t in _context_parts(newest) if m.get("sha") != sha]
-            before.append((meta, text))
+            before = [({**m, "carried": True}, t) for m, t in _context_parts(newest) if m.get("sha") != part_sha]
+            before.append((meta, part))
         entries = _context_fit(before)
         dropped = len(before) - len(entries)
         materials, parts = _context_join(entries)
@@ -5352,11 +5375,12 @@ def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", 
                 if _unique_violation(exc):
                     continue                            # 同一个项目同时开了一版(或者版本号撞了): 重读再来
                 raise
-        logger.info("context part stored (project=%s version=%s part=%d/%d chars=%d total=%d dropped=%d sha=%s)",
-                    project_id, version, len(fresh), len(parts), len(text), len(materials), dropped, sha[:8])
+        logger.info("context part stored (project=%s version=%s part=%d/%d chars=%d total=%d dropped=%d sha=%s%s)",
+                    project_id, version, len(fresh), len(parts), len(part), len(materials), dropped, part_sha[:8],
+                    " direction_for_duplicate=" + sha[:8] if new_direction else "")
         return {"version": version, "part": len(fresh), "parts": len(parts), "received_chars": len(text),
                 "total_chars": len(materials), "carried": len(parts) - len(fresh), "status": "queued",
-                "duplicate": False, "dropped": dropped}
+                "duplicate": new_direction, "dropped": dropped, "new_direction": new_direction}
     raise ContextBusy("这个项目同时有几次在存资料, 这一段没存上; 稍后原样再贴一次。")
 
 

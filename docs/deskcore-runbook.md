@@ -317,7 +317,7 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
-### 1.20 `024_project_context` —— 项目背景卡：团队贴的资料一版一行，三省六部整理成卡（2026-12-01，owner 定，**生产库还没跑**）
+### 1.20 `024_project_context` —— 项目背景卡：团队贴的资料一版一行，三省六部整理成卡（2026-12-01，owner 定，D-193，**生产库还没跑**）
 
 新表 `project_context`（`docs/deskcore.md` §3.45）。负责人在 SQL Editor 跑一次 `migrations/024_project_context.sql`（可重跑），先于或后于部署都行：没跑时没有项目背景卡、简报照旧，CLI 的 `context-*` 命令说表还没建。跑完核（三行 true、一行 false：这张表故意不给 `DELETE`）：
 

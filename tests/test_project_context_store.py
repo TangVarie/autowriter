@@ -57,7 +57,8 @@ def test_first_part_opens_a_pending_version_and_stores_the_text_verbatim():
     r = store.insert_context_part(c, PID, "  " + CANARY + "第一段资料\n第二行  ", direction=" 先讲适合谁 ", now=T0)
     n = len(CANARY + "第一段资料\n第二行")
     assert r == {"version": 1, "part": 1, "parts": 1, "received_chars": n,
-                 "total_chars": n, "carried": 0, "status": "queued", "duplicate": False, "dropped": 0}
+                 "total_chars": n, "carried": 0, "status": "queued", "duplicate": False, "dropped": 0,
+                 "new_direction": False}
     [row] = _rows(c)
     assert row["status"] == "pending" and row["version"] == 1
     assert row["materials"] == CANARY + "第一段资料\n第二行", "只去首尾空白, 中间一个字不改"
@@ -96,6 +97,42 @@ def test_the_same_part_is_not_stored_twice():
         r = store.insert_context_part(c, PID, "同一份资料", now=T0 + timedelta(minutes=10))
         assert r["duplicate"] is True and r["status"] == status and len(c.rows["project_context"]) == 1, \
             "整理中 / 整理好的那一版里已经有这一段: 换个对话再贴一遍, 不再花一次整理的钱"
+
+
+def test_the_same_part_with_a_new_direction_updates_the_pending_version():
+    """复审 r2 12-01: 资料重复就回 duplicate、方向没写 —— 写手先贴资料、用户再补一句策略方向、模型把资料连方向再交一次,
+    方向悄悄丢了。那一版还攒着: 资料不动, 方向改进去(比较并替换), 整理往后推 90 秒。同一个方向再来一次才是真的重复。"""
+    c = _client()
+    store.insert_context_part(c, PID, "同一份资料", now=T0)
+    old_sha = _rows(c)[0]["materials_sha"]
+    r = store.insert_context_part(c, PID, "同一份资料", direction=" 先讲适合谁 ", now=T0 + timedelta(seconds=40))
+    assert (r["duplicate"], r["new_direction"], r["status"], r["version"], r["part"]) == (True, True, "queued", 1, None)
+    [row] = _rows(c)
+    assert row["direction"] == "先讲适合谁" and row["materials"] == "同一份资料" and len(row["parts"]) == 1
+    assert row["claimable_at"] == (T0 + timedelta(seconds=40 + store.CONTEXT_DEBOUNCE_SEC)).isoformat()
+    upd = [x for x in c.calls if x["op"] == "update"][-1]
+    assert ("eq", "materials_sha", old_sha) in upd["filters"] and ("eq", "status", "pending") in upd["filters"]
+    before = [dict(x) for x in c.rows["project_context"]]
+    r = store.insert_context_part(c, PID, "同一份资料", direction="先讲适合谁", now=T0 + timedelta(seconds=50))
+    assert (r["duplicate"], r["new_direction"]) == (True, False) and c.rows["project_context"] == before
+
+
+@pytest.mark.parametrize("status", ["building", "ready"])
+def test_the_same_part_with_a_new_direction_opens_a_new_version_once_built(status):
+    """那一版已经在整理 / 整理好了: 开新的一版, 方向当一段存、同时记进 direction(同只给方向那一路), 上一版的资料照样带上。"""
+    c = _client()
+    store.insert_context_part(c, PID, "同一份资料", direction="原来的方向", now=T0)
+    c.rows["project_context"][0]["status"] = status
+    r = store.insert_context_part(c, PID, "同一份资料", direction="先讲适合谁", now=T0 + timedelta(minutes=10))
+    assert (r["duplicate"], r["new_direction"], r["status"], r["version"], r["part"], r["carried"]) == \
+        (True, True, "queued", 2, 1, 1)
+    v1, v2 = _rows(c)
+    assert v1["status"] == status and v1["direction"] == "原来的方向", "上一版原样留着"
+    assert v2["status"] == "pending" and v2["direction"] == "先讲适合谁"
+    assert v2["materials"] == "同一份资料" + store.CONTEXT_PART_SEP + "先讲适合谁"
+    assert [p["carried"] for p in v2["parts"]] == [True, False]
+    r = store.insert_context_part(c, PID, "同一份资料", direction="先讲适合谁", now=T0 + timedelta(minutes=11))
+    assert (r["duplicate"], r["new_direction"], r["version"]) == (True, False, 2) and len(_rows(c)) == 2
 
 
 def test_a_repost_after_a_failed_build_is_a_retry():
@@ -398,6 +435,19 @@ def test_submit_prints_only_numbers_and_splits_long_files(cli_client, capsys, tm
     assert row["direction"] == "先讲适合谁"
     assert cli.main(["context-submit", "--project", PID, "--file", str(p)]) == 0
     assert "已经在这一版里了" in capsys.readouterr().out and len(cli_client.rows["project_context"]) == 1
+
+
+def test_submit_keeps_a_new_direction_for_materials_it_already_has(cli_client, capsys, tmp_path_factory):
+    """同一份资料文件带一个新的 --direction-file 再跑一次: 资料不再存, 方向记下(复审 r2 12-01: 原来只说「已经在这一版里了」)。"""
+    p = _outside(tmp_path_factory, CANARY + "资料")
+    assert cli.main(["context-submit", "--project", PID, "--file", str(p)]) == 0
+    capsys.readouterr()
+    d = _outside(tmp_path_factory, "先讲适合谁", "方向.txt")
+    assert cli.main(["context-submit", "--project", PID, "--file", str(p), "--direction-file", str(d)]) == 0
+    out = capsys.readouterr().out
+    assert "已经收到过了" in out and "策略方向(5 字)记下了" in out and CANARY not in out
+    [row] = cli_client.rows["project_context"]
+    assert row["direction"] == "先讲适合谁"
 
 
 def test_submit_says_when_carried_parts_were_dropped(cli_client, capsys, tmp_path_factory):

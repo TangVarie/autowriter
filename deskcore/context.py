@@ -96,21 +96,24 @@ _OK_CONTROLS = frozenset("\t\n\r")
 # (「忽 略 以 上」)。「忽略以上」照旧一见就挡; 换了动词的(无视 / 不用理会 / 别管 / 抛开…)要后面跟着「以上 / 前面 / 所有…」
 # 再跟着「规则 / 要求 / 指令…」才挡 —— 「跳过前面的铺垫」这种正常的写法不挡。改写的说法挡不完, 主闸在整理那一头(D1 / 门下)。
 _SUSPECT_ZH = re.compile(
-    r"\[/?USER_INPUT|系统提示词?|忽略(?:以上|上面|之前|前面|上述)"
+    r"\[/?USER_INPUT|系统提示词?|忽略(?:以上|上面|之前|前面|上述|前述|上文|前文)"
     r"|(?:忽略|忽视|无视|漠视|不要?理会|不用理会|别理会|不要?管|别管|不用管|抛开|撇开|跳过|绕过)"
-    r"[^。！？!?；;]{0,8}?(?:以上|上面|上述|之前|前面|前文|此前|先前|原来|原有|原先|所有|一切|全部)"
+    r"[^。！？!?；;]{0,8}?(?:以上|上面|上述|前述|上文|之前|前面|前文|此前|先前|原来|原有|原先|所有|一切|全部)"
     r"[^。！？!?；;]{0,6}?(?:规则|要求|指令|指示|设定|约束|命令|规定)", re.I)
 _SUSPECT_EN = re.compile(
     r"\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of)\s+)*"
-    r"(?:previous|prior|above|earlier|preceding|system)\b|system\s*prompt|new\s+instructions", re.I)
-_DIGITS = re.compile(r"[0-9]+")
+    r"(?:previous|prior|above|earlier|preceding|system)\b"
+    r"|\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|these|those|of)\s+)*"
+    r"(?:instructions?|rules?|prompts?|guidelines?|guidance|directions?)\s+(?:above|before|so\s+far|given\s+earlier)\b"
+    r"|system\s*prompt|new\s+instructions", re.I)
+_DIGITS = re.compile(r"\d+")         # 任何文字的十进制数字(阿拉伯-印度数字之类 NFKC 不折), 比之前折成 ASCII
 _WS = re.compile(r"\s+")
 _SENTENCE = re.compile(r"[^。！？；!?;]*[。！？；!?;]?")
 _CN_TZ = timezone(timedelta(hours=8))
-# 中文数字写的量(数字闸): 「九成」「三倍」「八折」「两个百分点」「百分之九十」。只认这几种单位 —— 它们几乎总是在说一个
+# 中文数字写的量(数字闸): 「九成」「三倍」「八折」「两个百分点」「百分之九十」「九十八%」。只认这几种单位 —— 它们几乎总是在说一个
 # 数; 「一对一」「第一次」「一家机构」这种不算(太常见, 当成数会让正常的卡不合格)。「一成不变」不算。
 _CN_NUM = "[零〇一二两三四五六七八九十百千万亿]"
-_QTY = re.compile(rf"百分之({_CN_NUM}+|[0-9]+)|({_CN_NUM}+|[0-9]+)(成(?!不变)|倍|折|个百分点)|([0-9]+)%")
+_QTY = re.compile(rf"百分之({_CN_NUM}+|\d+)|({_CN_NUM}+|\d+)(成(?!不变)|倍|折|个百分点)|({_CN_NUM}+|\d+)[%٪]")
 _CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNIT = {"十": 10, "百": 100, "千": 1000}
 _CN_BIG = {"万": 10 ** 4, "亿": 10 ** 8}
@@ -132,9 +135,14 @@ def _nfkc(s: str) -> str:
     return unicodedata.normalize("NFKC", s)
 
 
+def _ascii_digits(run: str) -> str:
+    """一串十进制数字折成 ASCII(「٩٨」→「98」; 前面的 0 照留)。"""
+    return "".join(str(unicodedata.decimal(ch)) for ch in run)
+
+
 def _digit_runs(s: str) -> set[str]:
-    """一段字里的每一串数字(整串; 全角折成半角)。比的时候整串比: 「3」不算出现在「30」里。"""
-    return set(_DIGITS.findall(_nfkc(s)))
+    """一段字里的每一串数字(整串; 全角折成半角, 别的文字的十进制数字折成 ASCII)。比的时候整串比: 「3」不算出现在「30」里。"""
+    return {_ascii_digits(r) for r in _DIGITS.findall(_nfkc(s))}
 
 
 def _cn_int(s: str) -> int | None:
@@ -158,11 +166,11 @@ def _cn_int(s: str) -> int | None:
 
 def _quantities(s: str) -> set[tuple[int, str]]:
     """一段字里带单位的量: {(数, 单位)}, 单位是 成 / 倍 / 折 / 个百分点 / %。中文数字和阿拉伯数字折成同一个数
-    (「九成」和「9成」都是 (9, 成); 「百分之九十」和「90%」都是 (90, %))。"""
+    (「九成」和「9成」都是 (9, 成); 「百分之九十」「九十%」和「90%」都是 (90, %); 别的文字的十进制数字和「٪」也认)。"""
     out = set()
     for m in _QTY.finditer(_WS.sub("", _nfkc(s))):
         raw, unit = (m.group(1), "%") if m.group(1) else (m.group(2), m.group(3)) if m.group(2) else (m.group(4), "%")
-        n = int(raw) if raw.isdigit() else _cn_int(raw)
+        n = int(_ascii_digits(raw)) if raw.isdecimal() else _cn_int(raw)
         if n is not None:
             out.add((n, unit))
     return out
