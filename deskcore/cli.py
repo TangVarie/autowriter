@@ -663,15 +663,19 @@ def _tv_sync(core, sb, args) -> int:
 
 
 def _print_tv_repoint(out: dict) -> int:
-    """改指重对(AU-F02b)的一行。没开、或这个 TV 项目一条都没选上就不提。读不到 audit_log 退出码 1(这晚没重对, 别的照常)。
+    """改指重对(AU-F02b)的一行。没开、或这个 TV 项目一条都没选上就不提。读不到 audit_log / 对照的 updated_at: 记一行 ⚠️,
+    这晚没重对、别的照常; 只有 apply 退出码 1(要挪的那晚没挪成, 要人知道) —— dry 是每晚的默认, 读挂了也回 0, 不然一个一直读不到
+    的原因(权限收回、语句超时、表改了)会让每晚的 cron 都红, 直到有人设 off。
     dry 时会挪的每一条都在上面「正文核对」的 ↻ 样本里(预演全列)。"""
     dr = out.get("drift") or {}
     mode = dr.get("repoint_mode")
     if not mode:
         return 0
     if dr.get("repoint_read_error"):
-        print(f"  ⚠️ 改指重对(AU-F02b, {mode})没做: {dr['repoint_read_error']} —— 这晚别的照常; 明晚再读。")
-        return 1
+        print(f"  ⚠️ 改指重对(AU-F02b, {mode})没做: {dr['repoint_read_error']} —— 这晚别的照常; 明晚再读"
+              + ("。" if mode == "apply" else
+                 f"(预演读不到不算这晚失败; 一直读不到就在 cron 服务上设 {TV_REPOINT_ENV}=off)。"))
+        return 1 if mode == "apply" else 0
     if not dr.get("repoint_selected"):
         return 0
     head = "预演, 一条都不挪" if mode == "dry" else "真挪"

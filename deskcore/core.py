@@ -12510,7 +12510,8 @@ def _pinned(link: dict) -> bool:
 # ── AU-F02b(2026-12, TV D-173 第 7 条): 改指之前配上的对照重对一次 ─────────────────────────────────────────
 # 运营在飞书里把一行的发布链接和账号一起换成另一篇帖(「改指」, D-173 第 1 条), note_id 不变。改指之前配上的对照是按旧帖的文字配的,
 # 平时的同步重对不了它们: 补录的(ingested)是终态(_pinned), 字没变的按内容的对照每晚只记 already_linked。D-173 第 7 条把这几条
-# 排给 aw: 12-01 生产库 11 条(补录的 10 条, 按内容的 1 条), 改指时刻取 audit_log 里最后一次改指, 对照的 updated_at 早于它的才算。
+# 排给 aw: 12-01 生产库 12 条(补录的 10 条, 按内容的 2 条), 改指时刻取 audit_log 里最后一次改指; 「改指之后没重写过」的才算
+# (见 _repoint_selection: updated_at 早于改指, 或按内容的回填标记 synced_to_tv_at 早于改指)。
 # tv_sync(recheck_repointed=…): "dry" 只算、报会挪哪几条(这一晚别的照常, 一行都不因它多写); "apply" 挪 ——
 # 按内容的走 W-34 挪对照那条路(每晚上限 TV_SYNC_RELINK_MAX、我们写回 TV 的旧血缘先撤回, 要 --write-tv); 补录的只在重对出按内容的
 # 四种之一、对上一个写作台版本时才挪(own=False: 补录的从来不回填 TV), 别的一行不写(补录副本不在对照索引里, 对不上它自己)。
@@ -12521,9 +12522,13 @@ TV_REPOINT_NOTE = "AU-F02b {day}: 改指之后重对 (原来 {kind} {v8})"
 
 
 def _repoint_selection(client, existing: dict, notes_by_id: dict) -> dict:
-    """这个 TV 项目里要重对的对照: 有版本、是按内容的四种或补录的、不是人定的、这晚读到了笔记, 而且对照最后一次写
-    (updated_at)早于这篇最后一次改指(tvlink.repoint_times)。回 ``{"selected": frozenset, "error": str | None}``;
-    audit_log 或对照的 updated_at 读不到就一条都不选、记 error(这晚不重对, 别的照常)。"""
+    """这个 TV 项目里要重对的对照: 有版本、是按内容的四种或补录的、不是人定的、这晚读到了笔记, 而且这篇最后一次改指
+    (tvlink.repoint_times)之后对照没重写过: 对照最后一次写(updated_at)早于改指; 或者是按内容的、回填标记(synced_to_tv_at)
+    早于改指 —— 补 lag 那一步(store.tv_links_set_lag)只改 lag_days 也推 updated_at, 不重对; tv_sync 每次重写对照都把
+    synced_to_tv_at 清空、cron 的 --write-tv 当晚再标成「现在」, 所以它早于改指就是改指之后没重写过(12-01 途鸽那条 title_exact
+    就是这样: 改指之后 5 个多小时补了 lag, updated_at 晚于改指, synced_to_tv_at 早 1,000 多小时)。补录的不回填、也不补 lag,
+    只看 updated_at。回 ``{"selected": frozenset, "error": str | None}``; audit_log 或对照的 updated_at 读不到就一条都不选、
+    记 error(这晚不重对, 别的照常)。"""
     cand = sorted(nid for nid, l in existing.items()
                   if nid in notes_by_id and l.get("version_id") and l.get("match_kind") in _REPOINT_KINDS
                   and not _decision_pinned(l))
@@ -12543,7 +12548,9 @@ def _repoint_selection(client, existing: dict, notes_by_id: dict) -> dict:
     sel = set()
     for nid, t in times.items():
         u = tvlink._as_dt(upd.get(nid))
-        if u is not None and u < t:
+        l = existing.get(nid) or {}
+        s = tvlink._as_dt(l.get("synced_to_tv_at")) if l.get("match_kind") in _CONTENT_KINDS else None
+        if (u is not None and u < t) or (s is not None and s < t):
             sel.add(nid)
     return {"selected": frozenset(sel), "error": None}
 
@@ -14081,6 +14088,10 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
                 continue
             counts["already_linked"] += 1
             blocked.add(n.note_id)
+            if n.note_id in rp_moves and prev.get("match_kind") == "ingested":
+                # AU-F02b 排进来、这晚没挪成的补录对照(超了每晚上限): 照不开重对的晚上那样核 F07 —— 改过的字照样记进指纹库,
+                # 不然 apply 一直开着、一直超上限时, 这几篇改过的字每晚都漏记
+                _ingested_text_check(n, prev)
             if drift["over_cap"]:
                 why = f"超过每晚上限 {relink_max}, 没挪"
             elif own and write_tv and not drift["clear_error"]:

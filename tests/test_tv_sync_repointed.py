@@ -4,8 +4,9 @@
 文字配的, 平时的同步重对不了: 补录的(ingested)是终态, 字没变的按内容的对照每晚只记 already_linked。tv_sync 的
 recheck_repointed 读 TV 的 audit_log 挑出这几条, 按现在的正文重对: "dry" 只报, "apply" 挪(按内容的走 W-34 那条路)。
 
-这里盯: 什么算改指(tvlink.repoint_times)、挑哪几条、补录的什么时候挪、按内容的带 TV 血缘怎么挪、dry 一行不多写、
-每晚上限、audit_log 读不到、备注不钉死对照、挪了的进回流闸的范围、不开就一行 audit_log 都不读。
+这里盯: 什么算改指(tvlink.repoint_times)、挑哪几条(补 lag 推了 updated_at 的照样挑)、补录的什么时候挪、按内容的带 TV 血缘
+怎么挪(原来那版不在索引里 / 还在分不出的候选里 / 正文读空都不挪)、dry 一行不多写且全列、每晚上限(没挪成的补录照旧核 F07)、
+audit_log 读不到(dry 退出码 0, apply 1)、认不出的开关值按 dry、备注不钉死对照、挪了的进回流闸的范围、不开就一行 audit_log 都不读。
 假 TV 同 tests/test_tv_sync_drift.py(回填 / 撤回 RPC 真写笔记那一行)。链接、账号、正文全是编的。
 """
 
@@ -193,6 +194,9 @@ def test_a_link_written_after_its_repoint_is_not_selected():
     assert out["drift"]["repoint_selected"] == 0 and D._link(c, "n2")["match_kind"] == "ingested"
     D._link(c, "n2")["updated_at"] = RP_AT + "+00:00"              # 正好同一刻: 不算之前
     assert core.tv_sync(c, TV, recheck_repointed="apply")["drift"]["repoint_selected"] == 0
+    # 补录的只看 updated_at(补录的不回填、也不补 lag): 留着一个早于改指的回填标记(tv-resolve 改成补录时不清它)也不挑
+    D._link(c, "n2").update(updated_at=AFTER_RP, synced_to_tv_at=OLD_UPD)
+    assert core.tv_sync(c, TV, recheck_repointed="apply")["drift"]["repoint_selected"] == 0
 
 
 def _content_fixture(*, pin_note=None):
@@ -228,6 +232,9 @@ def test_a_content_link_with_our_tv_lineage_is_cleared_then_moved_with_write_tv(
     assert l["candidates"][0]["note"].startswith("AU-F02b ") and "原来 body_exact v2" in l["candidates"][0]["note"]
     assert D._lineage(notes, "n1") == ("v1", "i1"), "撤回之后按新对照回填"
     assert (out["drift"]["repoint_moved"], out["drift"]["tv_cleared"]) == (1, 1)
+    # 挪了之后 updated_at 是这晚、回填标记也是这晚: 下一次再开不会再选上它
+    again = core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    assert again["drift"]["repoint_selected"] == 0 and D._link(c, "n1")["version_id"] == "v1"
 
 
 def test_a_decision_pinned_link_is_untouched():
@@ -258,9 +265,10 @@ def test_dry_lists_what_would_move_and_writes_exactly_what_an_off_night_writes()
     assert out["counts"] == off["counts"]
 
 
-def _six():
+def _many(count):
+    """``count`` 条补录的对照(m1…), 每条后来都有一版逐字一样的稿(w1…), 都在改指之前配上。"""
     bodies = [f"第{k}号: " + ("这一篇讲的是第%d次去菜市场, 摊主记得我上次买过的青菜, 主动多给了一把葱。" % k) * 2
-              for k in range(1, 7)]
+              for k in range(1, count + 1)]
     notes = [T._note(f"m{k}", f"菜市场第{k}次", b) for k, b in enumerate(bodies, 1)]
     links = []
     for n in notes:
@@ -273,6 +281,10 @@ def _six():
         D._add_version(c, f"w{k}", f"j{k}", f"菜市场第{k}次", b)
         c.rows.setdefault("truth_vault.audit_log", []).append(_audit(n["note_id"]))
     return c
+
+
+def _six():
+    return _many(6)
 
 
 def test_the_nightly_relink_cap_holds_for_repoint_moves(monkeypatch):
@@ -302,11 +314,15 @@ def test_an_unreadable_audit_log_skips_the_recheck_and_leaves_the_night_as_it_wa
     assert out["drift"]["repoint_read_error"] and out["drift"]["repoint_selected"] == 0
     assert D._link(c, "n2")["match_kind"] == "ingested"
     assert _result_without_repoint(out) == _result_without_repoint(off)
-    # 命令行: 记一行 ⚠️、退出码 1, 别的照常出
+    # 命令行 apply: 记一行 ⚠️、退出码 1, 别的照常出
     monkeypatch.setattr(core, "sb", lambda: c)
     rc = cli.main(["tv-sync", "--tv-project", TV, "--recheck-repointed", "apply"])
     text = capsys.readouterr().out
     assert rc == 1 and "改指重对(AU-F02b, apply)没做" in text and "写作台版本" in text
+    # 默认的 dry 每晚都读: 读挂了只记一行 ⚠️、退出码 0 —— 一直读不到的原因不该让每晚的 cron 都红
+    rc = cli.main(["tv-sync", "--tv-project", TV])
+    text = capsys.readouterr().out
+    assert rc == 0 and "改指重对(AU-F02b, dry)没做" in text and f"{cli.TV_REPOINT_ENV}=off" in text
 
 
 # ── 备注不钉死 / 回流闸 / 不开不读 ────────────────────────────────────────────────────────────
@@ -379,3 +395,137 @@ def test_off_reads_no_audit_log_and_the_cli_defaults_to_dry(monkeypatch, capsys)
 def test_an_unknown_mode_is_refused():
     with pytest.raises(ValueError):
         core.tv_sync(T._client([]), TV, recheck_repointed="yes")
+
+
+# ── 审稿那一轮补的(12-01): 挡住写错的那几道闸, 每条都有一个变异只有它抓得到 ──────────────────────────────────────
+
+def test_a_lag_fill_after_the_repoint_does_not_hide_a_content_link():
+    """补 lag(store.tv_links_set_lag)只改 lag_days 也推 updated_at, 不重对。12-01 途鸽那条 title_exact 就是这样: 改指之后
+    5 个多小时补了 lag, 光看 updated_at 就挑不出来了。回填标记 synced_to_tv_at 还早于改指 = 改指之后没重写过, 照样挑。"""
+    c, notes = _content_fixture()
+    D._link(c, "n1")["lag_days"] = None
+    core.tv_sync(c, TV, write_tv=True)                               # 不开: 补了 lag, 没重对
+    l = D._link(c, "n1")
+    assert l["lag_days"] is not None and l["version_id"] == "v2" and l["synced_to_tv_at"] == OLD_UPD
+    assert tvlink._as_dt(l["updated_at"]) > tvlink._as_dt(RP_AT), "补 lag 把 updated_at 推到了改指之后"
+    out = core.tv_sync(c, TV, recheck_repointed="dry", write_tv=True)
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_would_move"]) == (1, 1)
+    # 改指之后 tv_sync 真重写过这一行: 回填标记清空(没回填)或是那一晚(回填了), 都不再挑
+    for synced in (AFTER_RP, None):
+        D._link(c, "n1")["synced_to_tv_at"] = synced
+        assert core.tv_sync(c, TV, recheck_repointed="dry")["drift"]["repoint_selected"] == 0
+
+
+def _outside_index_fixture():
+    """n1 的正文是 v1 的(BODY_A, v1 在对照索引里); 对照连着 v-old(fuzzy), 那一版不是哪个 item 的 best、不在索引里。
+    字没变(指纹是现在的), 没有我们写回 TV 的血缘。"""
+    notes = [T._note("n1", "秋招投了六十份简历没回音", T.BODY_A)]
+    fp_now = tvlink.text_fp(tvlink.Note.from_row(notes[0]))
+    link = {"note_id": "n1", "tv_project_id": TV, "project_id": P1, "version_id": "v-old", "item_id": "i1",
+            "match_kind": "fuzzy", "score": 0.7, "lag_days": 2, "candidates": None, "updated_at": OLD_UPD,
+            "tv_text_fp": fp_now, "synced_to_tv_at": OLD_UPD}
+    c = D._tv(notes, links=[link])
+    c.rows["truth_vault.audit_log"] = [_audit("n1")]
+    return c
+
+
+def test_a_content_link_outside_the_index_moves_only_when_its_old_version_is_read_and_is_another_post(monkeypatch):
+    c = _outside_index_fixture()
+    # 取不到那一版: 不挪(同 --rematch 的老规矩)
+    monkeypatch.setattr(store, "versions_in_project", lambda sb, pid, ids: (_ for _ in ()).throw(RuntimeError("502")))
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_kept"], out["drift"]["repoint_moved"]) == (1, 1, 0)
+    assert D._link(c, "n1")["version_id"] == "v-old"
+    # 取得到、正文还是那一篇(still_same): 不挪
+    monkeypatch.setattr(store, "versions_in_project",
+                        lambda sb, pid, ids: {"v-old": {"title": "秋招投了六十份", "body": T.BODY_A}})
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert out["drift"]["repoint_kept"] == 1 and D._link(c, "n1")["version_id"] == "v-old"
+    # 字没变也要取那一版的正文(_linked_versions_outside_index 的 also): 取到了、是另一篇 → 挪到按内容对上的 v1
+    monkeypatch.setattr(store, "versions_in_project",
+                        lambda sb, pid, ids: {"v-old": {"title": "网球", "body": D.BODY_TENNIS}})
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    l = D._link(c, "n1")
+    assert out["drift"]["repoint_moved"] == 1 and (l["match_kind"], l["version_id"]) == ("body_exact", "v1")
+
+
+def test_a_content_link_still_among_the_ambiguous_candidates_stays():
+    notes = [T._note("n1", "秋招投了六十份简历没回音", T.BODY_A)]
+    c = D._tv(notes)
+    core.tv_sync(c, TV)
+    assert D._link(c, "n1")["version_id"] == "v1"
+    D._add_version(c, "v1b", "i1b", "秋招投了六十份(副本)", T.BODY_A)    # 同正文的第二版: 重对分不出
+    _age(c, "n1")
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    l = D._link(c, "n1")
+    assert (l["match_kind"], l["version_id"]) == ("body_exact", "v1"), "分不出的候选里有原来那版: 不能挪成 ambiguous、丢掉版本"
+    assert (out["drift"]["repoint_kept"], out["drift"]["repoint_moved"]) == (1, 0)
+
+
+def test_an_empty_tv_body_keeps_a_content_link_and_our_lineage_on_an_apply_night():
+    """飞书一时读空: 主路径有 no_body_kept 兜着, 重对这条路只靠 _repoint_recheck 开头那句。没它的话 apply + --write-tv 那晚
+    先撤回我们写回 TV 的血缘, 再把对照写成没版本的 unmatched。"""
+    c, notes = _content_fixture()
+    notes[0]["raw_content"] = "【标题】秋招投了六十份简历没回音 【正文】"
+    out = core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    l = D._link(c, "n1")
+    assert (l["match_kind"], l["version_id"]) == ("body_exact", "v2") and D._lineage(notes, "n1") == ("v2", "i2")
+    assert (out["drift"]["repoint_kept"], out["drift"]["repoint_moved"]) == (1, 0) and not c.tv_calls["clear"]
+
+
+def test_a_tv_lineage_link_is_never_selected():
+    """TV 自己带的来源(tv_lineage)不是我们配的, 不挑 —— 挑了就会撤回 TV 的血缘、把对照挪走。"""
+    notes = [T._note("n1", "秋招投了六十份简历没回音", T.BODY_A,
+                     source_autowriter_version_id="v2", source_autowriter_item_id="i2")]
+    fp_now = tvlink.text_fp(tvlink.Note.from_row(notes[0]))
+    link = {"note_id": "n1", "tv_project_id": TV, "project_id": P1, "version_id": "v2", "item_id": "i2",
+            "match_kind": "tv_lineage", "score": None, "lag_days": 2, "candidates": None, "updated_at": OLD_UPD,
+            "tv_text_fp": fp_now, "synced_to_tv_at": OLD_UPD}
+    c = D._tv(notes, links=[link])
+    c.rows["truth_vault.audit_log"] = [_audit("n1")]
+    out = core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    assert out["drift"]["repoint_selected"] == 0 and not c.tv_calls["clear"]
+    assert D._link(c, "n1")["version_id"] == "v2" and D._lineage(notes, "n1") == ("v2", "i2")
+
+
+def test_an_unreadable_updated_at_skips_the_recheck(monkeypatch):
+    c, _ = _ingested_fixture()
+    monkeypatch.setattr(store, "tv_links_updated_at", lambda sb, ids: None)
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert "updated_at" in (out["drift"]["repoint_read_error"] or "") and out["drift"]["repoint_selected"] == 0
+    assert D._link(c, "n2")["match_kind"] == "ingested"
+
+
+def test_an_unrecognized_env_value_writes_nothing(monkeypatch, capsys):
+    c, _ = _ingested_fixture()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    monkeypatch.setenv(cli.TV_REPOINT_ENV, "yes-please")
+    mark = len(c.calls)
+    assert cli.main(["tv-sync", "--tv-project", TV]) == 0
+    text = capsys.readouterr().out
+    assert "认不出" in text and "预演, 一条都不挪" in text
+    assert not _upserted(c, "n2", mark) and D._link(c, "n2")["match_kind"] == "ingested"
+
+
+def test_a_dry_night_lists_every_would_move_link_and_warns_when_apply_would_hit_the_cap(monkeypatch, capsys):
+    c = _many(12)
+    monkeypatch.setattr(core, "sb", lambda: c)
+    assert cli.main(["tv-sync", "--tv-project", TV]) == 0
+    text = capsys.readouterr().out
+    assert "改指之前配上的对照 12 条, 会挪 12, 不挪 0" in text
+    shown = [ln for ln in text.splitlines() if ln.lstrip().startswith("↻") and "AU-F02b 预演" in ln]
+    assert len(shown) == 12, "预演全列(平时只列 10 条)"
+    assert "超过每晚上限 5" in text and "TV_SYNC_RELINK_MAX" in text
+    assert all(l["match_kind"] == "ingested" for l in c.rows["tv_note_links"])
+
+
+@pytest.mark.parametrize("mode", [None, "dry", "apply"])
+def test_f07_still_runs_for_ingested_links_queued_but_not_moved(mode):
+    """apply 那晚超了每晚上限, 排进来的补录对照一条都没挪: F07(补录的帖改过字, 改后的字记进指纹库)照不开那晚一样做。"""
+    c = _six()
+    D._link(c, "m1")["tv_text_fp"] = "stale-fp"
+    out = core.tv_sync(c, TV, recheck_repointed=mode)
+    assert out["drift"]["over_cap"] == (6 if mode == "apply" else 0)
+    assert out["drift"]["ingested_text_changed"] == 1
+    assert D._link(c, "m1")["tv_text_fp"] != "stale-fp", "改后的字记上了才记指纹"
+    assert all(l["match_kind"] == "ingested" for l in c.rows["tv_note_links"])

@@ -684,12 +684,16 @@ select l.note_id, l.match_kind, l.version_id, l.candidates->0->>'note' note, d.d
 **AU-F02b（2026-12，TV D-173 第 7 条）：改指之前配上的对照重对一次。** 运营在飞书里把一行的发布链接和账号一起换成另一篇帖
 （「改指」，D-173 第 1 条：同一次 UPDATE 同时改了 `publish_url` 和 `account_id`，链接去掉首尾空白之后前后都不空、不一样），
 `note_id` 不变。改指之前配上的对照是按旧帖的文字配的，平时的同步重对不了：补录的（`ingested`）是终态，字没变的按内容的对照每晚只记
-`already_linked`。12-01 生产库只读数：这样的对照 11 条（补录的 10 条：HATHERINE 3、SPX 1、TUGE 4、XIWU_phase2 2；按内容的 1 条，
-SPX）。D-173 第 7 条记的是 12 条，那是按「配上的时刻」（`matched_at`）数的；其中途鸽那条 `title_exact` 改指之后 5 个多小时被当晚的
-tv-sync 写过（`updated_at` 晚于改指），不再挑。
+`already_linked`。12-01 生产库只读数：这样的对照 12 条，和 D-173 第 7 条记的一样（补录的 10 条：HATHERINE 3、SPX 1、TUGE 4、
+XIWU_phase2 2；按内容的 2 条：SPX `body_exact` 1、TUGE `title_exact` 1）。途鸽那条 `title_exact` 的 `updated_at` 晚于改指 5 个多小时，
+但那不是重对：那一晚补 lag 那一步（`store.tv_links_set_lag`，只改 `lag_days`，也推 `updated_at`）写的，回填标记
+`synced_to_tv_at` 还早于改指 1,000 多小时（tv-sync 每次重写对照都会把它清空、当晚回填时再标），所以照样挑。
 
-tv-sync 每晚先挑：有版本、是按内容的四种或补录的、不是人定的（candidates 里没有 D-xxx / 人工判定）、对照的 `updated_at` 早于这篇在
-`truth_vault.audit_log` 里最后一次改指（`occurred_at` 不带时区，按 UTC 读）。再按现在的正文重对：
+tv-sync 每晚先挑：有版本、是按内容的四种或补录的、不是人定的（candidates 里没有 D-xxx / 人工判定）、这篇在 `truth_vault.audit_log`
+里最后一次改指（`occurred_at` 不带时区，按 UTC 读）之后对照没重写过——对照的 `updated_at` 早于改指，或者是按内容的、回填标记
+`synced_to_tv_at` 早于改指（补 lag 只推 `updated_at`，见上）。补录的只看 `updated_at`（补录的不回填、也不补 lag）。挑法的边界：
+按内容的对照要是改指之后被补了 lag、又从来没回填过（`synced_to_tv_at` 是空的；cron 带 `--write-tv`，正常不会这样），就挑不出来。
+再按现在的正文重对：
 
 - 补录的：重对出按内容的四种之一、对上一个写作台版本才挪，直接连上那一版（不进补录名单、不让底稿再看一遍）；对不上就一行不写，
   F07（补录的帖改过字）照旧核。
@@ -711,7 +715,9 @@ tv-sync 每晚先挑：有版本、是按内容的四种或补录的、不是人
 ② 一条都不会挪：不用 apply，把读数记进 TV（D-173 补、OPEN-ITEMS AU-F02b）就结束。③ 有会挪的、人看过清单都该挪：在 cron 服务上设
 `TV_SYNC_RECHECK_REPOINTED=apply` 跑一晚（会挪的加上那晚 W-34 要挪的超过 5 条时，同一晚再设 `TV_SYNC_RELINK_MAX=N`，日志预演那行
 会提醒），第二天看日志「挪了 N」和下面的 SQL，然后删掉这两个变量（回到 dry）。不想每晚多读一次 audit_log 就设 `off`。
-读不到 audit_log（权限 / 网络）：日志「⚠️ 改指重对(AU-F02b, …)没做」、退出码 1，这晚别的照常，明晚再读。
+读不到 audit_log 或对照的 `updated_at`（权限 / 网络 / 语句超时）：日志「⚠️ 改指重对(AU-F02b, …)没做」，这晚不重对、别的照常，
+明晚再读。dry（每晚的默认）退出码不变——一直读不到的原因不该让每晚的 cron 都红；一直读不到就设 `off`，再查原因。apply 那晚退出码 1
+（要挪的那晚没挪成，要人知道）。
 
 验收（SQL Editor，只数）：
 
@@ -719,7 +725,7 @@ tv-sync 每晚先挑：有版本、是按内容的四种或补录的、不是人
 -- 改指重对挪走的: candidates 第一条是 AU-F02b 的备注
 select tv_project_id, match_kind, count(*) from autowriter.tv_note_links
  where candidates->0->>'note' like 'AU-F02b %' group by 1, 2 order by 1, 2;
--- 还挑得出来的(同代码的挑法; dry 夜之后 = 「不挪」的那几条, apply 夜之后 = 选上的减去挪了的)
+-- 还挑得出来的(同代码的挑法; dry 一行不写: dry 夜之后还是选上的全部 = 会挪的 + 不挪的; apply 夜之后 = 选上的减去挪了的)
 with rp as (
   select a.row_id as note_id, max(a.occurred_at) as last_rp
     from truth_vault.audit_log a
@@ -734,8 +740,10 @@ select l.tv_project_id, l.match_kind, count(*)
  where l.version_id is not null
    and l.match_kind in ('body_exact', 'title_exact', 'fuzzy', 'edited', 'ingested')
    and coalesce(l.candidates::text, '') !~ '(?<![A-Za-z])D-\d{3}(?!\d)|人工判定'
-   and l.updated_at < (rp.last_rp at time zone 'UTC')
- group by 1, 2 order by 1, 2;   -- 12-01: HATHERINE ingested 3 / SPX body_exact 1 / SPX ingested 1 / TUGE ingested 4 / XIWU_phase2 ingested 2
+   and (l.updated_at < (rp.last_rp at time zone 'UTC')
+        or (l.match_kind <> 'ingested' and l.synced_to_tv_at < (rp.last_rp at time zone 'UTC')))
+ group by 1, 2 order by 1, 2;
+-- 12-01: HATHERINE ingested 3 / SPX body_exact 1 / SPX ingested 1 / TUGE ingested 4 / TUGE title_exact 1 / XIWU_phase2 ingested 2
 ```
 
 ### 1.12 `016_tv_notes_skip_vanished` —— tv-sync 不再读飞书里已删的篇（2026-10-26，I-22，生产库已执行，10-27 核对）
