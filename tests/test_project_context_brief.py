@@ -24,6 +24,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+import pydantic_core
 import pytest
 
 import config
@@ -54,7 +55,7 @@ def fresh(monkeypatch):
     monkeypatch.setattr(config, "RULE_COMPILE_AUTO", False)
     monkeypatch.setattr(core, "flywheel_arm", lambda pid, uid, **kw: "patterns")
     monkeypatch.delenv(core.CONTEXT_CARD_ENV, raising=False)
-    # 给馆员那一行的开关默认关(前提是 TV 的成熟度 #4 上线); 这里的用例大多要看它开着时的样子, 关着的单独测
+    # 给馆员那一行的开关默认关(前提是 TV 的成熟度 #4 上线, D-191); 这里的用例大多要看它开着时的样子, 关着的单独测
     monkeypatch.setenv(core.CONTEXT_LIBRARIAN_ENV, "1")
     monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 20, 6, tzinfo=timezone.utc))
     # 发牌先验的预热会在两次简报之间把 project_now 从 warming 变成 ok(带时刻): 这里比的是卡, 不让它掺进来
@@ -284,22 +285,117 @@ def test_the_card_is_read_once_per_ten_minutes(librarian, monkeypatch):
     assert _brief(c)["counts"]["context"]["v"] == 2, "新整理好的卡最多十分钟后进简报"
 
 
-def test_a_new_project_reply_with_a_full_card_stays_under_the_pruner(librarian, monkeypatch):
-    """DSH 把超过 8192 字的工具结果裁成头 4096 + 尾 1024(writing-desk.patch.yml)。一个新项目(没有规则、没有历史)
-    带一张放满了的 full 卡, 回包不到 8192, 卡整段落在头 4096 里。按 JSON 文本的字符数算(和 DSH 一样)。"""
+DSH_PRUNE_AT, DSH_HEAD, DSH_TAIL = 8192, 4096, 1024
+
+
+def _wire(out) -> str:
+    """回包在 MCP 线上的样子: FastMCP 把工具结果写成 indent=2 的 JSON(mcp 的 func_metadata 用的就是这一个调用)。"""
+    return pydantic_core.to_json(out, fallback=str, indent=2).decode()
+
+
+def _after_dsh(text: str) -> str:
+    """DSH 把超过 8192 字的工具结果裁成头 4096 + 尾 1024(writing-desk.patch.yml)。"""
+    return text if len(text) <= DSH_PRUNE_AT else text[:DSH_HEAD] + text[-DSH_TAIL:]
+
+
+def _big_card() -> dict:
     facts = [{"id": f"F{i}", "text": "栖木课堂的课程安排写得很清楚的一条事实" + "甲" * 40,
               "quote": "栖木课堂的课程安排写得很清楚的一条事实" + "甲" * 40, "sayable": "yes"} for i in range(1, 9)]
-    big = card(facts=facts, background="背景句子写得比较长一点。" * 25, direction="方向句子写得比较长。" * 18)
+    return card(facts=facts, background="背景句子写得比较长一点。" * 25, direction="方向句子写得比较长。" * 18)
+
+
+def _lesson(i: int, why: int) -> dict:
+    """一张合成的经验卡(形状同馆员回的; 生产里一张就上千字)。marker 用来看裁过之后它还在不在。"""
+    return {"source_note_id": f"note-{i}", "title": f"第{i}张卡的标题" + "题" * 20, "hook_type": "反差",
+            "structure": "三段", "why_it_worked": "为什么起量" + "因" * why, "transferable_tactic": "可借的打法" + "法" * 460,
+            "borrow_what": "钩子", "why_relevant": "同品类", "excerpt": None, "marker": f"LESSON_MARK_{i}"}
+
+
+def _open_with_lessons(monkeypatch, ctx, *, n: int = 5, why: int = 390, rules: int = 0) -> dict:
+    def borrowed(brief, *, status=None):
+        if status is not None:
+            status.update({"state": lib.BORROW_BORROWED, "count": n, "elapsed_ms": 7, "detail": "", "patterns": []})
+        return [_lesson(i, why) for i in range(1, n + 1)]
+    monkeypatch.setattr(lib, "fetch_flywheel_lessons", borrowed)
+    c = _client(ctx=ctx, rules=rules)
+    monkeypatch.setattr(core, "sb", lambda: c)
+    return tools.open_project(PID, _user_id=ME)
+
+
+def test_a_new_project_reply_with_a_full_card_stays_under_the_pruner(librarian, monkeypatch):
+    """一个新项目(没有规则、没有历史、没借到卡)带一张放满了的 full 卡: 线上的回包(indent=2)不到 8192, 卡整段落在头 4096 里,
+    full 照给。"""
+    big = _big_card()
     assert context.validate(big) == []
     c = _client(ctx=[_ctx_row(1, "ready", big)])
     monkeypatch.setattr(core, "sb", lambda: c)
     out = tools.open_project(PID, _user_id=ME)
-    text = json.dumps(out, ensure_ascii=False)
+    wire = _wire(out)
     rendered = context.render(big, context.FULL, version=1, built_at="2026-12-08T07:00:00+00:00")
     assert len(rendered) > 1000, "这张卡要接近 full 的上限才测得到东西"
-    assert len(text) < 8192, len(text)
+    assert out["counts"]["context"]["level"] == "full" and out["stable"].endswith(rendered)
+    assert len(wire) < DSH_PRUNE_AT, len(wire)
     tail = json.dumps(rendered, ensure_ascii=False)[1:-1][-60:]
-    assert text.index(tail) + len(tail) <= 4096, "卡整段在头 4096 里"
+    assert wire.index(tail) + len(tail) <= DSH_HEAD, "卡整段在头 4096 里"
+    assert core._reply_wire_chars(out) == len(wire), "量的就是线上那一份(indent=2)"
+
+
+def test_a_long_reply_takes_the_compact_card_so_nothing_is_pruned(librarian, monkeypatch):
+    """复审 r2 12-01: 档位原来只看规则条数, 一条规则都没有的新项目借到几张长的经验卡, 回包本来就 7k 多(生产里一个 0 条规则的
+    项目头一天 7.5k~8.7k), 再加 full 卡就过了 8192, DSH 把中间几张经验卡整段裁掉。现在回包拼完按线上的样子量, 放 full 太长就
+    换成精简版: 回包不到 8192, 五张经验卡都看得见; 计数和存档指标记 compact。"""
+    big = _big_card()
+    real_fit = core.fit_context_card
+    monkeypatch.setattr(core, "fit_context_card", lambda out: out)
+    before = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", big)])
+    assert before["counts"]["context"]["level"] == "full"
+    assert len(_wire(before)) > DSH_PRUNE_AT, "这个场景里 full 卡会把回包推过裁剪线(不然测不到东西)"
+    assert [i for i in range(1, 6) if f"LESSON_MARK_{i}" not in _after_dsh(_wire(before))], "裁过之后中间的卡没了"
+    monkeypatch.setattr(core, "fit_context_card", real_fit)
+    core._ctx_memo.clear()
+    bare = _open_with_lessons(monkeypatch, [])
+    assert len(_wire(bare)) < core.CONTEXT_FULL_REPLY_MAX < DSH_PRUNE_AT, "不带卡时放得下"
+    core._ctx_memo.clear()
+    out = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", big)])
+    wire = _wire(out)
+    assert out["counts"]["context"] == {"status": "ready", "v": 1, "level": "compact"}
+    want = context.render(big, context.COMPACT, version=1, built_at="2026-12-08T07:00:00+00:00")
+    assert out["stable"] == memory._PROMPT_INJECTION_GUARD + "\n\n" + want
+    assert len(wire) <= DSH_PRUNE_AT, len(wire)
+    assert all(f"LESSON_MARK_{i}" in _after_dsh(wire) for i in range(1, 6))
+    assert core._ctx_meta(PID) == {"v": 1, "level": "compact"}, "存档指标记的是真给出去的那一档"
+    assert list(out) == list(before), "键的顺序不变(desk_first 在最前, 封面那一栏在最后)"
+
+
+def test_a_reply_that_fits_keeps_the_full_card(librarian, monkeypatch):
+    out = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", _big_card())], why=200)
+    assert out["counts"]["context"]["level"] == "full"
+    assert core.CONTEXT_FULL_REPLY_MAX - 1000 < len(_wire(out)) <= core.CONTEXT_FULL_REPLY_MAX
+
+
+def test_the_fit_only_swaps_the_card_it_can_match(librarian, monkeypatch):
+    """换档从备忘里重新渲染那一版: 备忘已经是另一版了(并发的一次刚读到新的)、或者 stable 末尾对不上, 就照 full 给, 不换错;
+    什么形状的回包都不抛。"""
+    out = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", _big_card())], why=200)
+    assert out["counts"]["context"]["level"] == "full"
+    out["lessons"].append({"padding": "垫" * core.CONTEXT_FULL_REPLY_MAX})
+    moved = json.loads(json.dumps(out, ensure_ascii=False))
+    core._ctx_memo[PID] = (core.time.monotonic(), {**core._ctx_memo[PID][1], "v": 2})
+    assert core.fit_context_card(moved)["counts"]["context"]["level"] == "full"
+    core._ctx_memo.clear()
+    _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", _big_card())], why=200)
+    odd = json.loads(json.dumps(out, ensure_ascii=False))
+    odd["stable"] += "（后面又接了一段）"
+    before = odd["stable"]
+    fitted = core.fit_context_card(odd)
+    assert fitted["stable"] == before and fitted["counts"]["context"]["level"] == "full"
+    for weird in (None, [], {"counts": None}, {"counts": {"context": "ready"}}, {"counts": {"context": {"level": "full"}}}):
+        assert core.fit_context_card(weird) is weird
+
+
+def test_rule_heavy_projects_stay_compact_whatever_the_size(librarian, monkeypatch):
+    out = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", _big_card())], n=0, rules=10)
+    assert out["counts"]["context"]["level"] == "compact" and len(_wire(out)) < core.CONTEXT_FULL_REPLY_MAX
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -375,7 +471,7 @@ def test_after_the_w62_window_mapped_projects_get_the_line_too(librarian, monkey
 
 
 def test_the_line_is_off_by_default(librarian, monkeypatch):
-    """前提是 TV 的成熟度计划 #4(别的客户的卡只给结构)已经上线, 写作台看不见 TV 那边: 默认不给, 负责人确认了再打开。"""
+    """前提是 TV 的成熟度计划 #4(别的客户的卡只给结构, D-191)已经上线, 写作台看不见 TV 那边: 默认不给, 负责人确认了再打开。"""
     monkeypatch.delenv(core.CONTEXT_LIBRARIAN_ENV)
     assert core.context_librarian_on() is False
     out = _brief(_client(ctx=[_ctx_row(1, "ready", card())]))
@@ -383,21 +479,74 @@ def test_the_line_is_off_by_default(librarian, monkeypatch):
     assert not librarian.briefs[-1]["system_prompt"]
 
 
-def test_the_line_follows_the_w62_mapping_memo(librarian, monkeypatch):
-    """接没接 TV 看的是 W-62 自己那份备忘(_project_tv_ids), 定组和这一行用同一个答案(复审 12-01: 原来另起一份,
-    tv-map add 之后两份最多能差 10 分钟)。过期了、读挂了 = 不知道 = 不给。"""
+LINE = "品类：教育；人群：学生党、年轻女性"
+
+
+def test_the_line_follows_the_answer_the_borrow_layer_got(librarian, monkeypatch):
+    """这一行只看借卡那一层拿到的接没接 TV(W-62 开关开着时就是定组的那个答案): 一行都没有才给, 接了 TV、不知道都不给;
+    02-08 起接了 TV 的也给。不碰库。"""
     project = {"id": PID, "system_prompt": ""}
-    now = core.time.monotonic()
-    core._ctx_memo[PID] = (now, {"status": "ready", "v": 1, "card": card()})
-    core._project_tv_ids_memo[PID] = (now, ())
-    assert core._ctx_librarian_line(project) == "品类：教育；人群：学生党、年轻女性"
-    core._project_tv_ids_memo[PID] = (now, ("TV_SAMPLE_1",))
-    assert core._ctx_librarian_line(project) is None, "接了 TV"
-    core._project_tv_ids_memo[PID] = (now - core._PROJECT_TV_IDS_TTL_SEC - 1, ())
-    assert core._ctx_librarian_line(project) is None, "过期了: 借卡那一层定组时会重读, 这里不拿旧的"
-    del core._project_tv_ids_memo[PID]
-    assert core._ctx_librarian_line(project) is None, "不知道"
+    core._ctx_memo[PID] = (core.time.monotonic(), {"status": "ready", "v": 1, "card": card()})
+    in_window = datetime(2026, 12, 20, 6, tzinfo=timezone.utc)
+    assert core._ctx_librarian_line(project, mapped=False, now=in_window) == LINE
+    assert core._ctx_librarian_line(project, mapped=True, now=in_window) is None, "接了 TV"
+    assert core._ctx_librarian_line(project, mapped=None, now=in_window) is None, "不知道"
+    after = datetime(2027, 2, 7, 16, 0, tzinfo=timezone.utc)                  # 北京 02-08 00:00
+    assert core._ctx_librarian_line(project, mapped=True, now=after) == LINE
+    assert core._ctx_librarian_line({**project, "system_prompt": SYNTHETIC_PROMPT}, mapped=False, now=in_window) is None
     assert not hasattr(core, "_ctx_mapped") and not hasattr(core, "_ctx_mapped_memo"), "只有一份接没接 TV 的备忘"
+
+
+def test_an_answer_that_lands_after_the_timeout_does_not_give_the_line(librarian, monkeypatch):
+    """复审 r2 12-01: aw#187 起接没接 TV 那一读限时(到点就是不知道, 照单双号定组), 后台那一读晚到也照样落进备忘。原来这一行
+    另看一次备忘: 定组时还不知道、拼 brief 时备忘里已经是「没接」, 按单双号定了组的项目照样拿到这一行。现在用的是定组的
+    那一个答案。同一个答案是「没接」时照给, 组是 unmapped。"""
+    monkeypatch.setenv("DESKCORE_W62_HOLDOUT", "on")
+
+    def late(client, project_id, **kw):                  # 这一次到点了; 后台那一读紧接着落进备忘: 一行都没有
+        core._project_tv_ids_memo[str(project_id)] = (core.time.monotonic(), ())
+        return None
+    monkeypatch.setattr(core, "_project_mapped", late)
+    c = _client(ctx=[_ctx_row(1, "ready", card())])
+    _brief(c)
+    assert core.lesson_exposure(PID, ME)["holdout"]["group"] in ("give", "withhold"), "按单双号定的组"
+    assert not librarian.briefs[-1]["system_prompt"], "定组时不知道, 这一行就不给"
+    monkeypatch.setattr(core, "_project_mapped", lambda client, project_id, **kw: False)
+    _brief(c)
+    assert core.lesson_exposure(PID, ME)["holdout"]["group"] == "unmapped"
+    assert librarian.briefs[-1]["system_prompt"] == LINE
+
+
+def test_with_the_w62_switch_off_the_mapping_read_stays_inside_the_borrow_wait(librarian, monkeypatch):
+    """复审 r2 12-01: W-62 开关关着时 open_project 原来在借卡之前另读一次接没接 TV, 等的是那一读自己的 1 秒、不算在借卡那一份
+    等待里。现在这一读在借卡那一层里、等的是那一份(这里 0.1 秒): 慢的库不把 open_project 往后推; 到点了这一次不给, 后台那一读
+    落进备忘之后, 下一次给。borrow_lessons 只看备忘。"""
+    import time as _time
+    monkeypatch.setenv("DESKCORE_W62_HOLDOUT", "off")
+    monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 0.1)
+    real_map = store.tv_projects_of
+
+    def slow_map(*a, **k):                              # 只慢借卡那一层投的那一读(简报别处也读这张表, 不归这里管)
+        if core.threading.current_thread().name.startswith("tv-map-read"):
+            _time.sleep(0.6)
+        return real_map(*a, **k)
+    monkeypatch.setattr(store, "tv_projects_of", slow_map)
+    c = _client(ctx=[_ctx_row(1, "ready", card())])
+    t0 = _time.monotonic()
+    out = _brief(c)
+    assert _time.monotonic() - t0 < 0.5, "接没接那一读不在借卡那一份等待外面"
+    assert not librarian.briefs[-1]["system_prompt"], "到点了: 不知道, 不给"
+    core._project_tv_ids_running[PID].result(timeout=5)  # 后台那一读跑完, 落进备忘
+    _brief(c)
+    assert librarian.briefs[-1]["system_prompt"] == LINE
+    n = len([x for x in c.calls if x["table"] == "tv_project_map"])
+    core.borrow_lessons(c, PID, user_id=ME, flywheel_arm=out["flywheel_arm"])
+    assert librarian.briefs[-1]["system_prompt"] == LINE, "备忘里有: 和 open_project 那次发的一样"
+    clock = [core.time.monotonic() + core._PROJECT_TV_IDS_TTL_SEC + 60]
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    core.borrow_lessons(c, PID, user_id=ME, flywheel_arm=out["flywheel_arm"])
+    assert not librarian.briefs[-1]["system_prompt"], "W-62 开关关着又过了 10 分钟: 不知道, 不给"
+    assert len([x for x in c.calls if x["table"] == "tv_project_map"]) == n, "borrow_lessons 只看备忘, 不为这一行读库"
 
 
 def test_the_mapping_read_happens_only_when_the_line_is_possible(librarian):
@@ -537,6 +686,22 @@ def test_tool_stores_a_direction_given_on_its_own(tool_client):
     assert row["materials"] == "先讲适合谁，再讲方法" and row["direction"] == "先讲适合谁，再讲方法"
     out = tools.project_context(PID, materials="栖木课堂的课程资料。", _user_id=ME)
     assert out["part"] == 2 and len(tool_client.rows["project_context"]) == 1, "并进同一版"
+
+
+@pytest.mark.parametrize("status", ["pending", "ready"])
+def test_tool_keeps_a_new_direction_sent_with_materials_it_already_has(tool_client, status):
+    """复审 r2 12-01: 模型先交了资料, 用户再补一句策略方向, 模型把资料连方向再交一次 —— 原来回「之前已经收到过了…不用再贴」,
+    方向丢了。现在资料不再存, 方向记下: 还攒着的那一版改进去, 整理好的就开新的一版。"""
+    tools.project_context(PID, materials="栖木课堂的课程资料。", _user_id=ME)
+    tool_client.rows["project_context"][0]["status"] = status
+    out = tools.project_context(PID, materials="栖木课堂的课程资料。", direction="先讲适合谁，再讲方法", _user_id=ME)
+    assert out["status"] == "queued" and out["duplicate"] is True and out["direction_chars"] == 10
+    assert "策略方向（10字）记下了" in out["note"] and "不用再贴" in out["note"]
+    newest = max(tool_client.rows["project_context"], key=lambda r: r["version"])
+    assert newest["status"] == "pending" and newest["direction"] == "先讲适合谁，再讲方法"
+    assert newest["version"] == (1 if status == "pending" else 2)
+    again = tools.project_context(PID, materials="栖木课堂的课程资料。", direction="先讲适合谁，再讲方法", _user_id=ME)
+    assert again["status"] == "duplicate", "同一个方向再来一次才是真的重复"
 
 
 def test_tool_says_when_carried_parts_were_dropped(tool_client):

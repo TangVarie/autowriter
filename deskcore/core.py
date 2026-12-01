@@ -543,26 +543,29 @@ def _patterns_usage_for(project_id, user_id, k: int) -> str:
     return validated_patterns_usage(k, _daily_rotation_seed(project_id, user_id, purpose="patterns"))
 
 
-# ── 项目背景卡(2026-12-01 owner 定, docs/deskcore.md §3.45; 卡的格式和渲染在 deskcore/context.py) ───────────────────
+# ── 项目背景卡(2026-12-01 owner 定, D-193; docs/deskcore.md §3.45; 卡的格式和渲染在 deskcore/context.py) ────────────
 # 团队贴的资料由三省六部的 worker 整理成这个项目自己的背景卡, 一版一行存在 project_context(migrations/024)。这里只读:
 #   · 简报: stable = 注入防护那句 + 项目原来的 system_prompt(写作台的项目都是空的) + 渲染好的卡。项目自己的规则 ≥ 10 条用
-#     精简版(context.level_for)。counts.context = {status, v, level}; 没有任何一版(或表还没建)就不带这个键, 简报和以前
-#     一个字节都不差。卡不合格(context.validate 报问题; 出处要是那一版资料里的原文)不渲染(fail closed), status 记 invalid。
-#     校验从不抛: 一张怪卡只会被判不合格, 不会让 open_project 挂掉;
+#     精简版(context.level_for); 不到 10 条先放 full, open_project 的回包拼完之后按线上的样子量一次, 放了 full 回包太长就
+#     换成精简版(fit_context_card, 见那里)。counts.context = {status, v, level}; 没有任何一版(或表还没建)就不带这个键,
+#     简报和以前一个字节都不差。卡不合格(context.validate 报问题; 出处要是那一版资料里的原文)不渲染(fail closed), status
+#     记 invalid。校验从不抛: 一张怪卡只会被判不合格, 不会让 open_project 挂掉;
 #   · 馆员: 项目原来的 system_prompt 空着、有一版合格的卡、品类不是「其他」时, brief 里空着的 system_prompt 那一格填一行
 #     词表里的词(context.librarian_line, 「品类：教育；人群：学生党」), TV 的 _affinity 认得出品类和人群词; 卡上的事实、
 #     调性、资料原文一个字都不出去(馆员那一路经海外的中转站)。2027-02-08 之前只给没接 TV 的项目(tv_project_map 里一行都
-#     没有): 接了 TV 的项目在 W-62 两组里比, 它们发给馆员的 brief 在窗口里不能变(D-188 补)。接没接看的是 W-62 自己那份
-#     备忘(_project_tv_ids, 10 分钟), 和借卡那一刻定组用的是同一个答案: 认不出 / 备忘过期 → 不给;
-#   · _borrow_request 只看备忘、**不碰库**。open_project 在借卡之前把要看的读好(_ctx_prime_borrow: 卡的状态简报那一步刚读过,
-#     接没接 TV 读一次, 这一读算在 open_project 的回包目标里); borrow_lessons **一次库都不为这一行读**(复审 12-01: 原来
-#     备忘过期时它要读两次库, 加在 BORROW_LESSONS_WAIT_SEC 外面) —— 卡用 12 小时里最近读到的那份(同一场 open_project 读的),
-#     接没接 TV 用借卡那一层在等待里读好的那份。所以 open_project 和接着那次 borrow_lessons 发给馆员的 brief 一样
+#     没有): 接了 TV 的项目在 W-62 两组里比, 它们发给馆员的 brief 在窗口里不能变(D-188 补);
+#   · 这一行在借卡那一层(_borrow_for_brief_bounded)定一次, 填进发给馆员的那份项目行(_borrow_request 和选卡线程用的是同一份):
+#     接没接 TV 用的就是那一层定组的那个答案(_project_mapped, W-62 那份备忘, 读也在那一层的等待里) —— W-62 开关开着时
+#     认不出(读挂了 / 到点了)就照单双号定组, 这一行也就不给, 后台那一读后来落进备忘也不改这一次(复审 r2 12-01: 原来这一行
+#     另看一次备忘, 到点之后才落进来的答案会让按单双号定了组的项目照样拿到这一行)。W-62 开关关着时不定组: open_project 那一次
+#     只在这一行给得出来时才读接没接(同一个限时的读, 算在借卡那一份等待里; 原来是在借卡之前另读, 最多 1 秒、不算在那一份
+#     里), borrow_lessons 只看备忘。卡的状态这一层不读: 用 12 小时里最近读到的那份(同一场 open_project 简报那一步读的);
+#     borrow_lessons **一次库都不为卡读**(复审 12-01)。所以 open_project 和接着那次 borrow_lessons 发给馆员的 brief 一样
 #     (缓存键、并到同一次选卡的键都不变); 进程重启过、或者 W-62 的开关关着又过了 10 分钟, borrow_lessons 那一次就不带这一行;
 #   · 存档那一行指标里记这一场简报里的卡是哪一版、哪一档(_commit_side_meta 的 context 块), 只有版本号和档位; 最近那次
 #     简报没带卡(退掉了、不合格了、开关关了)就清掉, 不拿旧的充数;
 #   · 两个开关: DESKCORE_CONTEXT_CARD(默认开; =0 简报不带卡, 和这一节之前一字不差), DESKCORE_CONTEXT_LIBRARIAN(**默认关**,
-#     =1 才给馆员那一行): 那一行会让同品类的卡多借一些, 前提是成熟度计划 #4(别的客户的卡只给结构)已经在 TV 上线 ——
+#     =1 才给馆员那一行): 那一行会让同品类的卡多借一些, 前提是成熟度计划 #4(别的客户的卡只给结构, D-191)已经在 TV 上线 ——
 #     TV 那边的事写作台看不见, 所以默认关着, 负责人确认 #4 上线了再打开。
 #   · 写作台一次模型都不调, 这里也不。读挂了只记异常类型, 简报照给。
 CONTEXT_CARD_ENV = "DESKCORE_CONTEXT_CARD"
@@ -587,7 +590,7 @@ def context_card_on() -> bool:
 
 
 def context_librarian_on() -> bool:
-    """给馆员那一行的开关, **默认关**(见上面那段: 前提是 TV 的成熟度计划 #4 已经上线)。"""
+    """给馆员那一行的开关, **默认关**(见上面那段: 前提是 TV 的成熟度计划 #4(别的客户的卡只给结构, D-191)已经上线)。"""
     return _switch_on(CONTEXT_LIBRARIAN_ENV, "0")
 
 
@@ -697,39 +700,109 @@ def _ctx_memo_card(pid: str, max_age: float) -> dict | None:
     return hit[1]
 
 
-def _ctx_prime_borrow(client, project: dict) -> None:
-    """open_project 借卡之前, 把 _borrow_request 要看的读进备忘: 卡的状态简报那一步刚读过(这里只看备忘), 还在「只给没接
-    TV 的」那一段时读一次接没接 TV(_project_tv_ids, W-62 那份备忘; 开关开着时借卡那一层本来也要读, 这里先读了它就不再读)。
-    只在这一行给得出来时才读。**不抛**。borrow_lessons 不调它(见上面那段)。"""
+def _ctx_line_card(project: dict) -> dict | None:
+    """馆员那一行给得出来时, 这一行要用的卡的状态(备忘里 CONTEXT_LINE_TTL_SEC 以内读到的、合格的、品类不是「其他」的);
+    给不出 → None。不读库。"""
+    if not _ctx_line_wanted(project):
+        return None
+    state = _ctx_memo_card(str(project.get("id")), CONTEXT_LINE_TTL_SEC)
+    if not state or state.get("status") != "ready" or context.librarian_line(state.get("card")) is None:
+        return None
+    return state
+
+
+def _ctx_line_needs_mapping(project: dict, now: datetime | None = None) -> bool:
+    """W-62 开关关着时, open_project 借卡那一层要不要为馆员那一行读一次接没接 TV: 这一行给得出来、还在「只给没接 TV 的」
+    那一段。**不抛**(出了意外就是不读, 那一行也就不给)。"""
     try:
-        if not _ctx_line_wanted(project) or not _ctx_unmapped_only():
-            return
-        state = _ctx_memo_card(str(project.get("id")), CONTEXT_MEMO_TTL_SEC)
-        if state and state.get("status") == "ready" and context.librarian_line(state.get("card")) is not None:
-            _project_tv_ids(client, project.get("id"))
+        return _ctx_unmapped_only(now) and _ctx_line_card(project) is not None
     except Exception as exc:                            # noqa: BLE001 — 只是少那一行
-        logger.debug("context prime skipped (%s)", type(exc).__name__)
+        logger.debug("context line mapping check skipped (%s)", type(exc).__name__)
+        return False
 
 
-def _ctx_librarian_line(project: dict) -> str | None:
-    """发给馆员的那一行(见上面那段)。只看备忘、不碰库: 卡用 CONTEXT_LINE_TTL_SEC 里最近读到的那份; 还在「只给没接 TV 的」
-    那一段时, 接没接 TV 只认 W-62 那份备忘里没过期的答案(和借卡那一刻定组用的是同一个), 认不出就不给。**不抛**。"""
+def _ctx_mapping_from_memo(project_id) -> bool | None:
+    """W-62 那份备忘(_project_tv_ids_memo)里这个项目接没接 TV: 接了 True、一行都没有 False、没有 / 过期了 None。
+    不读库, 也不投后台那一读(borrow_lessons 在 W-62 开关关着时用; 见上面那段)。"""
+    pid = str(project_id or "").strip()
+    with _project_tv_ids_lock:
+        hit = _project_tv_ids_memo.get(pid)
+    if hit is None or time.monotonic() - hit[0] >= _PROJECT_TV_IDS_TTL_SEC:
+        return None
+    return bool(hit[1])
+
+
+def _ctx_librarian_line(project: dict, *, mapped: bool | None, now: datetime | None = None) -> str | None:
+    """发给馆员的那一行(见上面那段)。不碰库: 卡用 CONTEXT_LINE_TTL_SEC 里最近读到的那份。还在「只给没接 TV 的」那一段时
+    (``now`` 是借卡那一层定组的那一刻), 只在 ``mapped`` 是 False 时给 —— ``mapped`` 是借卡那一层拿到的答案(W-62 开关开着时
+    就是定组用的那一个); 接了 TV(True)、不知道(None)都不给。**不抛**。"""
     try:
-        if not _ctx_line_wanted(project):
+        state = _ctx_line_card(project)
+        if state is None:
             return None
-        pid = str(project.get("id"))
-        state = _ctx_memo_card(pid, CONTEXT_LINE_TTL_SEC)
-        if not state or state.get("status") != "ready":
-            return None
-        if _ctx_unmapped_only():
-            with _project_tv_ids_lock:
-                hit = _project_tv_ids_memo.get(pid)
-            if hit is None or time.monotonic() - hit[0] >= _PROJECT_TV_IDS_TTL_SEC or hit[1]:
-                return None                             # 不知道 / 过期了 / 接了 TV: 不给
+        if _ctx_unmapped_only(now) and mapped is not False:
+            return None                                 # 不知道 / 接了 TV: 不给
         return context.librarian_line(state.get("card"))
     except Exception as exc:                            # noqa: BLE001
         logger.debug("context librarian line skipped (%s)", type(exc).__name__)
         return None
+
+
+# open_project 回包放不放得下 full 卡(复审 r2 12-01)。卡用哪一档原来只看项目规则有几条(≥ 10 条用精简版), 可规则少的新项目
+# 回包并不短: 借到的经验卡一张就上千字, 生产里一个一条规则都没有的项目头一天的 open_project 回包就有 7.5k~8.7k 字(calllog 的
+# 紧凑 JSON), 再加一张 full 卡(约 1.2k)就过了 DSH 的 8192 —— DSH 只留头 4096 + 尾 1024, 中间那一段(p1、正反案例、中间
+# 几张经验卡)写手模型整段看不见。所以 open_project 的回包拼完之后(tools 层: edit_digest / skill_update / desk_first 都加上了)
+# 按线上的样子量一次: FastMCP 把工具结果写成 indent=2 的 JSON(mcp 的 func_metadata 用 pydantic_core.to_json(..., indent=2)),
+# 比 calllog 量的紧凑 JSON 长约 6%。带的是 full 卡、量出来超过 CONTEXT_FULL_REPLY_MAX 就换成精简版(≤ 500 字, 必带的
+# 是品类人群、前 5 条事实和全部红线)。7800 和 DISTILL_RESULT_BUDGET_CHARS 同一个账: 8192 留 392 字给 FastMCP 的外壳和
+# 量法的细差(json.dumps 和 pydantic 的)。精简版不再往下换: 不带卡的回包本来就过了 8192 的, 卡在头 4096 里照样看得见。
+CONTEXT_FULL_REPLY_MAX = 7800
+
+
+def _reply_wire_chars(out) -> int | None:
+    """回包按线上的样子(indent=2 的 JSON, 非 ASCII 原样)有多少字。量不出来回 None。"""
+    try:
+        return len(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def fit_context_card(out):
+    """open_project 的回包拼完之后调(tools 层, 见 CONTEXT_FULL_REPLY_MAX 那段): 简报里带的是 full 卡、整个回包按线上的样子量
+    超过 CONTEXT_FULL_REPLY_MAX, 就把 stable 末尾那段卡换成精简版, counts.context.level 和存档那一行指标(_ctx_shown)跟着改成
+    compact。卡从进程里的备忘重新渲染(简报那一步读的那份); 备忘里的已经不是这一版(并发的另一次刚读到新的一版)、渲染出来和
+    stable 末尾对不上, 就不换。别的情形(没带卡、带的是精简版、量得下、量不出来)原样回。**不抛**: 出了意外就是不换。"""
+    try:
+        counts = out.get("counts") if isinstance(out, dict) else None
+        ctx = counts.get("context") if isinstance(counts, dict) else None
+        if not isinstance(ctx, dict) or ctx.get("status") != "ready" or ctx.get("level") != context.FULL:
+            return out
+        size = _reply_wire_chars(out)
+        if size is None or size <= CONTEXT_FULL_REPLY_MAX:
+            return out
+        pid = str(out.get("project_id") or "").strip()
+        state = _ctx_memo_card(pid, CONTEXT_LINE_TTL_SEC)
+        if not state or state.get("status") != "ready" or state.get("v") != ctx.get("v"):
+            logger.info("context card kept full: memo moved on (project=%s reply=%d)", pid, size)
+            return out
+        kw = {"version": state.get("v"), "built_at": state.get("ready_at")}
+        full = context.render(state.get("card"), context.FULL, **kw)
+        compact = context.render(state.get("card"), context.COMPACT, **kw)
+        stable = out.get("stable")
+        if not (full and compact and isinstance(stable, str) and stable.endswith(full)):
+            logger.info("context card kept full: stable does not end with it (project=%s reply=%d)", pid, size)
+            return out
+        out["stable"] = stable[:len(stable) - len(full)] + compact
+        ctx["level"] = context.COMPACT
+        with _ctx_lock:
+            hit = _ctx_shown.get(pid)
+            if hit is not None and hit[1].get("v") == ctx.get("v"):
+                _ctx_shown[pid] = (hit[0], {**hit[1], "level": context.COMPACT})
+        logger.info("context card compacted to fit the reply (project=%s v=%s reply=%d>%d)", pid, ctx.get("v"), size,
+                    CONTEXT_FULL_REPLY_MAX)
+    except Exception as exc:                            # noqa: BLE001 — 换不了就照 full 给, 不能碰简报
+        logger.debug("context card fit skipped (%s)", type(exc).__name__)
+    return out
 
 
 # project_context 工具(§3.45)回给写手模型的几句。资料原文从不进回包和日志。
@@ -753,13 +826,18 @@ CONTEXT_DROPPED_TAIL = ("另外：一版最多 4 段、40000 字，上一版资�
                         "里面有以后都要守的（比如客户的禁用说法），请用户点出来记成规则（record_rule）；还要用的资料让用户挑出来再贴一次。")
 # 只给了策略方向、没有资料(复审 12-01: 原来走成「读卡」, 方向悄悄丢了): 方向本身就是用户给的原文, 当一段资料存, 同时记进 direction
 CONTEXT_DIRECTION_ONLY_NOTE = "策略方向收到{n}字，背景卡几分钟后按它重新整理，以后打开这个项目会带上；这一场照用户说的方向写。"
+# 同一份资料带着新的策略方向再交一次(复审 r2 12-01: 原来回「不用再贴」, 方向悄悄丢了): 资料不再存, 方向记下(store 回执的
+# new_direction)
+CONTEXT_DUPLICATE_DIRECTION_NOTE = ("这一段资料之前已经收到过了，不用再贴；这次给的策略方向（{n}字）记下了，背景卡几分钟后按它重新整理，"
+                                    "以后打开这个项目会带上；这一场照用户说的方向写。")
 
 
 def project_context(client, project_id: str, *, materials: str = "", direction: str = "",
                     user_id: str | None = None) -> dict:
     """project_context 工具的身体(§3.45)。带 ``materials``: 存一段资料(store.insert_context_part), 回收到几个字、第几段、
     状态和一句给写手的话(为了放下这一段丢了上一版最早的几段时, 多一个 ``dropped_parts`` 并在那句话里说清楚); 只带
-    ``direction``: 方向本身当一段资料存、同时记进 direction(不悄悄丢); 都不带: 读这个项目现在的卡(不走备忘, 现读), 回状态、
+    ``direction``: 方向本身当一段资料存、同时记进 direction(不悄悄丢); 资料是重复的、方向是新的: 资料不再存, 方向记下
+    (status queued, ``duplicate`` 和 ``direction_chars``; 复审 r2 12-01); 都不带: 读这个项目现在的卡(不走备忘, 现读), 回状态、
     版本、给人看的全文(show ≤ 4000 字)和资料没写的那几样。归属照常校验。资料原文只进库; 回包和日志里只有数。
 
     异常: ``store.ContextInputError`` 原样上抛(工具层映成 400)。存不上的两种 —— 表还没建、同一个项目几次撞上 —— 回
@@ -785,11 +863,18 @@ def project_context(client, project_id: str, *, materials: str = "", direction: 
                            pid, len(text))
             return {"status": "not_stored", "received_chars": len(text),
                     "note": CONTEXT_NOT_STORED_NOTE.format(why="写作台这边还没准备好", then="已记下，不用重试")}
-        if r.get("duplicate"):
+        if r.get("duplicate") and not r.get("new_direction"):
             return {"status": "duplicate", "duplicate": True, "received_chars": r["received_chars"],
                     "version": r.get("version"), "note": CONTEXT_DUPLICATE_NOTE.format(v=r.get("version"))}
+        if r.get("new_direction"):
+            note = CONTEXT_DUPLICATE_DIRECTION_NOTE.format(n=len(direction.strip()))
+        else:
+            note = (CONTEXT_DIRECTION_ONLY_NOTE if direction_only else CONTEXT_STORED_NOTE).format(n=r["received_chars"])
         out = {"status": "queued", "received_chars": r["received_chars"], "part": r["part"], "version": r.get("version"),
-               "note": (CONTEXT_DIRECTION_ONLY_NOTE if direction_only else CONTEXT_STORED_NOTE).format(n=r["received_chars"])}
+               "note": note}
+        if r.get("new_direction"):
+            out["duplicate"] = True                     # 资料是重复的(没再存), 存下的是方向
+            out["direction_chars"] = len(direction.strip())
         if r.get("dropped"):
             out["dropped_parts"] = r["dropped"]
             out["note"] += CONTEXT_DROPPED_TAIL.format(n=r["dropped"])
@@ -1019,9 +1104,6 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # ⚠️ 这一段的失败**不能**影响简报: P0 已经拿到了, 卡借不到只是少点参考。
     # fetch_flywheel_lessons 本身绝不抛, 但 build_brief / 其它意外仍兜一层 ——
     # 兜住之后照样留痕(status.state=error + WARN 日志), 不吞成看似成功。
-    # 给馆员的那一行(§3.45)要看的备忘先读好(_borrow_request 不碰库); 这一读算在 open_project 的回包目标里(借卡等多久按
-    # started 剩下的算)。borrow_lessons 不读(复审 12-01), 见 _ctx_librarian_line
-    _ctx_prime_borrow(client, project)
     borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started, client=client,
                                          rules=rules_v)
     out["lessons"] = borrowed["lessons"]
@@ -12219,16 +12301,13 @@ def _lessons_log(state, n, err) -> dict:
 
 def _borrow_request(project: dict, delta: dict | None, arm: str) -> dict:
     """发给馆员的那份 brief: 项目行 + 本次 delta(多余的键丢掉, librarian_client.build_brief 只认契约里那几个)+ 臂。
-    _borrow_for_brief 发的、_borrow_running_key 取摘要的是同一份。会抛(build_brief 的意外), 调用方各自兜。"""
+    _borrow_for_brief 发的、_borrow_running_key 取摘要的是同一份。项目背景卡给馆员的那一行(§3.45)不在这里查: 借卡那一层
+    (_borrow_for_brief_bounded)定好了就填进它交下来的项目行的 system_prompt。会抛(build_brief 的意外), 调用方各自兜。"""
     delta = delta or {}
     brief = librarian_client.build_brief(project, **{k: (delta.get(k) or "") for k in _BORROW_DELTA_KEYS if delta.get(k)})
     brief["consumer"] = "deskcore"
     # 显式带 explore 才参与分臂 (TV 那边不带这个键的老消费方不下发规律)
     brief["explore"] = arm == "explore"
-    # 项目背景卡(§3.45): 项目原来的 system_prompt 空着时, 那一格填一行品类和人群的词表词(只看备忘, 不碰库; 见 _ctx_librarian_line)
-    line = _ctx_librarian_line(project)
-    if line:
-        brief["system_prompt"] = line
     return brief
 
 
@@ -12425,9 +12504,20 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     entered = time.monotonic() if budget is None or started is None else started
     limit = (_brief_borrow_budget(started) if budget is None
              else max(0.0, float(budget) - (time.monotonic() - entered)))
-    mapped = _project_mapped(client, project.get("id"), wait=limit) if learned_holdout_on() else None
+    # 项目背景卡给馆员的那一行(§3.45)也看这个答案: W-62 开关关着时不定组, 只有 open_project 那一次、这一行给得出来时才为它
+    # 读(同一个限时的读), 别的时候只看 W-62 那份备忘(不读库)
+    holdout = learned_holdout_on()
+    if holdout or (budget is None and _ctx_line_needs_mapping(project)):
+        mapped = _project_mapped(client, project.get("id"), wait=limit)
+    else:
+        mapped = _ctx_mapping_from_memo(project.get("id"))
     group_at = _utcnow()                                # 组定下来的那一刻(接没接那一读之后), 留痕的 w62_at 记的就是它
-    group, day = _learned_group_now(mapped=mapped, now=group_at)
+    group, day = _learned_group_now(mapped=mapped if holdout else None, now=group_at)
+    # 那一行在这里定一次, 填进发给馆员的项目行(选卡线程、并到同一次选卡的键用的都是这一份): 窗口里只给 mapped 是 False 的 ——
+    # W-62 开关开着时就是上面定成 unmapped 的那一个答案, 后台那一读到点之后才落进备忘也不改这一次(复审 r2 12-01)
+    line = _ctx_librarian_line(project, mapped=mapped, now=group_at)
+    if line:
+        project = {**project, "system_prompt": line}
     if budget is None:
         budget = wait = _brief_borrow_budget(started)
     else:

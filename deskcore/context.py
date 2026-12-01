@@ -7,7 +7,8 @@
 
   · ``validate(card)``       这张卡能不能用。回问题清单, 空的才算合格。问题清单里只有字段路径和固定的词, 没有卡上的字。
   · ``render(card, level)``  放进简报 stable 层的那段话。``full`` ≤ 1200 字; ``compact`` ≤ 500 字(项目规则 ≥ 10 条时用,
-                             见 ``level_for``); ``show`` ≤ 4000 字(用户问「写作台对这个项目知道什么」时给的那份)。
+                             见 ``level_for``; open_project 的回包放了 full 太长时 core.fit_context_card 也换成它);
+                             ``show`` ≤ 4000 字(用户问「写作台对这个项目知道什么」时给的那份)。
                              卡不合格回 None —— **fail closed**: 不合格的卡一个字都不进简报。
   · ``librarian_line(card)`` 发给馆员的那一行: 只有 TV 词表里的品类词和人群词。事实、调性、资料里的任何一句都不出去。
   · ``category_for(card)``   卡上的品类(TV 词表的 14 个之一; 「其他」不算, 回 None)。
@@ -516,7 +517,8 @@ def _assemble(card: dict, level: str, *, version, day: str, must_only: bool = Fa
 
 
 def level_for(project_rule_count) -> str:
-    """简报里用哪一档: 项目自己的规则(scope=project)≥ 10 条用 compact, 否则 full。"""
+    """简报里先用哪一档: 项目自己的规则(scope=project)≥ 10 条用 compact, 否则 full。full 只是先放着: open_project 的回包拼完
+    之后按线上的样子量, 太长就换成 compact(core.fit_context_card)。"""
     try:
         n = int(project_rule_count or 0)
     except (TypeError, ValueError):

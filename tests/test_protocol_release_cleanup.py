@@ -321,7 +321,8 @@ def _server_texts() -> dict[str, str]:
                   "DESK_FIRST_POSTS", "DESK_FIRST_COMMENTS", "ANGLES_NOT_DRAWN_NOTE", "CONTEXT_NEXT"):
         texts[f"tools.{const}"] = getattr(T, const)
     # 项目背景卡(2026-12-01, §3.45): project_context 回给模型的几句
-    for const in ("CONTEXT_STORED_NOTE", "CONTEXT_DUPLICATE_NOTE", "CONTEXT_NOT_STORED_NOTE", "CONTEXT_UPDATING_TAIL"):
+    for const in ("CONTEXT_STORED_NOTE", "CONTEXT_DUPLICATE_NOTE", "CONTEXT_NOT_STORED_NOTE", "CONTEXT_UPDATING_TAIL",
+                  "CONTEXT_DROPPED_TAIL", "CONTEXT_DIRECTION_ONLY_NOTE", "CONTEXT_DUPLICATE_DIRECTION_NOTE"):
         texts[f"core.{const}"] = getattr(core, const)
     for k, v in core.CONTEXT_READ_NOTES.items():
         texts[f"core.CONTEXT_READ_NOTES[{k}]"] = v

@@ -339,7 +339,8 @@ def project_context(project_id: str, materials: str = "", direction: str = "",
     返回:
       · 带 materials: ``received_chars``(收到几个字: 和用户贴的对一下, 少了很多说明没传全, 把漏的那段再交一次)、
         ``part``(这一版里第几段)、``status``(queued 是收下了、排着整理; not_stored 是这次没存上)、``version``、``note``。
-        把 ``note`` 原样告诉用户一次, 接着照常写。``duplicate`` 是 true: 这一段之前收到过了, 不用再贴。有
+        把 ``note`` 原样告诉用户一次, 接着照常写。``duplicate`` 是 true: 这一段之前收到过了, 不用再贴(这次带了新的
+        direction 时方向照样记下, ``status`` 是 queued)。有
         ``dropped_parts``: 一版放不下, 上一版资料里最早的几段这一版没带上 —— ``note`` 里说了怎么办, 照它告诉用户。
       · 不带 materials: ``status``(none 还没有 / pending、building 在整理 / ready 有卡 / failed 没整理成 /
         invalid 这一版没通过检查 / unavailable 这次读不到)、``version``、``card``(ready 时给人看的全文)、``gaps``
@@ -573,7 +574,9 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 封面那一栏(有才有)排在整个回包的最后: 上面几步还会往后加键(edit_digest / skill_update), 所以在这里再挪一次
     # edit_digest / skill_update 是这一层才加的, 尾巴上那两栏要在这里再挪一次(见 core.build_writing_brief 的末尾)
     out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
-    return covernote.move_last(out, "lessons_cover_note")
+    out = covernote.move_last(out, "lessons_cover_note")
+    # 项目背景卡(§3.45): 回包到这里才拼完。带的是 full 卡、按线上的样子(indent=2)量太长就换成精简版, 免得 DSH 把中间那一段裁掉
+    return core.fit_context_card(out)
 
 
 def draw_angles(project_id: str, n: int, avoid_days: int = 30,
