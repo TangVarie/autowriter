@@ -3,4 +3,7 @@
 # 上限锁到下一个 major(与 R-017 同理念: 防 fresh install 拉到 breaking major)。
 fastapi>=0.110,<1.0
 uvicorn[standard]>=0.29,<1.0
+# S-23(2026-12): httptools 是 uvicorn[standard] 要的。原来锁文件里「via streamlit」顺带钉着, streamlit 1.66.1 不再要它, 它就从
+# 锁里掉了; 不在这里钉的话每次部署按 uvicorn 的下限现解。钉在线上一直在用的这一版(12-01 两个服务的构建日志都是 0.8.0)。
+httptools==0.8.0
 mcp==1.30.0

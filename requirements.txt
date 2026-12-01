@@ -19,7 +19,14 @@ supabase>=2.0.0,<3.0
 python-docx>=1.0.0,<2.0
 openpyxl>=3.1.0,<4.0
 requests>=2.31.0,<3.0
-Pillow>=10.0.0,<13.0
+# S-23(2026-12): Pillow 12.3.0 在 OSV 上有 62 条(有 CRITICAL), 升到 13.0.0。13 要 Python >= 3.11(CI 3.11; Railway 上
+# deskcore 构建用 3.12、tv-sync cron 用 3.13)。1.66.1 之前的 streamlit 都声明 pillow<13, 所以 streamlit 同一个提交里从 1.57.0
+# 升到 1.66.1 —— 违反上面「一次只升一个」, 是被 streamlit 的上限逼的; 锁文件里 streamlit 不再要的 httptools 由
+# deskcore/requirements.txt 自己钉。锁的重新生成(头两行不变):
+#   uv pip compile requirements.txt -o requirements.lock -P pillow==13.0.0 -P streamlit==1.66.1 --python-version 3.11 \
+#     --custom-compile-command "uv pip compile requirements.txt -o requirements.lock"
+# tests/test_dependency_pins.py 钉住这几个版本。
+Pillow>=10.0.0,<14.0
 extra-streamlit-components>=0.1.70,<1.0
 # 审计 SUP-003: dedup 的成批余弦走矩阵乘。numpy 本来就是 streamlit 的传递
 # 依赖(requirements.lock 里已经有), 这里【显式】声明是因为 dedup 属于查重硬闸
