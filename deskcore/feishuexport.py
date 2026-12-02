@@ -603,7 +603,8 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             logger.warning("export_to_feishu: 飞书这一步没成 (project=%s step=%s kind=%s code=%s request_id=%s in_doubt=%s "
                            "added_columns=%d): %s", pid[:8], exc.step, exc.kind, exc.code, exc.request_id or "-",
                            exc.in_doubt, len(added), exc.detail or "-")
-            # 建行那一步「可能已经建进去了」(发出去了没拿到能认的回答 / 飞书回的是可能其实写进去了的码): 照不确定说
+            # 建行那一步「可能已经建进去了」(发出去了没拿到能认的回答 / 飞书回的是可能其实写进去了的码 / 前一次是这样、重发
+            # 拿到的是权限这类说明不了前一次的明确错误): 照不确定说。feishu_kind / feishu_code 照旧是最后那一次回的
             in_doubt = step == "batch_create" and exc.in_doubt
             if in_doubt:
                 _record_pending(client, pid, todo, t8, at)      # 记不上照旧往下走(回的还是下面这个结果)

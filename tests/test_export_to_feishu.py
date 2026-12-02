@@ -15,6 +15,8 @@
      让模型先原样把那一组再导一次的结果; 原样再导成了记录就清掉; 换了目标表、试跑不拦; 记录写不上时照原来的结果回。
   8. 2026-12-02 复审(三): 悬着的那一条里 version id 照送去的先后记, 照它重导时表里这一组行的先后不变; 引导重导的那一句
      要模型把第 ① 步建了哪几篇也转告用户。
+  9. 2026-12-02 复审(四): 建行的前一次可能已经发到了、重发拿到的是权限这类明确的错误时, 不确定留着(照「不确定」说、记
+     悬着的提交); 说明得了前一次的只有成了和幂等键重复。第一次就拿到明确的错误、读表头 / 取 token 那两步的照旧。
 
 全部是合成的项目、稿子、表标识和凭证; 飞书是一个假的传输层(内存里的一张表), 不联网。
 """
@@ -834,6 +836,110 @@ def test_the_two_steps_are_for_the_model_and_the_writer_hears_one_plain_sentence
     assert not [w for w in ("幂等", "version", "retry", "id", "台账") if w in said], "工程细节不念给写手"
     for must in ("pending_first", "retry_version_ids", "分四种"):
         assert must in T.export_to_feishu.__doc__, must
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6c · 重发拿到一个明确的错误, 前一次留下的不确定不能丢(2026-12-02 复审(四))
+# ══════════════════════════════════════════════════════════════════════
+
+NO_PERMISSION = {"code": 1254302, "msg": f"RolePermNotAllow for table {TABLE_ID}"}
+
+
+@pytest.mark.parametrize("reply, kind", [
+    (NO_PERMISSION, feishu.KIND_PERMISSION),
+    ({"code": 99991663, "msg": "token expired"}, feishu.KIND_AUTH),
+    ({"code": 1254041, "msg": "TableIdNotFound"}, feishu.KIND_NOT_FOUND),
+    ({"code": 4242424, "msg": "something new"}, feishu.KIND_OTHER),
+])
+def test_a_definite_error_on_the_resend_does_not_turn_a_create_that_may_have_landed_into_not_exported(
+        fs, caplog, reply, kind):
+    """建行的第一次请求其实建进去了、回答丢了; 重发的那一次回的是权限这类明确的错误。重发的回答说明不了第一次的结果: 原来报成
+    「这次没有导出、可以照旧自己贴」, 不记悬着的提交, 之后换一组有重叠的再导, 重叠的那一篇又建了一行。"""
+    db = _db()
+    fs.script["batch_create"] = ["land_then_raise", reply]
+    with caplog.at_level(logging.DEBUG):
+        first = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert first["ok"] is False and first["status"] == "feishu_error" and first["created"] == 0
+    assert len(fs.records) == 2 and fs.n("batch_create") == 2 and _ledger(db) == {}, "行其实已经在表里"
+    # 建列成了、建行不确定: 「不确定」的那一句后面照旧跟着「列已经建好」
+    assert first["message"] == fx.MSG_FEISHU_IN_DOUBT + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert "没有导出" not in first["message"] and first["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert first["next_step"] == fx.RETRY_NEXT_STEP and "照旧" not in first["next_step"], "不叫用户先手贴"
+    assert first["feishu_kind"] == kind and first["feishu_code"] == reply["code"], "重发那一次回的码照样给负责人"
+    assert "in_doubt=True" in caplog.text and f"code={reply['code']}" in caplog.text
+    assert _pending(db) == [_held(VERS[:2])], "记成一条悬着的提交"
+    _no_secrets(json.dumps(first, ensure_ascii=False), caplog.text, json.dumps(_batch(db)["params"], ensure_ascii=False))
+    # 之后换一组有重叠的: 被拦, 一行不建; 照引导原样再导那一组, 飞书按幂等键认出来; 再导这次要的, 每一版只有一行
+    held = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == VERS[:2] and len(fs.records) == 2
+    step1 = _export(db, version_ids=held["retry_version_ids"])
+    assert step1["status"] == "already_submitted" and len(fs.records) == 2 and _pending(db) == []
+    step2 = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert step2["status"] == "exported" and step2["created"] == 1 and step2["skipped"] == 1
+    assert sorted(r["fields"]["_source_autowriter_version_id"] for r in fs.records) == sorted(VERS), "每一版只有一行"
+
+
+def test_a_permission_error_on_the_first_try_is_still_a_plain_no_and_leaves_nothing_pending(fs):
+    """没有前一次: 第一次就被权限挡在门外。照旧是明确的权限话术(不重发、不说「不确定」), 不记悬着的提交, 之后换一组的照常导。"""
+    db = _db()
+    fs.script["batch_create"] = [NO_PERMISSION]
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_PERMISSION
+    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert "不确定" not in out["message"] and out["next_step"] == fx.FAIL_NEXT_STEP
+    assert fs.records == [] and fs.n("batch_create") == 1, "明确的错误不重发"
+    assert _pending(db) == [] and _ledger(db) == {}
+    after = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert after["status"] == "exported" and after["created"] == 2 and len(fs.records) == 2, "没有悬着的, 换一组照常导"
+
+
+@pytest.mark.parametrize("first, second, kind, in_doubt", [
+    # 前一次可能已经发到了 → 重发拿到的说明不了那一次: 不确定留着
+    ("land_then_raise", NO_PERMISSION, feishu.KIND_PERMISSION, True),
+    (TimeoutError("read timed out"), {"code": 1254045, "msg": "FieldNameNotFound"}, feishu.KIND_FIELD, True),
+    ((502, None), {"code": 99991663, "msg": "token expired"}, feishu.KIND_AUTH, True),
+    ((504, {"code": 1255040, "msg": "request timeout"}), {"code": 1254040, "msg": "BaseTokenNotFound"},
+     feishu.KIND_NOT_FOUND, True),
+    ({"code": 1254002, "msg": "Fail"}, {"code": 4242424, "msg": "something new"}, feishu.KIND_OTHER, True),
+    ("land_then_raise", {"code": 1254291, "msg": "Write conflict"}, feishu.KIND_BUSY, True),      # 这一种原来就留着
+    # 重发的回答说明了那一次: 幂等键重复 = 那一次提交成过(假飞书自己认出来的)
+    ("land_then_raise", None, feishu.KIND_DUPLICATE, False),
+    # 前一次是明说没写的(写冲突 / 限流), 重发拿到明确的错误或者又是明说没写: 没有悬念
+    ({"code": 1254291, "msg": "Write conflict"}, NO_PERMISSION, feishu.KIND_PERMISSION, False),
+    ((429, {"code": 1254290, "msg": "TooManyRequest"}), {"code": 1254291, "msg": "Write conflict"},
+     feishu.KIND_BUSY, False),
+])
+def test_what_the_resend_leaves_of_the_doubt_about_the_first_request(fs, first, second, kind, in_doubt):
+    table = feishu.Bitable(APP_ID, APP_SECRET, APP_TOKEN, TABLE_ID)
+    fs.script["batch_create"] = [first] + ([second] if second is not None else [])
+    with pytest.raises(feishu.FeishuError) as exc:
+        table.batch_create([{"fields": {CONTENT: "示例"}}], client_token=feishu.idempotency_key("示例的一组"))
+    assert (exc.value.kind, exc.value.in_doubt) == (kind, in_doubt) and fs.n("batch_create") == 2
+    _no_secrets(str(exc.value), exc.value.detail)
+
+
+def test_a_step_that_is_never_resent_reports_its_only_reply_as_before(fs):
+    """建列没有幂等键, 不重发: 走不到第二次, 明确的错误照旧不带 in_doubt。"""
+    table = feishu.Bitable(APP_ID, APP_SECRET, APP_TOKEN, TABLE_ID)
+    fs.script["create_field"] = [NO_PERMISSION]
+    with pytest.raises(feishu.FeishuError) as exc:
+        table.create_field("示例列", feishu.TYPE_TEXT)
+    assert exc.value.kind == feishu.KIND_PERMISSION and exc.value.in_doubt is False and fs.n("create_field") == 1
+
+
+@pytest.mark.parametrize("step, reply, kind", [
+    ("token", {"code": 10003, "msg": "invalid param"}, feishu.KIND_AUTH),
+    ("fields", {"code": 91403, "msg": "Forbidden"}, feishu.KIND_PERMISSION),
+])
+def test_doubt_about_a_read_is_never_reported_as_doubt_about_the_rows(fs, step, reply, kind):
+    """取 token、读表头也会重发: 第一次没连上、第二次回明确的错误时, 抛出来的错误上带着 in_doubt(请求可能到过飞书), 但这两步
+    什么都不写 —— 照旧是那一类明确的话术, 不说「不确定建进去没有」, 不记悬着的提交。"""
+    db = _db()
+    fs.script[step] = [ConnectionError("connection reset"), reply]
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "feishu_error" and out["feishu_kind"] == kind and out["feishu_step"] == step
+    assert out["message"] == fx.MSG_FEISHU[kind] and out["next_step"] == fx.FAIL_NEXT_STEP
+    assert fs.n(step) == 2 and fs.n("batch_create") == 0 and fs.records == [] and _pending(db) == []
 
 
 # ══════════════════════════════════════════════════════════════════════

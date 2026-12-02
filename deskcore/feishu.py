@@ -69,7 +69,8 @@ _MAYBE_DONE = frozenset({1254002, 1255001, 1255040})
 class FeishuError(RuntimeError):
     """飞书这一步没成。``str()`` 里只有步骤、错误码和归类(进日志、进回包都安全); 飞书回的 msg 在 ``detail`` 里, 已经把
     凭证和表标识换成了 ***、截到 200 字, 只给日志用。``in_doubt``: 请求可能已经发到了飞书、做没做成说不准(发出去了没拿到
-    能认的回答, 或者回的是 ``_MAYBE_DONE`` 里的码); 这一步是写的话, 调用方不能说成「没写进去」。"""
+    能认的回答, 或者回的是 ``_MAYBE_DONE`` 里的码; 重发之前的那一次是这样、重发拿到的又不是成了 / 幂等键重复的, 也算 ——
+    这时 ``kind`` / ``code`` 是重发那一次回的); 这一步是写的话, 调用方不能说成「没写进去」。"""
 
     def __init__(self, step: str, kind: str, *, code: int = -1, detail: str = "", request_id: str = "",
                  in_doubt: bool = False):
@@ -171,7 +172,12 @@ class Bitable:
                 continue
             # 不认识的业务码配着 HTTP 429 / 5xx(限流、网关那一层)也归 busy: 过一会儿再来, 不说成「不用重试」
             kind = _KINDS.get(code, KIND_BUSY if transient else KIND_OTHER)
-            doubt = code in _MAYBE_DONE or (kind == KIND_BUSY and (maybe_sent or status >= 500))
+            # 前一次可能已经发到了(maybe_sent)之后, 这一次的回答只要说明不了那一次的结果, 不确定就留着(2026-12-02 复审(四):
+            # 原来只有 busy 才留 —— 重发拿到权限 / 凭证 / 找不到这类明确的错误时成了「没写进去」, 而第一次的行可能
+            # 已经在表里)。说明得了的只有两种: 成了(上面已经 return), 和幂等键重复(那一次提交成过, 调用方照「之前提交过」
+            # 处理)。只有 retry 的步骤(读、取 token、带幂等键的写)走得到第二次; 别的步骤 maybe_sent 一直是假, 取值不变。
+            doubt = (code in _MAYBE_DONE or (kind == KIND_BUSY and status >= 500)
+                     or (maybe_sent and kind != KIND_DUPLICATE))
             if kind == KIND_BUSY and not last:
                 maybe_sent = maybe_sent or doubt
                 time.sleep(RETRY_PAUSE_SEC)
