@@ -18,6 +18,8 @@
   python -m deskcore.cli tv-map add --tv-project SPX_phase1 --project <uuid> --ingest-target
   python -m deskcore.cli delivery-format --project <uuid> (--show | --set 模板.json | --clear)
                                                     ← 项目的交付版式模板(score_drafts 按它拼交付稿)
+  python -m deskcore.cli export-target --project <uuid> (--show | --set <飞书表链接> --content-column <列名> | --clear)
+                                                    ← 项目导出到哪张飞书表(export_to_feishu 用; --show 时表标识打码)
   python -m deskcore.cli project-archive --project <uuid> [--unarchive]
                                                     ← 把不用的项目标成归档(list_projects 默认不列,
                                                       跨项目检查不拿它比; open_project 照开)
@@ -1186,6 +1188,17 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--set", dest="set_file", default=None, help="JSON 文件: 模板对象本身")
     g.add_argument("--clear", action="store_true", help="删掉模板(score_drafts 不再带 delivery)")
 
+    # 导出到飞书的目标表(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.45): 存在 projects.default_params.feishu_export,
+    # 不加迁移。运维命令, 同 delivery-format 不要 --user; 写手那边没有对应的工具 —— 导到哪张表是负责人定的。
+    p = sub.add_parser("export-target", help="看 / 设 / 清项目导出到飞书的目标表(export_to_feishu 用)")
+    p.add_argument("--project", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--show", action="store_true", help="打印现在的导出目标(表标识打码)")
+    g.add_argument("--set", dest="set_table", default=None,
+                   help="目标数据表: 打开它时浏览器地址栏那一串(…/base/xxx?table=tblxxx), 或 app_token:table_id")
+    g.add_argument("--clear", action="store_true", help="删掉导出目标(写手再说导出会被告知找负责人)")
+    p.add_argument("--content-column", default=None, help="配 --set: 正文写进表里的哪一列(列名, 逐字相同)")
+
     # 归档(2026-10-30 发布收尾): 标记存在 projects.default_params.archived, 不加迁移; 什么都不自动写它, 只有这个命令。
     # 归档的项目 list_projects 默认不列、跨项目检查不拿它比; open_project 照开, 只多一句让模型跟用户确认是不是这个项目。
     # 运维命令, 同 delivery-format 不要 --user; 写手那边没有对应的工具 —— 哪些项目不用了是负责人定的。
@@ -1298,6 +1311,9 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return _delivery_format(core, sb, args)
     if args.cmd == "project-archive":
         return _project_archive(core, sb, args)
+    if args.cmd == "export-target":
+        from . import feishuexport
+        return feishuexport.cli(sb, args)
     if args.cmd == "compile-rules":
         return _compile_rules(core, sb, args)
     if args.cmd == "angle-prior":
