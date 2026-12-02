@@ -13,9 +13,10 @@ TV 的夜跑按 ID 把帖认回是哪一篇、哪一批(tv-sync 记 tv_lineage),
     建(只追加, 不改不删已有的列); 正文列是业务列, 不替人建。第一版只写这七列, 不写方向、状态这些单选列。
   · 导出目标(飞书表标识、正文列名)一个项目一份, 存在 projects.default_params 的 ``feishu_export`` 键里(同 delivery /
     comment_set 的存法, 不加迁移), 负责人用 ``python -m deskcore.cli export-target`` 设。飞书应用凭证是两个可选的环境变量。
-  · 导出台账记在 batches.params 的 ``feishu_export`` 键里(version_id → 飞书 record_id、导出时刻、调用者备注名; 不加迁移):
-    同一版再导出就跳过并说明。另用飞书接口自带的幂等键兜底(同一批版本算出同一个 client_token)。幂等键只认同一组: 建行
-    那一步「不确定建进去没有」的那一次另记一条悬着的提交(同一处的 ``pending``), 之后有重叠又不是同一组的导出先不建行。
+  · 导出台账记在 batches.params 的 ``feishu_export`` 键里(按目标表分开: 目标表代号 → version_id → 飞书 record_id、导出
+    时刻、调用者备注名; 不加迁移): 同一版再导进同一张表就跳过并说明。另用飞书接口自带的幂等键兜底(同一批版本算出同一个
+    client_token)。幂等键只认同一组: 建行那一步「不确定建进去没有」的那一次另记一条悬着的提交(同一处的 ``pending``),
+    之后有重叠又不是同一组的导出先不建行。
   · 认不出调用者、项目不归调用者照别的工具一样抛(REST 403 / 404); 过了这道闸之后的所有失败都回一个结构化的结果加一句给
     写手看的话, 不抛。日志、回包、调用留痕里不出现表标识、凭证、稿子正文。
 
@@ -121,7 +122,8 @@ def credentials(env=None) -> tuple[str, str] | None:
 
 
 def _target8(target: dict) -> str:
-    """导出目标的 8 位代号(台账里记它, 不记表标识): 换了目标表之后, 以前导出过的版本可以再导进新表。"""
+    """导出目标的 8 位代号(台账按它分表记, 不记表标识): 换了目标表之后, 以前导出过的版本可以再导进新表; 换回原来那张表,
+    那张表的那一份还在。"""
     return hashlib.sha256(f"{target['app_token']}:{target['table_id']}".encode("utf-8")).hexdigest()[:8]
 
 
@@ -392,10 +394,24 @@ def _wanted(batch_id, version_ids) -> tuple[tuple[str, str] | None, str | None, 
     return None, batch, [v for v in ids if _uuid(v)], [v[:60] for v in ids if not _uuid(v)]
 
 
-def _ledger_rows(params: dict) -> dict:
+def _ledger_tables(params: dict) -> dict[str, dict]:
+    """这一批的导出台账(``batches.params.feishu_export.rows``), 按目标表分开: ``{目标表的 8 位代号: {version_id: 那一条}}``。
+    同一版在不同的表各有一条, 互不覆盖(Codex 复审 P2: 原来一版只记一条, 换表再导把原来那张表的那一条盖掉, 换回去就认不出
+    导过)。本分支早先的写法 ``{version_id: {…, "target": 代号}}`` 照它记的代号归进去(同一处新写法的那一条优先); 读不懂的
+    条目当没有。"""
     rec = (params or {}).get(LEDGER_KEY)
     rows = rec.get("rows") if isinstance(rec, dict) else None
-    return rows if isinstance(rows, dict) else {}
+    out: dict[str, dict] = {}
+    for key, val in (rows.items() if isinstance(rows, dict) else ()):
+        if not isinstance(val, dict):
+            continue
+        if isinstance(val.get("target"), str):          # 早先的写法: 键是 version_id, 代号记在条目里
+            out.setdefault(val["target"], {}).setdefault(key, val)
+            continue
+        for vid, entry in val.items():
+            if isinstance(entry, dict):
+                out.setdefault(key, {})[vid] = entry
+    return out
 
 
 def _pending(params: dict) -> list[dict]:
@@ -510,8 +526,8 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         rec = rec if isinstance(rec, dict) else {}
         parts = rec.get("parts") if isinstance(rec.get("parts"), dict) else {}
         order = [str(v) for v in rec["order"]] if isinstance(rec.get("order"), list) else []
-        ledger = _ledger_rows(batch["params"])
-        mine = ledger.get(vid) if isinstance(ledger.get(vid), dict) and ledger[vid].get("target") == t8 else None
+        ledger = _ledger_tables(batch["params"]).get(t8, {})       # 只看这次的目标表那一份
+        mine = ledger.get(vid)
         older = versions[:versions.index(vid)] if vid in versions else []      # versions 按版本号从旧到新
         picked.append({
             "row": r, "vid": vid, "bid": bid, "ledger": mine, "salt": _salt(batch["params"]),
@@ -520,7 +536,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             "superseded": bool(item and item.get("current") and item["current"]["id"] != vid),
             # 这一篇**更早的**版本以前导进过同一张表: 这次另建一行, 旧的那一行写作台不动, 回包里说一句。只认更早的: 先导了
             # 新版、再点名导旧版时, 表里那一行是新版, 不能叫用户「把旧的那一行删掉」
-            "earlier": any(isinstance(ledger.get(v), dict) and ledger[v].get("target") == t8 for v in older),
+            "earlier": any(v in ledger for v in older),
             "pos": next((k for k, v in enumerate(order) if v in versions), len(order)),
         })
     if version_ids is None:
@@ -726,7 +742,8 @@ def _tail(*, done: int = 0, missing: int = 0, ingest: int = 0, superseded: int =
 
 
 def _record_ledger(client, pid: str, entries: dict[str, dict], t8: str) -> bool:
-    """把这次导出的几版记进各自 batch 的台账(``batches.params.feishu_export.rows``)。拿项目写锁、锁里重读再并: 存档那条路
+    """把这次导出的几版记进各自 batch 的台账(``batches.params.feishu_export.rows``, 记在这次的目标表那一份里, 别的表的
+    原样留着; 写回时一律是 ``_ledger_tables`` 的形状)。拿项目写锁、锁里重读再并: 存档那条路
     (改稿重存记话题 / 评论)也是读、并、写这一列, 不排在同一个队里会互相盖掉。``feishu_export`` 里别的键(重导盐)原样留着;
     悬着的提交(``_pending``)里同一张表、含这次记上的版本的那几条就此结了, 一并清掉。
     记不上回 False, **不抛**; 日志里只有异常的类型和错误码(``_exc_label``)。"""
@@ -738,8 +755,10 @@ def _record_ledger(client, pid: str, entries: dict[str, dict], t8: str) -> bool:
                 rec = (current.get(bid) or {}).get(LEDGER_KEY)
                 rec = {k: v for k, v in rec.items() if k != PENDING_KEY} if isinstance(rec, dict) else {}
                 left = [r for r in _pending(current.get(bid)) if r["target"] != t8 or not recorded & set(r["versions"])]
+                tables = _ledger_tables(current.get(bid))
+                tables[t8] = {**tables.get(t8, {}), **new}
                 store.merge_batch_params(client, bid, {LEDGER_KEY: {
-                    **rec, **({PENDING_KEY: left} if left else {}), "rows": {**_ledger_rows(current.get(bid)), **new}}})
+                    **rec, **({PENDING_KEY: left} if left else {}), "rows": tables}})
         return True
     except Exception as exc:                            # noqa: BLE001 — 行已经建了, 这里只能照实报
         logger.error("export_to_feishu: 飞书里的行建好了, 台账没记上 (project=%s batches=%d): %s", pid[:8], len(entries),

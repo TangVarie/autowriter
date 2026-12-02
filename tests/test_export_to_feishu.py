@@ -158,10 +158,11 @@ class FakeFeishu:
                         not isinstance(value, want) or isinstance(value, bool)):
                     return 200, {"code": 1254060, "msg": "TextFieldConvFail"}
         self.seen_tokens.add(token)
+        table = next(t for t in self.tables if f"/tables/{t}/" in parts.path)
         created = []
         for rec in payload["records"]:
             row = {"record_id": f"recFAKE{len(self.records) + 1:04d}", "fields": dict(rec["fields"])}
-            self.records.append(row)
+            self.records.append({**row, "table": table})        # 记下建在哪张表(只在假飞书这边, 不回给调用方)
             created.append(row)
         if todo == "land_then_raise":
             raise TimeoutError(f"read timed out: {url} secret={APP_SECRET}")
@@ -234,8 +235,11 @@ def _batch(db: FakeClient, batch_id: str = BATCH) -> dict:
     return next(b for b in db.rows["batches"] if b["id"] == batch_id)
 
 
-def _ledger(db: FakeClient) -> dict:
-    return (_batch(db)["params"].get(fx.LEDGER_KEY) or {}).get("rows") or {}
+def _ledger(db: FakeClient, table_id: str = TABLE_ID, batch_id: str = BATCH) -> dict:
+    """这一批在这张表的台账 ``{version_id: 那一条}``: 直接读存下的形状(``rows`` 底下先按目标表的 8 位代号分), 不借
+    feishuexport 自己的读法。"""
+    t8 = fx._target8({**TARGET, "table_id": table_id})
+    return ((_batch(db, batch_id)["params"].get(fx.LEDGER_KEY) or {}).get("rows") or {}).get(t8) or {}
 
 
 @pytest.fixture()
@@ -375,7 +379,7 @@ def test_named_versions_in_another_batch_of_the_same_project_are_exported_not_re
     assert out["missing_version_ids"] == [THEIR_VER], "只有真不在这个项目里的才算没找到"
     assert [(r["fields"]["_source_autowriter_version_id"], r["fields"]["_source_autowriter_batch_id"])
             for r in fs.records] == [(REVISED, BATCH), (NEW_VER, NEW_BATCH)], "各自的行写各自所在的那一批"
-    assert set(_ledger(db)) == {REVISED} and set(_batch(db, NEW_BATCH)["params"][fx.LEDGER_KEY]["rows"]) == {NEW_VER}
+    assert set(_ledger(db)) == {REVISED} and set(_ledger(db, batch_id=NEW_BATCH)) == {NEW_VER}
     assert "两个都给时以 version_ids 为准" in T.export_to_feishu.__doc__
 
 
@@ -558,7 +562,96 @@ def test_changing_the_target_table_lets_a_version_be_exported_into_the_new_one(f
     out = _export(db, version_ids=[VERS[0]])
     assert out["status"] == "exported" and out["created"] == 1 and len(fs.records) == 2
     assert len(fs.seen_tokens) == 2, "两张表两次的幂等键不同"
-    assert _ledger(db)[VERS[0]]["target"] == fx._target8(params[fx.TARGET_KEY]) != fx._target8(TARGET)
+    assert _ledger(db, TABLE_2)[VERS[0]]["target"] == fx._target8(params[fx.TARGET_KEY]) != fx._target8(TARGET)
+    assert _ledger(db)[VERS[0]]["target"] == fx._target8(TARGET), "原来那张表的那一条还在, 没被新表的盖掉"
+
+
+def _retarget(db: FakeClient, table_id: str) -> None:
+    """负责人把这个项目的导出目标换成同一个多维表格里的另一张表(同 export-target --set)。"""
+    params = json.loads(db.rows["projects"][0]["default_params"])
+    params[fx.TARGET_KEY] = {**TARGET, "table_id": table_id}
+    db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
+
+
+def _in_table(fs: FakeFeishu, table_id: str) -> list[str]:
+    """假飞书里这张表的行各是哪一版(照建的先后)。"""
+    return [r["fields"]["_source_autowriter_version_id"] for r in fs.records if r["table"] == table_id]
+
+
+def test_switching_to_another_table_and_back_does_not_create_a_row_twice_in_the_first_one(fs):
+    """Codex 复审(P2): 台账原来一版只记一条(带目标表代号)。换了目标表再导, 这一版在原来那张表的那一条被新表的盖掉; 换回
+    原来那张表就认不出导过 —— 第 1、2 篇导进表 A, 第 2 篇导进表 B, 再把第 2、3 篇导进 A, 第 2 篇在 A 里又建一行(这一组和
+    最初那一组不同, 幂等键也挡不住)。现在按「目标表 + 版本」分开记, 一张表一份, 判断导过没有只看这次的目标表。"""
+    db = _db()
+    fs.tables.add(TABLE_2)
+    first = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert first["status"] == "exported" and first["created"] == 2
+    _retarget(db, TABLE_2)
+    in_b = _export(db, version_ids=[VERS[1]])
+    assert in_b["status"] == "exported" and in_b["created"] == 1, "换到 B: 在 A 里导过的照样导得进 B"
+    _retarget(db, TABLE_ID)
+    back = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert _in_table(fs, TABLE_ID) == [VERS[0], VERS[1], VERS[2]] and _in_table(fs, TABLE_2) == [VERS[1]]
+    assert back["status"] == "exported" and back["created"] == 1 and back["skipped"] == 1
+    assert [r["outcome"] for r in back["rows"]] == ["already_exported", "created"]
+    assert back["rows"][0]["record_id"] == first["rows"][1]["record_id"], "报的是 A 里的那一行, 不是 B 里的"
+    # 同一版在两张表各一条, 互不覆盖
+    a, b = _ledger(db), _ledger(db, TABLE_2)
+    assert set(a) == set(VERS) and set(b) == {VERS[1]}
+    assert a[VERS[1]]["record_id"] == first["rows"][1]["record_id"]
+    assert b[VERS[1]]["record_id"] == in_b["rows"][0]["record_id"] != a[VERS[1]]["record_id"]
+    assert a[VERS[1]]["target"] == fx._target8(TARGET) != b[VERS[1]]["target"]
+    # 再换到 B: 只看 B 的那一份 —— 第 2 篇跳过, 第 1、3 篇照常建; 再导一次什么都不建
+    _retarget(db, TABLE_2)
+    again = _export(db, batch_id=BATCH)
+    assert again["status"] == "exported" and again["created"] == 2 and again["skipped"] == 1
+    assert _in_table(fs, TABLE_2) == [VERS[1], VERS[0], VERS[2]] and len(_in_table(fs, TABLE_ID)) == 3
+    assert _export(db, batch_id=BATCH)["status"] == "nothing_new" and len(fs.records) == 6
+    assert set(_ledger(db)) == set(_ledger(db, TABLE_2)) == set(VERS)
+
+
+def test_an_earlier_version_counts_only_if_it_went_into_the_table_exported_to_now(fs):
+    """「这一篇的上一版之前导出过, 请把旧的那一行删掉」只看这次的目标表: 上一版导进的是另一张表时, 这张表里没有旧的那一行。"""
+    db = _db()
+    fs.tables.add(TABLE_2)
+    _retarget(db, TABLE_2)
+    assert _export(db, version_ids=[VERS[0]])["created"] == 1                  # 第 1 篇的原版导进 B
+    _add_version(db, 0, REVISED, "示例标题一(改)", "示例正文一改过之后的样子。", {"tags": ["话题甲", "话题庚"]})
+    _retarget(db, TABLE_ID)
+    in_a = _export(db, version_ids=[REVISED])
+    assert in_a["created"] == 1 and "earlier_version_exported" not in in_a["rows"][0]
+    assert "旧的那一行" not in in_a["message"]
+    _retarget(db, TABLE_2)
+    in_b = _export(db, version_ids=[REVISED])
+    assert in_b["created"] == 1 and in_b["rows"][0]["earlier_version_exported"] is True
+    assert "旧的那一行" in in_b["message"]
+
+
+def test_a_ledger_in_the_earlier_one_entry_per_version_shape_is_still_read(fs):
+    """本分支早先的写法 ``rows: {version_id: {…, "target": 代号}}``(还没上线, 生产库里没有; 防御性地认): 照它记的代号算
+    那张表的; 读不懂的条目当没有。记台账时整份改写成按表分开的形状, 别的表的那几条原样留着。"""
+    db = _db()
+    a8, b8 = fx._target8(TARGET), fx._target8({**TARGET, "table_id": TABLE_2})
+    old_a = {"record_id": "recOLD0001", "at": AT, "by": "示例写手甲", "target": a8}
+    old_b = {"record_id": "recOLD0002", "at": AT, "by": "示例写手甲", "target": b8, "via": "client_token"}
+    _batch(db)["params"][fx.LEDGER_KEY] = {"rows": {VERS[0]: old_a, VERS[1]: old_b, VERS[2]: "读不懂的一条"},
+                                           "salt": "redo-0"}
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "exported" and out["created"] == 2 and out["skipped"] == 1
+    assert [r["outcome"] for r in out["rows"]] == ["already_exported", "created", "created"]
+    assert out["rows"][0]["record_id"] == "recOLD0001" and out["rows"][0]["exported_at"] == AT
+    assert _in_table(fs, TABLE_ID) == [VERS[1], VERS[2]]
+    rows = _batch(db)["params"][fx.LEDGER_KEY]["rows"]
+    assert set(rows) == {a8, b8}, "改写成按表分开的形状; 读不懂的那一条不留"
+    assert _ledger(db)[VERS[0]] == old_a and set(_ledger(db)) == set(VERS)
+    assert _ledger(db, TABLE_2) == {VERS[1]: old_b}, "B 的那一条原样留着"
+    assert _batch(db)["params"][fx.LEDGER_KEY]["salt"] == "redo-0"
+    # 换到 B: 早先记在 B 的那一篇跳过, 别的照常建
+    fs.tables.add(TABLE_2)
+    _retarget(db, TABLE_2)
+    in_b = _export(db, batch_id=BATCH)
+    assert in_b["created"] == 2 and [r["outcome"] for r in in_b["rows"]] == ["created", "already_exported", "created"]
+    assert _in_table(fs, TABLE_2) == [VERS[0], VERS[2]]
 
 
 def test_after_the_owner_clears_the_ledger_a_new_salt_lets_the_same_versions_be_exported_again(fs):
@@ -761,7 +854,15 @@ def test_a_pending_submission_for_another_table_does_not_hold_the_export_back(fs
     assert _pending(db) == [_held(VERS[:2])], "原来那张表的那一条没核过, 留着"
     params[fx.TARGET_KEY] = TARGET                          # 换回原来那张表: 照样拦
     db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
-    assert _export(db, version_ids=[VERS[1], VERS[2]])["status"] == "pending_first"
+    held = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == VERS[:2]
+    # 照引导两步做完(台账按表分开记之后): 原来那张表每一版一行, B 的那一份原样
+    step1 = _export(db, version_ids=held["retry_version_ids"])
+    assert step1["status"] == "already_submitted" and _pending(db) == []
+    step2 = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert step2["status"] == "exported" and step2["created"] == 1 and step2["skipped"] == 1
+    assert _in_table(fs, TABLE_ID) == VERS and _in_table(fs, TABLE_2) == [VERS[1], VERS[2]]
+    assert set(_ledger(db)) == set(VERS) and set(_ledger(db, TABLE_2)) == {VERS[1], VERS[2]}
 
 
 def test_a_pending_record_whose_versions_are_already_in_the_ledger_does_not_hold_anything_back(fs):
@@ -799,7 +900,7 @@ def test_a_pending_submission_across_two_batches_is_found_from_either_batch(fs):
     again = _export(db, version_ids=from_new["retry_version_ids"])
     assert again["status"] == "already_submitted" and len(fs.records) == 3
     assert _pending(db) == [] and _pending(db, NEW_BATCH) == [], "两个批里的都清掉"
-    assert set(_ledger(db)) == {VERS[0], VERS[2]} and set(_batch(db, NEW_BATCH)["params"][fx.LEDGER_KEY]["rows"]) == {NEW_VER}
+    assert set(_ledger(db)) == {VERS[0], VERS[2]} and set(_ledger(db, batch_id=NEW_BATCH)) == {NEW_VER}
 
 
 def test_when_the_pending_record_cannot_be_written_the_result_is_what_it_was_before(fs, monkeypatch, caplog):
