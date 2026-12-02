@@ -159,13 +159,14 @@ class Bitable:
             code = None if raw is None else _code(raw)
             if code == 0 and 200 <= status < 300:       # 只有 HTTP 2xx 且 code 明写着 0 才算成
                 return data
-            if code is None or code == 0:
+            if code is None or code <= 0:
                 # 回的不是 JSON、JSON 里没有 code、或者 code 是 0 而 HTTP 不是 2xx(网关 / 代理的错误页之类): 不当成功
                 # (2026-12-02 复审: 原来没有 code 的 JSON 算成功, 一次 502 被报成「已导进」并记进了台账)。请求到没到飞书
-                # 说不准, 按「可能已经发到了」算
+                # 说不准, 按「可能已经发到了」算。code 解不成整数(_code 回 -1)或者是负数的也一样(复审(五)): 飞书的业务码
+                # 都是正数, 这种只能是中间一层回的 —— 原来当成一个业务码, 建行那一步报成了「这次没有导出」
                 if last or not transient:
                     raise FeishuError(step, KIND_BUSY if transient else KIND_OTHER, in_doubt=True,
-                                      detail=f"HTTP {status}, " + ("no code in the reply" if isinstance(data, dict)
+                                      detail=f"HTTP {status}, " + ("no usable code in reply" if isinstance(data, dict)
                                                                    else "body is not JSON"))
                 maybe_sent = True
                 time.sleep(RETRY_PAUSE_SEC)

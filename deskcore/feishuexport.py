@@ -193,6 +193,16 @@ FAIL_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受�
 RETRY_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响。过一两分钟原样再调一次(参数不变): 同样这几篇"
                    "不会重复建行。在那之前不要让用户自己把这几篇贴进飞书 —— 可能已经建进去了, 再贴就是重复的行; 再试还不行, "
                    "请用户先到飞书表里看一眼这几篇在不在, 再决定贴不贴。")
+# 这几篇里有不确定建进去没有的(行可能已经在表里), 而眼下的问题过一会儿自己不会好(2026-12-02 复审(五))。两种走到这里:
+#   · 上次那一组悬着的提交还没核过, 这次再导(原样再导, 或者照 pending_first 的引导做第 ① 步)撞上的是一个明确的错误、
+#     正文列不在之类: 原来回 FAIL_NEXT_STEP, 「用户可以照旧自己贴」晚一轮照样说出来, 而行在表里;
+#   · 建行那一步不确定, 重发那一次回的是权限 / 凭证 / 表找不到这类明确的错误: 原来回 RETRY_NEXT_STEP, 叫模型过一两分钟
+#     再调, 多半还是那个错。
+# 所以这一句不叫重试, 也不说可以手贴: 请用户先到表里看一眼。
+LOOK_FIRST_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响。这几篇里有不确定建进飞书没有的(可能已经在表里"
+                        "了), 而这次遇到的问题过一会儿自己不会好: 不重试、不换参数试, 也不要让用户直接把这几篇贴进飞书 —— 再贴"
+                        "可能就是重复的行。请用户先到飞书表里看一眼这几篇在不在: 在的不用贴, 不在的再贴。message 里说的问题处理好"
+                        "之后用户再说导出时, 原样再调一次: 不确定的那一次不会因此重复建行。")
 # 入参不对(bad_request / too_many / 没找到可导的稿子)是调用这一边的事: 不念给用户, 改对了再调。
 ARGS_NEXT_STEP = ("这是调用参数的事, 不用把 message 念给用户, 也不用让用户做什么: 照 message 改对了再调一次 —— batch_id / "
                   "version_ids 原样用最近一次 score_drafts 返回的, 一次超过上限就分几次导。改对了还是不成, 再告诉用户这次"
@@ -209,7 +219,8 @@ PENDING_NEXT_STEP = ("把 message 原样告诉用户(只说这一句, 稿件 id 
                      "里面可能有用户这次没点名的), 一篇都没新建就照它的 message 说。"
                      "第 ① 步没成就照它自己的 next_step 做, 先不做第 ② 步; "
                      "第 ① 步回的还是这种结果就照它新给的 retry_version_ids 再做一遍, 两轮还不成就停下, 请用户找负责人看一下。"
-                     "两步做完之前不要让用户自己把这几篇贴进飞书。")
+                     "两步做完之前不要让用户自己把这几篇贴进飞书(第 ① 步的 next_step 说可以自己贴的也一样: 先请用户到飞书表里"
+                     "看一眼这几篇在不在)。")
 _ARGS_STATUSES = frozenset({"bad_request", "too_many", "nothing_to_export"})
 
 MSG_NEED_IDS = "要导出哪几篇? 传 score_drafts 返回的 batch_id(整批), 或者要的那几篇的 version_ids。这次没有导出。"
@@ -244,6 +255,20 @@ MSG_FEISHU = {
 MSG_FEISHU_ODD = "飞书回的内容写作台读不懂, 这次没有导出。请把这句话转给负责人看一下, 不用重试。"
 MSG_FEISHU_IN_DOUBT = ("飞书没有给出明确的回答, 不确定这几篇建进去没有。过一两分钟再说一次导出就行: 同样这几篇不会重复建行; "
                        "在那之前先不要自己把这几篇贴进飞书, 免得重复。")
+# 建行那一步不确定, 而重发那一次回的是一个明确的错误(2026-12-02 复审(五)): 过一两分钟再导多半还是这个错, 不说「过一两
+# 分钟再说一次导出就行」; 该找谁照那一类错误说({why} 取 MSG_FEISHU_WHY: 说的是 MSG_FEISHU 里同一类的那件事, 用例钉着)。
+MSG_FEISHU_IN_DOUBT_THEN = ("不确定这几篇建进去没有: 第一次提交飞书没有给出明确的回答, 再提交时遇到的是另一个问题 —— {why}。"
+                            "这个问题过一会儿自己不会好, 不用马上重试。先不要自己把这几篇贴进飞书, 免得重复: 可以先到飞书表里"
+                            "看一眼这几篇在不在。负责人处理好之后再说一次导出就行: 同样这几篇不会重复建行。")
+MSG_FEISHU_WHY = {
+    feishu.KIND_AUTH: "飞书应用的凭证不对或应用还没发布, 请找负责人看一下飞书应用的配置",
+    feishu.KIND_PERMISSION: "写作台的飞书应用还没有这张表的编辑权限, 请找负责人在那张表里把应用加成可编辑的协作者",
+    feishu.KIND_NOT_FOUND: "导出设置里的那张飞书表找不到(可能被删了、挪了, 或者设置写错了), 请找负责人核对导出设置",
+    feishu.KIND_FIELD: "飞书表里的列和写作台要写的对不上(列被改了名或改了类型), 请找负责人看一下",
+    feishu.KIND_OTHER: "飞书没有接受这次导出(错误码 {code}), 请把这句话转给负责人看一下",
+}
+# 这次没建成、也不是这一次的不确定, 但要建的里有上次不确定建进去没有的(悬着的提交还没核过): 接在那一句后面
+MSG_UNSETTLED = "另外, 这几篇里有上次导出时不确定建进去没有的: 自己往飞书里贴之前, 请先到飞书表里看一眼在不在, 在的就不用再贴。"
 MSG_PENDING_FIRST = ("上次导出时有 {n} 篇不确定导进飞书没有, 这次要导的和它们有重叠。写作台先把那 {n} 篇核一遍, 再导这次要的, "
                      "免得同一篇在表里出现两行; 眼下这次还没有建行, 也先不要自己把这几篇贴进飞书。")
 MSG_COLUMNS_ADDED = "(表里原来没有的 {n} 个稿件 ID 列这次已经建好, 留着不用删。)"
@@ -544,7 +569,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
     if not dry_run:
         # 悬着的提交(_pending): 上次有一组不确定建进去没有。幂等键只认同一组 —— 这次要建的和它完全相同就照常提交(飞书认得
         # 出来, 成了之后 _record_ledger 把它清掉); 有重叠又不相同的先不建行, 让模型先原样把那一组再导一次。只看同一张目标表
-        # 的; 那一组里台账已经记成导出过的不算(都记上了就不再拦)。试跑不建行, 不看也不清。
+        # 的; 那一组里台账已经记成导出过的不算(都记上了就不再拦)。试跑不建行, 不拦也不清(只在没成时的那一句里看, 见下)。
         want, settled = {p["vid"] for p in todo}, {p["vid"] for p in done}
         for rec in (r for b in info.values() for r in _pending(b["params"]) if r["target"] == t8):
             live = set(rec["versions"]) - settled
@@ -553,6 +578,18 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                                "(project=%s pending=%d todo=%d)", pid[:8], len(rec["versions"]), len(todo))
                 return _fail("pending_first", MSG_PENDING_FIRST.format(n=len(rec["versions"])),
                              next_step=PENDING_NEXT_STEP, retry_version_ids=list(rec["versions"]), **base)
+    # unsettled: 这次要建的里有悬着的那几篇(走到这里的只有同一组放行的, 和上面不拦的试跑)。之后要是没建成、又不是这一次的
+    # 不确定, 行可能早就在表里了 —— 那几个出口不说「照旧自己贴」, 说先到表里看一眼(2026-12-02 复审(五): 原来明确的错误还在
+    # 时, 「叫用户照旧手贴、其实行在表里」那句话晚一轮照样说出来)。过了入参和配置之后才读得到批, 所以没配凭证 / 没配目标 /
+    # 读库出错那几种不在此列。
+    unsettled = any(set(r["versions"]) & {p["vid"] for p in todo}
+                    for b in info.values() for r in _pending(b["params"]) if r["target"] == t8)
+
+    def _stop(status: str, message: str) -> dict:
+        """读了表头、发现建不了的那几个出口(正文列不在 / 列的类型不对)。"""
+        if unsettled:
+            return _fail(status, message + MSG_UNSETTLED, next_step=LOOK_FIRST_NEXT_STEP, **base)
+        return _fail(status, message, **base)
 
     # ── 3. 飞书: 读表头 → 缺的 lineage 列建上 → 建行 ──────────────────────────────────────────────────────
     table = feishu.Bitable(creds[0], creds[1], target["app_token"], target["table_id"])
@@ -562,13 +599,13 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
     try:
         fields = table.fields()
         if col not in fields:
-            return _fail("content_column_missing", MSG_COLUMN_MISSING.format(col=col), **base)
+            return _stop("content_column_missing", MSG_COLUMN_MISSING.format(col=col))
         if fields[col].get("type") != feishu.TYPE_TEXT:
-            return _fail("content_column_not_text", MSG_COLUMN_NOT_TEXT.format(col=col), **base)
+            return _stop("content_column_not_text", MSG_COLUMN_NOT_TEXT.format(col=col))
         to_add, wrong, stamp = _lineage_plan(fields)
         if wrong:
-            return _fail("lineage_column_not_text",
-                         MSG_LINEAGE_NOT_TEXT.format(cols="、".join(f"「{c}」" for c in wrong)), **base)
+            return _stop("lineage_column_not_text",
+                         MSG_LINEAGE_NOT_TEXT.format(cols="、".join(f"「{c}」" for c in wrong)))
         if dry_run:
             return _done("dry_run", (f"试跑, 飞书里什么都没变: 会在「{name}」的飞书表里新建 {len(todo)} 行(正文写进「{col}」, "
                                      "带稿件 ID)"
@@ -608,13 +645,22 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             in_doubt = step == "batch_create" and exc.in_doubt
             if in_doubt:
                 _record_pending(client, pid, todo, t8, at)      # 记不上照旧往下走(回的还是下面这个结果)
-            msg = (MSG_FEISHU_IN_DOUBT if in_doubt else
-                   MSG_FEISHU_ODD if exc.kind == feishu.KIND_OTHER and exc.code < 0 else
+            odd = exc.kind == feishu.KIND_OTHER and exc.code < 0                        # 回的内容读不懂
+            # 那一句说的是过一会儿再试: 忙 / 连不上; 不确定而最后回的又读不懂。不确定而最后回的是一个明确的错误(权限 / 凭证 /
+            # 表找不到 / 列对不上 / 不认识的码)不在此列 —— 过一两分钟再导多半还是它, 说该找谁(2026-12-02 复审(五))
+            again = exc.kind in (feishu.KIND_BUSY, feishu.KIND_NETWORK) or (in_doubt and odd)
+            msg = (MSG_FEISHU_IN_DOUBT if in_doubt and again else
+                   MSG_FEISHU_IN_DOUBT_THEN.format(why=MSG_FEISHU_WHY.get(exc.kind, MSG_FEISHU_WHY[feishu.KIND_OTHER]))
+                   if in_doubt else
+                   MSG_FEISHU_ODD if odd else
                    MSG_FEISHU.get(exc.kind, MSG_FEISHU[feishu.KIND_OTHER]))
-            again = in_doubt or exc.kind in (feishu.KIND_BUSY, feishu.KIND_NETWORK)     # 那一句说的是过一会儿再试
+            # 行可能在表里(这一次不确定, 或者上次那一组还悬着)而这次又不是过一会儿再试的: 不说「照旧自己贴」。过一会儿再试
+            # 的那几种照旧(RETRY_NEXT_STEP 本来就不叫手贴)
+            look_first = not again and (in_doubt or unsettled)
             return _fail("feishu_error",
-                         msg.format(code=exc.code) + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
-                         next_step=RETRY_NEXT_STEP if again else None,
+                         msg.format(code=exc.code) + (MSG_UNSETTLED if look_first and not in_doubt else "")
+                         + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+                         next_step=RETRY_NEXT_STEP if again else LOOK_FIRST_NEXT_STEP if look_first else None,
                          feishu_kind=exc.kind, feishu_code=exc.code, feishu_step=exc.step,
                          **({"added_columns": added} if added else {}), **base)
         # 幂等键重复: 同样这几版之前已经提交成过一次(多半是那一次的回答没回来, 或者台账没记上)。没有重复建行;

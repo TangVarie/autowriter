@@ -17,6 +17,8 @@
      要模型把第 ① 步建了哪几篇也转告用户。
   9. 2026-12-02 复审(四): 建行的前一次可能已经发到了、重发拿到的是权限这类明确的错误时, 不确定留着(照「不确定」说、记
      悬着的提交); 说明得了前一次的只有成了和幂等键重复。第一次就拿到明确的错误、读表头 / 取 token 那两步的照旧。
+ 10. 2026-12-02 复审(五): 悬着的提交还没核过、再导又没成(明确的错误、正文列不在之类)时, 不说「照旧自己贴」, 说先到表里
+     看一眼; 建行不确定而重发回的是明确的错误时, 那一句说该找谁, 不说「过一两分钟再导」; code 解不出来的回包同没有 code 的。
 
 全部是合成的项目、稿子、表标识和凭证; 飞书是一个假的传输层(内存里的一张表), 不联网。
 """
@@ -861,10 +863,14 @@ def test_a_definite_error_on_the_resend_does_not_turn_a_create_that_may_have_lan
         first = _export(db, version_ids=[VERS[0], VERS[1]])
     assert first["ok"] is False and first["status"] == "feishu_error" and first["created"] == 0
     assert len(fs.records) == 2 and fs.n("batch_create") == 2 and _ledger(db) == {}, "行其实已经在表里"
-    # 建列成了、建行不确定: 「不确定」的那一句后面照旧跟着「列已经建好」
-    assert first["message"] == fx.MSG_FEISHU_IN_DOUBT + fx.MSG_COLUMNS_ADDED.format(n=6)
-    assert "没有导出" not in first["message"] and first["added_columns"] == list(TV_LINEAGE_COLUMNS)
-    assert first["next_step"] == fx.RETRY_NEXT_STEP and "照旧" not in first["next_step"], "不叫用户先手贴"
+    # 建列成了、建行不确定: 「不确定」的那一句后面照旧跟着「列已经建好」。复审(五): 重发回的是明确的错误, 过一两分钟再导
+    # 多半还是它 —— 那一句说不确定、说该找谁, 不说「过一两分钟再说一次导出就行」; next_step 不叫重试, 也不说可以手贴
+    why = fx.MSG_FEISHU_WHY[kind].format(code=reply["code"])
+    assert first["message"] == fx.MSG_FEISHU_IN_DOUBT_THEN.format(why=why) + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert "不确定这几篇建进去没有" in first["message"] and "负责人" in first["message"]
+    assert "没有导出" not in first["message"] and "过一两分钟" not in first["message"]
+    assert first["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert first["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in first["next_step"], "不叫用户先手贴"
     assert first["feishu_kind"] == kind and first["feishu_code"] == reply["code"], "重发那一次回的码照样给负责人"
     assert "in_doubt=True" in caplog.text and f"code={reply['code']}" in caplog.text
     assert _pending(db) == [_held(VERS[:2])], "记成一条悬着的提交"
@@ -940,6 +946,157 @@ def test_doubt_about_a_read_is_never_reported_as_doubt_about_the_rows(fs, step, 
     assert out["status"] == "feishu_error" and out["feishu_kind"] == kind and out["feishu_step"] == step
     assert out["message"] == fx.MSG_FEISHU[kind] and out["next_step"] == fx.FAIL_NEXT_STEP
     assert fs.n(step) == 2 and fs.n("batch_create") == 0 and fs.records == [] and _pending(db) == []
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6d · 悬着的提交还没核过、再导又没成: 行可能在表里, 不说「照旧自己贴」(2026-12-02 复审(五))
+# ══════════════════════════════════════════════════════════════════════
+
+FORBIDDEN = {"code": 91403, "msg": "Forbidden"}
+
+
+def _hold_the_first_two(fs: FakeFeishu) -> FakeClient:
+    """第 1、2 篇建进去了、回答丢了, 重发回的是权限错误: 表里两行, 台账空, 记着一条悬着的提交。"""
+    db = _db()
+    fs.script["batch_create"] = ["land_then_raise", NO_PERMISSION]
+    first = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert first["status"] == "feishu_error" and len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
+    return db
+
+
+@pytest.mark.parametrize("step, reply, kind", [
+    ("fields", FORBIDDEN, feishu.KIND_PERMISSION),
+    ("batch_create", NO_PERMISSION, feishu.KIND_PERMISSION),
+    ("token", {"code": 10003, "msg": "invalid param"}, feishu.KIND_AUTH),
+    ("batch_create", {"code": 4242424, "msg": "something new"}, feishu.KIND_OTHER),
+])
+def test_while_a_submission_is_pending_a_definite_error_on_the_reexport_does_not_say_paste_by_hand(
+        fs, step, reply, kind):
+    """照第一次回包的引导原样再导, 权限这类明确的错误还在: 原来回「这次没有导出…不用重试」加 FAIL_NEXT_STEP(「用户可以照旧
+    自己把稿子贴进飞书」), 而行已经在表里 —— 「叫用户照旧手贴」那句话晚一轮照样说出来。"""
+    db = _hold_the_first_two(fs)
+    fs.script[step] = [reply]
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["ok"] is False and out["status"] == "feishu_error"
+    assert (out["feishu_kind"], out["feishu_code"], out["feishu_step"]) == (kind, reply["code"], step)
+    assert out["message"] == fx.MSG_FEISHU[kind].format(code=reply["code"]) + fx.MSG_UNSETTLED, "那一类的话照说, 后面补半句"
+    assert out["next_step"] == fx.LOOK_FIRST_NEXT_STEP
+    assert "照旧" not in out["next_step"] and "照旧" not in out["message"]
+    assert len(fs.records) == 2 and _ledger(db) == {} and _pending(db) == [_held(VERS[:2])], "悬着的那一条还在"
+    # 负责人处理好之后原样再导: 飞书按幂等键认出来, 台账记上, 悬着的那一条清掉
+    again = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert again["status"] == "already_submitted" and len(fs.records) == 2 and _pending(db) == []
+
+
+def test_the_guided_first_step_failing_on_a_definite_error_does_not_say_paste_by_hand_either(fs):
+    """换一组被拦之后照引导做第 ① 步, 读表头就被权限挡住: PENDING_NEXT_STEP 说「第 ① 步没成就照它自己的 next_step 做」,
+    而它的 next_step 原来是「可以照旧自己贴」, 和同一段里的「两步做完之前不要让用户自己贴」相反。"""
+    db = _hold_the_first_two(fs)
+    held = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == VERS[:2]
+    fs.script["fields"] = [FORBIDDEN]
+    step1 = _export(db, version_ids=held["retry_version_ids"])
+    assert step1["ok"] is False and step1["feishu_kind"] == feishu.KIND_PERMISSION
+    assert step1["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_UNSETTLED
+    assert step1["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in step1["next_step"]
+    assert len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
+    # 第 ① 步倒在读得到批之前的那几种(没配凭证 / 没配目标 / 读库出错)回的还是原来的 next_step: 引导里写明以这一句为准
+    assert "第 ① 步的 next_step 说可以自己贴的也一样" in fx.PENDING_NEXT_STEP
+
+
+@pytest.mark.parametrize("columns, status", [
+    ({}, "content_column_missing"),
+    ({CONTENT: feishu.TYPE_DATE}, "content_column_not_text"),
+    ({CONTENT: feishu.TYPE_TEXT, "_source_autowriter_version_id": feishu.TYPE_DATE}, "lineage_column_not_text"),
+])
+def test_while_a_submission_is_pending_a_table_that_cannot_take_the_rows_does_not_say_paste_by_hand(fs, columns, status):
+    db = _hold_the_first_two(fs)
+    fs.columns = dict(columns)                              # 那之后有人动了表头
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["ok"] is False and out["status"] == status and out["message"].endswith(fx.MSG_UNSETTLED)
+    assert out["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in out["next_step"]
+    assert len(fs.records) == 2 and fs.n("batch_create") == 2 and _pending(db) == [_held(VERS[:2])]
+    # 对照: 同样的表头, 导和悬着的那一组没有重叠的一篇 —— 照旧是原来那一句和原来的 next_step
+    plain = _export(db, version_ids=[VERS[2]])
+    assert plain["status"] == status and plain["next_step"] == fx.FAIL_NEXT_STEP
+    assert fx.MSG_UNSETTLED not in plain["message"]
+
+
+def test_while_a_submission_is_pending_a_failure_that_says_try_again_is_reported_as_before(fs):
+    """连不上 / 正忙的照旧是过一会儿再试: 那个 next_step 本来就不叫手贴, 原样再导成了悬着的那一条也就清了。"""
+    db = _hold_the_first_two(fs)
+    fs.script["fields"] = [ConnectionError("connection reset"), ConnectionError("connection reset")]
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["feishu_kind"] == feishu.KIND_NETWORK and out["message"] == fx.MSG_FEISHU[feishu.KIND_NETWORK]
+    assert out["next_step"] == fx.RETRY_NEXT_STEP and "照旧" not in out["next_step"]
+    # 这一次建行又是不确定: 照旧是「不确定」的那一句(它自己就说了先别贴)
+    fs.script["batch_create"] = [(502, None), (502, None)]
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["message"] == fx.MSG_FEISHU_IN_DOUBT and out["next_step"] == fx.RETRY_NEXT_STEP
+    assert len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
+
+
+def test_a_dry_run_that_fails_while_a_submission_is_pending_does_not_say_paste_by_hand(fs):
+    """试跑不拦(比悬着的那一组多一篇也照跑), 但没跑成时的那一句同样不能叫用户照旧手贴。"""
+    db = _hold_the_first_two(fs)
+    fs.script["fields"] = [FORBIDDEN]
+    out = _export(db, batch_id=BATCH, dry_run=True)
+    assert out["status"] == "feishu_error" and out["dry_run"] is True
+    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_UNSETTLED
+    assert out["next_step"] == fx.LOOK_FIRST_NEXT_STEP and _pending(db) == [_held(VERS[:2])]
+    ok = _export(db, batch_id=BATCH, dry_run=True)          # 跑成了的试跑照旧
+    assert ok["status"] == "dry_run" and ok["would_create"] == 3 and ok["next_step"] == fx.DRY_NEXT_STEP
+
+
+def test_a_pending_submission_for_other_drafts_or_another_table_leaves_a_plain_failure_as_it_was(fs):
+    db = _hold_the_first_two(fs)
+    fs.script["fields"] = [FORBIDDEN]
+    out = _export(db, version_ids=[VERS[2]])                # 和悬着的那一组没有重叠
+    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] and out["next_step"] == fx.FAIL_NEXT_STEP
+    params = json.loads(db.rows["projects"][0]["default_params"])
+    params[fx.TARGET_KEY] = {**TARGET, "table_id": TABLE_2}
+    db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
+    fs.tables.add(TABLE_2)
+    fs.script["fields"] = [FORBIDDEN]
+    out = _export(db, version_ids=[VERS[0], VERS[1]])       # 换了目标表: 悬着的那一条说的是原来那张表
+    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] and out["next_step"] == fx.FAIL_NEXT_STEP
+
+
+def test_the_sentences_for_rows_that_may_be_in_the_table_name_who_to_ask_and_never_say_paste_or_wait_a_minute():
+    definite = (feishu.KIND_AUTH, feishu.KIND_PERMISSION, feishu.KIND_NOT_FOUND, feishu.KIND_FIELD, feishu.KIND_OTHER)
+    assert set(fx.MSG_FEISHU_WHY) == set(definite)
+    for kind in definite:
+        why = fx.MSG_FEISHU_WHY[kind]
+        cause = why.rsplit(", 请", 1)[0]
+        assert fx.MSG_FEISHU[kind].startswith(cause + ", 这次没有导出"), "和 MSG_FEISHU 里那一类说的是同一件事"
+        said = fx.MSG_FEISHU_IN_DOUBT_THEN.format(why=why).format(code=4242424)
+        for must in ("不确定这几篇建进去没有", "负责人", "先不要自己把这几篇贴进飞书", "不会重复建行"):
+            assert must in said, must
+        assert not [w for w in ("过一两分钟", "没有导出", "照旧", "{") if w in said], said
+    for must in ("不重试", "不要让用户直接把这几篇贴进飞书", "先到飞书表里看一眼这几篇在不在"):
+        assert must in fx.LOOK_FIRST_NEXT_STEP, must
+    assert "照旧" not in fx.LOOK_FIRST_NEXT_STEP and "过一两分钟" not in fx.LOOK_FIRST_NEXT_STEP
+    assert "先到飞书表里看一眼" in fx.MSG_UNSETTLED and "照旧" not in fx.MSG_UNSETTLED
+    assert "不要让用户直接贴" in T.export_to_feishu.__doc__ and "分四种" in T.export_to_feishu.__doc__
+
+
+@pytest.mark.parametrize("reply", [(200, {"code": "oops", "msg": "?"}), (200, {"code": -5, "msg": "?"}),
+                                   (403, {"code": "Forbidden"})])
+def test_a_reply_whose_code_cannot_be_read_is_treated_like_a_reply_without_one(fs, reply):
+    """code 解不成整数、或者是负数的回包只会出自中间一层(复审(五)): 请求到没到飞书说不准, 同没有 code 的回包。原来当成一个
+    业务码 —— 建行那一步报成「读不懂, 这次没有导出…不用重试」加可以手贴, 不记悬着的提交。"""
+    db = _db()
+    fs.script["batch_create"] = [reply]
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["status"] == "feishu_error" and (out["feishu_kind"], out["feishu_code"]) == (feishu.KIND_OTHER, -1)
+    assert out["message"] == fx.MSG_FEISHU_IN_DOUBT + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert out["next_step"] == fx.RETRY_NEXT_STEP and fs.n("batch_create") == 1
+    assert _pending(db) == [_held(VERS[:2])] and _ledger(db) == {}
+    # 读表头那一步什么都不写: 照旧是「读不懂」的那一句, 不当成建行的不确定
+    fs.script["fields"] = [reply]
+    out = _export(db, version_ids=[VERS[2]])
+    assert out["feishu_step"] == "fields" and out["message"] == fx.MSG_FEISHU_ODD and out["next_step"] == fx.FAIL_NEXT_STEP
+    assert _pending(db) == [_held(VERS[:2])] and fs.records == []
 
 
 # ══════════════════════════════════════════════════════════════════════
