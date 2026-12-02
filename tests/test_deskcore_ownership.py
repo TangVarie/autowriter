@@ -268,6 +268,10 @@ UNGATED_WITH_REASON = {
                               "页面链接挂进回包, 不读写库; project_id 只当日志标签",
     "_view_session_batches":  "只被 _delivery_and_rule_checks(已过闸的 commit_drafts 调)用: 读本项目近 36 小时里写作台自己存的 batch 的"
                               " id 和时间(store.desk_batches_since 按 project_id 过滤, 别的项目的查不出来), 认同一次交付的前几组; 不写库",
+    # 「本项目的规定」只读页(2026-12-02, docs/deskcore.md §3.45)
+    "rules_page_data":        "GET /v/{令牌} 读库的那一步, 没有调用者身份可核: 调它之前路由已经验过项目级的令牌(HMAC 签名、会过期, "
+                              "只认得这一个项目), 那种令牌只由过了归属闸的 my_rules 发(rules_page_link 收的是闸回来的项目行); "
+                              "只读这一个项目的项目行和规则台账(本项目的项目规则 + 项目 owner 名下的 global 规则), 不写库",
     # 一批笔记的写法检查(2026-11-10, docs/deskcore.md §3.21)
     "_draft_checks":          "只被 _delivery_and_rule_checks(已过闸的 commit_drafts 调)用: 查这次存进去的几篇, 项目行是闸返回的"
                               "那一行; 只在查出重复说法时经 _rule_texts 读规则原文, 不写",

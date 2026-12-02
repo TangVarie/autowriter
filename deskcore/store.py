@@ -397,9 +397,10 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
 # 否则写手在 WorkBuddy 里根本看不见自己库里还有什么、哪条被自己关掉了 ——
 # 看不见就只能回来找运维, 那正是这套东西要消灭的环节。
 
+# source_feedback(2026-12-02): record_rule 存用户原话的那一列(基线里就有), 台账和「本项目的规定」那一页带出来。
 _LEDGER_COLS = ("id, content, severity, scope, project_id, status, "
                 "muted_until, user_id, memory_type, created_at, frequency, "
-                "applicability, rule_kind, rule_payload")
+                "applicability, rule_kind, rule_payload, source_feedback")
 
 
 def rules_ledger(sb, *, user_id: str, project_id: str | None = None) -> list[dict]:

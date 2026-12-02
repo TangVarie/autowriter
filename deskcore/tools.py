@@ -1432,7 +1432,7 @@ def ingest_published(project_id: str, drafts: list[dict], source: str = "",
 
 def record_rule(project_id: str, content: str, severity: str = "soft",
                 scope: str = "project", applicability: str = "", check: dict | None = None,
-                _user_id: str | None = None) -> dict:
+                user_said: str = "", _user_id: str | None = None) -> dict:
     """把一条规则永久记住。团队共享 —— 队友写这个项目时也会守。
 
     什么时候调: 用户说的是「以后都这样」而不是「这次这样」。分不清就问一句。
@@ -1477,6 +1477,11 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
       笔记的(比如不让正文写求评论的话), 就带着 where(如 ["title", "body"])再调一次, 明说的 where 照存。
       只说评论的规则带 max_len 时不存 check(字数检查只数标题 / 正文), 规则原文照记, 返回里同样带 ``check_where_note``。
 
+    user_said(可选, 每次都尽量传): 用户说这条规矩时的那句原话, 原样摘一句, 不改写、不总结(最多留 300 字)。用户以后问
+      「这条是什么时候、怎么录进去的」, my_rules 和「本项目的规定」那一页上给他看的就是这一句。只放说这条规矩的那一句:
+      不放稿子正文, 不放别的项目的事 —— 带了别的项目专属词的这一句不会存(规则照记, 返回里带 ``user_said_note``)。
+      同一条规则以前记过的, 留着的是第一次的那一句。返回里的 ``user_said`` 是库里留着的那一句。
+
     返回里的 ``given_when_writing_comments``: 这条规则写评论时(comments_for)给不给。管评论的规矩 content 开头写「评论区：」就给。
     带 ``muted_note`` 的是这条规则正停用着(写稿、写评论都不给), 里面说了怎么恢复。
 
@@ -1487,7 +1492,7 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     try:
         out = core.record_rule(core.sb(), project_id, content,
                                severity=severity, scope=scope, user_id=_user_id,
-                               applicability=applicability, check=check)
+                               applicability=applicability, check=check, user_said=user_said)
     except core.rulecheck.CheckError as exc:
         # check 写错是参数问题(400), 不是服务坏了(500): 500 会让模型拿同一个 check 一直重试
         raise InvalidInput(f"check 写错了, 这条规则没记: {exc}") from exc
@@ -1626,6 +1631,13 @@ def my_rules(project_id: str, _user_id: str | None = None) -> dict:
     改档位用 set_rule_state: 用户说哪条过时了, 当场改, 不用等负责人。
     一组评论的配比(comment_set 里提品牌、中性、短评的几个数)不在这份台账里: 用户明说要改这个项目的配比时用 set_comment_mix。
     交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
+
+    返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 只读, 规则、交付稿的话题、
+    评论的配比、项目基线都在上面, 比这份台账全。用户问「这个项目有哪些规定」「哪一条是什么时候、怎么录进去的」时, 把
+    ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页(``page_next_step`` 也这么说)。
+    每条规则的 ``user_said`` 是录这条规则时用户的原话(2026-12-02 起 record_rule 记的); 没有这一项的是当时没有记, 照实说。
+    用户把页面上的一句贴回来(比如「停用这条规则(编号 xxxxxxxx): …」): 编号是 memory_id 的前 8 位, 在这份台账里找到那一条,
+    用 set_rule_state 照做。
     """
     _require_caller(_user_id, "my_rules", "规则台账不可用")
     # 读, 可降级: 看不到台账不影响写稿。认不出人不是"看不到台账", 上面那行已经拒了(同项目归属的口径)。
