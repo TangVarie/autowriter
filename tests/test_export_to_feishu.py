@@ -1101,8 +1101,8 @@ def test_the_guided_first_step_failing_on_a_definite_error_does_not_say_paste_by
     assert step1["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_UNSETTLED
     assert step1["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in step1["next_step"]
     assert len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
-    # 第 ① 步倒在读得到批之前的那几种(没配凭证 / 没配目标 / 读库出错)另查悬着的提交(见 6e), 查不了时回的还是原来的
-    # next_step: 引导里写明以这一句为准
+    # 第 ① 步倒在读得到批之前的那几种(没配凭证 / 没配目标 / 读库出错)另查悬着的提交(见 6e); 没配凭证 / 没配目标查不了时
+    # 回的还是原来的 next_step, 读库出错查不了时回 RETRY_NEXT_STEP: 引导里写明以这一句为准
     assert "第 ① 步的 next_step 说可以自己贴的也一样" in fx.PENDING_NEXT_STEP
 
 
