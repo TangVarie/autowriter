@@ -9090,9 +9090,36 @@ def ack_edit_digest(client, project_id: str, through: str, *, user_id: str | Non
             "next_after_days": EDIT_DIGEST_EVERY_DAYS}
 
 
+# 从 2026-12-02 起记原话: 写手问「这条是什么时候、通过什么内容录进去的」, 原来答不出 —— source_feedback 写死成 "deskcore"。
+# 现在 record_rule 多一个可选的 user_said(用户当时说的那句话), 存进同一列(基线里就有, 不用迁移), 前面垫一个固定的开头:
+# 这一列里老的值五花八门(老写作台的反馈原文、「手动添加」「导入」、种子批次的名字), 只有带这个开头的才当原话念出来。
+#   · 限长 RULE_SAID_MAX 个字, 先打码再截(同 judge 那块的 detail)。
+#   · 跨项目隔离同规则原文一个判据(isolation.foreign_markers): 原话里带了别的项目的专属词(global 规则: 任何项目的专属词),
+#     **只是不存这句原话**, 规则照记, 回包带一句 —— 用户随口提了一句别的项目, 不该让一条干净的规则记不上。
+#   · 只在这条规则第一次记下的时候存。原文一样再记一次命中的是同一行(db.upsert_memory 不动这一列): 留着的是录入时的那一句,
+#     以前没记过原话的老规则也不补 —— 页面上的「录入时的原话」和录入日期是同一天的事。
+#   · 原话里的页面链接(``…/v/令牌``, 稿子页或规定页的)存之前换成 RULE_SAID_LINK(2026-12-02 复审): 拿到链接就能在有效期内
+#     打开那一页, viewpage 的口径是令牌和整条链接不进任何一张表; 不换的话它会跟着原话进 memories、my_rules 的回包和规定页。
+#     没写 http 的(「desk.example.com/v/…」)也认, 认的是 /v/ 后面那段令牌。每一段都封了顶, 线性时间(同 tvlink._VIEW_NOTE_RE)。
+RULE_SAID_PREFIX = "deskcore 原话: "
+RULE_SAID_MAX = 300
+RULE_SAID_LINK = "(页面链接)"
+_RULE_SAID_LINK_RE = re.compile(r"(?:https?://[^\s/]{1,260}(?:/[A-Za-z0-9._~-]{1,60}){0,6})?/v/[A-Za-z0-9_-]{16,400}")
+RULE_SAID_ISOLATION_NOTE = "用户的原话里带了项目专属词(可能串项目), 这句原话没有存; 规则本身照记了, 不用重试。"
+RULE_SAID_EXISTING_NOTE = "这条规则之前就记过: 原话只在第一次记的时候存, 这次这一句没有存; 规则本身照记了。"
+
+
+def _rule_said(row) -> str | None:
+    """一条规则录入时用户说的那句话(record_rule 的 user_said 存下的); 当时没有记是 None。"""
+    stored = (row or {}).get("source_feedback")
+    if isinstance(stored, str) and stored.startswith(RULE_SAID_PREFIX):
+        return stored[len(RULE_SAID_PREFIX):].strip() or None
+    return None
+
+
 def record_rule(client, project_id: str, content: str, *, severity: str = "soft",
                 scope: str = "project", user_id: str | None = None,
-                applicability: str = "", check: dict | None = None) -> dict:
+                applicability: str = "", check: dict | None = None, user_said: str = "") -> dict:
     """沉淀一条规则(团队共享)。severity='hard' 的下次进 P0。
 
     复用 db.upsert_memory —— 它带并发安全(keyed lock + CAS 重试)和
@@ -9107,6 +9134,9 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     2026-11-11: 回包带 ``given_when_writing_comments``(这条规则写评论时给不给, 判据同 comments_for 的 ``_is_comment_rule``;
     停用着的不给, 另带 ``muted_note``); 开头那一句只说评论的规则, check 的 where 存成只查评论, max_len 的不存
     (回包带 ``check_where_note``)。明说了 where、里面没有 comments 的照存(2026-11-12)。
+
+    ``user_said``(2026-12-02): 用户当时说的那句话, 存进 ``source_feedback``(见 ``RULE_SAID_PREFIX`` 上面那段); 回包的
+    ``user_said`` 是库里这条规则留着的那一句, 这次没存上的带一句 ``user_said_note``。
     """
     # 审计 COR-015。scope='global' 时 project_id 其实不参与写入, 但照样校验 ——
     # 规则是"每个项目级入口都以这一行开头", 留例外就等于留一个以后会被忘掉的
@@ -9155,10 +9185,17 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     if conflicts:
         terms = sorted({t for c in conflicts for t in c["terms"]})
         raise ProjectIsolationRejected("规则含项目专属词「" + "、".join(terms) + "」，可能串项目，未写入。请核对项目；项目专属规则不要记为全局规则。")
+    # 原话(2026-12-02): 页面链接先换掉, 先打码再截; 过和原文同一道隔离, 过不了的只是不存这一句(见 RULE_SAID_PREFIX 上面那段)
+    said = user_said.replace("\x00", "").strip() if isinstance(user_said, str) else ""
+    said = _RULE_SAID_LINK_RE.sub(RULE_SAID_LINK, said) if "/v/" in said else said
+    said = str(mask_secrets(said))[:RULE_SAID_MAX].strip() if said else ""
+    said_refused = bool(said) and bool(foreign_markers(said, target, projects, global_scope=scope == "global"))
+    if said_refused:
+        said = ""
 
     row = db.upsert_memory(
         client, user_id=user_id, scope=scope, content=content,
-        source_feedback="deskcore",
+        source_feedback=RULE_SAID_PREFIX + said if said else "deskcore",
         project_id=project_id if scope == "project" else None,
         force_confirmed=True, severity=severity,
         # 用户是【明确指定】了 hard/soft 才走到这里的, 所以命中已存在的规则时
@@ -9181,6 +9218,14 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     if stored != severity:
         out["warning"] = (f"请求 severity={severity}, 但库里这条现在是 {stored} —— "
                           "以库里的为准, 请把这个差异告诉用户")
+    # 原话照库里留着的那一句回报(同 severity: 不回报入参)。这次给了却没存上的说清为什么
+    kept_said = _rule_said(row)
+    if kept_said:
+        out["user_said"] = kept_said
+    if said_refused:
+        out["user_said_note"] = RULE_SAID_ISOLATION_NOTE
+    elif said and kept_said != said:
+        out["user_said_note"] = RULE_SAID_EXISTING_NOTE
 
     # applicability 得单独写一次: db.upsert_memory 不认这个字段(它是 autowriter
     # 那边的老签名), 而它正是方向档的载体。
@@ -9247,16 +9292,10 @@ MY_RULES_STATE_NOTE = ("state 是「试用」「已停用」的现在不生效: 
                        "也不算冲突。用户说哪条过时了, 当场用 set_rule_state 停掉, 不用等负责人。")
 
 
-def my_rules(client, project_id: str, *, user_id: str) -> dict:
-    """我这个项目上**全部**规则的台账 —— 含试用档和被我关掉的。
-
-    与简报的口径差别是故意的: 简报只给"现在生效的", 台账要给"库里有的",
-    否则写手看不见自己还有什么待裁决、什么被自己静音了。
-    """
-    project = assert_project_access(client, project_id, user_id=user_id)
-    rows = store.rules_ledger(client, user_id=user_id, project_id=project_id)
+def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
+    """台账里的那几行(``store.rules_ledger`` 读回来的)→ my_rules 回的 ``rules``, 排好了序。「本项目的规定」那一页
+    (rules_page_data)用的也是这一份: 每条现在是什么状态只在这里判一处。"""
     direction = detect_direction(project.get("name") or "")
-
     out = []
     for r in rows:
         muted = db.is_memory_muted_now(r.get("muted_until"))
@@ -9283,6 +9322,10 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
             "muted_until": r.get("muted_until"),
             "created_at": r.get("created_at"),
         })
+        # 录入时用户说的那句话(2026-12-02 起 record_rule 记的; 之前的规则当时没有记, 没有这一项)
+        said = _rule_said(r)
+        if said:
+            out[-1]["user_said"] = said
         # 存档时会被代码逐篇查的那几条带上它的 check(10-20): 写手问"这条怎么没拦住"时看得见查的是什么。
         # 给的是查的时候真用的那一份(2026-11-11): 开头那一句只说评论的规则, where 按只查评论算(_comment_check_rule),
         # 和库里存的不一样时带一句 check_note
@@ -9294,6 +9337,22 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
                 out[-1]["check_note"] = MY_RULES_COMMENT_CHECK_NOTE
     order = {"生效中": 0, "方向不符": 1, "试用": 2, "已停用": 3}
     out.sort(key=lambda x: (order.get(x["state"], 9), -int(x["votes"] or 1)))
+    return out
+
+
+def my_rules(client, project_id: str, *, user_id: str) -> dict:
+    """我这个项目上**全部**规则的台账 —— 含试用档和被我关掉的。
+
+    与简报的口径差别是故意的: 简报只给"现在生效的", 台账要给"库里有的",
+    否则写手看不见自己还有什么待裁决、什么被自己静音了。
+
+    2026-12-02: 回包带 ``page``(「本项目的规定」那一页的链接, 见 rules_page_link)和 ``page_next_step``; 发不出链接时
+    两样都没有, 别的照旧。
+    """
+    project = assert_project_access(client, project_id, user_id=user_id)
+    rows = store.rules_ledger(client, user_id=user_id, project_id=project_id)
+    direction = detect_direction(project.get("name") or "")
+    out = _ledger_entries(project, rows)
     counts: dict = {}
     for r in out:
         counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -9332,7 +9391,132 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
             "直到归零), 不用找别人。"
             "走 record_rule 新记的规则会在写入时自动算(db.upsert_memory), "
             "所以这个数只会往下走, 不会自己涨。")
+    page = rules_page_link(project)
+    if page:
+        res["page"] = page
+        res["page_next_step"] = RULES_PAGE_NEXT_STEP
     return res
+
+
+# ── 「本项目的规定」那一页(2026-12-02, deskcore/viewpage.py 的 render_rules, docs/deskcore.md §3.46) ─────────────
+# 写手 12-02 要的: 问一句话, 给一个网页, 看得到这个项目的硬性规定是哪些、什么时候、通过什么内容录进去的。链接跟着 my_rules
+# 的回包发(``rules_page_link``), ``rules_page_data`` 是 ``GET /v/{令牌}`` 读库的那一步。开项目的简报一个字不动。
+#   · 一页上列四处: 规则台账(和 my_rules 同一份, 同一个状态判法)、交付模板的话题(连最近的改动留痕)、评论的条数和配比、
+#     项目基线(只说有没有、多少字、开头一小段)。
+#   · 只读这一个项目: 项目行、这个项目的项目规则、项目 owner 名下的 global 规则(它们在这个项目上也生效, 页面上标着
+#     「所有项目通用」)。别的项目的规则、话题、配比一个字不读。
+#   · 页面本身不写库。每条规则带一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
+#     那一句里的编号是 memory_id 的前 8 位。
+RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目基线都在上面, "
+                        "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
+                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条规则下面有一句给用户"
+                        "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
+                        "在 rules 里找到那一条, 用 set_rule_state 照做。")
+RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
+RULES_PAGE_BASELINE_CHARS = 120                     # 项目基线只露开头这么多字
+RULES_PAGE_COPY_HEAD_CHARS = 30                     # 复制回对话的那一句里带规则开头这么多字
+_RULE_COPY_VERBS = {"生效中": "停用这条规则", "方向不符": "停用这条规则", "已停用": "恢复这条规则", "试用": "让这条规则生效"}
+
+
+def rules_page_link(project: dict) -> dict | None:
+    """给这个项目发「本项目的规定」那一页的链接: ``{"url", "expires", "note"}``。功能关着、对外地址定不下来、id 不是
+    UUID 都回 None。**不抛**: 发不出链接不许连累 my_rules。
+
+    收的是**项目行**, 不是一个 id: 项目行只有过了归属闸(assert_project_access)才拿得到 —— 拿到链接就能看这个项目的
+    全部规定, 不给没过闸的 id 签。⚠️ 回来的 ``url`` / ``note`` 只放进回包: 不记日志、不落库(同 view_link)。"""
+    pid = (project or {}).get("id") if isinstance(project, dict) else None
+    try:
+        return viewpage.mint_rules(pid) if pid else None
+    except Exception as exc:                            # noqa: BLE001 — 增强项, 绝不冒泡; 日志里没有链接
+        logger.warning("rules_page_link: 页面链接没发出来(%s, project=%s)", type(exc).__name__, str(pid)[:8])
+        return None
+
+
+def _rule_copy_line(entry: dict) -> str:
+    """页面上一条规则下面那一句(写手复制回对话里, 模型照做): 动作 + memory_id 的前 8 位 + 规则开头的几个字。"""
+    first = next((ln.strip() for ln in str(entry.get("content") or "").splitlines() if ln.strip()), "")
+    head = first[:RULES_PAGE_COPY_HEAD_CHARS] + ("…" if len(first) > RULES_PAGE_COPY_HEAD_CHARS else "")
+    verb = _RULE_COPY_VERBS.get(entry.get("state"), "停用这条规则")
+    return f"{verb}(编号 {str(entry.get('memory_id') or '')[:8]}): 「{head}」"
+
+
+def _rules_page_tags(params: dict, tpl: dict | None) -> dict | None:
+    """页面上「交付稿的话题」那一块: 没有模板是 None, 模板不管话题是 ``{"unmanaged": True}``, 不然是现在的设置加最近
+    ``RULES_PAGE_LOG_MAX`` 次改动(set_delivery_tags 留的痕, 新的在前)。"""
+    if tpl is None:
+        return None
+    if not delivery.wants_tags(tpl):
+        return {"unmanaged": True}
+
+    def _tags(v) -> list[str]:
+        return [t for t in v if isinstance(t, str)] if isinstance(v, list) else []
+
+    log = []
+    raw = params.get(DELIVERY_TAGS_LOG_KEY)
+    for e in (raw if isinstance(raw, list) else [])[:RULES_PAGE_LOG_MAX]:
+        if not isinstance(e, dict):
+            continue
+        before, after, changes = e.get("before"), e.get("after"), []
+        if isinstance(before, dict) and isinstance(after, dict):
+            if before.get("content") != after.get("content"):
+                changes.append(f"每篇写的话题 {before.get('content')} 个 → {after.get('content')} 个")
+            if before.get("fixed") != after.get("fixed"):
+                changes.append(f"固定话题 {_dtags_shown(_tags(before.get('fixed')))} → {_dtags_shown(_tags(after.get('fixed')))}")
+        log.append({"at": e.get("at"), "by": str(e.get("by") or "")[:40], "changes": [c[:300] for c in changes]})
+    t = tpl["tags"]
+    return {"content": t["content"], "fixed": list(t["fixed"]), "locked": list(t.get("locked", [])),
+            "conditional": [{"when_any": list(c["when_any"]), "add": c["add"]} for c in t["conditional"]], "log": log}
+
+
+def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
+    """页面上「评论」那一块的几句: 一组评论的配比(comment_set 里在数的那几项)和交付模板要的每篇评论条数。"""
+    lines = []
+    cfg, bad = _comment_set(project)
+    if bad:
+        lines.append("一组评论的配比现在读不出来, 请找负责人看一下。")
+    elif cfg:
+        if cfg.get("brand_max") is not None and commentstyle._pct(cfg["brand_max"]) < 100:
+            lines.append(f"一组评论里提到品牌的最多 {commentstyle._pct(cfg['brand_max'])}%")
+        if cfg.get("neutral_min") is not None and commentstyle._pct(cfg["neutral_min"]) > 0:
+            lines.append(f"一组评论里至少 {commentstyle._pct(cfg['neutral_min'])}% 是中性评论(不提品牌、不夸也不劝)")
+        if cfg.get("short_min") is not None and commentstyle._pct(cfg["short_min"]) > 0:
+            lines.append(f"一组评论里至少 {commentstyle._pct(cfg['short_min'])}% 是 {cfg['short_chars']} 字以内的一句话短评")
+    c = (tpl or {}).get("comments")
+    if c:
+        want = f"{c['min']}" if c["min"] == c["max"] else f"{c['min']}~{c['max']}"
+        lines.append(f"每篇笔记配 {want} 条评论" + (f", 每条都要提到「{'」「'.join(c['must_mention_any'])}」里的一个"
+                                                   if c["must_mention_any"] else ""))
+    return lines
+
+
+def rules_page_data(client, project_id: str, expires_at: int) -> dict:
+    """``GET /v/{令牌}`` 读库的那一步(项目级的令牌): 这个项目 → ``viewpage.render_rules`` 吃的那份数据。调用方已经验过令牌。
+
+    项目不在了(或者没有 owner: 那样的项目哪个工具也打不开, 发不出过链接)抛 ``ViewNotFound``; 查库出错原样上抛(页面回 503)。
+    规则那一块和 my_rules 是同一份台账(``_ledger_entries``): 这个项目的项目规则加项目 owner 名下的 global 规则。交付模板
+    或 default_params 坏了页面照样出, 话题那一块照实说读不出来。项目基线先打码再截(同别处: 反过来的话跨在截断点上的
+    钥匙只剩半截, 认不出来)。"""
+    project = store.project_row(client, str(project_id))
+    owner = (project or {}).get("owner_id")
+    if project is None or not owner:
+        raise ViewNotFound("project missing")
+    entries = _ledger_entries(project, store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"])))
+    rules = [{"content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
+              "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
+              "said": e.get("user_said"), "copy": _rule_copy_line(e)} for e in entries]
+    try:
+        params = delivery.parse_params(project.get("default_params"))
+        tpl = delivery.template_of({"default_params": params})
+        tags = _rules_page_tags(params, tpl)
+    except delivery.TemplateError:
+        logger.warning("rules_page_data: 项目 %s 的交付模板用不了, 页面上话题那一块照实说读不出来", str(project.get("id"))[:8])
+        tpl, tags = None, {"broken": True}
+    text = str(project.get("system_prompt") or "").strip()
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    head = str(mask_secrets(first))[:RULES_PAGE_BASELINE_CHARS]
+    return {"project": project.get("name") or "", "expires_at": int(expires_at), "rules": rules, "tags": tags,
+            "comments": _rules_page_comments(project, tpl),
+            "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text}}
 
 
 def reembed_my_rules(client, *, user_id: str, batch: int = 50) -> dict:
