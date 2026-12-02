@@ -1584,6 +1584,7 @@ def test_export_target_set_show_clear_keeps_the_other_settings_and_masks_the_tab
     shown = capsys.readouterr().out
     _no_secrets(shown)
     assert '"written"' not in shown and f"共 {len(APP_TOKEN)} 位" in shown
+    assert f'"code": "{fx._target8(TARGET)}"' in shown, "负责人手工删台账要按代号找那张表的那一份"
     assert fx.target_of(db.rows["projects"][0]) == TARGET
     assert fx.cli(db, _args(clear=True)) == 0
     params = json.loads(db.rows["projects"][0]["default_params"])

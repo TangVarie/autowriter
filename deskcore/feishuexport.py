@@ -133,7 +133,8 @@ def export_target(client, project_id: str, *, table: str | None = None, content_
 
     不收 user: 同 delivery_format, 跑它的人握着 service_role key; 写手那边没有对应的工具 —— 导到哪张表是负责人定的。
     ``table`` 不给、``clear`` 为假是只看。写之前先校验; 写回时保留 default_params 里别的键, 仍存成 JSON 字符串;
-    default_params 本身解析不了就拒绝写(delivery.TemplateError: 拿 {} 去合并会把别的键一起抹掉)。回包里表标识一律打码。"""
+    default_params 本身解析不了就拒绝写(delivery.TemplateError: 拿 {} 去合并会把别的键一起抹掉)。回包里表标识一律打码;
+    ``code`` 是这张表的 8 位代号(台账 rows 底下那一层的键, 负责人手工删台账时按它找)。"""
     project = store.project_row(client, project_id)
     if project is None:
         raise core.ProjectNotFound(f"project not found: {project_id}")
@@ -156,7 +157,7 @@ def export_target(client, project_id: str, *, table: str | None = None, content_
         return out
     out["target"] = (None if target is None else
                      {"app_token": masked(target["app_token"]), "table_id": masked(target["table_id"]),
-                      "content_column": target["content_column"]})
+                      "content_column": target["content_column"], "code": _target8(target)})
     return out
 
 
