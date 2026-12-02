@@ -19,6 +19,11 @@
 (三省六部的 D2 闸)按同一条规则把卡压在预算里, 这里是最后一道。
 
 闭集都从 vocab 取(TV 词表的 vendor 副本): 品类 14 个(含「其他」)、人群 11 个(「通用」不算人群)。这里不手写。
+
+⚠️ 这个文件有一份逐字节副本: 三省六部仓(TangVarie/sanshengliubu)的 ``context_card/desk_contract/context.py``, 那边落
+ready 之前用它的 validate 和 _assemble 把关(写作台不收的卡那边也不落)。这里改一个字节, 就要把新文件原样拷过去、改那边的
+``AW_COMMIT`` 和 ``CONTEXT_SHA256``; 不拷, 那边的测试红, 或者整理出来的卡这边不渲染。本仓 tests/test_project_context_card.py
+钉着本文件的 sha(``SSLL_COPY_SHA256``), 改了这里先红在那一条上, 提醒去拷。
 """
 
 from __future__ import annotations

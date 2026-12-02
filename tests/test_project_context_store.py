@@ -85,6 +85,25 @@ def test_parts_within_the_debounce_merge_into_the_same_version_by_compare_and_sw
         "并进去是比较并替换: 资料没变、还在攒着才写"
 
 
+HINT = {"tv": "教育", "basis": "brand"}
+
+
+def test_hints_are_written_on_a_new_version_and_on_a_merge_and_never_wiped():
+    """品类线索(024 的 hints 列, 12-02 D-193 补): 开新的一版、并进攒着的那一版都写上; 没给线索时不抹掉已有的。"""
+    c = _client()
+    store.insert_context_part(c, PID, "第一段", now=T0, hints=HINT)
+    assert _rows(c)[0]["hints"] == HINT
+    store.insert_context_part(c, PID, "第二段", now=T0 + timedelta(seconds=30))
+    assert _rows(c)[0]["hints"] == HINT, "没给线索的那一段不抹掉已有的"
+    upd = [x for x in c.calls if x["op"] == "update"][-1]
+    assert "hints" not in upd["payload"], "None 不写这一列"
+    store.insert_context_part(c, PID, "第三段", now=T0 + timedelta(seconds=60), hints={"tv": "保健品", "basis": "brand"})
+    assert _rows(c)[0]["hints"] == {"tv": "保健品", "basis": "brand"}
+    other = _client()
+    store.insert_context_part(other, PID, "第一段", now=T0, hints={})
+    assert "hints" not in _rows(other)[0] or _rows(other)[0]["hints"] is None, "空的线索当没有"
+
+
 def test_the_same_part_is_not_stored_twice():
     c = _client()
     store.insert_context_part(c, PID, "同一份资料", now=T0)
@@ -435,6 +454,18 @@ def test_submit_prints_only_numbers_and_splits_long_files(cli_client, capsys, tm
     assert row["direction"] == "先讲适合谁"
     assert cli.main(["context-submit", "--project", PID, "--file", str(p)]) == 0
     assert "已经在这一版里了" in capsys.readouterr().out and len(cli_client.rows["project_context"]) == 1
+
+
+def test_submit_writes_the_category_hint_from_the_brand_table(cli_client, capsys, tmp_path_factory, monkeypatch):
+    """品牌表认得的项目, context-submit 也写品类线索(和工具同一个口径: priors.context_category_hint)。"""
+    monkeypatch.setitem(priors.EXT_CATEGORY_BY_PROJECT, "求职留学", ("栖木课堂",))
+    p = _outside(tmp_path_factory, "栖木课堂的课程资料。")
+    assert cli.main(["context-submit", "--project", PID, "--file", str(p)]) == 0
+    [row] = cli_client.rows["project_context"]
+    assert row["hints"] == {"tv": "教育", "basis": "brand"}
+    q = _outside(tmp_path_factory, "别的项目的资料。")
+    assert cli.main(["context-submit", "--project", OTHER, "--file", str(q)]) == 0
+    assert not _rows(cli_client, OTHER)[0].get("hints"), "认不出的项目不写线索"
 
 
 def test_submit_keeps_a_new_direction_for_materials_it_already_has(cli_client, capsys, tmp_path_factory):

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import random
 
@@ -499,3 +500,16 @@ def test_a_thin_card_is_category_and_gaps_only():
     text = C.render(thin, C.FULL, version=1, built_at="2026-12-02T01:00:00Z")
     assert "【品类/人群】美妆｜人群未定" in text and "【资料没写的】产品是什么；卖给谁；能说哪些功效" in text
     assert "【可说的事实" not in text and "【红线→换成】" not in text
+
+
+# 三省六部仓 context_card/desk_contract/context.py 是本文件的逐字节副本(那边落 ready 前用它的 validate / _assemble 把关)。
+# 改了 deskcore/context.py: 把新文件原样拷过去、改那边的 AW_COMMIT 和 CONTEXT_SHA256, 再把这里的值换成新的 sha。
+SSLL_COPY_SHA256 = "6dd707f2e087af963d00650379e93f345d61896e196ad3df75a64e355cf61780"
+
+
+def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():
+    from pathlib import Path
+    raw = (Path(__file__).resolve().parent.parent / "deskcore" / "context.py").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == SSLL_COPY_SHA256, (
+        "deskcore/context.py 改了: 三省六部仓 context_card/desk_contract/context.py 要原样重新拷(改那边的 AW_COMMIT / "
+        "CONTEXT_SHA256), 拷完把 SSLL_COPY_SHA256 换成新的 sha")

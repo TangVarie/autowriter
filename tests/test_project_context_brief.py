@@ -30,7 +30,7 @@ import pytest
 import config
 import librarian_client as lib
 import memory
-from deskcore import context, core, store, tools
+from deskcore import context, core, priors, store, tools
 from tests.fakes import FakeClient
 from tests.test_project_context_card import card
 
@@ -676,6 +676,16 @@ def test_tool_stores_a_paste_and_answers_with_numbers_only(tool_client, caplog):
     again = tools.project_context(PID, materials=text, _user_id=ME)
     assert again["status"] == "duplicate" and again["duplicate"] is True and len(tool_client.rows["project_context"]) == 1
     assert CANARY not in caplog.text and CANARY not in json.dumps([out, again], ensure_ascii=False)
+
+
+def test_tool_writes_the_category_hint_from_the_brand_table(tool_client, monkeypatch):
+    """品牌表认得的项目, 存资料时写品类线索(024 的 hints 列, 12-02 D-193 补); 认不出的不写。"""
+    tools.project_context(PID, materials="栖木课堂的课程资料。", _user_id=ME)
+    assert not tool_client.rows["project_context"][0].get("hints")
+    monkeypatch.setitem(priors.EXT_CATEGORY_BY_PROJECT, "求职留学", ("栖木课堂",))
+    tools.project_context(PID, materials="栖木课堂的第二段资料。", _user_id=ME)
+    [row] = tool_client.rows["project_context"]
+    assert row["hints"] == {"tv": "教育", "basis": "brand"}
 
 
 def test_tool_stores_a_direction_given_on_its_own(tool_client):

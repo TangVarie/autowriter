@@ -850,7 +850,8 @@ def project_context(client, project_id: str, *, materials: str = "", direction: 
         text = direction.strip()                        # 只给了方向: 它也是用户的原文, 当一段资料存(见常量那段)
     if text:
         try:
-            r = store.insert_context_part(client, pid, text, direction=direction or "", source="tool")
+            r = store.insert_context_part(client, pid, text, direction=direction or "", source="tool",
+                                          hints=priors.context_category_hint(project))
         except store.ContextBusy:
             return {"status": "not_stored", "received_chars": len(text),
                     "note": CONTEXT_NOT_STORED_NOTE.format(why="同一个项目这会儿有几次在存", then="过一会儿原样再交一次")}

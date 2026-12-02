@@ -161,7 +161,7 @@ def payload(hs) -> str:
 
 def _check_project_context() -> int:
     """024: 同一个项目最多一行 pending、最多一行 building(两条部分唯一索引真的挡); error_class 存不进句子;
-    materials 超过 40000 字写不进去。全在一个事务里做、最后回滚, 不留行。"""
+    materials 超过 40000 字写不进去; hints(品类线索, 12-02 加)只能是对象。全在一个事务里做、最后回滚, 不留行。"""
     bad = 0
     pid = "44444444-4444-4444-4444-444444444444"
 
@@ -184,6 +184,8 @@ def _check_project_context() -> int:
         ("状态不在五种里", f"UPDATE autowriter.project_context SET status = 'done' WHERE project_id = '{pid}';", False),
         ("资料超过 40000 字", f"UPDATE autowriter.project_context SET materials = repeat('字', 40001) WHERE project_id = '{pid}';", False),
         ("资料正好 40000 字", f"UPDATE autowriter.project_context SET materials = repeat('字', 40000) WHERE project_id = '{pid}';", True),
+        ("品类线索是对象", f"UPDATE autowriter.project_context SET hints = '{{\"tv\": \"教育\", \"basis\": \"brand\"}}'::jsonb WHERE project_id = '{pid}';", True),
+        ("品类线索是数组", f"UPDATE autowriter.project_context SET hints = '[\"教育\"]'::jsonb WHERE project_id = '{pid}';", False),
         ("项目删了随项目级联删", f"DELETE FROM autowriter.projects WHERE id = '{pid}';", True),
     ]
     for why, stmt, want in cases:
@@ -195,7 +197,7 @@ def _check_project_context() -> int:
         bad += 1
     if not bad:
         print(f"  ✓ 024 project_context: {len(cases)} 种写法该挡的挡、该过的过(一个项目一行攒着、一行整理中; "
-              "失败只存类别; 资料 ≤ 40000 字; 随项目级联删)")
+              "失败只存类别; 资料 ≤ 40000 字; 品类线索只能是对象; 随项目级联删)")
     return bad
 
 

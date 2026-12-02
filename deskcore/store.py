@@ -5288,12 +5288,16 @@ def _context_max_version(sb, project_id: str) -> int:
 
 
 def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", source: str = "tool",
-                        now: datetime | None = None) -> dict:
+                        now: datetime | None = None, hints: dict | None = None) -> dict:
     """存一段资料(见上面那段规矩)。回执只有数: ``{version, part, parts, received_chars, total_chars, carried, status,
     duplicate, dropped, new_direction}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) /
     building / ready(重复的那一段已经在整理中 / 整理好的那一版里), ``dropped`` 是为了放下这一段丢掉了几段早先带过来的,
     ``new_direction`` 是这一段重复了、但带来的新策略方向记下了(改进攒着的那一版, 或者当一段开了新的一版; 那时 ``status`` 是
-    queued)。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛(缺表由调用方用 context_table_missing 认)。"""
+    queued)。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛(缺表由调用方用 context_table_missing 认)。
+
+    ``hints`` 是这个项目的品类线索(priors.context_category_hint; 12-02 D-193 补): 开新的一版、并进攒着的那一版时写进 hints 列;
+    None 不写(不抹掉已有的)。"""
+    hints = hints if isinstance(hints, dict) and hints else None
     text = (text or "").strip()
     direction = (direction or "").strip()
     if not text:
@@ -5356,6 +5360,8 @@ def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", 
         payload = {"materials": materials, "parts": parts, "materials_sha": _sha256(materials),
                    "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat(),
                    "updated_at": at.isoformat()}
+        if hints:
+            payload["hints"] = hints
         if pending:
             if direction:
                 payload["direction"] = direction

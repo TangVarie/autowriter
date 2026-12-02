@@ -1200,7 +1200,7 @@ def _context_chunks(text: str, cap: int) -> list[str]:
 
 
 def _context_submit(core, sb, args) -> int:
-    from . import store
+    from . import priors, store
     text, why = _read_outside_repo(args.file, "资料")
     if why:
         print(why)
@@ -1221,11 +1221,14 @@ def _context_submit(core, sb, args) -> int:
               f"{store.CONTEXT_MATERIALS_MAX_CHARS} 字。一个字都没存; 删掉用不上的部分再跑。")
         return 1
     try:
-        if store.project_row(sb, args.project) is None:
+        project = store.project_row(sb, args.project)
+        if project is None:
             print(f"项目不存在: {args.project}")
             return 1
+        hints = priors.context_category_hint(project)
         for chunk in chunks:
-            r = store.insert_context_part(sb, args.project, chunk, direction=direction or "", source="cli")
+            r = store.insert_context_part(sb, args.project, chunk, direction=direction or "", source="cli",
+                                          hints=hints)
             if r["duplicate"] and not r.get("new_direction"):
                 print(f"v{r['version']}: 这一段({r['received_chars']} 字)已经在这一版里了, 没有再存({r['status']})")
             elif r["duplicate"]:

@@ -1710,6 +1710,7 @@ CREATE TABLE IF NOT EXISTS autowriter.project_context (
     parts          JSONB NOT NULL DEFAULT '[]'::jsonb,
     direction      TEXT NOT NULL DEFAULT '' CHECK (char_length(direction) <= 2000),
     materials_sha  TEXT NOT NULL DEFAULT '',
+    hints          JSONB CHECK (hints IS NULL OR jsonb_typeof(hints) = 'object'),
     claimable_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     card           JSONB,
     rendered       TEXT,

@@ -152,6 +152,23 @@ def external_category(project) -> str | None:
     return cats[0] if cats else None
 
 
+# 外部品类 → TV 品类词表里的品类(项目背景卡的品类线索, migrations/024 的 hints 列; 12-02 D-193 补)。照抄 truth-vault
+# prompts/external_shelf_v1.json 的 internal_category(TangVarie/truth-vault#334 加的那一列), 那边改一行这里跟着改
+# (tests/test_priors.py 钉着; 值必须在 TV 的品类词表里, 三省六部只认词表里的词)。
+TV_CATEGORY_BY_EXT: dict[str, str] = {
+    "戒烟": "OTC药", "鼻炎": "OTC药", "运动补给": "保健品", "术后营养": "保健品", "求职留学": "教育",
+    "家居家电": "家居家电", "个护": "个护", "藻油": "保健品",
+}
+
+
+def context_category_hint(project) -> dict | None:
+    """背景卡那一版的品类线索: 品牌表认出的外部品类换成 TV 品类词, ``{"tv": 品类词, "basis": "brand"}``; 认不出是 None
+    (这一列空着)。TV 项目映射那一档三省六部自己读(tv_project_map), 比这一列优先, 这里不写。"""
+    ext = external_category(project)
+    tv = TV_CATEGORY_BY_EXT.get(ext) if ext else None
+    return {"tv": tv, "basis": "brand"} if tv else None
+
+
 def registered_brands() -> tuple[str, ...]:
     """我们登记的全部品牌(小写)。外部帖标题里点到其中任何一个的不当参考 —— 多半是我们自己铺的帖。"""
     return tuple(sorted({b.lower() for bs in EXT_CATEGORY_BY_PROJECT.values() for b in bs if b}))

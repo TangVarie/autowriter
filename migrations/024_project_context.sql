@@ -19,6 +19,9 @@
 --     写不进去就丢掉这次的结果 —— 负责人在整理中途 context-retire 退掉了这一版, 或者心跳停了被别的 worker 重领了,
 --     都不能被旧的结果改回 ready。
 --   · 简报读最新的一版 ready(retired 的不算); 一版不合适, 负责人 context-retire 退掉它, 简报回到上一版。
+--   · hints: 品类线索 {"tv": TV 品类词, "basis": "brand"}。写作台存资料时按品牌表(deskcore/priors.py 的外部品类 →
+--     TV 品类词)写上, 认不出就空着; 三省六部定品类时 TV 项目映射优先(它自己读 tv_project_map), 其次才是这一列。
+--     12-02 加(D-193 补): 没有它, 没接 TV 的新项目只能靠模型猜品类, 受监管品类的红线基线可能挑错。
 --   · 一个项目同一时刻最多一行 pending、最多一行 building(两条部分唯一索引): 资料并进 pending; worker 想把第二行改成
 --     building 会撞唯一索引, 所以同一个项目不会两版同时整理。
 --
@@ -48,6 +51,7 @@ CREATE TABLE IF NOT EXISTS autowriter.project_context (
     parts          JSONB NOT NULL DEFAULT '[]'::jsonb,
     direction      TEXT NOT NULL DEFAULT '' CHECK (char_length(direction) <= 2000),
     materials_sha  TEXT NOT NULL DEFAULT '',
+    hints          JSONB CHECK (hints IS NULL OR jsonb_typeof(hints) = 'object'),
     claimable_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     card           JSONB,
     rendered       TEXT,
