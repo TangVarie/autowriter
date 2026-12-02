@@ -3211,6 +3211,27 @@ def tv_note_layers(sb, note_ids) -> dict[str, str] | None:
 ADOPTION_LINK_KINDS = frozenset({"body_exact", "title_exact", "fuzzy", "edited", "tv_lineage"})
 
 
+def _unpublished_lineage_notes(sb, links) -> set[str]:
+    """``tv_lineage`` 的那几条对照里, TV 笔记还没有发布信息的 note_id(2026-12-02, export_to_feishu)。
+
+    导进飞书排期表的行带着稿件 ID: 还没发布, TV 夜跑就会把它同步进来, tv-sync 记成 tv_lineage —— 这时它只是排期表里的
+    一行, 不算发出去了。只看 tv_lineage: 别的对照种类是按发出去的帖的内容对上的。没有发布信息 = TV 那一行的发布时间和
+    发布链接都是空的(排期表里预排的未来日期 TV 也置空; 有一样就算发了: 有的项目的表没有发布时间那一列)。TV 里查不到的
+    那几篇(飞书里删了)照旧算。读挂了回空集: 照旧都算, 不因为一次读挂把数算少。"""
+    ids = sorted({str(r["note_id"]) for r in links if r.get("match_kind") == "tv_lineage" and r.get("note_id")})
+    out: set[str] = set()
+    try:
+        for i in range(0, len(ids), NOTE_ANSWERS_CHUNK):
+            for r in (sb.schema("truth_vault").table("notes").select("note_id, publish_time, publish_url")
+                        .in_("note_id", ids[i:i + NOTE_ANSWERS_CHUNK]).limit(PAGE).execute()).data or []:
+                if r.get("note_id") and r.get("publish_time") is None and not str(r.get("publish_url") or "").strip():
+                    out.add(str(r["note_id"]))
+    except Exception as exc:                            # noqa: BLE001
+        _tv_warn("desk adoption lineage notes", exc)
+        return set()
+    return out
+
+
 def desk_adoption(sb, version_ids) -> dict | None:
     """这几版写作台稿子(一般是近 14 天台账上销账用的 consumed_version_id)发出去了几篇、几篇标题被人改了。
 
@@ -3218,24 +3239,30 @@ def desk_adoption(sb, version_ids) -> dict | None:
        "by_version": {版本 id: {"note_id", "match_kind", "title_changed", "draft_chars", "published_chars"}}}``
 
     标题改没改看 tv_edit_diffs(013): 还没算出差异的那篇 title_changed 是 None, 不算进 title_changed。差异表读挂了
-    照样回发出去的篇数(title_changed 记 None); 对照表读挂了回 None。只数, 不带标题和正文。"""
+    照样回发出去的篇数(title_changed 记 None); 对照表读挂了回 None。只数, 不带标题和正文。
+    tv_lineage 对上的笔记还没有发布信息的不算发出去(``_unpublished_lineage_notes``: 导进飞书排期表、还没发的行)。"""
     vids = list(dict.fromkeys(str(v) for v in (version_ids or ()) if v))
     out: dict = {"versions": len(vids), "published": 0, "title_changed": 0, "by_version": {}}
     if not vids:
         return out
-    links: dict[str, dict] = {}
+    found: list[dict] = []
     try:
         for i in range(0, len(vids), NOTE_ANSWERS_CHUNK):
             for r in (sb.table("tv_note_links").select("note_id, version_id, match_kind")
                         .in_("version_id", vids[i:i + NOTE_ANSWERS_CHUNK])
                         .in_("match_kind", sorted(ADOPTION_LINK_KINDS))
                         .order("note_id").limit(PAGE).execute()).data or []:
-                vid = str(r.get("version_id") or "")
-                if vid in vids and r.get("note_id") and r.get("match_kind") in ADOPTION_LINK_KINDS:
-                    links.setdefault(vid, r)          # 一版对上两条笔记(重复发)只算一篇
+                if (str(r.get("version_id") or "") in vids and r.get("note_id")
+                        and r.get("match_kind") in ADOPTION_LINK_KINDS):
+                    found.append(r)
     except Exception as exc:                            # noqa: BLE001
         logger.warning("desk adoption: tv_note_links unreadable: %s", f"{type(exc).__name__}: {exc}"[:200])
         return None
+    pending = _unpublished_lineage_notes(sb, found)     # 排期表里还没发的行: 不算发出去
+    links: dict[str, dict] = {}
+    for r in found:
+        if str(r["note_id"]) not in pending:
+            links.setdefault(str(r["version_id"]), r)   # 一版对上两条笔记(重复发)只算一篇
     diffs: dict[str, dict] | None = {}
     note_ids = sorted({str(r["note_id"]) for r in links.values()})
     try:

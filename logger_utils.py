@@ -77,7 +77,8 @@ def _load_value_secrets() -> tuple[str, ...]:
         # deskcore 服务端鉴权钥匙与视图签名密钥 (直接读环境变量, 不拖入 deskcore 模块避免循环依赖)
         import json as _json
         import os as _os
-        for env_name in ("DESKCORE_API_KEY", "DESKCORE_VIEW_SECRET"):
+        # DESKCORE_FEISHU_APP_SECRET(2026-12-02, export_to_feishu): 那边自己就不往日志里写它, 这里是第二道
+        for env_name in ("DESKCORE_API_KEY", "DESKCORE_VIEW_SECRET", "DESKCORE_FEISHU_APP_SECRET"):
             ev = (_os.environ.get(env_name) or "").strip()
             if len(ev) >= 8:
                 vals.append(ev)

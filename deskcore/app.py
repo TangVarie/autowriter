@@ -74,7 +74,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from logger_utils import SecretMaskingFormatter
 
-from . import calllog, clientmark, core, dshindex, identity, skillcheck, tools, viewpage, vocab
+from . import calllog, clientmark, core, dshindex, feishuexport, identity, skillcheck, tools, viewpage, vocab
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -848,6 +848,9 @@ async def _collect_health() -> dict:
                 "combination_space": vocab.combination_space(),
             },
             "librarian": {"configured": librarian_client.configured()},
+            # 导出到飞书(export_to_feishu, 2026-12-02)的应用凭证配没配: 取值走工具自己用的那个函数(同下面 judge 的说法),
+            # 只回一个布尔。项目各自的导出目标不在这里(看 cli export-target --show)。
+            "feishu_export": {"configured": feishuexport.credentials() is not None},
             # 存档时的判定(score_drafts / commit_drafts 之后发给 judge; D-120 起分数给写手看, 仍不拦)。取值走
             # judge_client 自己那两个函数 —— 与真正发请求的地方同源(docs/deskcore.md §4.2
             # 那条教训: 回显另读一遍 env, 配错时就当场看不见)。只回"接没接"和截止秒数, 不探活:

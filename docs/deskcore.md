@@ -177,6 +177,7 @@ fail-open 的范围**只有四个工具**：`list_projects` / `borrow_lessons` /
 | | `list_banks` | judge 上的题库清单（每家族最新版；暗题只报个数） |
 | | `score_drafts`（旧名 `commit_drafts`，同一个函数） | 存档 + 参考分：写指纹 + 建身份（batch/item/version）+ 给坐标销账。**交付的同一轮里调，不等用户说定稿**（2026-09-18 起；此前等人开口那道门漏掉了 91%）。入库是「待审」，不代表定稿；哪些真的发了由飞书 → TV 的 `tv-sync` 按内容对照回来。改稿带 `replaces_version_id`：先摘旧版指纹再过闸，成功后同一个 item 升一版（`replaced`），被拒或异常把指纹原样放回。进程在这几秒里被杀（SIGKILL / OOM / 重启）放不回：item 的 best 还是旧版、旧版一行指纹都没有——每晚的 `tv-sync` 顺手查一遍接着的写作台项目里写作台自己的（`ai_engine = deskcore`）定稿版本有没有指纹行，没有的拿项目写锁按 `backfill` 那一套补回、打 WARNING、报 `fingerprint_gap`（外部评审 11-04 F05，2026-11-04；补回的行没有 `angle_key`）。同一个 item 别的版本还有指纹行的不补、只数 `skipped`：那是改稿的新指纹入了库、挂到旧 item 上失败（`replace_warning`），旧版的行是故意撤的，补回去新旧两版就都在查重里（复审 11-04）；新版连 versions 行都没建成的认不出来，照补。改成一个事务（RPC 里删旧写新）是后续项，这次没动 `score_drafts` 的顺序。摘指纹与原子写入不在一个事务里，所以 commit 全程持项目写锁（与 `ingest_published` 同一把，`009` 的 `ingest_locks`）：同一项目的入库与补录排队，等超时报 409 重试即可。锁放掉之后把真的建成了 versions 行的稿子发给 judge（影子期只记不拦，返回里的 `judge`，另带 `elapsed_ms` / `phase_ms`，见 §3.8）。2026-10-20 起项目有交付模板时带拼好的 `delivery`（§3.9），带 check 的规则有命中时带 `rule_checks`（§3.10）。2026-10-27 起带了 key 却对不上台账的另数（`unknown_angle_keys` / `used_angle_keys`，按形状分编的、别的项目的牌、台账没写进去），传回的飞轮臂对不上服务端发的时以服务端为准、重启过核对不了的另标（§3.12）。2026-11-10 起同一批里的重复说法和正文里混进来的版式残留带 `draft_checks`、开头一样的提示带 `batch_hints`（§3.21） 2026-11-12 起回包带 `view`：这批稿子排好版的页面的链接（服务端拿存下的稿子拼的，逐篇可复制，改稿重存后刷新就是最新一版）；有交付模板时那一句接在 `delivery.text` 的最后一行，没有模板时 `next_step` 里另有一份默认的排法；一次交付分几组存的，后一组的链接带上前面几组、一页上连着编号（§3.29） |
 | | `check_rules` | **存档之后按规则逐篇查，只作建议**（2026-10-20，D-121）：规则事先由 Jev 编成是非题 / 代码检查、缓存在 `rule_compiles`；hard 没守住报「必须改」，soft 报「建议改」，Jev 拿不准的每篇只报条数、偏向没守住的最多列 3 条规则（`unsure_rules`），到点没判完的报「没判完」。只问评论 / 话题的规则题不发。不拦存档、不改稿（见 §3.11） |
+| 导出到飞书 | `export_to_feishu` | **用户明说要把存过档的稿子导出 / 放进飞书排期表时**，服务端直接调飞书接口在项目的目标表里建行：一篇一行，正文列写交付稿里笔记那一格，六个 lineage 列写稿件 ID；同一版不重复建行；没配置或飞书报错回一句给写手看的话，不抛（2026-12-02，§3.44） |
 | （已撤） | `review_drafts` / `export_drafts` | 2026-10-19 撤掉（D-120）：写手没有人审、导出、存档这几步，定稿贴进飞书，`tv-sync` 按内容对回来。§3.4 / §3.6 留作历史 |
 | 补历史 | `ingest_published` | 把**已经发出去、当时没入库**的稿子补进指纹库：建身份（出处记在 `batches.params`）+ 写指纹，**不过闸**、不销角度。运营在 WorkBuddy 里粘表即可，≤ 50 条一次；按全文幂等，重复调安全。CLI 的 `ingest --xlsx` 是同一个 core 函数的本地入口（2026-09-17） |
 | 写评论 | `comments_for` / `score_comments` | 按链接（或贴来的正文）一次拿齐帖子、规则、评论位和项目定的配比 → 整组判一次、不存库（§3.14 起的各节，配比见 §3.20；哪些规则算管评论的、评论位怎么用见 §3.24；每次调用只留一行计数，见 §3.8 末尾） |
@@ -2800,6 +2801,48 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **协议不动**（`00ff79b30fcc`），写手不用重导；写作台的行为没变，只多一个只读地址。
 
+### 3.44 一句话把稿子导出到飞书：`export_to_feishu`（2026-12-02，团队会议「改版二」）
+
+**为什么。** 12-02 团队会议定的：写手定下要哪几篇之后，在写作台说一句话，稿子直接进飞书排期表，稿件 ID 一并写进去；之后在飞书里怎么改字，ID 不变，就能追溯到是哪一篇、哪一批。不用人搬运，对账按 ID，不靠文本模糊匹配。以前的 `export_drafts`（§3.4）导出一份带六个 ID 列的表让运营手抄进飞书，三周零匹配（§3.7），10-19 撤掉了。所以这次**不产出任何要人粘贴的东西**：行是服务端调飞书接口建的，ID 是服务端写的。
+
+**做了什么。**
+
+- 新工具 `export_to_feishu(project_id, batch_id="", version_ids=None, dry_run=False)`（`deskcore/tools.py`；逻辑在新文件 `deskcore/feishuexport.py`，飞书客户端在 `deskcore/feishu.py`，照 linkcheck 的 `xhsearch/feishu.py` 移植了最小的一部分：取 tenant token、列字段、建字段、带幂等键的 batch_create、错误码归类；只用仓库里已有的 `requests`，不加依赖）。
+- 导的是存过档的版本：给 `batch_id` 导这一批里每篇现在的那一版，给 `version_ids` 只导点名的几版（都给时只认这一批里的）。归属照别的工具走 `assert_project_access`；版本和批次按本项目查，别的项目的查不出来，列在 `missing_version_ids` 里、不导。补录的批次（`params.source = ingest`，从已发的帖抄回来的）不导。一次最多 100 篇（`feishuexport.MAX_ROWS`），超了回一句让写手分批。
+- 一版一行，第一版只写七列：**正文列**（列名取自项目的导出目标）写交付稿里「笔记」那一格——有交付模板的是 `delivery.rows` 的 `post`，没有的是 `delivery.plain_rows`，和排好版的页面（§3.29）上「复制笔记」是同一段代码：`【标题】…` / `【正文】…` / 话题行，`tv-sync` 按这两个标记拆得回来（不用旧 exporter 的「标题：/正文：」）；话题、评论取自批次里记的那一份（`delivery_parts`，取法同页面），评论不进这一格。**六个 lineage 列**的列名取 `exporter.LINEAGE_COLUMNS`（§3.4 的表，`tests/test_lineage_contract.py` 钉着），`_exported_at` 写毫秒时间戳（飞书日期型）。方向、状态这些单选列不写。
+- 目标表缺 lineage 列就自动建（五个文本、`_exported_at` 日期；只追加，已有的列不改不删）。正文列不存在、或者不是文本类型，回清楚的错误，不替人建业务列；已有的 ID 列被建成了别的类型也拒绝（ID 写不进去的导出没有意义），`_exported_at` 被建成文本时写 ISO 字符串。
+- **同一版不重复建行。** 导出台账记在 `batches.params.feishu_export.rows`（不加迁移）：`{version_id: {record_id, at, by, target}}`——飞书的行号、导出时刻（UTC）、调用者备注名（钥匙在 `DESKCORE_KEYS` 里的名字，同 §3.23 的留痕）、目标表的 8 位代号（不存表标识；换了目标表之后以前导过的版本可以再导进新表）。再导时台账里有的跳过并在 `message` 里说明。写台账拿项目写锁（和存档那条路改 `batches.params` 排同一个队）。另用飞书接口自带的幂等键兜底：同一张表、同样这几版算出同一个 `client_token`，台账没记上或上一次的回答没回来时原样再导一次，飞书回「幂等键重复」，写作台照记台账（`record_id` 空着、`via: client_token`）、不重复建行，`status` 是 `already_submitted`。
+- `dry_run=true`：读表头、算要建几行、缺哪几列，飞书和台账都不写。
+- **失败不抛。** 认不出调用者、项目不归调用者照别的工具一样拒（403 / 404）；过了这道闸之后——没配凭证（`not_configured`）、项目没配目标（`no_target`）、正文列不在（`content_column_missing`）、飞书报错或连不上（`feishu_error`，带 `feishu_kind` / `feishu_code` / `feishu_step`）、写作台自己读库出错（`desk_error`）——都回 `{"ok": false, "status", "message", "next_step"}`，`message` 是给写手看的一句：说清没导成、该找谁、要不要重试，不带命令、变量名、表标识。稿子早就存档了，导出不成不影响交付。
+- **不进日志和回包的**：表的 `app_token` / `table_id`、应用凭证、tenant token、稿子正文。网络异常只记异常类型（`requests` 的异常文本里有整个地址）；飞书回的 `msg` 把这几个值换成 `***` 再记；日志里的项目号、用户号只留前 8 位。调用留痕（§3.8）照旧只有数。
+- **不动协议**（`00ff79b30fcc`，写手不用重导 skill）：用法全在工具自己的说明里（什么时候调 / 什么时候不调 / 返回），落点是 `score_drafts` 的说明——存完档那一刻模型看得到的那段里点了它的名，原来那句「没有定稿 / 导出 / 审核这些步骤」改成了：导出不是必经的一步，用户明说要导出才调，没说不调也不问。`tests/test_protocol_tool.py` 的 `OUTSIDE_PROTOCOL` 加上了它。DSH 插件、`/v` 页面没动。
+
+**负责人怎么配。**（都做完之前写手说导出，得到的是「请找负责人配置」，别的功能不受影响）
+
+1. 飞书开放平台建一个企业自建应用（或用现成的），开多维表格的读写权限并发布；在**每张**目标表里「添加文档应用」把它加成可编辑的协作者（表开了高级权限的还要在高级权限里给它可管理）。
+2. 写作台的服务上配两个环境变量 `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET`（可选变量，不配服务照常起），重新部署。配上没有看 `/health` 的 `config.feishu_export.configured`（只有一个布尔，和工具读的是同一个函数；不需要 key）。密钥按值登记进了日志脱敏名单（`logger_utils`，R-040）。
+3. 每个要导出的写作台项目设一次导出目标（存在 `projects.default_params.feishu_export`，同交付模板的存法，不进仓库、不加迁移）：
+
+   ```
+   python -m deskcore.cli export-target --project <project_id> --set <打开目标数据表时浏览器地址栏那一串> --content-column <正文列的列名>
+   python -m deskcore.cli export-target --project <project_id> --show     # 表标识打码: 只露末 4 位和长度
+   python -m deskcore.cli export-target --project <project_id> --clear
+   ```
+
+   `--set` 也认 `app_token:table_id` 的写法；正文列要是表里已有的一列**文本**列，列名逐字相同，而且要是 TV 同步读正文的那一列（truth-vault 里这个项目的 `field_mapping` 映到 `raw_content` 的那一列）——写到别的列，TV 读不到正文，那一行不算笔记，ID 也就对不回来。写之前校验（表标识只许字母数字），`default_params` 别的键原样。这条命令跑在负责人自己的机器上（要库的凭据），表标识会留在本机的命令历史里。
+4. 让写手在对话里说一句「试跑导出」（`dry_run`）：回的那句话会说会建几行、缺的 ID 列会自动建；报错的话照那一句改配置。
+
+**已知限制。**
+
+- **只建行，不改不删。** 一篇稿子导出之后又改过重存再导的，飞书里会多一行新版本，旧的那一行还在，要人删（回包会说是哪几篇）。写作台不去改飞书里已有的行：那一行可能已经被运营改过。
+- **幂等键只兜「同样这几版原样再导」。** 台账没记上之后换一组版本再导（比如这次多挑了一篇），和上次重叠的那几篇会再建一行；这种情况回包和日志里都会先说「台账没记上」。飞书认出幂等键重复时写作台拿不到行号，只能请写手在表里看一眼（「幂等键重复 = 之前提交成过」是照 linkcheck 的线上经验认的；万一飞书把一次没成的请求也算进去，这几篇会被记成导出过而表里没有，所以那句话请写手看一眼、不在就告诉负责人：负责人把那一批 `batches.params.feishu_export.rows` 里对应的几项删掉就能重导）。
+- **采用数。** 导进排期表的行带着稿件 ID，还没发布 TV 夜跑就会把它同步进来，`tv-sync` 记成 `tv_lineage`。`store.desk_adoption`（简报里的「发出去几篇」、`draw-report`、`lesson-exposure`）这次改了：`tv_lineage` 对上的笔记在 TV 里发布时间和发布链接都空着的不算发出去（排期表里预排的未来日期 TV 本来就置空）；读不到 TV 时照旧都算。**没改的**：`v_angle_outcomes`（`011` 的视图，改它要迁移）、回流闸（§3.30）、发出去的文字记指纹（W-40）、改稿差异仍把没发布的排期行当成一篇已对上的帖（多一条 `tv_lineage` 对照，tier 是空的）；等真有排期行同步进来之后看读数再定要不要收。
+- **目标一个项目一张表、一个正文列。** 多张表、按批次分表、写方向 / 状态等别的列都没做。
+- **飞书接口没有在真表上跑过**（会话里不连飞书）：请求的形状照 linkcheck 线上在用的那份客户端抄的；错误码的归类，linkcheck 那份表里有的照它，另外几个（凭证、表找不到那两类里的）是照官方错误码表的印象补的，没有逐个核过——归错了只影响给写手的那一句怎么说，原始错误码照样在回包（`feishu_code`）和日志里。第一次上线请负责人先 `dry_run`、再拿一篇真导一次，核一眼表里的七列。
+- 一次导出里所有飞书请求加起来最多 45 秒（`feishu.BUDGET_SEC`），超了回「过一两分钟再说一次导出」。
+
+回归：`tests/test_export_to_feishu.py`（假的飞书传输层，不联网）：正常导出和七列的值、笔记那一格同交付稿、按 `version_ids` 挑篇、改稿后再导、没配凭证 / 没配目标、正文列不在、列类型不对、自动建列只追加、重复导出不建行、台账丢了靠幂等键、回答丢了不重复建、跨项目被拒、上限、入参、飞书报错和网络出错都打码、`export-target` 的 set / show / clear、采用数不算没发布的排期行。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -2831,6 +2874,7 @@ env：
 | `DESKCORE_PLAIN_LAYOUT` | 可选 | 默认开。`0` 不给没有交付模板的项目那句默认的排法（§3.29）；页面链接不受它管 |
 | `DESKCORE_VIEW_SECRET` | 可选 | 页面链接签名用的秘密，16 个字符以上。不设就从 `SUPABASE_SERVICE_ROLE_KEY` 派生（够用；只是轮换 service_role 时没到期的链接一起失效）。设了但太短 = 功能关着，`/health` 的 `view_page.reason` 是 `secret_too_short` |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 飞书群机器人的 webhook 地址。写手新建项目时往这里发一条，提醒负责人接判定服务（§3.35）。不设就不发，建项目的返回里改成请写手转告。机器人的关键词填「写作台」，不要开签名校验 |
+| `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，`export_to_feishu` 往飞书表里建行用（§3.44）。两个都配了才算接上；不配时这个工具回「找负责人配置」，别的功能不受影响。应用要开多维表格的权限，并在每张目标表里加成可编辑的协作者 |
 | `DESKCORE_PUBLIC_URL` | 可选 | 页面链接的前半截，`https://主机`（本机才许 http）。不设就用 Railway 给的 `RAILWAY_PUBLIC_DOMAIN`，再没有就用写手那次请求自己的地址。换了自定义域名、或者前面另有一层转发时才需要配 |
 | `DESKCORE_ALLOWED_HOSTS` | 可选 | 逗号分隔。设了才开 MCP 的 Host 校验；不设=不校验（见 §5） |
 | `DESKCORE_ALLOWED_ORIGINS` | 可选 | 逗号分隔的完整 origin。不设=允许全部——**这是安全的**，身份靠显式传的 key 而非 cookie，浏览器不会自动附上（见 §5.5） |
