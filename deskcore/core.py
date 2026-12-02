@@ -9049,8 +9049,13 @@ def ack_edit_digest(client, project_id: str, through: str, *, user_id: str | Non
 #     **只是不存这句原话**, 规则照记, 回包带一句 —— 用户随口提了一句别的项目, 不该让一条干净的规则记不上。
 #   · 只在这条规则第一次记下的时候存。原文一样再记一次命中的是同一行(db.upsert_memory 不动这一列): 留着的是录入时的那一句,
 #     以前没记过原话的老规则也不补 —— 页面上的「录入时的原话」和录入日期是同一天的事。
+#   · 原话里的页面链接(``…/v/令牌``, 稿子页或规定页的)存之前换成 RULE_SAID_LINK(2026-12-02 复审): 拿到链接就能在有效期内
+#     打开那一页, viewpage 的口径是令牌和整条链接不进任何一张表; 不换的话它会跟着原话进 memories、my_rules 的回包和规定页。
+#     没写 http 的(「desk.example.com/v/…」)也认, 认的是 /v/ 后面那段令牌。每一段都封了顶, 线性时间(同 tvlink._VIEW_NOTE_RE)。
 RULE_SAID_PREFIX = "deskcore 原话: "
 RULE_SAID_MAX = 300
+RULE_SAID_LINK = "(页面链接)"
+_RULE_SAID_LINK_RE = re.compile(r"(?:https?://[^\s/]{1,260}(?:/[A-Za-z0-9._~-]{1,60}){0,6})?/v/[A-Za-z0-9_-]{16,400}")
 RULE_SAID_ISOLATION_NOTE = "用户的原话里带了项目专属词(可能串项目), 这句原话没有存; 规则本身照记了, 不用重试。"
 RULE_SAID_EXISTING_NOTE = "这条规则之前就记过: 原话只在第一次记的时候存, 这次这一句没有存; 规则本身照记了。"
 
@@ -9131,8 +9136,9 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     if conflicts:
         terms = sorted({t for c in conflicts for t in c["terms"]})
         raise ProjectIsolationRejected("规则含项目专属词「" + "、".join(terms) + "」，可能串项目，未写入。请核对项目；项目专属规则不要记为全局规则。")
-    # 原话(2026-12-02): 先打码再截; 过和原文同一道隔离, 过不了的只是不存这一句(见 RULE_SAID_PREFIX 上面那段)
+    # 原话(2026-12-02): 页面链接先换掉, 先打码再截; 过和原文同一道隔离, 过不了的只是不存这一句(见 RULE_SAID_PREFIX 上面那段)
     said = user_said.replace("\x00", "").strip() if isinstance(user_said, str) else ""
+    said = _RULE_SAID_LINK_RE.sub(RULE_SAID_LINK, said) if "/v/" in said else said
     said = str(mask_secrets(said))[:RULE_SAID_MAX].strip() if said else ""
     said_refused = bool(said) and bool(foreign_markers(said, target, projects, global_scope=scope == "global"))
     if said_refused:
@@ -9343,7 +9349,7 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
     return res
 
 
-# ── 「本项目的规定」那一页(2026-12-02, deskcore/viewpage.py 的 render_rules, docs/deskcore.md §3.45) ─────────────
+# ── 「本项目的规定」那一页(2026-12-02, deskcore/viewpage.py 的 render_rules, docs/deskcore.md §3.46) ─────────────
 # 写手 12-02 要的: 问一句话, 给一个网页, 看得到这个项目的硬性规定是哪些、什么时候、通过什么内容录进去的。链接跟着 my_rules
 # 的回包发(``rules_page_link``), ``rules_page_data`` 是 ``GET /v/{令牌}`` 读库的那一步。开项目的简报一个字不动。
 #   · 一页上列四处: 规则台账(和 my_rules 同一份, 同一个状态判法)、交付模板的话题(连最近的改动留痕)、评论的条数和配比、

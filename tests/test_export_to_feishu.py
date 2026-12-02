@@ -1,4 +1,4 @@
-"""一句话把稿子导出到飞书: 服务端直接建行, 带稿件 ID(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.44)。
+"""一句话把稿子导出到飞书: 服务端直接建行, 带稿件 ID(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.45)。
 
 历史教训: 以前的 export_drafts 导出一份带六个 ID 列的表让运营手抄进飞书, 三周零匹配。所以这里钉的是**服务端自己建行**:
 
@@ -8,14 +8,19 @@
   3. 同一版重复导出不重复建行: 台账记在 batches.params 里, 再导就跳过; 台账丢了还有飞书接口的幂等键兜底;
   4. 只导本项目存过档的版本: 别人的项目照抛, 别的项目的版本查不出来;
   5. 没配置、飞书报错、网络出错都回一个结构化的结果加一句给写手看的话, 不抛; 回包和日志里没有表标识、凭证、稿子正文。
+  6. 2026-12-02 复审补的: ``batch_id`` 和 ``version_ids`` 都给时以点名的为准(改稿挂在旧批上); 没有 code 的回包、行数对不上的
+     回包不算成功、不记台账; 建行那一步可能已经建进去了的, 说「不确定」、不叫用户手贴; 入参不对的不念给用户; 负责人删了
+     台账换一个盐能重导; 异常原文不进日志。
 
 全部是合成的项目、稿子、表标识和凭证; 飞书是一个假的传输层(内存里的一张表), 不联网。
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import threading
 import urllib.parse
 import uuid
 from types import SimpleNamespace
@@ -36,10 +41,15 @@ ITEMS = [f"cccccccc-0000-0000-0000-00000000000{k}" for k in (1, 2, 3)]
 VERS = [f"dddddddd-0000-0000-0000-00000000000{k}" for k in (1, 2, 3)]
 THEIR_ITEM = "cccccccc-0000-0000-0000-000000000009"
 THEIR_VER = "dddddddd-0000-0000-0000-000000000009"
+NEW_BATCH = "bbbbbbbb-0000-0000-0000-0000000000c9"         # 我的项目里后来新建的一批(一篇新稿)
+NEW_ITEM = "cccccccc-0000-0000-0000-0000000000c9"
+NEW_VER = "dddddddd-0000-0000-0000-0000000000c9"
+REVISED = "dddddddd-0000-0000-0000-0000000000a1"           # 第 1 篇改过重存的那一版(挂在原来那一批上)
 
 # 合成的表标识和凭证(不是任何真的表、真的应用)
 APP_TOKEN = "bascnSYNTHETICAPPTOKEN01"
 TABLE_ID = "tblSYNTHETICTABLE01"
+TABLE_2 = "tblSYNTHETICTABLE02"
 APP_ID = "cli_synthetic0001"
 APP_SECRET = "synthetic-app-secret-0001"
 TENANT = "t-synthetic-tenant-token-0001"
@@ -73,6 +83,7 @@ class FakeFeishu:
     def __init__(self, columns: dict | None = None):
         self.columns = dict(columns if columns is not None else {CONTENT: feishu.TYPE_TEXT})    # 列名 → 类型码
         self.records: list[dict] = []
+        self.tables = {TABLE_ID}                            # 认的表; 幂等键不分表(同一个键换一张表照样被拦)
         self.seen_tokens: set[str] = set()
         self.calls: list[str] = []
         # 步骤名 → 依次要回的东西(用一个弹一个): dict 是业务回包, (状态码, None) 是不是 JSON 的错误页, Exception 照抛,
@@ -110,7 +121,7 @@ class FakeFeishu:
                 return 200, {"code": 10003, "msg": "invalid param"}
             return 200, {"code": 0, "msg": "ok", "tenant_access_token": TENANT, "expire": 7200}
         assert headers.get("Authorization") == f"Bearer {TENANT}", "业务接口要带 token"
-        if f"/apps/{APP_TOKEN}/tables/{TABLE_ID}/" not in parts.path:
+        if not any(f"/apps/{APP_TOKEN}/tables/{t}/" in parts.path for t in self.tables):
             return 200, {"code": 1254040, "msg": "BaseTokenNotFound"}
         if step == "fields":
             names = list(self.columns)
@@ -196,6 +207,19 @@ def _add_version(db: FakeClient, k: int, vid: str, title: str, body: str, part: 
     db.rows["versions"].append({**v, "items": {"id": ITEMS[k], "batch_id": BATCH, "batches": {"project_id": PROJ}}})
     if part is not None:
         _batch(db)["params"][core.DELIVERY_PARTS_KEY]["parts"][vid] = part
+
+
+def _add_new_batch(db: FakeClient) -> None:
+    """同一个项目里后来又存了一篇新稿: 新建一批(score_drafts 回包里的 batch_id 指的就是这种新建的批)。"""
+    v = {"id": NEW_VER, "item_id": NEW_ITEM, "title": "示例新稿", "body": "示例新稿的正文。", "keywords": [],
+         "ai_engine": "deskcore", "version_num": 1}
+    db.rows["batches"].append({"id": NEW_BATCH, "project_id": PROJ, "created_at": "2026-12-02T00:00:00Z",
+                               "params": {"source": "deskcore", core.DELIVERY_PARTS_KEY: {
+                                   "order": [NEW_VER], "parts": {NEW_VER: {"tags": ["话题辛", "话题壬"]}}}}})
+    db.rows["items"].append({"id": NEW_ITEM, "batch_id": NEW_BATCH, "best_version_id": NEW_VER,
+                             "created_at": "2026-12-02T00:00:01Z", "status": "pending", "versions": [v],
+                             "batches": {"project_id": PROJ}})
+    db.rows["versions"].append({**v, "items": {"id": NEW_ITEM, "batch_id": NEW_BATCH, "batches": {"project_id": PROJ}}})
 
 
 def _batch(db: FakeClient, batch_id: str = BATCH) -> dict:
@@ -325,17 +349,43 @@ def test_picking_by_version_ids_exports_only_those_in_the_order_given(fs):
     assert "另有 2 篇之前导出过" in again["message"]
 
 
-def test_batch_and_version_ids_together_only_take_the_named_ones_in_that_batch(fs):
+def test_batch_and_version_ids_together_go_by_the_named_versions(fs):
     db = _db()
     out = _export(db, batch_id=BATCH, version_ids=[VERS[1], THEIR_VER])
     assert out["created"] == 1 and out["missing_version_ids"] == [THEIR_VER]
     assert [r["fields"]["_source_autowriter_version_id"] for r in fs.records] == [VERS[1]]
 
 
+def test_named_versions_in_another_batch_of_the_same_project_are_exported_not_reported_missing(fs):
+    """score_drafts 的回包: ``batch_id`` 只是这次新建的那一批, ``version_ids`` 里还有挂在旧批上的改稿。模型把两样都传过来时,
+    改稿那一篇不能被当成「没找到(不属于这个项目, 或者还没存档)」丢掉(2026-12-02 复审)。"""
+    db = _db()
+    _add_version(db, 0, REVISED, "示例标题一(改)", "示例正文一改过之后的样子。", {"tags": ["话题甲", "话题庚"]})
+    _add_new_batch(db)
+    out = _export(db, batch_id=NEW_BATCH, version_ids=[REVISED, NEW_VER, THEIR_VER])
+    assert out["status"] == "exported" and out["created"] == 2
+    assert out["missing_version_ids"] == [THEIR_VER], "只有真不在这个项目里的才算没找到"
+    assert [(r["fields"]["_source_autowriter_version_id"], r["fields"]["_source_autowriter_batch_id"])
+            for r in fs.records] == [(REVISED, BATCH), (NEW_VER, NEW_BATCH)], "各自的行写各自所在的那一批"
+    assert set(_ledger(db)) == {REVISED} and set(_batch(db, NEW_BATCH)["params"][fx.LEDGER_KEY]["rows"]) == {NEW_VER}
+    assert "两个都给时以 version_ids 为准" in T.export_to_feishu.__doc__
+
+
+def test_exporting_an_older_version_after_the_newer_one_does_not_ask_to_delete_the_newer_row(fs):
+    """先导了改稿后的新版, 再点名导旧版: 表里那一行是新版, 回包只说「不是最新的一版」, 不叫用户「把旧的那一行删掉」。"""
+    db = _db()
+    _add_version(db, 0, REVISED, "示例标题一(改)", "示例正文一改过之后的样子。", {"tags": ["话题甲", "话题庚"]})
+    assert _export(db, version_ids=[REVISED])["created"] == 1
+    old = _export(db, version_ids=[VERS[0]])
+    assert old["created"] == 1 and old["rows"][0]["superseded"] is True
+    assert "earlier_version_exported" not in old["rows"][0]
+    assert "不是最新的一版" in old["message"] and "旧的那一行" not in old["message"]
+
+
 def test_a_revised_draft_exports_its_current_version_and_says_the_old_row_is_still_there(fs):
     db = _db()
     _export(db, version_ids=[VERS[0]])
-    new = "dddddddd-0000-0000-0000-0000000000a1"
+    new = REVISED
     _add_version(db, 0, new, "示例标题一(改)", "示例正文一改过之后的样子。", {"tags": ["话题甲", "话题庚"]})
     out = _export(db, batch_id=BATCH)                       # 整批导: 每篇现在的那一版
     assert out["created"] == 3 and out["skipped"] == 0
@@ -490,25 +540,105 @@ def test_changing_the_target_table_lets_a_version_be_exported_into_the_new_one(f
     db = _db()
     _export(db, version_ids=[VERS[0]])
     params = json.loads(db.rows["projects"][0]["default_params"])
-    params[fx.TARGET_KEY] = {**TARGET, "table_id": "tblSYNTHETICTABLE02"}
+    params[fx.TARGET_KEY] = {**TARGET, "table_id": TABLE_2}
     db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
     out = _export(db, version_ids=[VERS[0]])
-    # 假飞书只认第一张表: 新表查不到 → 结构化的错误; 关键是它没有被台账当成「导出过」跳过
+    # 假飞书还不认第二张表: 新表查不到 → 结构化的错误; 它没有被台账当成「导出过」跳过
     assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_NOT_FOUND
+    # 认了第二张表: 同一版导得进去 —— 幂等键里有目标表的代号, 不然假飞书会按第一次的键回「提交过」
+    fs.tables.add(TABLE_2)
+    out = _export(db, version_ids=[VERS[0]])
+    assert out["status"] == "exported" and out["created"] == 1 and len(fs.records) == 2
+    assert len(fs.seen_tokens) == 2, "两张表两次的幂等键不同"
+    assert _ledger(db)[VERS[0]]["target"] == fx._target8(params[fx.TARGET_KEY]) != fx._target8(TARGET)
+
+
+def test_after_the_owner_clears_the_ledger_a_new_salt_lets_the_same_versions_be_exported_again(fs):
+    """docs「已知限制」里负责人的补救: 表里那几行没了(被误删, 或者飞书把一次没成的请求也算进了幂等键)。只删台账不够 ——
+    同一组版本算出的还是原来那个键; 同一处换一个盐才是一次新的提交(2026-12-02 复审)。"""
+    db = _db()
+    _export(db, batch_id=BATCH)
+    fs.records.clear()
+    _batch(db)["params"][fx.LEDGER_KEY] = {"rows": {}}
+    again = _export(db, batch_id=BATCH)
+    assert again["status"] == "already_submitted" and fs.records == [], "只删台账: 飞书照旧说提交过"
+    _batch(db)["params"][fx.LEDGER_KEY] = {"rows": {}, "salt": " redo-1 "}
+    redo = _export(db, batch_id=BATCH)
+    assert redo["status"] == "exported" and redo["created"] == 3 and len(fs.records) == 3
+    assert set(_ledger(db)) == set(VERS) and _ledger(db)[VERS[0]]["record_id"] == fs.records[0]["record_id"]
+    assert _batch(db)["params"][fx.LEDGER_KEY]["salt"] == " redo-1 ", "记台账不把盐抹掉"
+    assert _export(db, batch_id=BATCH)["status"] == "nothing_new"
+
+
+def test_two_exports_of_overlapping_versions_at_once_do_not_create_a_row_twice(fs, monkeypatch):
+    """一个项目的导出在进程里排队, 排到了再读台账。不排队的话两边各读到空台账, 重叠的那一篇各建一行(两组版本不同, 幂等键
+    也不同, 飞书拦不住)。第一个调用停在建行那一步等第二个: 排着队的第二个进不来, 等满就接着走。"""
+    db = _db()
+    in_create, second_done = threading.Event(), threading.Event()
+    real = fs.send
+
+    def send(method, url, headers, body, timeout):
+        if "/records/batch_create" in url and not in_create.is_set():
+            in_create.set()
+            second_done.wait(0.4)
+        return real(method, url, headers, body, timeout)
+    monkeypatch.setattr(feishu, "send", send)
+    outs: dict = {}
+
+    def second():
+        outs["b"] = _export(db, version_ids=[VERS[1], VERS[2]])
+        second_done.set()
+    a = threading.Thread(target=lambda: outs.update(a=_export(db, version_ids=[VERS[0], VERS[1]])))
+    b = threading.Thread(target=second)
+    a.start()
+    assert in_create.wait(10)
+    b.start()
+    a.join(10)
+    b.join(10)
+    assert outs["a"]["created"] == 2 and outs["b"]["created"] == 1 and outs["b"]["skipped"] == 1
+    assert sorted(r["fields"]["_source_autowriter_version_id"] for r in fs.records) == sorted(VERS), "重叠的那一篇只有一行"
+    assert set(_ledger(db)) == set(VERS)
+
+
+def test_the_ledger_is_written_under_the_project_write_lock(fs, monkeypatch):
+    """存档那条路(改稿重存记话题 / 评论)也是读、并、写 batches.params: 不排同一个队会互相盖掉。"""
+    db = _db()
+    held: list[str] = []
+    real_lock, real_merge = core._project_write_lock, store.merge_batch_params
+
+    @contextlib.contextmanager
+    def lock(client, project_id, holder):
+        with real_lock(client, project_id, holder) as got:
+            held.append(str(project_id))
+            try:
+                yield got
+            finally:
+                held.pop()
+
+    def merge(*a, **k):
+        assert held == [PROJ], "写台账时没拿着项目写锁"
+        return real_merge(*a, **k)
+    monkeypatch.setattr(core, "_project_write_lock", lock)
+    monkeypatch.setattr(store, "merge_batch_params", merge)
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "exported" and "ledger_warning" not in out and set(_ledger(db)) == set(VERS)
 
 
 def test_rows_created_but_ledger_not_recorded_is_said_out_loud(fs, monkeypatch, caplog):
     db = _db()
 
     def boom(*_a, **_k):
-        raise RuntimeError(f"db down while writing {APP_TOKEN}")
+        # PostgREST 的报错原文里就是整行(batches.params 里有话题和评论): 只记类型, 原文不进日志(§2.2.1 X1a)
+        raise RuntimeError(f"db down while writing {APP_TOKEN}: Failing row contains ({BODIES[0]})")
     monkeypatch.setattr(store, "merge_batch_params", boom)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG):
         out = _export(db, batch_id=BATCH)
     assert out["ok"] is True and out["created"] == 3 and len(fs.records) == 3
     assert out["ledger_warning"] and "不要对这几篇再说一次导出" in out["message"]
-    assert "台账没记上" in caplog.text
+    assert "台账没记上" in caplog.text and "RuntimeError" in caplog.text
+    assert "Failing row" not in caplog.text
     _no_secrets(caplog.text)
+    _no_bodies(caplog.text)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -568,6 +698,7 @@ def test_more_than_the_cap_is_refused_and_the_writer_is_told_to_split(fs, monkey
 @pytest.mark.parametrize("kw, part", [
     ({}, "要导出哪几篇"),
     ({"batch_id": "", "version_ids": []}, "要导出哪几篇"),
+    ({"version_ids": ["", "  "]}, "要导出哪几篇"),
     ({"batch_id": "不是 id"}, "batch_id"),
     ({"batch_id": 12}, "batch_id"),
     ({"version_ids": [1, 2]}, "version_ids"),
@@ -577,6 +708,31 @@ def test_bad_arguments_are_a_sentence_not_an_exception(fs, kw, part):
     out = _export(_db(), **kw)
     assert out["ok"] is False and out["status"] == "bad_request" and part in out["message"]
     assert fs.calls == []
+    assert out["next_step"] == fx.ARGS_NEXT_STEP, "入参不对是调用这一边的事: 改对了再调, 不念给用户"
+
+
+def test_argument_mistakes_are_for_the_model_to_fix_and_other_failures_are_for_the_user(fs, monkeypatch):
+    """2026-12-02 复审: 入参不对的三种不叫模型把「batch_id 不对」这类话念给写手、也不叫它停手; 飞书 / 配置的问题照旧念给用户。"""
+    for must in ("不用把 message 念给用户", "改对了再调一次", "最近一次 score_drafts 返回的"):
+        assert must in fx.ARGS_NEXT_STEP, must
+    assert "已经存档" not in fx.ARGS_NEXT_STEP and "换参数试" not in fx.ARGS_NEXT_STEP
+    db = _db()
+    nothing = _export(db, version_ids=[THEIR_VER])
+    assert nothing["status"] == "nothing_to_export" and nothing["next_step"] == fx.ARGS_NEXT_STEP
+    many = _export(db, version_ids=[str(uuid.UUID(int=k)) for k in range(1, fx.MAX_ROWS + 2)])
+    assert many["status"] == "too_many" and many["next_step"] == fx.ARGS_NEXT_STEP
+    ingested = _export(_db(batch_params={"source": "ingest"}), batch_id=BATCH)
+    assert ingested["next_step"] == fx.INGEST_NEXT_STEP and "贴进飞书" not in ingested["next_step"]
+    monkeypatch.delenv(fx.ENV_APP_SECRET)
+    assert _export(db, batch_id=BATCH)["next_step"] == fx.FAIL_NEXT_STEP, "没接上飞书: 念给用户, 用户照旧自己贴"
+    for must in ("参数不对", "不用念给用户", "不要让用户自己把这几篇贴进飞书"):
+        assert must in T.export_to_feishu.__doc__, must
+
+
+def test_a_list_of_blank_ids_next_to_a_batch_id_means_the_whole_batch(fs):
+    """模型拿空串填 version_ids: 同没传, 不是「点名了 0 篇」。"""
+    out = _export(_db(), batch_id=BATCH, version_ids=["", "  "])
+    assert out["status"] == "exported" and out["created"] == 3
 
 
 def test_ids_are_matched_whatever_their_case(fs):
@@ -630,12 +786,96 @@ def test_a_busy_table_is_retried_once_then_reported(fs, monkeypatch):
     out = _export(_db(), batch_id=BATCH)
     assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_BUSY
     assert "不会重复建行" in out["message"] and fs2.records == [] and fs2.n("batch_create") == 2
+    assert "没有导进去" in out["message"], "写冲突是被挡在门外的, 不算「不确定」"
+    assert out["next_step"] == fx.RETRY_NEXT_STEP and "照旧" not in out["next_step"], "要重试的不叫用户先手贴"
+    # 不认识的业务码配着 HTTP 429 / 5xx: 是限流 / 网关那一层, 归 busy(读接口重发一次), 不说成「不用重试、转给负责人」
+    fs3 = FakeFeishu()
+    fs3.script["fields"] = [(429, {"code": 99999001, "msg": "frequency limit"})] * 2
+    monkeypatch.setattr(feishu, "send", fs3.send)
+    out = _export(_db(), batch_id=BATCH)
+    assert out["feishu_kind"] == feishu.KIND_BUSY and out["feishu_code"] == 99999001 and fs3.n("fields") == 2
+    assert "过一两分钟" in out["message"] and "不用重试" not in out["message"]
+
+
+@pytest.mark.parametrize("reply", [(504, {"code": 1255040, "msg": "request timeout"}),
+                                   (200, {"code": 1254002, "msg": "Fail"}),
+                                   (500, {"code": 1255001, "msg": "InternalError"}),
+                                   (503, {"code": 99999002, "msg": "upstream"})])
+def test_a_create_that_feishu_may_have_carried_out_is_reported_as_not_sure(fs, reply):
+    """这几个码在写接口上「可能其实写进去了, 只是回包说失败」(linkcheck 的线上注释); 5xx 配着不认识的码也说不准。建行那一步
+    遇到它们不说「没有导进去」, 也不叫用户照旧手贴 —— 行要是已经在表里, 手贴就是重复的一行。"""
+    fs.script["batch_create"] = [reply, reply]
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_BUSY and fs.n("batch_create") == 2
+    assert "不确定这几篇建进去没有" in out["message"] and "没有导进去" not in out["message"]
+    assert "先不要自己把这几篇贴进飞书" in out["message"]
+    assert out["next_step"] == fx.RETRY_NEXT_STEP and _ledger(db) == {}
+    # 同样的码出在读表头那一步: 什么都没写, 照「正忙」说
+    fs.script["fields"] = [reply, reply]
+    out = _export(db, batch_id=BATCH)
+    assert out["feishu_step"] == "fields" and "这会儿正忙" in out["message"] and "不确定" not in out["message"]
+
+
+def test_a_create_that_may_have_landed_before_the_time_ran_out_is_not_called_nothing_created(fs, monkeypatch):
+    """建行的请求发出去了(行已建)、回答没回来, 重发之前时间预算用完: 原来报成「没连上, 一行都没建」(2026-12-02 复审)。"""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(feishu, "time", SimpleNamespace(monotonic=lambda: clock["t"], sleep=lambda _s: None))
+    real = fs.send
+
+    def slow(method, url, headers, body, timeout):
+        if "/records/batch_create" in url:
+            clock["t"] += feishu.BUDGET_SEC                 # 这一次把剩下的时间都用完了
+        return real(method, url, headers, body, timeout)
+    monkeypatch.setattr(feishu, "send", slow)
+    fs.script["batch_create"] = ["land_then_raise"]
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_NETWORK
+    assert len(fs.records) == 3 and fs.n("batch_create") == 1 and _ledger(db) == {}
+    assert "不确定这几篇建进去没有" in out["message"] and "一行都没建" not in out["message"]
+    assert out["next_step"] == fx.RETRY_NEXT_STEP
+    # 过一会儿原样再导: 飞书按幂等键认出来, 不重复建行
+    monkeypatch.setattr(feishu, "send", real)
+    again = _export(db, batch_id=BATCH)
+    assert again["status"] == "already_submitted" and len(fs.records) == 3 and set(_ledger(db)) == set(VERS)
+
+
+def test_a_reply_without_a_code_or_with_the_wrong_number_of_rows_is_never_recorded_as_exported(fs):
+    """2026-12-02 复审: 网关回的错误 JSON(没有 code 字段)原来被当成功 —— 报「已把 3 篇导进」并记进台账, 之后再导永远是
+    「之前都导进了」, 而表里一行都没有。code 是 0、回的行数却和送去的不一样, 也一样不算数。"""
+    db = _db()
+    fs.script["batch_create"] = [(502, {"message": "Bad Gateway"})] * 2
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_BUSY
+    assert "不确定这几篇建进去没有" in out["message"] and fs.n("batch_create") == 2
+    assert fs.records == [] and _ledger(db) == {}
+    fs.script["batch_create"] = [{"code": 0, "data": {"records": []}}]
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "feishu_error" and out["created"] == 0
+    assert "不确定这几篇建进去没有" in out["message"] and out["next_step"] == fx.RETRY_NEXT_STEP
+    assert _ledger(db) == {}, "行数对不上的不记台账"
+    again = _export(db, batch_id=BATCH)                     # 原样再导: 这次真建了, 才记
+    assert again["status"] == "exported" and len(fs.records) == 3 and set(_ledger(db)) == set(VERS)
+
+
+def test_an_upstream_failure_while_reading_the_header_is_not_reported_as_a_missing_column(fs):
+    # 没有 code 的 500; code 是 0 但 HTTP 是 502(中间一层回的): 都不是「读到了一张没有列的表」
+    fs.script["fields"] = [(500, {"error": "internal"}), (502, {"code": 0, "data": {"items": []}})]
+    out = _export(_db(), batch_id=BATCH)
+    assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_BUSY and fs.n("fields") == 2
+    assert "过一两分钟" in out["message"] and "这一列" not in out["message"]
+    fs.script["fields"] = [(200, {"message": "ok"})]        # 2xx 但没有 code: 读不懂, 不是一张没有列的表
+    out = _export(_db(), batch_id=BATCH)
+    assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_OTHER and "读不懂" in out["message"]
+    assert fs.records == []
 
 
 def test_a_gateway_error_page_is_reported_as_not_sure_and_a_spent_budget_calls_nothing(fs):
     fs.script["batch_create"] = [(502, None), (502, None)]
     out = _export(_db(), batch_id=BATCH)
     assert out["status"] == "feishu_error" and "不确定这几篇建进去没有" in out["message"] and fs.n("batch_create") == 2
+    assert out["next_step"] == fx.RETRY_NEXT_STEP and "贴" in out["next_step"] and "照旧" not in out["next_step"]
     # 时间用完了: 一个请求都不再发, 当成没连上(没发出去, 不算「不确定」)
     table = feishu.Bitable(APP_ID, APP_SECRET, APP_TOKEN, TABLE_ID, budget_sec=0)
     before = len(fs.calls)
@@ -668,13 +908,18 @@ def test_a_failure_while_adding_columns_says_which_ones_are_already_there(fs):
 
 
 def test_a_database_failure_is_a_sentence_too(fs, monkeypatch, caplog):
+    class RowError(RuntimeError):                           # 样子同 PostgREST 的 APIError: 原文里是整行, 另带一个错误码
+        code = "23502"
+
     def boom(*_a, **_k):
-        raise RuntimeError(f"connection reset while reading {BODIES[0]}")
+        raise RowError(f"Failing row contains ({BODIES[0]})")
     monkeypatch.setattr(store, "drafts_for_export", boom)
     with caplog.at_level(logging.DEBUG):
         out = _export(_db(), batch_id=BATCH)
     assert out["ok"] is False and out["status"] == "desk_error" and "稿子已经存档" in out["message"]
-    assert fs.calls == [] and "RuntimeError" in caplog.text
+    assert fs.calls == [] and "RowError code=23502" in caplog.text, "日志里是类型和错误码"
+    assert "Failing row" not in caplog.text, "异常原文不进日志(docs/deskcore.md §2.2.1 X1a)"
+    _no_bodies(caplog.text)
 
 
 def test_the_app_secret_is_on_the_log_masking_list(monkeypatch):

@@ -1,4 +1,4 @@
-"""deskcore/feishuexport.py — 一句话把稿子导出到飞书排期表(2026-12-02, 团队会议「改版二」, docs/deskcore.md §3.44)。
+"""deskcore/feishuexport.py — 一句话把稿子导出到飞书排期表(2026-12-02, 团队会议「改版二」, docs/deskcore.md §3.45)。
 
 写手定下要哪几篇之后说一句话, 服务端直接调飞书接口在排期表里建行, 稿件 ID 一并写进去; 之后在飞书里怎么改字, ID 不变,
 TV 的夜跑按 ID 把帖认回是哪一篇、哪一批(tv-sync 记 tv_lineage), 对账不再靠文本模糊匹配。
@@ -186,6 +186,17 @@ OK_NEXT_STEP = ("把 message 原样告诉用户。这几篇已经在飞书表里
 DRY_NEXT_STEP = "这是试跑, 飞书里什么都没变。把 message 原样告诉用户; 用户确认要导出, 再不带 dry_run 调一次。"
 FAIL_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响; 导出不成时用户可以照旧自己把稿子贴进飞书。"
                   "message 里说了过一会儿再试的才重试(原样再调一次), 别的不重试、不换参数试。")
+# 飞书忙 / 连不上 / 不确定建进去没有(2026-12-02 复审): 这几种原样再导一次就行, 幂等键兜着不会重复建行; 但行可能已经在表里了,
+# 这时候叫用户「照旧自己贴」, 排期表里同一篇就有两行(一行带 ID、一行不带)。所以这一句不说可以手贴。
+RETRY_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响。过一两分钟原样再调一次(参数不变): 同样这几篇"
+                   "不会重复建行。在那之前不要让用户自己把这几篇贴进飞书 —— 可能已经建进去了, 再贴就是重复的行; 再试还不行, "
+                   "请用户先到飞书表里看一眼这几篇在不在, 再决定贴不贴。")
+# 入参不对(bad_request / too_many / 没找到可导的稿子)是调用这一边的事: 不念给用户, 改对了再调。
+ARGS_NEXT_STEP = ("这是调用参数的事, 不用把 message 念给用户, 也不用让用户做什么: 照 message 改对了再调一次 —— batch_id / "
+                  "version_ids 原样用最近一次 score_drafts 返回的, 一次超过上限就分几次导。改对了还是不成, 再告诉用户这次"
+                  "没有导出、请找负责人看一下。")
+INGEST_NEXT_STEP = "把 message 原样告诉用户。这几篇本来就在飞书里: 不用重试, 也不用让用户再贴一遍。"
+_ARGS_STATUSES = frozenset({"bad_request", "too_many", "nothing_to_export"})
 
 MSG_NEED_IDS = "要导出哪几篇? 传 score_drafts 返回的 batch_id(整批), 或者要的那几篇的 version_ids。这次没有导出。"
 MSG_BAD_BATCH = "batch_id 要原样用 score_drafts 返回的那个, 现在这个不是。这次没有导出。"
@@ -217,16 +228,28 @@ MSG_FEISHU = {
     feishu.KIND_OTHER: "飞书没有接受这次导出(错误码 {code}), 这次没有导出。请把这句话转给负责人看一下, 不用重试。",
 }
 MSG_FEISHU_ODD = "飞书回的内容写作台读不懂, 这次没有导出。请把这句话转给负责人看一下, 不用重试。"
-MSG_FEISHU_IN_DOUBT = "飞书没有回话, 不确定这几篇建进去没有。过一两分钟再说一次导出就行: 同样这几篇不会重复建行。"
+MSG_FEISHU_IN_DOUBT = ("飞书没有给出明确的回答, 不确定这几篇建进去没有。过一两分钟再说一次导出就行: 同样这几篇不会重复建行; "
+                       "在那之前先不要自己把这几篇贴进飞书, 免得重复。")
 MSG_COLUMNS_ADDED = "(表里原来没有的 {n} 个稿件 ID 列这次已经建好, 留着不用删。)"
 MSG_LEDGER_WARNING = ("这几篇已经导进飞书了, 但写作台没记上「已导出」: 请不要对这几篇再说一次导出, 否则会重复建行; "
                       "顺便告诉负责人一声。")
 
 
-def _fail(status: str, message: str, **extra) -> dict:
-    """没导成的回包: ``ok`` false, ``error`` / ``status`` 是机器字段(一个固定的词), ``message`` 是给写手的那一句。"""
+def _fail(status: str, message: str, *, next_step: str | None = None, **extra) -> dict:
+    """没导成的回包: ``ok`` false, ``error`` / ``status`` 是机器字段(一个固定的词), ``message`` 是给写手的那一句(入参不对的
+    那几种是给模型的, 见 ``ARGS_NEXT_STEP``)。``next_step`` 不给时按 status 取。"""
     return {"ok": False, "status": status, "error": status, "message": message, "created": 0, **extra,
-            "next_step": FAIL_NEXT_STEP}
+            "next_step": next_step or (ARGS_NEXT_STEP if status in _ARGS_STATUSES else FAIL_NEXT_STEP)}
+
+
+def _exc_label(exc: BaseException) -> str:
+    """异常的类型名 + 错误码(有才带), **不带异常消息**(同 app._exc_label; docs/deskcore.md §2.2.1 外部评审 11-04 X1a:
+    PostgREST 的 ``Failing row contains (…)`` 就是整行稿子, batches.params 里还有话题和评论, 原文不进日志)。"""
+    label = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
+        label += f" code={str(code)[:16]}"
+    return label
 
 
 def _done(status: str, message: str, created: int, base: dict, rows: list[dict], next_step: str, **extra) -> dict:
@@ -273,7 +296,8 @@ def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: 
                      at: str | None = None) -> dict:
     """把这个项目里存过档的几版稿子导进它的飞书表: 一版一行, 正文列写交付稿的笔记那一格, 六个 lineage 列写稿件 ID。
 
-    ``batch_id``: 导这一批里每篇现在的那一版; ``version_ids``: 只导点名的这几版(两个都给时只认这一批里的)。``dry_run``:
+    ``batch_id``: 导这一批里每篇现在的那一版; ``version_ids``: 只导点名的这几版(两个都给时以点名的为准, 不再按 batch_id 筛:
+    score_drafts 回的 batch_id 只是那次新建的一批, version_ids 里还有挂在旧批上的改稿)。``dry_run``:
     读表、算要建几行, 什么都不写(不建列、不建行、不记台账)。``by`` / ``at``: 台账里记的调用者备注名和时刻(UTC ISO),
     工具层传进来。归属校验不过照抛; 之后的失败都回 ``{"ok": false, "status", "message", …}``, 不抛。"""
     project = core.assert_project_access(client, project_id, user_id=user_id)
@@ -302,9 +326,7 @@ def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: 
                            version_ids=want_versions, invalid=invalid, dry_run=bool(dry_run), by=by,
                            at=at or datetime.now(timezone.utc).isoformat(timespec="seconds"))
     except Exception as exc:                            # noqa: BLE001 — 导出不成不能变成一次工具故障; 稿子早就存档了
-        secrets = (target or {}).get("app_token"), (target or {}).get("table_id"), (credentials() or ("", ""))[1]
-        logger.error("export_to_feishu: 没导成 (project=%s): %s", pid[:8],
-                     _scrub(f"{type(exc).__name__}: {exc}", *secrets))
+        logger.error("export_to_feishu: 没导成 (project=%s): %s", pid[:8], _exc_label(exc))    # 只记类型和错误码
         return _fail("desk_error", MSG_DESK_ERROR)
 
 
@@ -322,6 +344,8 @@ def _wanted(batch_id, version_ids) -> tuple[tuple[str, str] | None, str | None, 
     if not isinstance(version_ids, (list, tuple)) or not all(isinstance(v, str) for v in version_ids):
         return ("bad_request", MSG_BAD_IDS), None, None, []
     ids = list(dict.fromkeys(_uuid(v) or v.strip() for v in version_ids if v.strip()))
+    if not ids:                                         # [""] / ["  "](模型拿空串填列表): 同没传, 不是「点名了 0 篇」
+        return (None, batch, None, []) if batch else (("bad_request", MSG_NEED_IDS), None, None, [])
     if len(ids) > MAX_ROWS:
         return ("too_many", MSG_TOO_MANY.format(max=MAX_ROWS)), None, None, []
     return None, batch, [v for v in ids if _uuid(v)], [v[:60] for v in ids if not _uuid(v)]
@@ -331,6 +355,14 @@ def _ledger_rows(params: dict) -> dict:
     rec = (params or {}).get(LEDGER_KEY)
     rows = rec.get("rows") if isinstance(rec, dict) else None
     return rows if isinstance(rows, dict) else {}
+
+
+def _salt(params: dict) -> str:
+    """这一批的重导盐(``batches.params.feishu_export.salt``; 平时没有, 负责人要重导时手工设一个, 见 docs「已知限制」)。它掺进
+    幂等键: 只删台账的话同一组版本算出的还是原来那个键, 飞书照旧回「幂等键重复」, 一行都不建。"""
+    rec = (params or {}).get(LEDGER_KEY)
+    salt = rec.get("salt") if isinstance(rec, dict) else None
+    return salt.strip()[:40] if isinstance(salt, str) else ""
 
 
 def _part_for(tpl, parts: dict, version_ids: list[str], vid: str) -> dict:
@@ -388,9 +420,9 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
     name = project.get("name") or ""
     # ── 1. 要导的那几版(只认本项目的: 归属由查询里的 inner join 钉死, 别的项目的版本查不出来) ──────────────────
     if version_ids is not None:
+        # 点名了就以点名的为准, 不再按 batch_id 筛(2026-12-02 复审): score_drafts 回的 batch_id 只是那次新建的一批, 而
+        # version_ids 里还有挂在旧批上的改稿、同一次交付分几次存的前几批 —— 取交集会把它们报成「没找到」。归属照旧由查询钉死
         rows = store.drafts_for_export(client, pid, version_ids=version_ids, limit=MAX_ROWS) if version_ids else []
-        if batch_id:
-            rows = [r for r in rows if str(r.get("batch_id") or "") == batch_id]
         at_pos = {v: k for k, v in enumerate(version_ids)}
         rows.sort(key=lambda r: at_pos.get(str(r.get("version_id")), len(at_pos)))    # 照写手点名的先后
     else:
@@ -428,14 +460,15 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         order = [str(v) for v in rec["order"]] if isinstance(rec.get("order"), list) else []
         ledger = _ledger_rows(batch["params"])
         mine = ledger.get(vid) if isinstance(ledger.get(vid), dict) and ledger[vid].get("target") == t8 else None
+        older = versions[:versions.index(vid)] if vid in versions else []      # versions 按版本号从旧到新
         picked.append({
-            "row": r, "vid": vid, "bid": bid, "ledger": mine,
+            "row": r, "vid": vid, "bid": bid, "ledger": mine, "salt": _salt(batch["params"]),
             "draft": {**_part_for(tpl, parts, versions, vid), "title": r.get("title") or "", "body": r.get("body") or ""},
             # 这一版不是这篇现在的那一版(后来改过重存): 照点名的导, 回包里说一句
             "superseded": bool(item and item.get("current") and item["current"]["id"] != vid),
-            # 这一篇别的版本以前导进过同一张表: 这次另建一行, 旧的那一行写作台不动, 回包里说一句
-            "earlier": any(v != vid and isinstance(ledger.get(v), dict) and ledger[v].get("target") == t8
-                           for v in versions),
+            # 这一篇**更早的**版本以前导进过同一张表: 这次另建一行, 旧的那一行写作台不动, 回包里说一句。只认更早的: 先导了
+            # 新版、再点名导旧版时, 表里那一行是新版, 不能叫用户「把旧的那一行删掉」
+            "earlier": any(isinstance(ledger.get(v), dict) and ledger[v].get("target") == t8 for v in older),
             "pos": next((k for k, v in enumerate(order) if v in versions), len(order)),
         })
     if version_ids is None:
@@ -444,7 +477,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         picked.sort(key=lambda p: (created_at.get(p["bid"], ""), p["bid"], p["pos"]))
     if not picked:
         if skipped_ingest and not missing:
-            return _fail("nothing_to_export", MSG_ONLY_INGESTED, not_exportable=skipped_ingest)
+            return _fail("nothing_to_export", MSG_ONLY_INGESTED, next_step=INGEST_NEXT_STEP, not_exportable=skipped_ingest)
         return _fail("nothing_to_export", MSG_NOTHING, **({"missing_version_ids": missing} if missing else {}))
     drafts = [p["draft"] for p in picked]
     cells = delivery.rows(tpl, drafts)[0] if tpl is not None else delivery.plain_rows(drafts)
@@ -519,7 +552,10 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             records.append({"fields": cell})
         step = "batch_create"
         # 幂等键: 同一张表、同样这几版 → 同一个键。台账没记上(或者上一次的回答没回来)时原样再导一次, 飞书认得出来。
-        token = feishu.idempotency_key("deskcore-export:" + t8 + ":" + ",".join(sorted(p["vid"] for p in todo)))
+        # 这几版所在的批设了重导盐的(_salt, 平时没有)掺进去: 负责人删了台账要重导时, 换一个盐才是一次新的提交。
+        salts = sorted({p["salt"] for p in todo if p["salt"]})
+        token = feishu.idempotency_key("deskcore-export:" + t8 + ":" + ",".join(sorted(p["vid"] for p in todo))
+                                       + "".join(":" + s for s in salts))
         created = table.batch_create(records, client_token=token)
         record_ids = [str(r.get("record_id") or "") or None for r in created]
         via = None
@@ -528,12 +564,15 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             logger.warning("export_to_feishu: 飞书这一步没成 (project=%s step=%s kind=%s code=%s request_id=%s in_doubt=%s "
                            "added_columns=%d): %s", pid[:8], exc.step, exc.kind, exc.code, exc.request_id or "-",
                            exc.in_doubt, len(added), exc.detail or "-")
+            # 建行那一步「可能已经建进去了」(发出去了没拿到能认的回答 / 飞书回的是可能其实写进去了的码): 照不确定说
             in_doubt = step == "batch_create" and exc.in_doubt
             msg = (MSG_FEISHU_IN_DOUBT if in_doubt else
                    MSG_FEISHU_ODD if exc.kind == feishu.KIND_OTHER and exc.code < 0 else
                    MSG_FEISHU.get(exc.kind, MSG_FEISHU[feishu.KIND_OTHER]))
+            again = in_doubt or exc.kind in (feishu.KIND_BUSY, feishu.KIND_NETWORK)     # 那一句说的是过一会儿再试
             return _fail("feishu_error",
                          msg.format(code=exc.code) + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+                         next_step=RETRY_NEXT_STEP if again else None,
                          feishu_kind=exc.kind, feishu_code=exc.code, feishu_step=exc.step,
                          **({"added_columns": added} if added else {}), **base)
         # 幂等键重复: 同样这几版之前已经提交成过一次(多半是那一次的回答没回来, 或者台账没记上)。没有重复建行;
@@ -542,9 +581,13 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                        pid[:8], len(todo))
         record_ids, via = [None] * len(todo), "client_token"
     if len(record_ids) != len(todo):
-        logger.warning("export_to_feishu: 飞书回的行数和送去的不一样 (project=%s sent=%d got=%d), 多出来的不记行号",
+        # 飞书说成了、回的行数却和送去的不一样(空的 records、中间一层改过的回包): 建进去几行说不准。不记台账 —— 记了以后
+        # 永远是「之前都导进了」, 而表里可能一行都没有; 照「不确定」说, 原样再导时幂等键认得出来(2026-12-02 复审)
+        logger.warning("export_to_feishu: 飞书回的行数和送去的不一样 (project=%s sent=%d got=%d), 不记台账, 按不确定报",
                        pid[:8], len(todo), len(record_ids))
-        record_ids = (record_ids + [None] * len(todo))[:len(todo)]
+        return _fail("feishu_error", MSG_FEISHU_IN_DOUBT + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+                     next_step=RETRY_NEXT_STEP, feishu_kind=feishu.KIND_OTHER, feishu_code=0, feishu_step="batch_create",
+                     **({"added_columns": added} if added else {}), **base)
 
     # ── 4. 台账: 这几版导出过了。行已经在飞书里, 记不上只能照实说, 不能回滚 ─────────────────────────────────
     who = (by or "").strip() or f"user {str(user_id)[:8]}"
@@ -554,7 +597,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         if via:
             entry["via"] = via
         entries.setdefault(p["bid"], {})[p["vid"]] = entry
-    ledger_ok = _record_ledger(client, pid, entries, (target["app_token"], target["table_id"], creds[1]))
+    ledger_ok = _record_ledger(client, pid, entries)
     logger.info("export_to_feishu: 导出 (project=%s user=%s created=%d skipped=%d missing=%d added_columns=%d via=%s "
                 "ledger=%s)", pid[:8], str(user_id)[:8], len(todo), len(done), len(missing), len(added), via or "create",
                 "ok" if ledger_ok else "failed")
@@ -593,17 +636,19 @@ def _tail(*, done: int = 0, missing: int = 0, ingest: int = 0, superseded: int =
     return "".join(out)
 
 
-def _record_ledger(client, pid: str, entries: dict[str, dict], secrets: tuple = ()) -> bool:
+def _record_ledger(client, pid: str, entries: dict[str, dict]) -> bool:
     """把这次导出的几版记进各自 batch 的台账(``batches.params.feishu_export.rows``)。拿项目写锁、锁里重读再并: 存档那条路
-    (改稿重存记话题 / 评论)也是读、并、写这一列, 不排在同一个队里会互相盖掉。记不上回 False, **不抛**; ``secrets`` 是日志里
-    要换成 *** 的那几个值。"""
+    (改稿重存记话题 / 评论)也是读、并、写这一列, 不排在同一个队里会互相盖掉。``feishu_export`` 里别的键(重导盐)原样留着。
+    记不上回 False, **不抛**; 日志里只有异常的类型和错误码(``_exc_label``)。"""
     try:
         with core._project_write_lock(client, pid, f"feishu-export:{uuid.uuid4().hex[:8]}"):
             current = store.batch_params(client, list(entries))
             for bid, new in entries.items():
-                store.merge_batch_params(client, bid, {LEDGER_KEY: {"rows": {**_ledger_rows(current.get(bid)), **new}}})
+                rec = (current.get(bid) or {}).get(LEDGER_KEY)
+                store.merge_batch_params(client, bid, {LEDGER_KEY: {
+                    **(rec if isinstance(rec, dict) else {}), "rows": {**_ledger_rows(current.get(bid)), **new}}})
         return True
     except Exception as exc:                            # noqa: BLE001 — 行已经建了, 这里只能照实报
         logger.error("export_to_feishu: 飞书里的行建好了, 台账没记上 (project=%s batches=%d): %s", pid[:8], len(entries),
-                     _scrub(f"{type(exc).__name__}: {exc}", *secrets))
+                     _exc_label(exc))
         return False

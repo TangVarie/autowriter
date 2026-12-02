@@ -1,4 +1,4 @@
-"""「本项目的规定」只读页(2026-12-02, docs/deskcore.md §3.45): 项目级的令牌、页面、读库那一步、my_rules 带链接、record_rule 记原话。
+"""「本项目的规定」只读页(2026-12-02, docs/deskcore.md §3.46): 项目级的令牌、页面、读库那一步、my_rules 带链接、record_rule 记原话。
 
 钉住:
   1. 令牌: 项目级的和按批的是两种, 互相冒充不了(哪怕一样长); 过期、被改、钥匙不对都是 None; 有效期不长于按批的那种;
@@ -10,8 +10,8 @@
   4. 路由: 还是只有 ``GET /v/<一段>`` 不带钥匙; 拿项目的 id 签成按批的令牌(或者反过来)打不开; 过期、关了总开关是同一张
      出错页; 令牌没验过不碰库; 令牌和完整的项目 id 不进日志;
   5. my_rules 的回包带 ``page``(发不出时没有, 别的照旧), 工具说明叫模型把链接给用户; 开项目的简报不带它;
-  6. record_rule 的 ``user_said`` 存进 source_feedback(限长、打码), 带了别的项目专属词的不存(规则照记), 再记一次留着
-     第一次的那一句, 老规则不回填; my_rules 和页面都带得出来。
+  6. record_rule 的 ``user_said`` 存进 source_feedback(限长、打码, 里面的页面链接换掉不存), 带了别的项目专属词的不存
+     (规则照记), 再记一次留着第一次的那一句, 老规则不回填; my_rules 和页面都带得出来。
 所有文本都是合成的, 钥匙是测试里现编的。
 """
 from __future__ import annotations
@@ -604,6 +604,35 @@ def test_what_was_said_is_cut_and_masked():
     for odd in (None, 123, ["一句"], "   ", "\x00"):
         got = core.record_rule(db, PROJ, f"合成规则{odd!r}", user_id=ME, user_said=odd)
         assert "user_said" not in got and db.rows["memories"][-1]["source_feedback"] == "deskcore", odd
+
+
+def test_a_page_link_in_the_quote_is_not_stored(linked):
+    """用户把页面链接连话一起说回来, 模型照说明「原样摘一句」传 user_said: 链接等同凭据(拿到就能在有效期内打开那一页), 令牌
+    不进 memories、不回给模型、不上规定页(2026-12-02 复审)。稿子页和规定页的链接都换掉。"""
+    db = _db()
+    rules_url = core.my_rules(db, PROJ, user_id=ME)["page"]["url"]
+    batch_url = f"{BASE}/v/" + viewpage.make_token([str(uuid.uuid4())], int(time.time()) + 3600, KEY)
+    tokens = [u.rsplit("/", 1)[1] for u in (rules_url, batch_url)]
+    out = core.record_rule(db, PROJ, "标题里不带感叹号", user_id=ME,
+                           user_said=f"这页上第三条不对, 以后标题别带感叹号 {rules_url} 稿子在{batch_url}。")
+    want = f"这页上第三条不对, 以后标题别带感叹号 {core.RULE_SAID_LINK} 稿子在{core.RULE_SAID_LINK}。"
+    assert db.rows["memories"][0]["source_feedback"] == core.RULE_SAID_PREFIX + want and out["user_said"] == want
+    ledger = json.dumps(core.my_rules(db, PROJ, user_id=ME)["rules"], ensure_ascii=False)
+    for where in (json.dumps(db.rows["memories"], ensure_ascii=False, default=str), json.dumps(out, ensure_ascii=False),
+                  ledger, _html(db)):
+        assert not [t for t in tokens if t in where] and "desk.example.com" not in where
+    assert core.RULE_SAID_LINK in _words(_html(db))
+    # 没写 http 的也认(认的是 /v/ 后面那段令牌); 不是令牌的 /v/ 原样
+    out = core.record_rule(db, PROJ, "结尾不要总结句", user_id=ME,
+                           user_said=f"desk.example.com/v/{tokens[0]} 结尾别总结, 目录 /v/2 不是链接")
+    assert out["user_said"] == f"desk.example.com{core.RULE_SAID_LINK} 结尾别总结, 目录 /v/2 不是链接"
+    # 整行都是那一句(my_rules 的 page.note)时留下的也没有令牌; 这段正则每一段都封了顶, 长串不卡
+    note = core.my_rules(db, PROJ, user_id=ME)["page"]["note"]
+    out = core.record_rule(db, PROJ, "开头不要问句", user_id=ME, user_said=note)
+    assert out["user_said"].endswith(core.RULE_SAID_LINK) and tokens[0] not in out["user_said"]
+    started = time.perf_counter()
+    core.record_rule(db, PROJ, "正文不要顺口溜", user_id=ME, user_said="排好版的页面http://a/v/a" * 20000)
+    assert time.perf_counter() - started < 2.0
 
 
 def test_a_quote_naming_another_project_is_dropped_but_the_rule_is_kept():

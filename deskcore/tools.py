@@ -1800,16 +1800,18 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
       · 评论不导: 这里只导笔记(写进去的就是交付稿里笔记那一格: 标题、正文、话题)。
 
     参数(``batch_id`` 和 ``version_ids`` 给一个就行):
-      · batch_id —— score_drafts 返回的 ``batch_id``: 导这一批里每一篇现在的那一版
+      · batch_id —— score_drafts 返回的 ``batch_id``: 导这一批里每一篇现在的那一版(它只是那次新建的一批: 那次存的稿子里
+        有改稿重存的, 改稿挂在原来那一批上, 要导就传 version_ids)
       · version_ids —— 只导这几篇: score_drafts 返回的 ``version_ids`` 里用户要的那几个(改稿重存过的用最近一次返回的)。
-        两个都给时只导这一批里点名的那几篇。一次最多 100 篇, 多了分几次
+        两个都给时以 version_ids 为准(点名的可以分在几批里: 改稿重存的那几篇挂在原来那一批上)。一次最多 100 篇, 多了分几次
       · dry_run —— true 是试跑: 读飞书表、算会建几行, 飞书里什么都不写。用户想先看一眼会导哪几篇时用
 
     返回:
       · ok —— 这次有没有照预期做完; false 就是没导成
       · status —— exported(建了行)/ nothing_new(这几篇之前都导过, 没有再建)/ dry_run / already_submitted(飞书认出同一批
         之前提交过, 没有重复建行); 没导成时是原因: not_configured、no_target、content_column_missing、feishu_error 等
-      · message —— 一句话: 导了几篇、跳过几篇、要注意什么; 没导成时是原因和该找谁。**原样告诉用户**
+      · message —— 一句话: 导了几篇、跳过几篇、要注意什么; 没导成时是原因和该找谁。**原样告诉用户**(参数不对的那几种除外,
+        见下面「没导成时」)
       · created / skipped —— 新建了几行、因为之前导出过跳过了几篇
       · rows —— 每篇的 ``version_id``、标题、``outcome``(created / already_exported / would_create / already_submitted)、
         飞书里的 ``record_id``
@@ -1818,8 +1820,13 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
       · next_step —— 接下来怎么做
     同一版重复导出不会重复建行: 之前导过的跳过, message 里会说。飞书里已有的行写作台不改不删: 一篇稿子导出之后又改过重存
     再导的, 飞书里会多一行新的, 旧的那一行请用户自己删(message 会说)。
-    没导成(``ok`` 是 false)时: message 说了过一会儿再试的, 过一两分钟原样再调一次; 别的不重试, 把 message 原样告诉用户 ——
-    稿子已经存档, 不受影响, 用户照旧可以自己把稿子贴进飞书。不要因为导出不成去重存稿子、换项目或换参数试。
+    没导成(``ok`` 是 false)时照 ``next_step`` 做, 分三种:
+      · 参数不对(status 是 bad_request / too_many / nothing_to_export): 这是调用这一边的事, 不用念给用户 —— 照 message
+        改对了再调一次(batch_id / version_ids 原样用最近一次 score_drafts 返回的, 超过 100 篇分几次);
+      · message 说了过一会儿再试的(飞书忙、连不上、不确定建进去没有): 把 message 原样告诉用户, 过一两分钟原样再调一次。
+        在那之前**不要让用户自己把这几篇贴进飞书**: 可能已经建进去了, 再贴就是重复的行;
+      · 别的(飞书或配置的问题): 不重试, 把 message 原样告诉用户 —— 稿子不受影响, 用户照旧可以自己把稿子贴进飞书。
+        不要因为这一类去重存稿子、换项目或换参数试。
     认不出调用者、项目不属于当前调用者时照别的工具一样报错(不重试, 请用户找负责人)。
     """
     _require_caller(_user_id, "export_to_feishu", "稿子导不出去")

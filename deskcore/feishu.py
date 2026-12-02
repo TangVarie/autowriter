@@ -1,4 +1,4 @@
-"""deskcore/feishu.py — 飞书多维表格的最小写表客户端(2026-12-02, export_to_feishu 用, docs/deskcore.md §3.44)。
+"""deskcore/feishu.py — 飞书多维表格的最小写表客户端(2026-12-02, export_to_feishu 用, docs/deskcore.md §3.45)。
 
 四个库里写多维表格的客户端只有 linkcheck 有(xhsearch/feishu.py)。这里照它的做法移植最小的一部分, 不加依赖(只用仓库里
 已有的 requests): 取 tenant_access_token、列字段、建字段、batch_create(带幂等键)、把飞书的业务错误码收成几类。
@@ -40,8 +40,9 @@ RETRY_PAUSE_SEC = 0.8
 
 # 飞书的业务错误码 → 归类。linkcheck 那份(xhsearch/feishu.py 的 _HINTS 和它的重试名单)里有的照它; auth / not_found 里另外
 # 几个(10014、99991661、99991668、91402、1254003、1254004、1254040、1254041)是照官方错误码表的印象补的, 没有在线上见过。
-# 不认识的归 other(不重发, 那一句里带上错误码)。归类只决定给写手的那一句怎么说、要不要原样重发一次(只有 busy 重发, 那几个
-# 码都出自 linkcheck 的名单); 原始的码照样在 ``FeishuError.code`` 里, 负责人拿它去查文档。
+# 不认识的归 other(不重发, 那一句里带上错误码; 配着 HTTP 429 / 5xx 的归 busy, 见 _call)。归类只决定给写手的那一句怎么说、
+# 要不要原样重发一次(只有 busy 重发, 表里那几个码都出自 linkcheck 的名单); 原始的码照样在 ``FeishuError.code`` 里, 负责人
+# 拿它去查文档。
 KIND_AUTH = "auth"                  # 凭证不对 / 应用没发布
 KIND_PERMISSION = "permission"      # 应用没有这张表的权限
 KIND_NOT_FOUND = "not_found"        # 表找不到
@@ -60,11 +61,15 @@ _KINDS = {
     1255040: KIND_BUSY,
     1255006: KIND_DUPLICATE,
 }
+# busy 里这几个在**写**接口上「可能其实写进去了, 只是回包说失败」(linkcheck xhsearch/feishu.py 的线上注释: 1254002 / 1255001
+# 不进写的重发名单, 1255040 是请求超时): 抛出来时 ``in_doubt`` 为真, 建行那一步照「不确定建进去没有」说, 不说「没有导进去」。
+_MAYBE_DONE = frozenset({1254002, 1255001, 1255040})
 
 
 class FeishuError(RuntimeError):
     """飞书这一步没成。``str()`` 里只有步骤、错误码和归类(进日志、进回包都安全); 飞书回的 msg 在 ``detail`` 里, 已经把
-    凭证和表标识换成了 ***、截到 200 字, 只给日志用。``in_doubt``: 请求可能已经发到了飞书(发出去了没拿到回答)。"""
+    凭证和表标识换成了 ***、截到 200 字, 只给日志用。``in_doubt``: 请求可能已经发到了飞书、做没做成说不准(发出去了没拿到
+    能认的回答, 或者回的是 ``_MAYBE_DONE`` 里的码); 这一步是写的话, 调用方不能说成「没写进去」。"""
 
     def __init__(self, step: str, kind: str, *, code: int = -1, detail: str = "", request_id: str = "",
                  in_doubt: bool = False):
@@ -133,34 +138,46 @@ class Bitable:
         if auth:
             headers["Authorization"] = f"Bearer {self.token()}"
         body = None if payload is None else json.dumps(payload, ensure_ascii=False)
+        maybe_sent = False                              # 前一次可能已经发到了飞书(发出去了, 没拿到能认的回答)
         for attempt in (0, 1):
             last = attempt == 1 or not retry
             left = self._deadline - time.monotonic()
             if left <= 1.0:
-                raise FeishuError(step, KIND_NETWORK, detail="budget used up")
+                # 时间用完了, 这一次不发。前一次要是发出去过, 照样是「可能已经发到了」, 不能说成一行都没建
+                raise FeishuError(step, KIND_NETWORK, detail="budget used up", in_doubt=maybe_sent)
             try:
                 status, data = send(method, url, headers, body, (min(CONNECT_TIMEOUT, left), min(READ_TIMEOUT, left)))
             except Exception as exc:                    # noqa: BLE001 — 异常文本里有整个地址(带表标识), 只留类型名
                 if last:
                     raise FeishuError(step, KIND_NETWORK, detail=type(exc).__name__, in_doubt=True) from None
+                maybe_sent = True
                 time.sleep(RETRY_PAUSE_SEC)
                 continue
-            if not isinstance(data, dict):
-                if last or not (status >= 500 or status == 429):
-                    # 回的不是 JSON(网关的错误页之类): 请求到没到飞书说不准, 按「可能已经发到了」算
-                    raise FeishuError(step, KIND_BUSY if status >= 500 or status == 429 else KIND_OTHER,
-                                      detail=f"HTTP {status}, body is not JSON", in_doubt=True)
-                time.sleep(RETRY_PAUSE_SEC)
-                continue
-            code = 0 if data.get("code") is None else _code(data.get("code"))
-            if code == 0:
+            transient = status >= 500 or status == 429
+            raw = data.get("code") if isinstance(data, dict) else None
+            code = None if raw is None else _code(raw)
+            if code == 0 and 200 <= status < 300:       # 只有 HTTP 2xx 且 code 明写着 0 才算成
                 return data
-            kind = _KINDS.get(code, KIND_OTHER)
+            if code is None or code == 0:
+                # 回的不是 JSON、JSON 里没有 code、或者 code 是 0 而 HTTP 不是 2xx(网关 / 代理的错误页之类): 不当成功
+                # (2026-12-02 复审: 原来没有 code 的 JSON 算成功, 一次 502 被报成「已导进」并记进了台账)。请求到没到飞书
+                # 说不准, 按「可能已经发到了」算
+                if last or not transient:
+                    raise FeishuError(step, KIND_BUSY if transient else KIND_OTHER, in_doubt=True,
+                                      detail=f"HTTP {status}, " + ("no code in the reply" if isinstance(data, dict)
+                                                                   else "body is not JSON"))
+                maybe_sent = True
+                time.sleep(RETRY_PAUSE_SEC)
+                continue
+            # 不认识的业务码配着 HTTP 429 / 5xx(限流、网关那一层)也归 busy: 过一会儿再来, 不说成「不用重试」
+            kind = _KINDS.get(code, KIND_BUSY if transient else KIND_OTHER)
+            doubt = code in _MAYBE_DONE or (kind == KIND_BUSY and (maybe_sent or status >= 500))
             if kind == KIND_BUSY and not last:
+                maybe_sent = maybe_sent or doubt
                 time.sleep(RETRY_PAUSE_SEC)
                 continue
             raise FeishuError(step, kind, code=code, detail=self.scrub(data.get("msg")),
-                              request_id=self.scrub(data.get("request_id") or ""))
+                              request_id=self.scrub(data.get("request_id") or ""), in_doubt=doubt)
         raise AssertionError("unreachable")             # 循环里要么 return 要么 raise
 
     def token(self) -> str:

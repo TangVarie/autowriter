@@ -1188,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--set", dest="set_file", default=None, help="JSON 文件: 模板对象本身")
     g.add_argument("--clear", action="store_true", help="删掉模板(score_drafts 不再带 delivery)")
 
-    # 导出到飞书的目标表(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.44): 存在 projects.default_params.feishu_export,
+    # 导出到飞书的目标表(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.45): 存在 projects.default_params.feishu_export,
     # 不加迁移。运维命令, 同 delivery-format 不要 --user; 写手那边没有对应的工具 —— 导到哪张表是负责人定的。
     p = sub.add_parser("export-target", help="看 / 设 / 清项目导出到飞书的目标表(export_to_feishu 用)")
     p.add_argument("--project", required=True)
