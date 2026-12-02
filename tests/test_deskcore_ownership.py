@@ -303,6 +303,12 @@ UNGATED_WITH_REASON = {
                               "assert_project_access; check_rules 过了闸才问): 读 tv_project_map 里这个项目对着的 TV 项目号, "
                               "只给服务端定这一次记哪一组, 不进回包",
     "_project_mapped":        "同 _project_tv_ids(它的布尔版), 调用方同上",
+    # 项目背景卡(2026-12-01, docs/deskcore.md §3.47)
+    "_ctx_state":             "只被已过闸的 build_writing_brief 经 _ctx_brief_block 调: 读这个项目的卡(store.current_context "
+                              "按 project_id 过滤), 只读, 记进进程备忘",
+    "_ctx_meta":              "只被 _commit_side_meta 调: 读进程内存里这个项目最近那次简报带的卡的 {v, level}, 不读写库",
+    "_ctx_mapping_from_memo": "只被 _borrow_for_brief_bounded 调(open_project / borrow_lessons 先过了 assert_project_access): "
+                              "读进程内存里 W-62 那份接没接 TV 的备忘, 不读写库, 只定发给馆员的那一行给不给",
 }
 
 

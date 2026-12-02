@@ -1698,6 +1698,51 @@ CREATE INDEX IF NOT EXISTS draft_snapshots_user_key_idx
 GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.draft_snapshots TO service_role;
 ALTER TABLE autowriter.draft_snapshots ENABLE ROW LEVEL SECURITY;
 
+-- 项目背景卡 (migrations/024_project_context.sql, 2026-12-01 owner 定): 团队贴的资料一版一行, 三省六部的 worker 整理成卡;
+-- 写作台只存资料、只读卡。客户资料原文: 只授 service_role 的 SELECT/INSERT/UPDATE(不授 DELETE), 开 RLS、不建 policy
+CREATE TABLE IF NOT EXISTS autowriter.project_context (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id     UUID NOT NULL REFERENCES autowriter.projects(id) ON DELETE CASCADE,
+    version        INTEGER NOT NULL CHECK (version >= 1),
+    status         TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending', 'building', 'ready', 'failed', 'retired')),
+    materials      TEXT NOT NULL DEFAULT '' CHECK (char_length(materials) <= 40000),
+    parts          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    direction      TEXT NOT NULL DEFAULT '' CHECK (char_length(direction) <= 2000),
+    materials_sha  TEXT NOT NULL DEFAULT '',
+    hints          JSONB CHECK (hints IS NULL OR jsonb_typeof(hints) = 'object'),
+    claimable_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    card           JSONB,
+    rendered       TEXT,
+    review         JSONB,
+    run            JSONB,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    claimed_at     TIMESTAMPTZ,
+    heartbeat_at   TIMESTAMPTZ,
+    error_class    TEXT CHECK (error_class IS NULL OR error_class ~ '^[a-z_]{1,40}$'),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ready_at       TIMESTAMPTZ,
+    retired_at     TIMESTAMPTZ,
+    UNIQUE (project_id, version)
+);
+-- 同一个项目最多一行在攒资料、最多一行在整理
+CREATE UNIQUE INDEX IF NOT EXISTS project_context_one_pending
+    ON autowriter.project_context (project_id) WHERE status = 'pending';
+CREATE UNIQUE INDEX IF NOT EXISTS project_context_one_building
+    ON autowriter.project_context (project_id) WHERE status = 'building';
+-- worker 的队列(到点的 pending、心跳停了的 building)
+CREATE INDEX IF NOT EXISTS project_context_queue
+    ON autowriter.project_context (claimable_at) WHERE status IN ('pending', 'building');
+-- 简报读最新的一版 ready
+CREATE INDEX IF NOT EXISTS project_context_ready
+    ON autowriter.project_context (project_id, version DESC) WHERE status = 'ready';
+-- 建出来 ≠ 能访问(migrations/README): service_role 不绕表级 GRANT。不给 DELETE(见文件头)。
+GRANT SELECT, INSERT, UPDATE ON autowriter.project_context TO service_role;
+REVOKE DELETE ON autowriter.project_context FROM service_role;
+REVOKE ALL ON autowriter.project_context FROM anon, authenticated;
+ALTER TABLE autowriter.project_context ENABLE ROW LEVEL SECURITY;
+
 -- ══════════════════════════════════════════════════════════════════════
 -- 发牌台账接上结果: autowriter.v_angle_outcomes (migrations/011_angle_outcomes_view.sql)
 -- 为什么、权限为什么非得「属主建 + 显式 GRANT」见 011 的文件头。下面的 DO 块与 011

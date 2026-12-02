@@ -473,6 +473,31 @@ def test_external_category_mirrors_the_tv_brand_table():
     assert "sportsix" in priors.registered_brands()
 
 
+# TV 的品类词表(三省六部 pipeline/config.py 的 JUDGE_TV_CATEGORIES; 背景卡定品类只认这里面的词)
+TV_CATEGORY_WORDS = ("处方药", "OTC药", "保健品", "医疗器械", "美妆", "个护", "酒类",
+                     "食品饮料", "母婴", "3C数码", "家居家电", "服饰鞋包", "教育", "其他")
+
+
+def test_context_category_hint_maps_the_brand_table_to_tv_words():
+    """背景卡的品类线索(024 的 hints 列, 12-02 D-193 补): 照抄 TV external_shelf_v1.json 的 internal_category
+    (TangVarie/truth-vault#334), 每个外部品类都有一个 TV 词表里的品类; 认不出的项目不给线索。"""
+    assert priors.TV_CATEGORY_BY_EXT == {
+        "戒烟": "OTC药", "鼻炎": "OTC药", "运动补给": "保健品", "术后营养": "保健品", "求职留学": "教育",
+        "家居家电": "家居家电", "个护": "个护", "藻油": "保健品"}
+    assert set(priors.TV_CATEGORY_BY_EXT) == set(priors.EXT_CATEGORY_BY_PROJECT), "品牌表加一行, 这里也要加一行"
+    assert all(v in TV_CATEGORY_WORDS and v != "其他" for v in priors.TV_CATEGORY_BY_EXT.values())
+    assert priors.context_category_hint({"brand": "路觅", "name": "路觅-澳洲申诉"}) == {"tv": "教育", "basis": "brand"}
+    assert priors.context_category_hint({"brand": "西屋", "name": "西屋911GT"}) == {"tv": "家居家电", "basis": "brand"}
+    assert priors.context_category_hint({"brand": "", "name": "Hatherine痘痘贴"}) == {"tv": "个护", "basis": "brand"}
+    assert priors.context_category_hint({"brand": "某家电", "name": "x"}) is None
+    assert priors.context_category_hint(None) is None
+    # 同 TV tiers 的品牌表那一步: 命中两个品类、换出两个不同的词不给线索(表里的先后不算数); 换出同一个词照给
+    assert priors.context_category_hint({"brand": "途鸽", "name": "途鸽x西屋 联名"}) is None
+    assert priors.context_category_hint({"brand": "力克雷", "name": "力克雷 sportsix 联名"}) is None
+    assert priors.context_category_hint({"brand": "百健士", "name": "百健士 sportsix 联名"}) == \
+        {"tv": "保健品", "basis": "brand"}
+
+
 def test_ref_last_used_reads_the_draw_block():
     rows = [{"dims": {"_draw": {"ref": "ext:a"}}, "drawn_at": (NOW - timedelta(days=3)).isoformat()},
             {"dims": {"_draw": {"ref": "ext:a"}}, "drawn_at": (NOW - timedelta(days=1)).isoformat()},
