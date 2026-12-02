@@ -584,21 +584,24 @@ def projects_with_rules(sb) -> list[dict]:
 
 
 def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str, dict]:
-    """``version_id`` → ``{"title", "body"}``, **只认本项目的**(check_rules 用, 2026-10-20)。
+    """``version_id`` → ``{"title", "body", "batch_id"}``, **只认本项目的**(check_rules 用, 2026-10-20)。
 
     归属走 ``items_for_versions`` 同一条路: ``items!inner → batches!inner`` 再 ``.eq`` 上 project_id, 别的项目的
-    version_id 根本查不出来, 不用在 Python 里再判一次。调用方先把不是 UUID 的挑掉(一个坏值会让 PG 拒掉整条 IN 查询)。"""
+    version_id 根本查不出来, 不用在 Python 里再判一次。调用方先把不是 UUID 的挑掉(一个坏值会让 PG 拒掉整条 IN 查询)。
+    ``batch_id``(2026-12-02): 这一版所在的批, check_rules 拿它去 batch 记的那一份里读封面文案; 读不到是 None。"""
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, title, body, items!inner(id, batches!inner(project_id))")
+                 .select("id, title, body, items!inner(id, batch_id, batches!inner(project_id))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
                  .execute())
         for v in (res.data or []):
-            if not (v.get("items") or {}).get("id"):
+            item = v.get("items") or {}
+            if not item.get("id"):
                 continue
-            out[str(v["id"])] = {"title": v.get("title") or "", "body": v.get("body") or ""}
+            out[str(v["id"])] = {"title": v.get("title") or "", "body": v.get("body") or "",
+                                 "batch_id": str(item["batch_id"]) if item.get("batch_id") else None}
     return out
 
 

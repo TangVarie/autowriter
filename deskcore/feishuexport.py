@@ -19,6 +19,9 @@ TV 的夜跑按 ID 把帖认回是哪一篇、哪一批(tv-sync 记 tv_lineage),
     之后有重叠又不是同一组的导出先不建行。
   · 认不出调用者、项目不归调用者照别的工具一样抛(REST 403 / 404); 过了这道闸之后的所有失败都回一个结构化的结果加一句给
     写手看的话, 不抛。日志、回包、调用留痕里不出现表标识、凭证、稿子正文。
+  · 封面文案(2026-12-02, docs/deskcore.md §3.48): 表里有一列文本列叫 ``delivery.COVER_LABEL``、又不是正文列的, 带封面文案的
+    那几篇顺带写这一格; 没有这一列(或者不是文本)行照建, 这一格不写, 回包带 ``cover_not_written`` 和一句说明。不替人建这一列,
+    台账和幂等键不变。这次要建的一篇都没带封面文案时, 写的还是原来那七列, 回包一个字不变。
 
 为什么是新文件、core.py 一行不改: 另一个开着的改动正在动 core / store / tools, 新逻辑放这里冲突最少。所以项目写锁用的是
 ``core._project_write_lock``(同一个包里借用, 没有为它另开一个公开的名字)。
@@ -277,6 +280,12 @@ MSG_PENDING_FIRST = ("上次导出时有 {n} 篇不确定导进飞书没有, 这
 MSG_COLUMNS_ADDED = "(表里原来没有的 {n} 个稿件 ID 列这次已经建好, 留着不用删。)"
 MSG_LEDGER_WARNING = ("这几篇已经导进飞书了, 但写作台没记上「已导出」: 请不要对这几篇再说一次导出, 否则会重复建行; "
                       "顺便告诉负责人一声。")
+# 封面文案(2026-12-02): 这次要建的里有带封面文案的、表里又没有能写它的那一列时, 接在 message 后面的一句。只说事实, 不叫谁去
+# 建列、不叫谁手贴(交付稿和页面里本来就有)。{why} 取 COVER_WHY
+MSG_COVER_NOT_WRITTEN = "这 {n} 篇的" + delivery.COVER_LABEL + "没写进飞书（{why}），交付稿和页面里有。"
+MSG_COVER_DRY_NOT = "这 {n} 篇的" + delivery.COVER_LABEL + "不会写进飞书（{why}），交付稿和页面里有。"
+MSG_COVER_DRY_YES = "带" + delivery.COVER_LABEL + "的 {n} 篇会把它写进「" + delivery.COVER_LABEL + "」那一列。"
+COVER_WHY = {"missing": "表里没有这一列", "not_text": "表里这一列不是文本列", "content": "表里这一列是正文列"}
 
 
 def _fail(status: str, message: str, *, next_step: str | None = None, **extra) -> dict:
@@ -499,6 +508,17 @@ def _lineage_plan(fields: dict) -> tuple[list[tuple[str, int]], list[str], str]:
     return to_add, wrong, stamp
 
 
+def _cover_column(fields: dict, content_column: str) -> str | None:
+    """表里能不能写封面文案(2026-12-02): 能写回 None; 不能写回原因(``COVER_WHY`` 的键)。要有一列文本列叫
+    ``delivery.COVER_LABEL``, 而且不是正文列(负责人把正文列设成了这个名字时, 写进去就盖掉了笔记那一格)。不替人建这一列。"""
+    if content_column == delivery.COVER_LABEL:
+        return "content"
+    have = fields.get(delivery.COVER_LABEL)
+    if have is None:
+        return "missing"
+    return None if have.get("type") == feishu.TYPE_TEXT else "not_text"
+
+
 def _stamp_value(mode: str, at: str):
     if mode == "text":
         return at
@@ -581,7 +601,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
     drafts = [p["draft"] for p in picked]
     cells = delivery.rows(tpl, drafts)[0] if tpl is not None else delivery.plain_rows(drafts)
     for p, cell in zip(picked, cells):
-        p["post"], p["title"] = cell["post"], cell["title"]
+        p["post"], p["title"], p["cover"] = cell["post"], cell["title"], cell["cover"]
     todo = [p for p in picked if p["ledger"] is None]
     done = [p for p in picked if p["ledger"] is not None]
 
@@ -653,13 +673,26 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         if wrong:
             return _stop("lineage_column_not_text",
                          MSG_LINEAGE_NOT_TEXT.format(cols="、".join(f"「{c}」" for c in wrong)))
+        # 封面文案(2026-12-02): 这次要建的里有带的, 才看表里有没有能写它的那一列; 一篇都没带时什么都不多
+        covered = sum(1 for p in todo if p["cover"])
+        cover_why = _cover_column(fields, col) if covered else None
         if dry_run:
+            cover_extra: dict = {}
+            cover_tail = ""
+            if covered:
+                cover_extra["would_write_cover"] = cover_why is None
+                if cover_why is None:
+                    cover_tail = MSG_COVER_DRY_YES.format(n=covered)
+                else:
+                    cover_extra["cover_not_written"] = covered
+                    cover_tail = MSG_COVER_DRY_NOT.format(n=covered, why=COVER_WHY[cover_why])
             return _done("dry_run", (f"试跑, 飞书里什么都没变: 会在「{name}」的飞书表里新建 {len(todo)} 行(正文写进「{col}」, "
                                      "带稿件 ID)"
-                                     + (f", 表里缺的 {len(to_add)} 个稿件 ID 列到时会自动建" if to_add else "") + "。" + tail),
+                                     + (f", 表里缺的 {len(to_add)} 个稿件 ID 列到时会自动建" if to_add else "") + "。" + tail
+                                     + cover_tail),
                          0, base,
                          [_row(p, "already_exported" if p["ledger"] is not None else "would_create") for p in picked],
-                         DRY_NEXT_STEP, would_create=len(todo), would_add_columns=[n for n, _t in to_add])
+                         DRY_NEXT_STEP, would_create=len(todo), would_add_columns=[n for n, _t in to_add], **cover_extra)
         step = "create_field"
         for field_name, type_code in to_add:
             table.create_field(field_name, type_code)
@@ -672,6 +705,8 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                 value = stamp_value if key is None else str(p["row"].get(key) or "")
                 if value not in ("", None):
                     cell[field_name] = value
+            if p["cover"] and covered and cover_why is None:
+                cell[delivery.COVER_LABEL] = p["cover"]
             records.append({"fields": cell})
         step = "batch_create"
         # 幂等键: 同一张表、同样这几版 → 同一个键。台账没记上(或者上一次的回答没回来)时原样再导一次, 飞书认得出来。
@@ -745,6 +780,10 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         message = (f"这 {len(todo)} 篇之前已经提交到「{name}」的飞书表过一次(飞书认出是同一批), 这次没有重复建行。"
                    "请用户在飞书表里看一眼这几篇在不在; 不在的话告诉负责人。" + tail)
     extra: dict = {"added_columns": added} if added else {}
+    if via is None and covered and cover_why is not None:
+        # 封面文案没地方写: 行照建、这一格不写, 照实说一句(不叫人建列、不叫人手贴)
+        message += MSG_COVER_NOT_WRITTEN.format(n=covered, why=COVER_WHY[cover_why])
+        extra["cover_not_written"] = covered
     if not ledger_ok:
         message += MSG_LEDGER_WARNING
         extra["ledger_warning"] = MSG_LEDGER_WARNING

@@ -10,10 +10,15 @@
   · ``score_drafts`` 存完档, 用存进去的那几篇按模板拼整批, 写手把 ``delivery.text`` 原样交给用户。
 
 纯函数, 不连库不联网(同 isolation.py)。问题(problems)只报代码能确定判出来的: 话题不够、评论条数不对、评论没提到
-该提的词、表格要方向而稿子没带、模型自己又包了一层标记、模板不管话题而 tags 里的话题拼不进去。都只是参考, 不拦存档。
+该提的词、表格要方向而稿子没带、模型自己又包了一层标记、模板不管话题而 tags 里的话题拼不进去、封面文案不是字符串 / 带标记 /
+和标题一样。都只是参考, 不拦存档。
 
 ⚠️ 标记只认【标题】/【正文】。tv-sync(tvlink.parse_raw)按这两个标记把发出去的笔记拆回标题和正文, 运营在飞书里
 贴的也一直是这个写法(09-15 以来 6 个在跑项目 450 篇全是); 换成「标题：」这种冒号写法, 整段会被当成正文, 对不回底稿。
+
+封面文案一格(2026-12-02, docs/deskcore.md §3.48): 每篇 draft 可选的 ``cover_text``, 封面图上那一行大字(写手说的「封面字」
+「封面大字报」)。只在有的时候多出来: 表格最后多一列、一篇一段的那段第一行多一行「封面文案：…」(在【标题】之前, tv-sync 照样
+拆得回标题和正文); 笔记那一格(post)不变。一篇都没有时拼出来的字和原来一字不差。
 """
 
 from __future__ import annotations
@@ -32,6 +37,10 @@ DEFAULT_MARKERS = {"title": "【标题】", "body": "【正文】"}
 MAX_CONTENT_TAGS = 10
 MAX_COMMENTS = 20
 _NAME_MAX = 20
+# 封面文案(2026-12-02): draft 里的字段名, 和给人看的叫法(交付稿表头、一篇一段那一行的开头、页面、飞书表的列名都用它)。
+# 负责人要改叫「封面字」只改这一处。
+COVER_FIELD = "cover_text"
+COVER_LABEL = "封面文案"
 
 _TOP_KEYS = ("layout", "columns", "markers", "tags", "comments")
 _COLUMN_KEYS = ("name", "field")
@@ -493,6 +502,35 @@ def comment_list(raw) -> tuple[list[dict], list[str]]:
     return out, bad
 
 
+def cover_of(d) -> str:
+    """一篇稿子的封面文案(``cover_text``): 去首尾空白, \\r\\n 统一成 \\n。没传、null、空的、不是字符串的都算没有, 回 ""。
+    交付稿、页面、导出、查规则都只从这里拿, 几处看见的是同一段字。"""
+    raw = d.get(COVER_FIELD) if isinstance(d, dict) else None
+    return raw.replace("\r\n", "\n").strip() if isinstance(raw, str) else ""
+
+
+def cover_line(cover: str) -> str:
+    """一篇一段的交付稿里, 【标题】前面那一行(没有封面文案是空串, 拼的时候跳过)。"""
+    return f"{COVER_LABEL}：{cover}" if cover else ""
+
+
+def _cover_problems(d: dict, title: str) -> list[str]:
+    """封面文案代码判得准的几样: 不是字符串(没拼进去)、带着【标题】/【正文】标记、和标题一样(去掉空白之后比)。"""
+    raw = d.get(COVER_FIELD)
+    if raw is not None and not isinstance(raw, str):
+        return [f"{COVER_FIELD} 应该是一行字, 现在是 {type(raw).__name__}, 这篇的{COVER_LABEL}没拼进去"]
+    cover = cover_of(d)
+    if not cover:
+        return []
+    out = []
+    hit = [m for m in DEFAULT_MARKERS.values() if m in cover]
+    if hit:
+        out.append(f"{COVER_LABEL}里有「{'」「'.join(hit)}」; 标记由写作台加, {COVER_LABEL}里删掉")
+    if re.sub(r"\s+", "", cover) == re.sub(r"\s+", "", title):
+        out.append(f"{COVER_LABEL}和标题一样，要换一句")
+    return out
+
+
 def _cell(text: str) -> str:
     # 竖线前面原本就有的反斜杠先加倍再转义竖线(codex review on aw#115): 照抄的话 A\|B 变成 A\\|B, 表格里两个反斜杠是一个
     # 字面的反斜杠, 竖线就成了分隔符, 这一行多出一格。加倍之后是 A\\\|B: 反斜杠和竖线都原样显示, 不拆格
@@ -510,7 +548,7 @@ def rows(template: dict, drafts: list[dict], *, indices: list[int] | None = None
 
     一行: ``post``(【标题】… / 【正文】… / 话题行)、``comments``(一条一行, 带模板的标签)、``direction``, 外加给页面
     分开显示用的 ``title``、``body``(模板管话题时是摘掉末尾话题之后的)、``tags``(话题行里的那几个, 没有话题行是 [])、
-    ``comment_items``([{role, label, text}], 和 ``comments`` 的行一一对应)。"""
+    ``comment_items``([{role, label, text}], 和 ``comments`` 的行一一对应)、``cover``(封面文案, 没有是 "")。"""
     tpl = validate(template)
     markers, ccfg = tpl["markers"], tpl["comments"]
     use_tags = wants_tags(tpl)
@@ -528,6 +566,7 @@ def rows(template: dict, drafts: list[dict], *, indices: list[int] | None = None
             if hit:
                 problems.append({"index": i, "what": f"{label}里已经有「{'」「'.join(hit)}」; 标记由写作台加, "
                                                      f"稿子里删掉"})
+        problems += [{"index": i, "what": w} for w in _cover_problems(d, title)]
 
         post = [markers["title"] + title]
         tags: list[str] = []
@@ -571,7 +610,7 @@ def rows(template: dict, drafts: list[dict], *, indices: list[int] | None = None
 
         direction = str(d.get("direction") or "").strip()
         out.append({"post": "\n".join(post), "comments": "\n".join(lines), "direction": direction,
-                    "title": title, "body": body, "tags": tags, "comment_items": items})
+                    "title": title, "body": body, "tags": tags, "comment_items": items, "cover": cover_of(d)})
         for col in tpl["columns"]:
             if col["field"] == "direction" and not direction:
                 problems.append({"index": i, "what": f"表格有「{col['name']}」列, 这篇没带 direction"})
@@ -588,8 +627,8 @@ def plain_rows(drafts: list[dict]) -> list[dict]:
 
     写手单独传在 ``tags`` 里、正文里没有的话题, 接在正文后面单独一行(``tags`` 就是这几个): 工具说明叫模型把话题放在
     ``tags`` 字段里、不塞进正文, 没有模板时模型交稿自己会把它们排上去 —— 页面不拼的话, 页面和复制出去的字就比交出去的
-    少一行话题。正文里已经有的不重复拼。评论是写手传在 ``comments`` 里的那几条, 标签用 ``PLAIN_LABELS``。
-    不报 problems: 没有模板就没有可对照的要求。"""
+    少一行话题。正文里已经有的不重复拼。评论是写手传在 ``comments`` 里的那几条, 标签用 ``PLAIN_LABELS``。``cover`` 同
+    ``rows``(封面文案, 不进 ``post``)。不报 problems: 没有模板就没有可对照的要求。"""
     out: list[dict] = []
     for d in drafts:
         d = d if isinstance(d, dict) else {}
@@ -605,7 +644,7 @@ def plain_rows(drafts: list[dict]) -> list[dict]:
         out.append({"post": "\n".join(post),
                     "comments": "\n".join(it["label"] + it["text"] for it in items),
                     "direction": str(d.get("direction") or "").strip(),
-                    "title": title, "body": body, "tags": tags, "comment_items": items})
+                    "title": title, "body": body, "tags": tags, "comment_items": items, "cover": cover_of(d)})
     return out
 
 
@@ -616,16 +655,22 @@ def assemble(template: dict, drafts: list[dict], *, indices: list[int] | None = 
     一篇的评论里以品牌评价收尾的条数这里不数(2026-11-09): 一篇只有 2~3 条, 量过本来就合规, 有 must_mention_any 的模板
     每条都要点名品牌, 数了只会误报; requirements 的 task 里那句 ``commentstyle.BRAND_ENDING_SHORT`` 只是写法提示。
     每篇的那几格由 ``rows`` 拼, 这里只管排成表格 / 段落。
+
+    封面文案(2026-12-02): 这一批有一篇带, 表格就在最后多一列(表头 ``COVER_LABEL``, 没带的那几篇空着); 一篇一段的, 带了的
+    那一篇在【标题】前面多一行「封面文案：…」。一篇都没带时和原来一字不差。
     """
     tpl = validate(template)
     got, problems = rows(tpl, drafts, indices=indices)
+    with_cover = any(r["cover"] for r in got)
     if tpl["layout"] == "table":
-        head = "| " + " | ".join(c["name"] for c in tpl["columns"]) + " |"
-        sep = "| " + " | ".join("---" for _ in tpl["columns"]) + " |"
-        body_rows = ["| " + " | ".join(_cell(r[c["field"]]) for c in tpl["columns"]) + " |" for r in got]
+        names = [c["name"] for c in tpl["columns"]] + ([COVER_LABEL] if with_cover else [])
+        head = "| " + " | ".join(names) + " |"
+        sep = "| " + " | ".join("---" for _ in names) + " |"
+        body_rows = ["| " + " | ".join([_cell(r[c["field"]]) for c in tpl["columns"]]
+                                       + ([_cell(r["cover"])] if with_cover else [])) + " |" for r in got]
         text = "\n".join([head, sep] + body_rows)
     else:
-        text = "\n\n".join("\n".join(filter(None, [r["post"], r["comments"]])) for r in got)
+        text = "\n\n".join("\n".join(filter(None, [cover_line(r["cover"]), r["post"], r["comments"]])) for r in got)
     return {"format": tpl["layout"], "text": text, "problems": problems}
 
 

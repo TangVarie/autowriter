@@ -1104,9 +1104,12 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
     ``direction`` 是这篇的切入角度, 一句话(如「应届生签约前怎么查公司」), **不是** 产品向 / 流量向。它们不是本工具的
     顶层参数, 放在 drafts 外面会被丢掉。``body`` 只放正文, 不放【标题】【正文】标记、不放话题行 —— 交付模板不管话题的项目
     例外(简报的 ``delivery_requirements.task`` 会说): 那种模板不读 ``tags``, 话题照项目规则写在正文末尾那一行。
+    ``cover_text`` 也是每篇可选的字段: 这篇封面图上那一行大字, 一行就行, 要和标题不一样; 用户说的封面字、封面大字报就是它。
+    只在用户要、或者项目规则要求时传, 不要塞进标题或正文; 有交付模板的项目改稿重存时和 tags / comments 一样再传一遍。
 
     **交付稿**: 项目配了交付模板时返回里有 ``delivery``: ``text`` 是按模板拼好的整批交付稿(表格或一篇一段, 标记、话题
-    顺序、固定话题都由服务端加), ``problems`` 是代码查出来的版式问题(``index`` 对应你这次传的第几篇, ``what`` 说怎么改)。
+    顺序、固定话题都由服务端加; 有 ``cover_text`` 的, 表格最后多一列封面文案, 一篇一段的在【标题】前面多一行),
+    ``problems`` 是代码查出来的版式问题(``index`` 对应你这次传的第几篇, ``what`` 说怎么改)。
     存新稿时它拼的是这次存进去的几篇; **改稿重存(带 ``replaces_version_id``)时它拼的是原来那一整批**: 没改的几篇照它们
     现在的样子、改过的换在原位, 顺序和上次一样(``delivery.scope`` 是 ``whole_batch``; 改的稿子分属几批的, 一批一段依次排,
     同一次另有新稿的排在最后)。有 problems 就先改那几篇(带 ``replaces_version_id`` 先过 check_drafts、再调一次本工具,
@@ -1124,7 +1127,8 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
     照旧每次传全, 少了 ``delivery.problems`` 会报)。
 
     **规则检查**: ``rule_checks`` 是代码按项目里带 check 的规则逐篇查出来的命中(有命中才带), 每条 ``index`` /
-    ``rule_id`` / ``severity`` / ``where`` / ``what``。``what`` 以「必须改」开头的是硬约束, 改完再交; 「建议改」的
+    ``rule_id`` / ``severity`` / ``where`` / ``what``(``where`` 是 ``cover`` 的, 是封面文案里查出来的, 改 ``cover_text``)。
+    ``what`` 以「必须改」开头的是硬约束, 改完再交; 「建议改」的
     告诉用户。和分数一样不拦存档。必须改的全列, 建议改补到一共 40 条为止; ``rule_checks_more`` 是没列出的建议改条数,
     如实告诉用户还有这么多条没列。``rule_checks_status`` 是 ``"error"`` 就是这次没查成, 不能说规则都用代码查过了。
     ``rule_checks_unchecked`` 里的规则这次没查完(正则没在时限内跑完、限时的引擎跑不了, 或者存的 check 用不了): 算没查 —— 不是违规(``what`` 以
@@ -1817,6 +1821,8 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
         飞书里的 ``record_id``
       · missing_version_ids —— 【有才出现】点名了但没导的: 不属于这个项目, 或者还没存档
       · added_columns —— 【有才出现】表里原来没有、这次自动建好的稿件 ID 列
+      · cover_not_written —— 【有才出现】带封面文案的几篇, 封面文案没写进飞书(表里没有对应的那一列文本列; 有就写进
+        去)。行照样建了, 照 message 说一句就行, 不用让用户做什么
       · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
       · next_step —— 接下来怎么做
     同一版重复导出不会重复建行: 之前导过的跳过, message 里会说。飞书里已有的行写作台不改不删: 一篇稿子导出之后又改过重存
