@@ -14,7 +14,8 @@ TV 的夜跑按 ID 把帖认回是哪一篇、哪一批(tv-sync 记 tv_lineage),
   · 导出目标(飞书表标识、正文列名)一个项目一份, 存在 projects.default_params 的 ``feishu_export`` 键里(同 delivery /
     comment_set 的存法, 不加迁移), 负责人用 ``python -m deskcore.cli export-target`` 设。飞书应用凭证是两个可选的环境变量。
   · 导出台账记在 batches.params 的 ``feishu_export`` 键里(version_id → 飞书 record_id、导出时刻、调用者备注名; 不加迁移):
-    同一版再导出就跳过并说明。另用飞书接口自带的幂等键兜底(同一批版本算出同一个 client_token)。
+    同一版再导出就跳过并说明。另用飞书接口自带的幂等键兜底(同一批版本算出同一个 client_token)。幂等键只认同一组: 建行
+    那一步「不确定建进去没有」的那一次另记一条悬着的提交(同一处的 ``pending``), 之后有重叠又不是同一组的导出先不建行。
   · 认不出调用者、项目不归调用者照别的工具一样抛(REST 403 / 404); 过了这道闸之后的所有失败都回一个结构化的结果加一句给
     写手看的话, 不抛。日志、回包、调用留痕里不出现表标识、凭证、稿子正文。
 
@@ -42,6 +43,7 @@ logger = logging.getLogger("deskcore.feishuexport")
 
 TARGET_KEY = "feishu_export"        # projects.default_params 里: 这个项目导出到哪张表
 LEDGER_KEY = "feishu_export"        # batches.params 里: 这一批哪几版导出过
+PENDING_KEY = "pending"             # 上面那个键里: 建行那一步「不确定建进去没有」、还没核过的那几次提交
 MAX_ROWS = 100                      # 一次最多导出几篇; 超了让写手分批(一批稿子通常十几篇)
 ENV_APP_ID = "DESKCORE_FEISHU_APP_ID"
 ENV_APP_SECRET = "DESKCORE_FEISHU_APP_SECRET"
@@ -196,6 +198,14 @@ ARGS_NEXT_STEP = ("这是调用参数的事, 不用把 message 念给用户, 也
                   "version_ids 原样用最近一次 score_drafts 返回的, 一次超过上限就分几次导。改对了还是不成, 再告诉用户这次"
                   "没有导出、请找负责人看一下。")
 INGEST_NEXT_STEP = "把 message 原样告诉用户。这几篇本来就在飞书里: 不用重试, 也不用让用户再贴一遍。"
+# 上次有一组「不确定建进去没有」的提交还悬着, 这次要建的和它有重叠又不是同一组(2026-12-02 复审): 幂等键只认同一组, 照这次的
+# 建, 重叠的那几篇在表里就是两行。先原样把那一组再导一次(飞书认得出来), 成了再导这次的 —— 两步都由模型自己做完。
+PENDING_NEXT_STEP = ("把 message 原样告诉用户(只说这一句, 稿件 id 不用念), 然后你自己接着做两步, 不用等用户再说, 也不用用户"
+                     "做什么: ① 先原样把上次那一组再导一次 —— 再调一次这个工具, version_ids 传这次返回的 retry_version_ids"
+                     "(一个不多、一个不少), 不传 batch_id, 不带 dry_run; 同样这几篇不会重复建行。② 那一次的 ok 是 true 之后, "
+                     "用这一次的参数原样再调一次, 把它的 message 告诉用户。第 ① 步没成就照它自己的 next_step 做, 先不做第 ② 步; "
+                     "第 ① 步回的还是这种结果就照它新给的 retry_version_ids 再做一遍, 两轮还不成就停下, 请用户找负责人看一下。"
+                     "两步做完之前不要让用户自己把这几篇贴进飞书。")
 _ARGS_STATUSES = frozenset({"bad_request", "too_many", "nothing_to_export"})
 
 MSG_NEED_IDS = "要导出哪几篇? 传 score_drafts 返回的 batch_id(整批), 或者要的那几篇的 version_ids。这次没有导出。"
@@ -230,6 +240,8 @@ MSG_FEISHU = {
 MSG_FEISHU_ODD = "飞书回的内容写作台读不懂, 这次没有导出。请把这句话转给负责人看一下, 不用重试。"
 MSG_FEISHU_IN_DOUBT = ("飞书没有给出明确的回答, 不确定这几篇建进去没有。过一两分钟再说一次导出就行: 同样这几篇不会重复建行; "
                        "在那之前先不要自己把这几篇贴进飞书, 免得重复。")
+MSG_PENDING_FIRST = ("上次导出时有 {n} 篇不确定导进飞书没有, 这次要导的和它们有重叠。写作台先把那 {n} 篇核一遍, 再导这次要的, "
+                     "免得同一篇在表里出现两行; 眼下这次还没有建行, 也先不要自己把这几篇贴进飞书。")
 MSG_COLUMNS_ADDED = "(表里原来没有的 {n} 个稿件 ID 列这次已经建好, 留着不用删。)"
 MSG_LEDGER_WARNING = ("这几篇已经导进飞书了, 但写作台没记上「已导出」: 请不要对这几篇再说一次导出, 否则会重复建行; "
                       "顺便告诉负责人一声。")
@@ -355,6 +367,17 @@ def _ledger_rows(params: dict) -> dict:
     rec = (params or {}).get(LEDGER_KEY)
     rows = rec.get("rows") if isinstance(rec, dict) else None
     return rows if isinstance(rows, dict) else {}
+
+
+def _pending(params: dict) -> list[dict]:
+    """这一批记着的悬着的提交(``batches.params.feishu_export.pending``): 建行那一步不确定建进去没有的那几次, 每条
+    ``{"versions": 那一次送去的全部 version id, "target": 目标表的 8 位代号, "at": 时刻}``。那一次涉及几个批, 每个批里都记着
+    同样的一条(从哪个批看都查得到整组)。形状不对的不认。"""
+    rec = (params or {}).get(LEDGER_KEY)
+    raw = rec.get(PENDING_KEY) if isinstance(rec, dict) else None
+    return [r for r in raw if isinstance(r, dict) and isinstance(r.get("target"), str)
+            and isinstance(r.get("versions"), list) and r["versions"]
+            and all(isinstance(v, str) for v in r["versions"])] if isinstance(raw, list) else []
 
 
 def _salt(params: dict) -> str:
@@ -514,6 +537,18 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                                      + (f"(最近一次 {latest[:10]})" if latest else "") + ", 这次没有再建行。"
                                      + _tail(missing=len(missing), ingest=skipped_ingest)),
                      0, base, [_row(p, "already_exported") for p in picked], OK_NEXT_STEP)
+    if not dry_run:
+        # 悬着的提交(_pending): 上次有一组不确定建进去没有。幂等键只认同一组 —— 这次要建的和它完全相同就照常提交(飞书认得
+        # 出来, 成了之后 _record_ledger 把它清掉); 有重叠又不相同的先不建行, 让模型先原样把那一组再导一次。只看同一张目标表
+        # 的; 那一组里台账已经记成导出过的不算(都记上了就不再拦)。试跑不建行, 不看也不清。
+        want, settled = {p["vid"] for p in todo}, {p["vid"] for p in done}
+        for rec in (r for b in info.values() for r in _pending(b["params"]) if r["target"] == t8):
+            live = set(rec["versions"]) - settled
+            if live & want and live != want:
+                logger.warning("export_to_feishu: 上次有一组不确定建进去没有的提交还没核过, 这次要建的和它有重叠, 先不建行 "
+                               "(project=%s pending=%d todo=%d)", pid[:8], len(rec["versions"]), len(todo))
+                return _fail("pending_first", MSG_PENDING_FIRST.format(n=len(rec["versions"])),
+                             next_step=PENDING_NEXT_STEP, retry_version_ids=list(rec["versions"]), **base)
 
     # ── 3. 飞书: 读表头 → 缺的 lineage 列建上 → 建行 ──────────────────────────────────────────────────────
     table = feishu.Bitable(creds[0], creds[1], target["app_token"], target["table_id"])
@@ -566,6 +601,8 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                            exc.in_doubt, len(added), exc.detail or "-")
             # 建行那一步「可能已经建进去了」(发出去了没拿到能认的回答 / 飞书回的是可能其实写进去了的码): 照不确定说
             in_doubt = step == "batch_create" and exc.in_doubt
+            if in_doubt:
+                _record_pending(client, pid, todo, t8, at)      # 记不上照旧往下走(回的还是下面这个结果)
             msg = (MSG_FEISHU_IN_DOUBT if in_doubt else
                    MSG_FEISHU_ODD if exc.kind == feishu.KIND_OTHER and exc.code < 0 else
                    MSG_FEISHU.get(exc.kind, MSG_FEISHU[feishu.KIND_OTHER]))
@@ -585,6 +622,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         # 永远是「之前都导进了」, 而表里可能一行都没有; 照「不确定」说, 原样再导时幂等键认得出来(2026-12-02 复审)
         logger.warning("export_to_feishu: 飞书回的行数和送去的不一样 (project=%s sent=%d got=%d), 不记台账, 按不确定报",
                        pid[:8], len(todo), len(record_ids))
+        _record_pending(client, pid, todo, t8, at)
         return _fail("feishu_error", MSG_FEISHU_IN_DOUBT + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
                      next_step=RETRY_NEXT_STEP, feishu_kind=feishu.KIND_OTHER, feishu_code=0, feishu_step="batch_create",
                      **({"added_columns": added} if added else {}), **base)
@@ -597,7 +635,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         if via:
             entry["via"] = via
         entries.setdefault(p["bid"], {})[p["vid"]] = entry
-    ledger_ok = _record_ledger(client, pid, entries)
+    ledger_ok = _record_ledger(client, pid, entries, t8)
     logger.info("export_to_feishu: 导出 (project=%s user=%s created=%d skipped=%d missing=%d added_columns=%d via=%s "
                 "ledger=%s)", pid[:8], str(user_id)[:8], len(todo), len(done), len(missing), len(added), via or "create",
                 "ok" if ledger_ok else "failed")
@@ -636,19 +674,45 @@ def _tail(*, done: int = 0, missing: int = 0, ingest: int = 0, superseded: int =
     return "".join(out)
 
 
-def _record_ledger(client, pid: str, entries: dict[str, dict]) -> bool:
+def _record_ledger(client, pid: str, entries: dict[str, dict], t8: str) -> bool:
     """把这次导出的几版记进各自 batch 的台账(``batches.params.feishu_export.rows``)。拿项目写锁、锁里重读再并: 存档那条路
-    (改稿重存记话题 / 评论)也是读、并、写这一列, 不排在同一个队里会互相盖掉。``feishu_export`` 里别的键(重导盐)原样留着。
+    (改稿重存记话题 / 评论)也是读、并、写这一列, 不排在同一个队里会互相盖掉。``feishu_export`` 里别的键(重导盐)原样留着;
+    悬着的提交(``_pending``)里同一张表、含这次记上的版本的那几条就此结了, 一并清掉。
     记不上回 False, **不抛**; 日志里只有异常的类型和错误码(``_exc_label``)。"""
     try:
         with core._project_write_lock(client, pid, f"feishu-export:{uuid.uuid4().hex[:8]}"):
             current = store.batch_params(client, list(entries))
+            recorded = {vid for new in entries.values() for vid in new}
             for bid, new in entries.items():
                 rec = (current.get(bid) or {}).get(LEDGER_KEY)
+                rec = {k: v for k, v in rec.items() if k != PENDING_KEY} if isinstance(rec, dict) else {}
+                left = [r for r in _pending(current.get(bid)) if r["target"] != t8 or not recorded & set(r["versions"])]
                 store.merge_batch_params(client, bid, {LEDGER_KEY: {
-                    **(rec if isinstance(rec, dict) else {}), "rows": {**_ledger_rows(current.get(bid)), **new}}})
+                    **rec, **({PENDING_KEY: left} if left else {}), "rows": {**_ledger_rows(current.get(bid)), **new}}})
         return True
     except Exception as exc:                            # noqa: BLE001 — 行已经建了, 这里只能照实报
         logger.error("export_to_feishu: 飞书里的行建好了, 台账没记上 (project=%s batches=%d): %s", pid[:8], len(entries),
                      _exc_label(exc))
+        return False
+
+
+def _record_pending(client, pid: str, todo: list[dict], t8: str, at: str) -> bool:
+    """建行那一步不确定建进去没有: 把这一次记成一条悬着的提交(``_pending``), 涉及的每个批里都记同样的一条(整组 version id、
+    目标表代号、时刻; 同一组已经记着的换成这一条)。之后有重叠又不是同一组的导出先不建行(见 ``_export``)。同 ``_record_ledger``
+    拿项目写锁、锁里重读再并。记不上回 False, **不抛**: 调用方照旧回「不确定」的那个结果, 只是少了这一道拦。"""
+    batch_ids = sorted({p["bid"] for p in todo})
+    new = {"versions": sorted(p["vid"] for p in todo), "target": t8, "at": at}
+    try:
+        with core._project_write_lock(client, pid, f"feishu-export:{uuid.uuid4().hex[:8]}"):
+            current = store.batch_params(client, batch_ids)
+            for bid in batch_ids:
+                rec = (current.get(bid) or {}).get(LEDGER_KEY)
+                keep = [r for r in _pending(current.get(bid))
+                        if r["target"] != t8 or set(r["versions"]) != set(new["versions"])]
+                store.merge_batch_params(client, bid, {LEDGER_KEY: {
+                    **(rec if isinstance(rec, dict) else {}), PENDING_KEY: keep + [new]}})
+        return True
+    except Exception as exc:                            # noqa: BLE001 — 记不上不能让这次的结果变得更糟
+        logger.error("export_to_feishu: 不确定建进去没有的这一次没记上, 之后换一组有重叠的再导拦不住 (project=%s batches=%d): %s",
+                     pid[:8], len(batch_ids), _exc_label(exc))
         return False

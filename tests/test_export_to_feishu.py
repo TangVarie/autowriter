@@ -11,6 +11,8 @@
   6. 2026-12-02 复审补的: ``batch_id`` 和 ``version_ids`` 都给时以点名的为准(改稿挂在旧批上); 没有 code 的回包、行数对不上的
      回包不算成功、不记台账; 建行那一步可能已经建进去了的, 说「不确定」、不叫用户手贴; 入参不对的不念给用户; 负责人删了
      台账换一个盐能重导; 异常原文不进日志。
+  7. 2026-12-02 复审(二): 建行那一步不确定建进去没有的那一次记成一条悬着的提交; 之后换一组有重叠的再导先不建行, 回一个
+     让模型先原样把那一组再导一次的结果; 原样再导成了记录就清掉; 换了目标表、试跑不拦; 记录写不上时照原来的结果回。
 
 全部是合成的项目、稿子、表标识和凭证; 飞书是一个假的传输层(内存里的一张表), 不联网。
 """
@@ -639,6 +641,171 @@ def test_rows_created_but_ledger_not_recorded_is_said_out_loud(fs, monkeypatch, 
     assert "Failing row" not in caplog.text
     _no_secrets(caplog.text)
     _no_bodies(caplog.text)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6b · 悬着的提交: 回答丢了之后换一组有重叠的再导, 不重复建行(2026-12-02 复审(二))
+# ══════════════════════════════════════════════════════════════════════
+
+def _pending(db: FakeClient, batch_id: str = BATCH) -> list:
+    return (_batch(db, batch_id)["params"].get(fx.LEDGER_KEY) or {}).get(fx.PENDING_KEY) or []
+
+
+def _lose_the_reply(fs: FakeFeishu) -> None:
+    """建行的请求发出去了、行也建了, 回答没回来; 重发的那一次也没拿到回答(这次调用里的重试用完了)。"""
+    fs.script["batch_create"] = ["land_then_raise", TimeoutError("read timed out")]
+
+
+def _held(versions: list[str], target: dict = TARGET, at: str = AT) -> dict:
+    return {"versions": sorted(versions), "target": fx._target8(target), "at": at}
+
+
+def test_after_a_lost_reply_an_overlapping_set_creates_no_row_and_the_two_guided_steps_both_succeed(fs, caplog):
+    """第 1、2 篇建进去了、回答丢了, 台账没记。幂等键只认同一组: 接着导第 2、3 篇算出的是另一个键, 原来第 2 篇会被再建一行。
+    现在那一次记成一条悬着的提交: 有重叠又不是同一组的先不建行, 让模型先原样把那一组再导一次, 成了再导这次的。"""
+    db = _db()
+    _lose_the_reply(fs)
+    first = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert first["status"] == "feishu_error" and "不确定这几篇建进去没有" in first["message"]
+    assert first["next_step"] == fx.RETRY_NEXT_STEP, "不确定的那一次回的还是原来的结果"
+    assert len(fs.records) == 2 and _ledger(db) == {}
+    assert _pending(db) == [_held(VERS[:2])], "整组 version id、目标表代号、时刻"
+    calls = len(fs.calls)
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert out["ok"] is False and out["status"] == out["error"] == "pending_first" and out["created"] == 0
+    assert out["retry_version_ids"] == sorted(VERS[:2]) and out["next_step"] == fx.PENDING_NEXT_STEP
+    assert "2 篇不确定导进飞书没有" in out["message"] and "核一遍" in out["message"]
+    assert len(fs.calls) == calls and len(fs.records) == 2, "这一次不找飞书, 一行不建"
+    assert _pending(db) == [_held(VERS[:2])] and _ledger(db) == {}
+    _no_secrets(json.dumps(out, ensure_ascii=False), caplog.text, json.dumps(_batch(db)["params"], ensure_ascii=False))
+    _no_bodies(caplog.text)
+    # 照 next_step 的第 ① 步: 原样把那一组再导一次 —— 飞书按幂等键认出来, 台账记上, 悬着的那一条清掉
+    step1 = _export(db, version_ids=out["retry_version_ids"])
+    assert step1["ok"] is True and step1["status"] == "already_submitted" and len(fs.records) == 2
+    assert set(_ledger(db)) == set(VERS[:2]) and fx.PENDING_KEY not in _batch(db)["params"][fx.LEDGER_KEY]
+    # 第 ② 步: 用户这次要的 —— 重叠的那一篇跳过, 只建新的那一篇
+    step2 = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert step2["status"] == "exported" and step2["created"] == 1 and step2["skipped"] == 1
+    assert sorted(r["fields"]["_source_autowriter_version_id"] for r in fs.records) == sorted(VERS), "每一版只有一行"
+    assert _batch(db)["params"][core.DELIVERY_PARTS_KEY]["order"] == VERS, "别的 batch 参数原样"
+
+
+def test_retrying_the_same_set_goes_through_and_clears_the_record_whether_or_not_the_rows_had_landed(fs):
+    db = _db()
+    fs.script["batch_create"] = [(502, None), (502, None)]  # 网关的错误页: 不确定, 其实一行都没建进去
+    assert _export(db, version_ids=[VERS[0], VERS[1]])["status"] == "feishu_error"
+    assert fs.records == [] and _pending(db) == [_held(VERS[:2])]
+    again = _export(db, version_ids=[VERS[1], VERS[0]])     # 同一组(先后不同也是同一组): 照常提交, 这次真建了
+    assert again["status"] == "exported" and again["created"] == 2 and len(fs.records) == 2
+    assert _pending(db) == [] and set(_ledger(db)) == set(VERS[:2])
+    # 行数对不上的那种不确定也记; 原样再导还是不确定的, 记录还是一条(换成这一次的时刻), 不越记越多
+    fs.script["batch_create"] = [{"code": 0, "data": {"records": []}}]
+    assert _export(db, version_ids=[VERS[2]])["status"] == "feishu_error"
+    assert _pending(db) == [_held([VERS[2]])]
+    fs.script["batch_create"] = [(502, None), (502, None)]
+    later = "2026-12-02T09:00:00+00:00"
+    assert _export(db, version_ids=[VERS[2]], at=later)["status"] == "feishu_error"
+    assert _pending(db) == [_held([VERS[2]], at=later)]
+    assert _export(db, batch_id=BATCH)["status"] == "exported", "整批导: 要建的只剩这一篇, 和悬着的那一组相同"
+    assert _pending(db) == [] and len(fs.records) == 3 and set(_ledger(db)) == set(VERS)
+
+
+def test_a_dry_run_is_not_held_back_by_a_pending_submission_and_does_not_clear_it(fs):
+    db = _db()
+    _lose_the_reply(fs)
+    _export(db, version_ids=[VERS[0], VERS[1]])
+    out = _export(db, batch_id=BATCH, dry_run=True)
+    assert out["ok"] is True and out["status"] == "dry_run" and out["would_create"] == 3
+    assert _pending(db) == [_held(VERS[:2])] and len(fs.records) == 2 and fs.n("batch_create") == 2
+    held = _export(db, batch_id=BATCH)                      # 真导整批: 比悬着的那一组多一篇, 也算有重叠又不相同
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == sorted(VERS[:2]) and len(fs.records) == 2
+
+
+def test_a_pending_submission_for_another_table_does_not_hold_the_export_back(fs):
+    db = _db()
+    _lose_the_reply(fs)
+    _export(db, version_ids=[VERS[0], VERS[1]])
+    params = json.loads(db.rows["projects"][0]["default_params"])
+    params[fx.TARGET_KEY] = {**TARGET, "table_id": TABLE_2}
+    db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
+    fs.tables.add(TABLE_2)
+    out = _export(db, version_ids=[VERS[1], VERS[2]])       # 换了目标表: 那一条说的是原来那张表, 不拦
+    assert out["status"] == "exported" and out["created"] == 2
+    assert _pending(db) == [_held(VERS[:2])], "原来那张表的那一条没核过, 留着"
+    params[fx.TARGET_KEY] = TARGET                          # 换回原来那张表: 照样拦
+    db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
+    assert _export(db, version_ids=[VERS[1], VERS[2]])["status"] == "pending_first"
+
+
+def test_a_pending_record_whose_versions_are_already_in_the_ledger_does_not_hold_anything_back(fs):
+    """那几版台账里已经记成导出过(比如清记录那一步没写上): 悬着的记录不再拦; 形状不对的记录不认。"""
+    db = _db()
+    assert _export(db, version_ids=[VERS[0], VERS[1]])["status"] == "exported"
+    _batch(db)["params"][fx.LEDGER_KEY][fx.PENDING_KEY] = [_held(VERS[:2]), "不是一条记录", {"versions": "x", "target": 1}]
+    out = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert out["status"] == "exported" and out["created"] == 1 and out["skipped"] == 1 and len(fs.records) == 3
+    # 那一组只记上了一半(一篇在台账里、一篇不在): 点名不在的那一篇先被引去核整组, 照 retry_version_ids 再导就过得去,
+    # 不会一直被拦
+    db2 = _db()
+    assert _export(db2, version_ids=[VERS[0]])["status"] == "exported"
+    _batch(db2)["params"][fx.LEDGER_KEY][fx.PENDING_KEY] = [_held(VERS[:2])]
+    held = _export(db2, version_ids=[VERS[1]])
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == sorted(VERS[:2])
+    through = _export(db2, version_ids=held["retry_version_ids"])
+    assert through["status"] == "exported" and through["created"] == 1 and through["skipped"] == 1
+    assert _pending(db2) == [] and set(_ledger(db2)) == set(VERS[:2])
+
+
+def test_a_pending_submission_across_two_batches_is_found_from_either_batch(fs):
+    db = _db()
+    _add_new_batch(db)
+    _lose_the_reply(fs)
+    assert _export(db, version_ids=[VERS[0], NEW_VER])["status"] == "feishu_error"
+    assert _pending(db) == _pending(db, NEW_BATCH) == [_held([VERS[0], NEW_VER])], "涉及的每个批里都记着整组"
+    from_new = _export(db, batch_id=NEW_BATCH)              # 只导新的那一批: 要建的是那一组里的一篇
+    from_old = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert from_new["status"] == from_old["status"] == "pending_first"
+    assert from_new["retry_version_ids"] == from_old["retry_version_ids"] == sorted([VERS[0], NEW_VER])
+    assert len(fs.records) == 2
+    assert _export(db, version_ids=[VERS[2]])["status"] == "exported", "和那一组没有重叠的照常导"
+    assert _pending(db) == [_held([VERS[0], NEW_VER])], "没有重叠的导出不清那一条"
+    again = _export(db, version_ids=from_new["retry_version_ids"])
+    assert again["status"] == "already_submitted" and len(fs.records) == 3
+    assert _pending(db) == [] and _pending(db, NEW_BATCH) == [], "两个批里的都清掉"
+    assert set(_ledger(db)) == {VERS[0], VERS[2]} and set(_batch(db, NEW_BATCH)["params"][fx.LEDGER_KEY]["rows"]) == {NEW_VER}
+
+
+def test_when_the_pending_record_cannot_be_written_the_result_is_what_it_was_before(fs, monkeypatch, caplog):
+    db = _db()
+    _lose_the_reply(fs)
+    real = store.merge_batch_params
+
+    def boom(*_a, **_k):
+        raise RuntimeError(f"db down while writing {APP_TOKEN}: Failing row contains ({BODIES[0]})")
+    monkeypatch.setattr(store, "merge_batch_params", boom)
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["ok"] is False and out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_NETWORK
+    assert out["message"].startswith(fx.MSG_FEISHU_IN_DOUBT) and out["next_step"] == fx.RETRY_NEXT_STEP
+    assert "没记上" in caplog.text and "RuntimeError" in caplog.text and "Failing row" not in caplog.text
+    _no_secrets(json.dumps(out, ensure_ascii=False), caplog.text)
+    _no_bodies(caplog.text)
+    assert _pending(db) == [] and len(fs.records) == 2
+    monkeypatch.setattr(store, "merge_batch_params", real)
+    # 退回原来的行为: 没有记录就拦不住换一组的; 原样再导照旧靠幂等键认出来
+    assert _export(db, version_ids=[VERS[1], VERS[2]])["status"] == "exported"
+    assert _export(db, version_ids=[VERS[0], VERS[1]])["status"] == "exported"
+
+
+def test_the_two_steps_are_for_the_model_and_the_writer_hears_one_plain_sentence():
+    for must in ("retry_version_ids", "不传 batch_id", "ok 是 true", "不用等用户再说", "不要让用户自己把这几篇贴进飞书"):
+        assert must in fx.PENDING_NEXT_STEP, must
+    said = fx.MSG_PENDING_FIRST.format(n=2)
+    assert "2 篇不确定导进飞书没有" in said and "核一遍" in said and "还没有建行" in said
+    assert not [w for w in ("幂等", "version", "retry", "id", "台账") if w in said], "工程细节不念给写手"
+    for must in ("pending_first", "retry_version_ids", "分四种"):
+        assert must in T.export_to_feishu.__doc__, must
 
 
 # ══════════════════════════════════════════════════════════════════════

@@ -1817,14 +1817,17 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
         飞书里的 ``record_id``
       · missing_version_ids —— 【有才出现】点名了但没导的: 不属于这个项目, 或者还没存档
       · added_columns —— 【有才出现】表里原来没有、这次自动建好的稿件 ID 列
+      · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
       · next_step —— 接下来怎么做
     同一版重复导出不会重复建行: 之前导过的跳过, message 里会说。飞书里已有的行写作台不改不删: 一篇稿子导出之后又改过重存
     再导的, 飞书里会多一行新的, 旧的那一行请用户自己删(message 会说)。
-    没导成(``ok`` 是 false)时照 ``next_step`` 做, 分三种:
+    没导成(``ok`` 是 false)时照 ``next_step`` 做, 分四种:
       · 参数不对(status 是 bad_request / too_many / nothing_to_export): 这是调用这一边的事, 不用念给用户 —— 照 message
         改对了再调一次(batch_id / version_ids 原样用最近一次 score_drafts 返回的, 超过 100 篇分几次);
       · message 说了过一会儿再试的(飞书忙、连不上、不确定建进去没有): 把 message 原样告诉用户, 过一两分钟原样再调一次。
         在那之前**不要让用户自己把这几篇贴进飞书**: 可能已经建进去了, 再贴就是重复的行;
+      · 上次有几篇不确定导进去没有、这次要导的和它们有重叠(status 是 pending_first): 这次没有建行。把 message 告诉用户,
+        然后自己接着做两步: 先用返回的 ``retry_version_ids`` 原样再导一次(只传 version_ids), 成了再用这次的参数调一次;
       · 别的(飞书或配置的问题): 不重试, 把 message 原样告诉用户 —— 稿子不受影响, 用户照旧可以自己把稿子贴进飞书。
         不要因为这一类去重存稿子、换项目或换参数试。
     认不出调用者、项目不属于当前调用者时照别的工具一样报错(不重试, 请用户找负责人)。
