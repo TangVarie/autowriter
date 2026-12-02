@@ -1962,7 +1962,7 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 2. 之后第一次只动被排除路径的合并（比如只改 `docs/`）：GitHub 上那个提交的状态里，写作台这个 service 显示 "No deployment needed - watched paths not modified"；合并后等 15 分钟左右，Railway 上没有新部署，`build.commit` 不变。
 3. 之后第一次动到 `deskcore/` 或别的没排除路径的合并：Railway 上必须有一条新部署，`build.commit` 变成那次合并。没有就是全包含那条没起作用：先在控制台手动部署一次，再按下面撤掉、查原因。
 
-**要撤回**：从 `deskcore/railway.json` 删掉 `watchPatterns` 那一段（`"//"` 里那句说明一起删），`tests/test_railway_watch_patterns.py` 也删掉（它钉着这一段），合并；然后在 Railway 控制台给写作台手动部署一次（撤掉的那次合并 Railway 可能还按旧设置判，不一定自己部署）。
+**要撤回**：从 `deskcore/railway.json` 删掉 `watchPatterns` 那一段（`"//"` 里那句说明一起删），`tests/test_railway_watch_patterns.py` 也删掉（它钉着这一段），合并；然后在 Railway 控制台给写作台手动部署一次（照理这次合并改了 `deskcore/railway.json`，会自己部署；但要是撤回正是因为过滤没按预期起作用，这次也未必，手动补一次最稳）。
 
 ---
 

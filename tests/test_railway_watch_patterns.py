@@ -28,7 +28,7 @@ READ_AT_RUNTIME = ("skills", "clients")                            # 服务按�
 PROTECTED = ("deskcore", "requirements", "Procfile", "railway.json") + READ_AT_RUNTIME
 _DIR = re.compile(r"!/(?!\.{1,2}/)([A-Za-z0-9._-]+)/(\*\*)?")   # 根目录下的一个目录（不认 . 和 ..）：!/目录/ 是目录自己，!/目录/** 是里面的全部
 _ROOT_MD = re.compile(r"!/([A-Za-z0-9._-]+\.md)")                 # 根目录的一个 .md，逐个写文件名，不用通配
-_PATHLIKE = re.compile(r"(?:\./|/|(?:\.\./)+)?([^\s/]+)(?:/\S*)?")  # 像一个相对路径的字符串，取第一段
+_PATHLIKE = re.compile(r"(?:\.{0,2}/)*([^\s/]+)(?:/\S*)?")  # 像一个路径的字符串：先跳过开头任意多个 ./、../、/，取第一段
 
 
 def _cfg() -> dict:
@@ -209,10 +209,18 @@ def test_files_the_service_reads_at_runtime_still_deploy():
         assert _deploys(rel), f"服务运行时读 {rel}，改了它必须部署"
 
 
+def test_pathlike_skips_leading_dots_and_slashes():
+    for s in ("docs/x.md", "/docs/x.md", "./docs/x.md", "../docs/x.md", "../../docs", "./../docs/x.md", "/../docs/x.md"):
+        m = _PATHLIKE.fullmatch(s)
+        assert m and m.group(1) == "docs", s
+    assert _PATHLIKE.fullmatch("提示 docs/x.md") is None           # 带空格的提示文字不算路径
+
+
 def test_service_code_names_no_path_inside_an_excluded_path():
     """按路径读的常见写法（Path(...) / "docs" / ...、os.path.join(..., "docs", ...)、"docs/x.md"）会在代码里留一个以被排除的
     目录名或文件名开头的字符串。从 deskcore.app 走得到的代码里不许有（文档字符串不算；提示文字里带空格的也不算）。
-    别的读法（拼出来的名字、环境变量给的路径）这里抓不到，加新的读文件代码时要自己看一眼。"""
+    别的读法（拼出来的名字、环境变量给的路径、"%s/docs" 和 "{}/docs".format(...) 这类占位符开头的）这里抓不到，
+    加新的读文件代码时要自己看一眼。"""
     names = _excluded_dirs() | _excluded_root_files()
     for src in _service_modules():
         tree = ast.parse(src.read_text(encoding="utf-8"))
