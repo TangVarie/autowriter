@@ -13,6 +13,8 @@
      台账换一个盐能重导; 异常原文不进日志。
   7. 2026-12-02 复审(二): 建行那一步不确定建进去没有的那一次记成一条悬着的提交; 之后换一组有重叠的再导先不建行, 回一个
      让模型先原样把那一组再导一次的结果; 原样再导成了记录就清掉; 换了目标表、试跑不拦; 记录写不上时照原来的结果回。
+  8. 2026-12-02 复审(三): 悬着的那一条里 version id 照送去的先后记, 照它重导时表里这一组行的先后不变; 引导重导的那一句
+     要模型把第 ① 步建了哪几篇也转告用户。
 
 全部是合成的项目、稿子、表标识和凭证; 飞书是一个假的传输层(内存里的一张表), 不联网。
 """
@@ -657,7 +659,8 @@ def _lose_the_reply(fs: FakeFeishu) -> None:
 
 
 def _held(versions: list[str], target: dict = TARGET, at: str = AT) -> dict:
-    return {"versions": sorted(versions), "target": fx._target8(target), "at": at}
+    """悬着的那一条: version id 照那一次送去的先后记(不排序 —— 照它重导时表里这一组行的先后才和原来一样)。"""
+    return {"versions": list(versions), "target": fx._target8(target), "at": at}
 
 
 def test_after_a_lost_reply_an_overlapping_set_creates_no_row_and_the_two_guided_steps_both_succeed(fs, caplog):
@@ -674,7 +677,7 @@ def test_after_a_lost_reply_an_overlapping_set_creates_no_row_and_the_two_guided
     with caplog.at_level(logging.DEBUG):
         out = _export(db, version_ids=[VERS[1], VERS[2]])
     assert out["ok"] is False and out["status"] == out["error"] == "pending_first" and out["created"] == 0
-    assert out["retry_version_ids"] == sorted(VERS[:2]) and out["next_step"] == fx.PENDING_NEXT_STEP
+    assert out["retry_version_ids"] == VERS[:2] and out["next_step"] == fx.PENDING_NEXT_STEP
     assert "2 篇不确定导进飞书没有" in out["message"] and "核一遍" in out["message"]
     assert len(fs.calls) == calls and len(fs.records) == 2, "这一次不找飞书, 一行不建"
     assert _pending(db) == [_held(VERS[:2])] and _ledger(db) == {}
@@ -711,6 +714,25 @@ def test_retrying_the_same_set_goes_through_and_clears_the_record_whether_or_not
     assert _pending(db) == [] and len(fs.records) == 3 and set(_ledger(db)) == set(VERS)
 
 
+def test_reexporting_by_retry_version_ids_keeps_the_rows_in_the_order_they_were_first_sent(fs):
+    """点名第 3、1 篇, 回答丢了而且其实一行都没建进去: 照 ``retry_version_ids`` 重导的那一步才把这一组真的建出来。那一条里的
+    version id 要照送去的先后记 —— 线上的 version id 是随机的, 排过序再存, 表里这一组行的先后就不是写手点名的先后了。"""
+    db = _db()
+    fs.script["batch_create"] = [(502, None), (502, None)]  # 网关的错误页: 不确定, 其实一行都没建进去
+    first = _export(db, version_ids=[VERS[2], VERS[0]])
+    assert first["status"] == "feishu_error" and fs.records == []
+    assert _pending(db) == [_held([VERS[2], VERS[0]])], "照送去的先后记, 不排序"
+    held = _export(db, version_ids=[VERS[0], VERS[1]])      # 换一组(和那一组有重叠): 被拦, 一行不建
+    assert held["status"] == "pending_first" and fs.records == []
+    assert held["retry_version_ids"] == [VERS[2], VERS[0]]
+    step1 = _export(db, version_ids=held["retry_version_ids"])
+    assert step1["status"] == "exported" and step1["created"] == 2 and _pending(db) == []
+    assert [r["fields"]["_source_autowriter_version_id"] for r in fs.records] == [VERS[2], VERS[0]], "先后仍是第 3、1 篇"
+    step2 = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert step2["status"] == "exported" and step2["created"] == 1 and step2["skipped"] == 1
+    assert [r["fields"]["_source_autowriter_version_id"] for r in fs.records] == [VERS[2], VERS[0], VERS[1]]
+
+
 def test_a_dry_run_is_not_held_back_by_a_pending_submission_and_does_not_clear_it(fs):
     db = _db()
     _lose_the_reply(fs)
@@ -719,7 +741,7 @@ def test_a_dry_run_is_not_held_back_by_a_pending_submission_and_does_not_clear_i
     assert out["ok"] is True and out["status"] == "dry_run" and out["would_create"] == 3
     assert _pending(db) == [_held(VERS[:2])] and len(fs.records) == 2 and fs.n("batch_create") == 2
     held = _export(db, batch_id=BATCH)                      # 真导整批: 比悬着的那一组多一篇, 也算有重叠又不相同
-    assert held["status"] == "pending_first" and held["retry_version_ids"] == sorted(VERS[:2]) and len(fs.records) == 2
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == VERS[:2] and len(fs.records) == 2
 
 
 def test_a_pending_submission_for_another_table_does_not_hold_the_export_back(fs):
@@ -751,7 +773,7 @@ def test_a_pending_record_whose_versions_are_already_in_the_ledger_does_not_hold
     assert _export(db2, version_ids=[VERS[0]])["status"] == "exported"
     _batch(db2)["params"][fx.LEDGER_KEY][fx.PENDING_KEY] = [_held(VERS[:2])]
     held = _export(db2, version_ids=[VERS[1]])
-    assert held["status"] == "pending_first" and held["retry_version_ids"] == sorted(VERS[:2])
+    assert held["status"] == "pending_first" and held["retry_version_ids"] == VERS[:2]
     through = _export(db2, version_ids=held["retry_version_ids"])
     assert through["status"] == "exported" and through["created"] == 1 and through["skipped"] == 1
     assert _pending(db2) == [] and set(_ledger(db2)) == set(VERS[:2])
@@ -766,7 +788,7 @@ def test_a_pending_submission_across_two_batches_is_found_from_either_batch(fs):
     from_new = _export(db, batch_id=NEW_BATCH)              # 只导新的那一批: 要建的是那一组里的一篇
     from_old = _export(db, version_ids=[VERS[0], VERS[1]])
     assert from_new["status"] == from_old["status"] == "pending_first"
-    assert from_new["retry_version_ids"] == from_old["retry_version_ids"] == sorted([VERS[0], NEW_VER])
+    assert from_new["retry_version_ids"] == from_old["retry_version_ids"] == [VERS[0], NEW_VER]
     assert len(fs.records) == 2
     assert _export(db, version_ids=[VERS[2]])["status"] == "exported", "和那一组没有重叠的照常导"
     assert _pending(db) == [_held([VERS[0], NEW_VER])], "没有重叠的导出不清那一条"
@@ -793,13 +815,19 @@ def test_when_the_pending_record_cannot_be_written_the_result_is_what_it_was_bef
     _no_bodies(caplog.text)
     assert _pending(db) == [] and len(fs.records) == 2
     monkeypatch.setattr(store, "merge_batch_params", real)
-    # 退回原来的行为: 没有记录就拦不住换一组的; 原样再导照旧靠幂等键认出来
+    # 记录写不上就退回原来的行为: 拦不住换一组的, 重叠的会重复建行。导第 2、3 篇时第 2 篇又建了一行; 再点名第 1、2 篇时
+    # 第 2 篇已经在台账里, 要建的只剩第 1 篇 —— 算出的是另一个幂等键, 飞书认不出是上次那一组, 第 1 篇也又建了一行
     assert _export(db, version_ids=[VERS[1], VERS[2]])["status"] == "exported"
     assert _export(db, version_ids=[VERS[0], VERS[1]])["status"] == "exported"
+    made = [r["fields"]["_source_autowriter_version_id"] for r in fs.records]
+    assert len(made) == 5 and [made.count(v) for v in VERS] == [2, 2, 1], "三篇建了五行: 第 1、2 篇各重复了一行"
 
 
 def test_the_two_steps_are_for_the_model_and_the_writer_hears_one_plain_sentence():
     for must in ("retry_version_ids", "不传 batch_id", "ok 是 true", "不用等用户再说", "不要让用户自己把这几篇贴进飞书"):
+        assert must in fx.PENDING_NEXT_STEP, must
+    # 上次其实没建进去时, 第 ① 步会把上次那一整组真的建出来(可能有这次没点名的): 它建了哪几篇也要转告用户
+    for must in ("第 ① 步的结果也要用一句话转告用户", "新建了哪几篇", "用户这次没点名的"):
         assert must in fx.PENDING_NEXT_STEP, must
     said = fx.MSG_PENDING_FIRST.format(n=2)
     assert "2 篇不确定导进飞书没有" in said and "核一遍" in said and "还没有建行" in said

@@ -200,10 +200,14 @@ ARGS_NEXT_STEP = ("这是调用参数的事, 不用把 message 念给用户, 也
 INGEST_NEXT_STEP = "把 message 原样告诉用户。这几篇本来就在飞书里: 不用重试, 也不用让用户再贴一遍。"
 # 上次有一组「不确定建进去没有」的提交还悬着, 这次要建的和它有重叠又不是同一组(2026-12-02 复审): 幂等键只认同一组, 照这次的
 # 建, 重叠的那几篇在表里就是两行。先原样把那一组再导一次(飞书认得出来), 成了再导这次的 —— 两步都由模型自己做完。
+# 上次其实没建进去时, 第 ① 步会把上次那一整组真的建出来, 里面可能有写手这次没点名的: 第 ① 步建了哪几篇也要告诉用户。
 PENDING_NEXT_STEP = ("把 message 原样告诉用户(只说这一句, 稿件 id 不用念), 然后你自己接着做两步, 不用等用户再说, 也不用用户"
                      "做什么: ① 先原样把上次那一组再导一次 —— 再调一次这个工具, version_ids 传这次返回的 retry_version_ids"
                      "(一个不多、一个不少), 不传 batch_id, 不带 dry_run; 同样这几篇不会重复建行。② 那一次的 ok 是 true 之后, "
-                     "用这一次的参数原样再调一次, 把它的 message 告诉用户。第 ① 步没成就照它自己的 next_step 做, 先不做第 ② 步; "
+                     "用这一次的参数原样再调一次, 把它的 message 告诉用户。第 ① 步的结果也要用一句话转告用户: 它新建了哪几篇"
+                     "(念它返回的 rows 里 outcome 是 created 的标题; 上次其实没建进去的话, 上次那一整组是这一步才建出来的, "
+                     "里面可能有用户这次没点名的), 一篇都没新建就照它的 message 说。"
+                     "第 ① 步没成就照它自己的 next_step 做, 先不做第 ② 步; "
                      "第 ① 步回的还是这种结果就照它新给的 retry_version_ids 再做一遍, 两轮还不成就停下, 请用户找负责人看一下。"
                      "两步做完之前不要让用户自己把这几篇贴进飞书。")
 _ARGS_STATUSES = frozenset({"bad_request", "too_many", "nothing_to_export"})
@@ -371,8 +375,8 @@ def _ledger_rows(params: dict) -> dict:
 
 def _pending(params: dict) -> list[dict]:
     """这一批记着的悬着的提交(``batches.params.feishu_export.pending``): 建行那一步不确定建进去没有的那几次, 每条
-    ``{"versions": 那一次送去的全部 version id, "target": 目标表的 8 位代号, "at": 时刻}``。那一次涉及几个批, 每个批里都记着
-    同样的一条(从哪个批看都查得到整组)。形状不对的不认。"""
+    ``{"versions": 那一次送去的全部 version id(照送去的先后), "target": 目标表的 8 位代号, "at": 时刻}``。那一次涉及几个批,
+    每个批里都记着同样的一条(从哪个批看都查得到整组)。形状不对的不认。"""
     rec = (params or {}).get(LEDGER_KEY)
     raw = rec.get(PENDING_KEY) if isinstance(rec, dict) else None
     return [r for r in raw if isinstance(r, dict) and isinstance(r.get("target"), str)
@@ -701,7 +705,9 @@ def _record_pending(client, pid: str, todo: list[dict], t8: str, at: str) -> boo
     目标表代号、时刻; 同一组已经记着的换成这一条)。之后有重叠又不是同一组的导出先不建行(见 ``_export``)。同 ``_record_ledger``
     拿项目写锁、锁里重读再并。记不上回 False, **不抛**: 调用方照旧回「不确定」的那个结果, 只是少了这一道拦。"""
     batch_ids = sorted({p["bid"] for p in todo})
-    new = {"versions": sorted(p["vid"] for p in todo), "target": t8, "at": at}
+    # 照送去的先后记, 不排序: 回给模型的 retry_version_ids 就是这一串, 上次其实没建进去时照它重导, 表里这一组行的先后要和
+    # 原来一样(照写手点名的先后 / 照存档时记的先后)。是不是同一组一律按集合比, 不看先后。
+    new = {"versions": [p["vid"] for p in todo], "target": t8, "at": at}
     try:
         with core._project_write_lock(client, pid, f"feishu-export:{uuid.uuid4().hex[:8]}"):
             current = store.batch_params(client, batch_ids)
