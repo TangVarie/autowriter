@@ -1101,7 +1101,8 @@ def test_the_guided_first_step_failing_on_a_definite_error_does_not_say_paste_by
     assert step1["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_UNSETTLED
     assert step1["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in step1["next_step"]
     assert len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
-    # 第 ① 步倒在读得到批之前的那几种(没配凭证 / 没配目标 / 读库出错)回的还是原来的 next_step: 引导里写明以这一句为准
+    # 第 ① 步倒在读得到批之前的那几种(没配凭证 / 没配目标 / 读库出错)另查悬着的提交(见 6e), 查不了时回的还是原来的
+    # next_step: 引导里写明以这一句为准
     assert "第 ① 步的 next_step 说可以自己贴的也一样" in fx.PENDING_NEXT_STEP
 
 
@@ -1198,6 +1199,80 @@ def test_a_reply_whose_code_cannot_be_read_is_treated_like_a_reply_without_one(f
     out = _export(db, version_ids=[VERS[2]])
     assert out["feishu_step"] == "fields" and out["message"] == fx.MSG_FEISHU_ODD and out["next_step"] == fx.FAIL_NEXT_STEP
     assert _pending(db) == [_held(VERS[:2])] and fs.records == []
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6e · 没走到读悬着的提交就没成的那几种(没配凭证 / 没配目标 / 设置读不了 / 写作台出错), 同样不说「照旧自己贴」(Codex 复审 P2)
+# ══════════════════════════════════════════════════════════════════════
+
+def test_a_retry_that_finds_the_app_not_configured_still_says_look_first(fs, monkeypatch):
+    """第 1、2 篇建进去了、回答丢了(记着一条悬着的提交); 之后负责人把应用凭证撤了, 照引导原样再导。原来回「没接上飞书, 配好之前
+    照旧自己贴」加 FAIL_NEXT_STEP —— 没配凭证出在读到批之前, 看不到悬着的提交, 而行在表里。"""
+    db = _db()
+    _lose_the_reply(fs)
+    first = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert first["next_step"] == fx.RETRY_NEXT_STEP and len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
+    monkeypatch.delenv(fx.ENV_APP_SECRET)
+    calls = len(fs.calls)
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["ok"] is False and out["status"] == "not_configured" and out["created"] == 0
+    assert out["message"] == fx.MSG_NOT_CONFIGURED + fx.MSG_UNSETTLED, "原来那一句照说, 后面补半句"
+    assert out["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in out["next_step"]
+    assert len(fs.calls) == calls and len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
+
+
+@pytest.mark.parametrize("target, status, said", [
+    (None, "no_target", fx.MSG_NO_TARGET.format(name="示例项目")),
+    ({"app_token": "../" + APP_TOKEN, "table_id": TABLE_ID, "content_column": CONTENT}, "target_broken",
+     fx.MSG_TARGET_BROKEN.format(name="示例项目")),
+], ids=["no_target", "target_broken"])
+def test_a_retry_that_finds_the_target_gone_or_broken_still_says_look_first(fs, target, status, said):
+    db = _db()
+    _lose_the_reply(fs)
+    _export(db, version_ids=[VERS[0], VERS[1]])
+    params = json.loads(db.rows["projects"][0]["default_params"])
+    params[fx.TARGET_KEY] = target                          # 那之后目标被清掉 / 改坏了: 不知道是哪张表, 不按表筛
+    db.rows["projects"][0]["default_params"] = json.dumps(params, ensure_ascii=False)
+    out = _export(db, batch_id=BATCH)                       # 只给 batch_id: 那一批里有悬着的就算
+    assert out["status"] == status and out["message"] == said + fx.MSG_UNSETTLED
+    assert out["next_step"] == fx.LOOK_FIRST_NEXT_STEP and len(fs.records) == 2
+
+
+def test_a_desk_error_while_a_submission_is_pending_or_cannot_be_checked_does_not_say_paste_by_hand(fs, monkeypatch):
+    """写作台这边的意外(_export 里抛了)那一句本来就说过一会儿再试: 有悬着的、或者查不了的, 同过一会儿再试的那几种回
+    RETRY_NEXT_STEP(不叫手贴); 查得了、确实没有的照原来的。"""
+    def boom(*_a, **_k):
+        raise RuntimeError("示例的意外")
+    db, plain = _hold_the_first_two(fs), _db()
+    monkeypatch.setattr(delivery, "rows", boom)
+    out = _export(plain, version_ids=[VERS[0], VERS[1]])
+    assert out["status"] == "desk_error" and out["message"] == fx.MSG_DESK_ERROR and out["next_step"] == fx.FAIL_NEXT_STEP
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["status"] == "desk_error" and out["message"] == fx.MSG_DESK_ERROR
+    assert out["next_step"] == fx.RETRY_NEXT_STEP and "照旧" not in out["next_step"]
+    monkeypatch.setattr(store, "batch_drafts", boom)        # 库读不了: 查不了有没有悬着的, 照样不叫手贴
+    out = _export(plain, version_ids=[VERS[2]])
+    assert out["status"] == "desk_error" and out["next_step"] == fx.RETRY_NEXT_STEP
+    assert len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])]
+
+
+def test_an_early_failure_without_a_pending_submission_for_these_drafts_is_as_it_was(fs, monkeypatch):
+    db = _hold_the_first_two(fs)
+    _add_new_batch(db)
+    _batch(db, THEIR_BATCH)["params"][fx.LEDGER_KEY] = {fx.PENDING_KEY: [_held([THEIR_VER])]}
+    monkeypatch.delenv(fx.ENV_APP_SECRET)
+    for kw in ({"version_ids": [VERS[2]]},                  # 悬着的那一组里没有它
+               {"batch_id": NEW_BATCH},                     # 别的批
+               {"batch_id": THEIR_BATCH}, {"version_ids": [THEIR_VER]}):     # 别的项目的: 查不到, 不漏出有没有
+        out = _export(db, **kw)
+        assert out["message"] == fx.MSG_NOT_CONFIGURED and out["next_step"] == fx.FAIL_NEXT_STEP, kw
+    assert _export(db, version_ids=[VERS[1], VERS[2]])["next_step"] == fx.LOOK_FIRST_NEXT_STEP, "有一篇重叠就算"
+
+    def boom(*_a, **_k):
+        raise RuntimeError("示例的库故障")
+    monkeypatch.setattr(store, "batch_drafts", boom)        # 查不了: 照原来的回
+    out = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert out["message"] == fx.MSG_NOT_CONFIGURED and out["next_step"] == fx.FAIL_NEXT_STEP
 
 
 # ══════════════════════════════════════════════════════════════════════

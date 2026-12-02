@@ -347,31 +347,43 @@ def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: 
     project = core.assert_project_access(client, project_id, user_id=user_id)
     pid = str(project["id"])
     target = None
+    want_batch = want_versions = None
     try:
         problem, want_batch, want_versions, invalid = _wanted(batch_id, version_ids)
         if problem:
             return _fail(*problem)
+
+        def _early(status: str, message: str) -> dict:
+            """还没走到 _export 读悬着的提交就没成的那几个出口: 这次要导的里有上次不确定建进去没有的, 同 _export 里的
+            _stop(补半句、先看表); 查不了照原来的回(Codex 复审 P2)。"""
+            if _unsettled_before(client, pid, want_batch, want_versions):
+                return _fail(status, message + MSG_UNSETTLED, next_step=LOOK_FIRST_NEXT_STEP)
+            return _fail(status, message)
+
         creds = credentials()
         if creds is None:
             logger.warning("export_to_feishu: 飞书应用凭证没配(%s / %s), 没有导出 (project=%s)",
                            ENV_APP_ID, ENV_APP_SECRET, pid[:8])
-            return _fail("not_configured", MSG_NOT_CONFIGURED)
+            return _early("not_configured", MSG_NOT_CONFIGURED)
         name = project.get("name") or ""
         try:
             target = target_of(project)
         except (TargetError, delivery.TemplateError) as exc:
             logger.warning("export_to_feishu: 项目 %s 的导出目标读不了, 没有导出: %s", pid[:8], _scrub(exc))
-            return _fail("target_broken", MSG_TARGET_BROKEN.format(name=name))
+            return _early("target_broken", MSG_TARGET_BROKEN.format(name=name))
         if target is None:
             logger.warning("export_to_feishu: 项目 %s 没配导出目标(cli export-target), 没有导出", pid[:8])
-            return _fail("no_target", MSG_NO_TARGET.format(name=name))
+            return _early("no_target", MSG_NO_TARGET.format(name=name))
         with _export_lock(pid):
             return _export(client, project, pid, target, creds, user_id=user_id, batch_id=want_batch,
                            version_ids=want_versions, invalid=invalid, dry_run=bool(dry_run), by=by,
                            at=at or datetime.now(timezone.utc).isoformat(timespec="seconds"))
     except Exception as exc:                            # noqa: BLE001 — 导出不成不能变成一次工具故障; 稿子早就存档了
         logger.error("export_to_feishu: 没导成 (project=%s): %s", pid[:8], _exc_label(exc))    # 只记类型和错误码
-        return _fail("desk_error", MSG_DESK_ERROR)
+        # 这一句本来就说过一会儿再试: 有悬着的提交、或者查不了(多半是库读不了)时, 同 _export 里过一会儿再试的那几种, 回
+        # RETRY_NEXT_STEP(不叫手贴); 查得了、确实没有的照原来的(Codex 复审 P2)
+        clear = _unsettled_before(client, pid, want_batch, want_versions) is False
+        return _fail("desk_error", MSG_DESK_ERROR, next_step=None if clear else RETRY_NEXT_STEP)
 
 
 def _wanted(batch_id, version_ids) -> tuple[tuple[str, str] | None, str | None, list[str] | None, list[str]]:
@@ -424,6 +436,24 @@ def _pending(params: dict) -> list[dict]:
     return [r for r in raw if isinstance(r, dict) and isinstance(r.get("target"), str)
             and isinstance(r.get("versions"), list) and r["versions"]
             and all(isinstance(v, str) for v in r["versions"])] if isinstance(raw, list) else []
+
+
+def _unsettled_before(client, pid: str, batch_id: str | None, version_ids: list[str] | None) -> bool | None:
+    """还没走到 ``_export`` 就没成时用(没配凭证 / 没配目标 / 设置读不了 / 写作台出错): 这次点名的几版所在的批里, 有没有和
+    它们重叠的悬着的提交; 只给 batch_id 的, 那一批里有一条就算。读法同 ``_export``(只认本项目的批); 这时候不一定知道是
+    哪张表, 不按目标表筛(宁可多提醒一句)。查不了回 None, 不抛。"""
+    try:
+        if version_ids is not None:
+            rows = store.drafts_for_export(client, pid, version_ids=version_ids, limit=MAX_ROWS) if version_ids else []
+            bids = {str(r["batch_id"]) for r in rows if r.get("batch_id")}
+        else:
+            bids = {batch_id} if batch_id else set()
+        info = store.batch_drafts(client, pid, sorted(bids)) if bids else {}
+        want = set(version_ids or ())
+        return any(not want or want & set(r["versions"]) for b in info.values() for r in _pending(b["params"]))
+    except Exception as exc:                            # noqa: BLE001 — 查不了照原来的回, 不能让这次的结果变得更糟
+        logger.warning("export_to_feishu: 没查成有没有悬着的提交 (project=%s): %s", pid[:8], _exc_label(exc))
+        return None
 
 
 def _salt(params: dict) -> str:
@@ -597,8 +627,8 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                              next_step=PENDING_NEXT_STEP, retry_version_ids=list(rec["versions"]), **base)
     # unsettled: 这次要建的里有悬着的那几篇(走到这里的只有同一组放行的, 和上面不拦的试跑)。之后要是没建成、又不是这一次的
     # 不确定, 行可能早就在表里了 —— 那几个出口不说「照旧自己贴」, 说先到表里看一眼(2026-12-02 复审(五): 原来明确的错误还在
-    # 时, 「叫用户照旧手贴、其实行在表里」那句话晚一轮照样说出来)。过了入参和配置之后才读得到批, 所以没配凭证 / 没配目标 /
-    # 读库出错那几种不在此列。
+    # 时, 「叫用户照旧手贴、其实行在表里」那句话晚一轮照样说出来)。没走到这里的那几种(没配凭证 / 没配目标 / 读库出错)
+    # 由 export_to_feishu 用 _unsettled_before 另查。
     unsettled = any(set(r["versions"]) & {p["vid"] for p in todo}
                     for b in info.values() for r in _pending(b["params"]) if r["target"] == t8)
 
