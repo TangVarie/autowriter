@@ -317,7 +317,8 @@ def test_report_counts_batches_posts_and_hits_per_card():
     adoption = {"by_version": {"v1": {"note_id": "t1"}, "v2": {"note_id": "t2"}, "v4": {"note_id": "t4"}}}
     notes = {"t1": {"tier": "爆"}, "t2": {"tier": "趴"}, "t4": {"tier": "大爆"}}
     rep = exposurereport.report(_batches(), versions=versions, adoption=adoption, notes=notes, days=90)
-    assert rep["batches"] == {"total": 5, "known": 3, "unknown": 1, "before_feature": 1, "no_cards": 1}
+    assert rep["batches"] == {"total": 5, "known": 3, "unknown": 1, "before_feature": 1, "no_cards": 1,
+                              "withheld": 0, "mixed": 0, "unmapped": 0}
     cards = {r["id"]: r for r in rep["cards"]}
     assert cards["n1"] == {"id": "n1", "batches": 2, "batches_published": 1, "posts": 2, "hits": 1}
     assert cards["n2"] == {"id": "n2", "batches": 1, "batches_published": 1, "posts": 2, "hits": 1}
@@ -361,7 +362,8 @@ def test_cli_reads_only_and_prints_counts(capsys):
     assert cli._lesson_exposure(c, Args) == 0
     out = capsys.readouterr().out
     rep = json.loads(out[out.index("{"):])
-    assert rep["batches"] == {"total": 3, "known": 1, "unknown": 1, "before_feature": 1, "no_cards": 0}, "补录副本不算"
+    assert rep["batches"] == {"total": 3, "known": 1, "unknown": 1, "before_feature": 1, "no_cards": 0,
+                              "withheld": 0, "mixed": 0, "unmapped": 0}, "补录副本不算"
     assert rep["cards"] == [{"id": "n1", "batches": 1, "batches_published": 1, "posts": 1, "hits": 1}]
     assert not [x for x in c.calls if x["op"] != "select"], "只读"
     for call in c.calls:
@@ -383,7 +385,7 @@ def test_cli_says_so_when_batches_cannot_be_read(monkeypatch, capsys):
     assert "什么都没算" in capsys.readouterr().out
 
 
-# ── Codex on #161: 报表的批次查询在库里就按 source 筛, 补录 / 界面生成的批次不占那 5000 行的上限 ─────────────
+# ── Codex on #161: 报表的批次查询在库里就按 source 筛, 补录 / 界面生成的批次不占上限(W-62 复核起是安全上限, 见 test_w62_report) ──
 
 class _RecordingBatches:
     """只认 report_exposure_batches 用到的那几个链式调用: 记下筛选条件, 按条件回行。"""
@@ -424,6 +426,7 @@ def test_exposure_report_filters_desk_batches_in_the_query_before_the_cap():
             "params": {"source": "deskcore", store.SNAPSHOT_EXPOSURE_COL: {"cards": ["c1"]}}}
     log: list = []
     sb = type("SB", (), {"table": lambda self, name: _RecordingBatches(noise + [desk], log)})()
-    out = store.report_exposure_batches(sb, 30, cap=3)       # 上限比前面那些不相干的批次少
+    out, truncated = store.report_exposure_batches(sb, 30, ceiling=3)   # 上限比前面那些不相干的批次少
     assert [b["id"] for b in out] == ["d1"], "不相干的批次不能把上限占满"
+    assert truncated is False
     assert all(("params->>source", "deskcore") in f for f in log)

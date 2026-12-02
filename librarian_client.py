@@ -33,6 +33,8 @@ worker daemon 线程里同步跑,同步 HTTP 即可。
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from typing import Optional
 
@@ -102,7 +104,34 @@ EXTERNAL_SHELF_UNREGISTERED = "unregistered"
 EXTERNAL_SHELF_OFF = "off"
 EXTERNAL_SHELF_STATES = (EXTERNAL_SHELF_REGISTERED, EXTERNAL_SHELF_UNREGISTERED, EXTERNAL_SHELF_OFF)
 
+# 借阅失败时 ``status["err"]`` 那个 ASCII 码(2026-12-01, 写作台调用留痕的 lessons 块; 写作台 docs/deskcore.md §3.44):
+# ``detail`` 是一句给人看的话(带异常原文), 留痕里不能放; 这个码只有固定的几个词, 数得清 borrow_lessons 那些 error 到底是哪一种。
+#   timeout = 读超时 / 连超时; connect = 连不上; http_NNN = 馆员回了 4xx / 5xx; bad_payload = 回了 200 但不是契约的形状
+#   (不是 JSON、没有 selected、selected 不是 list); tv_degraded / tv_error = 馆员回了 200 但 status 是 degraded / error
+#   (TV 侧选卡失败); other = 别的异常。借到了 / 没匹配上 / 没配都没有这个键。
+BORROW_ERR_TIMEOUT = "timeout"
+BORROW_ERR_CONNECT = "connect"
+BORROW_ERR_BAD_PAYLOAD = "bad_payload"
+BORROW_ERR_TV_DEGRADED = "tv_degraded"
+BORROW_ERR_TV_ERROR = "tv_error"
+BORROW_ERR_OTHER = "other"
+BORROW_ERR_CODE = re.compile(r"timeout|connect|bad_payload|tv_degraded|tv_error|other|http_[1-5][0-9]{2}")
+
 _CONNECT_TIMEOUT_CAP_SEC = 3.0
+
+
+def _err_code(exc: BaseException) -> str:
+    """请求那一步抛的异常 → ``status["err"]`` 的码(见上面那段)。超时先认(连超时也是连不上的一种, 记 timeout)。"""
+    if isinstance(exc, requests.Timeout):
+        return BORROW_ERR_TIMEOUT
+    if isinstance(exc, requests.HTTPError):
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        return f"http_{code}" if isinstance(code, int) and 100 <= code <= 599 else BORROW_ERR_OTHER
+    if isinstance(exc, requests.ConnectionError):
+        return BORROW_ERR_CONNECT
+    if isinstance(exc, (getattr(requests, "JSONDecodeError", json.JSONDecodeError), json.JSONDecodeError)):
+        return BORROW_ERR_BAD_PAYLOAD
+    return BORROW_ERR_OTHER
 
 
 def configured() -> bool:
@@ -122,7 +151,8 @@ def fetch_flywheel_lessons(brief: dict, *,
 
     ⚠️ **空列表不等于"没匹配上"。** 传一个 dict 给 ``status``, 调用完它会被填成
     ``{"state", "count", "elapsed_ms", "detail"}`` —— ``state`` 是上面那五个之一。TV 回了
-    ``external_shelf``(D-189)的, 还多一个同名键, 值是 ``EXTERNAL_SHELF_STATES`` 之一。
+    ``external_shelf``(D-189)的, 还多一个同名键, 值是 ``EXTERNAL_SHELF_STATES`` 之一。``timeout`` / ``error`` 时
+    还有 ``err``: 一个 ASCII 码(见 BORROW_ERR_CODE 那段), 只给留痕数用, 不念给谁。
     不传就只有 telemetry 记着(每种结局一个独立事件名), 调用方看不见区别。
 
     返回类型刻意**没变**: 借阅是增强项, 让它的失败去改生成路径的函数签名不值当。
@@ -131,6 +161,7 @@ def fetch_flywheel_lessons(brief: dict, *,
     st.update({"state": BORROW_ERROR, "count": 0,
                "elapsed_ms": 0, "detail": "", "patterns": []})
     st.pop("external_shelf", None)      # 只在这一次 TV 回了才有(同一个 dict 传第二次, 上一次的不能留着)
+    st.pop("err", None)                 # 同上: 只在这一次失败了才有
     pid = str(brief.get("project_id") or "")
 
     if not configured():
@@ -157,6 +188,7 @@ def fetch_flywheel_lessons(brief: dict, *,
         # 失败就当没有, 用 owner 自有正例照常写。mask_secrets 防 URL/key 入日志。
         timed_out = isinstance(exc, requests.Timeout)
         st["state"] = BORROW_TIMEOUT if timed_out else BORROW_ERROR
+        st["err"] = _err_code(exc)
         st["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         st["detail"] = mask_secrets(str(exc))[:300]
         telemetry.log_event(
@@ -187,6 +219,7 @@ def fetch_flywheel_lessons(brief: dict, *,
 
     if bad:
         st["state"] = BORROW_ERROR
+        st["err"] = BORROW_ERR_BAD_PAYLOAD
         st["detail"] = mask_secrets(f"馆员回了 200 但{bad}")[:300]
         telemetry.log_event(
             "flywheel_librarian_bad_payload",
@@ -216,6 +249,7 @@ def fetch_flywheel_lessons(brief: dict, *,
     tv_status = payload.get("status")
     if isinstance(tv_status, str) and tv_status in ("degraded", "error"):
         st["state"] = BORROW_ERROR
+        st["err"] = BORROW_ERR_TV_DEGRADED if tv_status == "degraded" else BORROW_ERR_TV_ERROR
         st["detail"] = (f"馆员回了 200 但 status={tv_status}: TV 侧选卡失败(模型 / 中转站 / 库), "
                         "不是这次没匹配上")
         telemetry.log_event(

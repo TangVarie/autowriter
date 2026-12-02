@@ -32,9 +32,13 @@
                                                     ← 发牌 v2 的模拟(假台账, 不写库): 5 张/天判上线闸, 10 张/天只报数;
                                                       TV 项目号 / --profile 不连库(用 vendored 快照 / 给的 Profile)
   python -m deskcore.cli draw-report --days 28 [--project <uuid>] [--json]
-  python -m deskcore.cli lesson-exposure --days 90 [--project <uuid>] [--json]
                                                     ← 发牌 v2 的读数(只读): 来源 × 项目 × 周的 M1/M2/M3/D1/M5/M6、
                                                       MH 比较、配额内均匀乱抽和杠杆提升(都只用试新牌)、健康指标
+  python -m deskcore.cli lesson-exposure --days 90 [--since YYYY-MM-DD --until YYYY-MM-DD] [--project <uuid>]
+                                        [--stages <本地名单.json>] [--json]
+                                                    ← 经验卡曝光(只读), 末尾一段「W-62 两组」(北京日一天一行, 只有计数;
+                                                      --since / --until 是北京日, 两头都含, 给了就不看 --days;
+                                                      --stages 是 12-14 那一份项目阶段名单, 给了才按阶段分层)
   python -m deskcore.cli tv-sync --all [--dry-run] [--write-tv] [--gate-all]
                                                     ← TV 的笔记按内容对到写作台的版本,
                                                       对不上的补进指纹库(每天跑一次); --all 跑完
@@ -1021,13 +1025,52 @@ def _draw_report(sb, args) -> int:
 
 def _lesson_exposure(sb, args) -> int:
     """lesson-exposure(2026-11-15): 只读。带着曝光记录的 batch → 各自的版本 → 版本对上 TV 的情况 → 那几篇的 tier,
-    然后按卡 / 按规律数。只有 id 和计数。"""
+    然后按卡 / 按规律数。只有 id 和计数。
+
+    W-62(2026-11-30, docs/deskcore.md §3.44): 末尾多一段「W-62 两组」(JSON 是 ``rep["w62"]``): 再读两样, 都只读、只有数 ——
+    这几版发出去以后人改了多少(tv_edit_diffs 的计数列)和 check_rules / comments_for / score_comments 的调用留痕(从窗口
+    开头往前多读 12 小时, 给评论按帖归组); 再查一下窗口里判过评论的那几篇帖在窗口之前判过没有(每篇帖只取第一次, 更早判过的
+    整篇不进)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。调用留痕翻页读到窗口读完; 超过
+    store.REPORT_TOOL_CALL_CEILING 行时印一句没读全, 靠调用算的那几层标「不全」(Codex on aw#187)。批次那一读同样: 超过
+    store.REPORT_EXPOSURE_BATCH_CEILING 个时印一句没读全, 曝光表和 W-62 两组里靠批次算的那几层标「不全」, 往下那几读
+    (版本、对上 TV、笔记、改稿差异)不读了(W-62 复核 on aw#187)。
+
+    ``--stages``(D-188 补, 12-01): 12-14 那一份项目阶段名单的本地 JSON(``{"base": [...], "own": [...]}``, 每项是写作台项目
+    id 或前 8 位; 不进仓库)。给了才有「单号那组、基础阶段的项目带了同品类卡的批次」和按阶段分层; 读不了、形状不对就不跑。"""
+    import pathlib
+
     from . import exposurereport, store
-    batches = store.report_exposure_batches(sb, args.days, args.project)
-    if batches is None:
+    since, until = getattr(args, "since", None), getattr(args, "until", None)
+    try:
+        win = exposurereport.window(days=args.days, since=since, until=until)
+    except (TypeError, ValueError) as exc:
+        print(f"lesson-exposure: --since / --until 要写成 YYYY-MM-DD(北京日), since 不能晚于 until ({type(exc).__name__})")
+        return 2
+    stages = None
+    if getattr(args, "stages", None):
+        try:
+            stages = exposurereport.load_stages(json.loads(pathlib.Path(args.stages).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            # 只报异常类型: 名单里是项目 id
+            print('lesson-exposure: --stages 那份名单读不了, 要写成 {"base": [...], "own": [...]}, 每项是写作台项目 id '
+                  f"或它的前 8 位, 同一个项目不能两边都有 ({type(exc).__name__})")
+            return 2
+    bceiling = store.REPORT_EXPOSURE_BATCH_CEILING
+    if win["explicit"]:
+        got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling, since=win["since_ts"],
+                                            until=win["until_ts"])
+    else:
+        got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling)
+    if got is None:
         print("lesson-exposure: batches 读不到, 什么都没算")
         return 1
-    known = [b["id"] for b in batches if isinstance(b.get("exposure"), dict)]
+    batches, batches_truncated = got
+    if batches_truncated:
+        # 翻到安全上限还没读完(W-62 复核 on aw#187): 不拿最早那一段当读全, 靠批次算的那几层这次都标「不全」, 往下那几读不读了
+        print(f"lesson-exposure: 批次超过 {bceiling} 个的安全上限, 没读全; 曝光表和 W-62 两组里靠批次算的那几层"
+              "(批次各几个、漏了的批次、单号带卡、探索臂、人改了多少、发出去 / 起量)这次标「不全」、不算。"
+              "把窗口改小(--since / --until / --days)或者加 --project 再跑")
+    known = [b["id"] for b in batches if isinstance(b.get("exposure"), dict)] if not batches_truncated else []
     versions = store.report_batch_versions(sb, known) if known else {}
     if versions is None:
         print("lesson-exposure: 批次的版本读不到, 发出去 / 起量这次不算")
@@ -1039,11 +1082,46 @@ def _lesson_exposure(sb, args) -> int:
     notes = store.report_note_outcomes(sb, note_ids) if note_ids else {}
     if notes is None:
         print("lesson-exposure: TV 笔记读不到, 起量这次不算")
-    rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days)
+    rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days,
+                                batches_truncated=batches_truncated)
+    if win["explicit"]:
+        rep["window"] = {"since": win["since"].isoformat(), "until": win["until"].isoformat()}
+    # W-62 两组: 人改了多少只按给 / 不给 / 混了 / 开关关着那四类的批次读(上面 versions 已经读了这些批次的版本)
+    w62_ids = {b["id"] for b in batches if exposurereport.batch_class(b.get("exposure")) in exposurereport.W62_OUTCOME_CLASSES}
+    w62_vids = sorted({v for bid, vs in (versions or {}).items() if bid in w62_ids for v in vs})
+    edits = store.report_edit_diffs(sb, w62_vids) if versions is not None else None
+    if versions is not None and edits is None:
+        print("lesson-exposure: tv_edit_diffs 读不到, W-62 两组里「人改了多少」这次不算")
+    ceiling = store.REPORT_TOOL_CALL_CEILING
+    got = store.report_tool_calls(sb, win["calls_since_ts"], win["until_ts"], exposurereport.W62_TOOLS, args.project,
+                                  ceiling=ceiling)
+    calls, calls_truncated = (None, False) if got is None else got
+    if calls is None:
+        print("lesson-exposure: 调用留痕读不到, W-62 两组里 check_rules / comments_for / score_comments 这次不算")
+    elif calls_truncated:
+        # 翻到安全上限还没读完(Codex on aw#187): 不拿最早那一段当读全, 靠调用算的那几层这次都标「不全」
+        print(f"lesson-exposure: 调用留痕超过 {ceiling} 行的安全上限, 没读全; W-62 两组里 check_rules / "
+              "comments_for / score_comments 和「双号那天给了读者数」这次标「不全」、不算。把窗口改小(--since / --until)"
+              "或者加 --project 再跑")
+    # 每篇帖只取第一次 score_comments: 上面只往前多读了 12 小时, 窗口里判过的那几篇再查一下更早有没有判过(没读全就不查了)
+    full = calls is not None and not calls_truncated
+    scored = sorted({c["meta"]["comments"]["post8"] for c in calls or ()
+                     if c.get("tool") == "score_comments" and isinstance((c.get("meta") or {}).get("comments"), dict)
+                     and isinstance(c["meta"]["comments"].get("post8"), str)}) if full else []
+    scored_before = (store.report_scored_posts_before(sb, scored, win["since_ts"], args.project, ceiling=ceiling)
+                     if full else set())
+    if scored_before is None:
+        print("lesson-exposure: 更早的 score_comments 留痕读不到(或超过安全上限没读全), W-62 两组里「每篇帖第一次」这次不算")
+    rep["w62"] = exposurereport.w62(batches, versions, edits, calls, win["since"], win["until"],
+                                    adoption=adoption, notes=notes, scored_before=scored_before,
+                                    calls_truncated=calls_truncated, batches_truncated=batches_truncated,
+                                    stages=stages)
     if args.json:
         _print(rep)
     else:
         print(exposurereport.format_report(rep))
+        print()
+        print(exposurereport.format_w62(rep["w62"]))
     return 0
 
 
@@ -1250,9 +1328,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # 经验卡的曝光读数(2026-11-15): 运维命令, 只读, 同 draw-report 不要 --user。
     p = sub.add_parser("lesson-exposure",
-                       help="每张经验卡 / 每条规律被几批稿子看到过、那几批发出去几篇、几篇起量(只读, 只有计数; 是曝光不是归因)")
+                       help="每张经验卡 / 每条规律被几批稿子看到过、那几批发出去几篇、几篇起量, 末尾一段 W-62 两组"
+                            "(只读, 只有计数; 是曝光不是归因)")
     p.add_argument("--days", type=int, default=90)
+    p.add_argument("--since", default=None, help="W-62 周报的窗口开头, 北京日 YYYY-MM-DD(含); 给了就不看 --days")
+    p.add_argument("--until", default=None, help="窗口结尾, 北京日 YYYY-MM-DD(含); 不给是今天")
     p.add_argument("--project", default=None, help="只看这一个写作台项目(uuid); 不给就全部")
+    p.add_argument("--stages", default=None,
+                   help='12-14 那一份项目阶段名单(本地 JSON: {"base": [...], "own": [...]}, 项目 id 或前 8 位); '
+                        "给了才按阶段分层")
     p.add_argument("--json", action="store_true")
 
     args = ap.parse_args(argv)
