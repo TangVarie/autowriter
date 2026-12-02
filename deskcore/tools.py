@@ -2,7 +2,7 @@
 
 按写稿的流程分组: 取协议 → 开项目 → 写稿前 → 写稿后(查重 → 存档 + 参考分 → 规则检查) → 收反馈,
 外加三个规则台账工具(my_rules / set_rule_state / reembed_my_rules)、改项目评论配比的 set_comment_mix、改交付稿话题的
-set_delivery_tags 和存项目背景资料的 project_context。
+set_delivery_tags、把存过档的稿子导进飞书表的 export_to_feishu 和存项目背景资料的 project_context。
 设计原则是【一次调用拿全】—— 治员工反馈里那条「一个项目一般有 5 个提示词
 要重复操作 5 次, 我的工作台至少有几十个提示词」。
 
@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import calllog, core, covernote, skillcheck, tvlink, vocab
+from . import calllog, core, covernote, feishuexport, skillcheck, tvlink, vocab
 from . import fingerprint as fp
 
 logger = logging.getLogger("deskcore.tools")
@@ -304,11 +304,11 @@ def create_project(name: str, brand: str = "",
     with _core_value_errors_as_input():
         out = core.create_project(core.sb(), name, brand=brand, user_id=_user_id)
     if isinstance(out, dict) and out.get("created"):
-        out["context_next"] = CONTEXT_NEXT              # 项目背景卡(§3.45): 新项目问一次有没有资料
+        out["context_next"] = CONTEXT_NEXT              # 项目背景卡(§3.47): 新项目问一次有没有资料
     return out
 
 
-# 新项目建好之后那一句(2026-12-01, §3.45): 问一次有没有资料, 有就原样交给 project_context。协议冻结, 落点在这里和几个工具的说明里。
+# 新项目建好之后那一句(2026-12-01, §3.47): 问一次有没有资料, 有就原样交给 project_context。协议冻结, 落点在这里和几个工具的说明里。
 CONTEXT_NEXT = ("新项目还没有背景卡。用户手上有这个项目的 brief、产品资料或策略方向的话, 问他一次要不要贴进来(这场对话里他已经"
                 "贴过的就不用问, 直接交); 贴来的原样交给 project_context: materials 放原文, 不改写、不摘要, 一段不超过 12000 字、"
                 "最多 4 段; 他单独说了策略方向的放 direction。没有资料就照常写, 不用再问。这一句是给你的, 不用念给用户。")
@@ -575,7 +575,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # edit_digest / skill_update 是这一层才加的, 尾巴上那两栏要在这里再挪一次(见 core.build_writing_brief 的末尾)
     out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
     out = covernote.move_last(out, "lessons_cover_note")
-    # 项目背景卡(§3.45): 回包到这里才拼完。带的是 full 卡、按线上的样子(indent=2)量太长就换成精简版, 免得 DSH 把中间那一段裁掉
+    # 项目背景卡(§3.47): 回包到这里才拼完。带的是 full 卡、按线上的样子(indent=2)量太长就换成精简版, 免得 DSH 把中间那一段裁掉
     return core.fit_context_card(out)
 
 
@@ -1114,8 +1114,10 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
       1. **存档**: 让它们参与以后的查重、给用到的角度销账、留下发布后能对回来的底稿;
       2. **打分**: Jev 给每篇一个参考分和最多 3 条修改建议。**不拦交付。**
 
-    写手不用为这一步做任何事, 也没有"定稿 / 导出 / 审核"这些步骤了: 用户把定下来的稿子(可以手改过)自己贴进飞书,
-    发出去之后系统每天按内容自动对回来, 不用问用户发没发。只传交付了的稿子; 你自己或用户当场毙掉的不传。
+    写手不用为这一步做任何事, 也没有"定稿 / 审核"这些步骤了: 用户把定下来的稿子(可以手改过)自己贴进飞书,
+    发出去之后系统每天按内容自动对回来, 不用问用户发没发。导出也不是必经的一步: 只有用户明说要把定下来的稿子导出、
+    放进飞书排期表时才调 ``export_to_feishu``(传这次返回的 ``batch_id``, 或用户要的那几篇的 ``version_ids``), 服务端直接在
+    飞书表里建行、带上稿件 ID; 用户没说就不调、也不问。只传交付了的稿子; 你自己或用户当场毙掉的不传。
 
     **分数怎么读、怎么说**(在 ``judge.results`` 里, 按 ``index`` 对上你传的第几篇):
       · ``score`` 满分 100, 只看篇级硬约束(平台合规 + 特征题库里的合规题), 文笔好坏不在里面。Jev 有把握的问题每条 -25,
@@ -1492,7 +1494,7 @@ def ingest_published(project_id: str, drafts: list[dict], source: str = "",
 
 def record_rule(project_id: str, content: str, severity: str = "soft",
                 scope: str = "project", applicability: str = "", check: dict | None = None,
-                _user_id: str | None = None) -> dict:
+                user_said: str = "", _user_id: str | None = None) -> dict:
     """把一条规则永久记住。团队共享 —— 队友写这个项目时也会守。
 
     什么时候调: 用户说的是「以后都这样」而不是「这次这样」。分不清就问一句。
@@ -1539,6 +1541,11 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
       笔记的(比如不让正文写求评论的话), 就带着 where(如 ["title", "body"])再调一次, 明说的 where 照存。
       只说评论的规则带 max_len 时不存 check(字数检查只数标题 / 正文), 规则原文照记, 返回里同样带 ``check_where_note``。
 
+    user_said(可选, 每次都尽量传): 用户说这条规矩时的那句原话, 原样摘一句, 不改写、不总结(最多留 300 字)。用户以后问
+      「这条是什么时候、怎么录进去的」, my_rules 和「本项目的规定」那一页上给他看的就是这一句。只放说这条规矩的那一句:
+      不放稿子正文, 不放别的项目的事 —— 带了别的项目专属词的这一句不会存(规则照记, 返回里带 ``user_said_note``)。
+      同一条规则以前记过的, 留着的是第一次的那一句。返回里的 ``user_said`` 是库里留着的那一句。
+
     返回里的 ``given_when_writing_comments``: 这条规则写评论时(comments_for)给不给。管评论的规矩 content 开头写「评论区：」就给。
     带 ``muted_note`` 的是这条规则正停用着(写稿、写评论都不给), 里面说了怎么恢复。
 
@@ -1549,7 +1556,7 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     try:
         out = core.record_rule(core.sb(), project_id, content,
                                severity=severity, scope=scope, user_id=_user_id,
-                               applicability=applicability, check=check)
+                               applicability=applicability, check=check, user_said=user_said)
     except core.rulecheck.CheckError as exc:
         # check 写错是参数问题(400), 不是服务坏了(500): 500 会让模型拿同一个 check 一直重试
         raise InvalidInput(f"check 写错了, 这条规则没记: {exc}") from exc
@@ -1688,6 +1695,13 @@ def my_rules(project_id: str, _user_id: str | None = None) -> dict:
     改档位用 set_rule_state: 用户说哪条过时了, 当场改, 不用等负责人。
     一组评论的配比(comment_set 里提品牌、中性、短评的几个数)不在这份台账里: 用户明说要改这个项目的配比时用 set_comment_mix。
     交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
+
+    返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 只读, 规则、交付稿的话题、
+    评论的配比、项目基线都在上面, 比这份台账全。用户问「这个项目有哪些规定」「哪一条是什么时候、怎么录进去的」时, 把
+    ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页(``page_next_step`` 也这么说)。
+    每条规则的 ``user_said`` 是录这条规则时用户的原话(2026-12-02 起 record_rule 记的); 没有这一项的是当时没有记, 照实说。
+    用户把页面上的一句贴回来(比如「停用这条规则(编号 xxxxxxxx): …」): 编号是 memory_id 的前 8 位, 在这份台账里找到那一条,
+    用 set_rule_state 照做。
     """
     _require_caller(_user_id, "my_rules", "规则台账不可用")
     # 读, 可降级: 看不到台账不影响写稿。认不出人不是"看不到台账", 上面那行已经拒了(同项目归属的口径)。
@@ -1837,6 +1851,63 @@ def set_delivery_tags(project_id: str, content: int | None = None, fixed: list[s
         raise InvalidInput(str(exc)) from exc
 
 
+def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str] | None = None, dry_run: bool = False,
+                     _user_id: str | None = None, _caller_name: str | None = None) -> dict:
+    """把存过档的稿子导进这个项目的飞书排期表: 服务端直接在表里建行, 一篇一行, 正文写进项目定好的那一列, 稿件 ID 一并写进去
+    (之后用户在飞书里怎么改字, ID 不变, 发出去之后按 ID 对回是哪一篇、哪一批)。**只在用户明说要导出 / 放进飞书时调。**
+
+    什么时候调: 用户定下要哪几篇之后, 明说把它们导出、导进飞书、放进排期表(「这几篇导出到飞书」「第 2、5 篇放进排期表」)。
+    导的是 score_drafts 存过档的稿子: 还没存档的先存档; 用户改过的那几篇先带 ``replaces_version_id`` 重存, 再导最新的一版。
+    什么时候不调:
+      · 用户没说要导出: 不调, 也不主动问要不要导出。score_drafts 存完档照常把交付稿交给用户, 导出不是必经的一步;
+      · 用户只是要看稿子、要一份能复制的: 给 ``delivery.text`` 或排好版的页面, 不调这个工具;
+      · 评论不导: 这里只导笔记(写进去的就是交付稿里笔记那一格: 标题、正文、话题)。
+
+    参数(``batch_id`` 和 ``version_ids`` 给一个就行):
+      · batch_id —— score_drafts 返回的 ``batch_id``: 导这一批里每一篇现在的那一版(它只是那次新建的一批: 那次存的稿子里
+        有改稿重存的, 改稿挂在原来那一批上, 要导就传 version_ids)
+      · version_ids —— 只导这几篇: score_drafts 返回的 ``version_ids`` 里用户要的那几个(改稿重存过的用最近一次返回的)。
+        两个都给时以 version_ids 为准(点名的可以分在几批里: 改稿重存的那几篇挂在原来那一批上)。一次最多 100 篇, 多了分几次
+      · dry_run —— true 是试跑: 读飞书表、算会建几行, 飞书里什么都不写。用户想先看一眼会导哪几篇时用
+
+    返回:
+      · ok —— 这次有没有照预期做完; false 就是没导成
+      · status —— exported(建了行)/ nothing_new(这几篇之前都导过, 没有再建)/ dry_run / already_submitted(飞书认出同一批
+        之前提交过, 没有重复建行); 没导成时是原因: not_configured、no_target、content_column_missing、feishu_error 等
+      · message —— 一句话: 导了几篇、跳过几篇、要注意什么; 没导成时是原因和该找谁。**原样告诉用户**(参数不对的那几种除外,
+        见下面「没导成时」)
+      · created / skipped —— 新建了几行、因为之前导出过跳过了几篇
+      · rows —— 每篇的 ``version_id``、标题、``outcome``(created / already_exported / would_create / already_submitted)、
+        飞书里的 ``record_id``
+      · missing_version_ids —— 【有才出现】点名了但没导的: 不属于这个项目, 或者还没存档
+      · added_columns —— 【有才出现】表里原来没有、这次自动建好的稿件 ID 列
+      · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
+      · next_step —— 接下来怎么做
+    同一版重复导出不会重复建行: 之前导过的跳过, message 里会说。飞书里已有的行写作台不改不删: 一篇稿子导出之后又改过重存
+    再导的, 飞书里会多一行新的, 旧的那一行请用户自己删(message 会说)。
+    没导成(``ok`` 是 false)时照 ``next_step`` 做, 分四种:
+      · 参数不对(status 是 bad_request / too_many / nothing_to_export): 这是调用这一边的事, 不用念给用户 —— 照 message
+        改对了再调一次(batch_id / version_ids 原样用最近一次 score_drafts 返回的, 超过 100 篇分几次);
+      · message 说了过一会儿再试的(飞书忙、连不上、不确定建进去没有): 把 message 原样告诉用户, 过一两分钟原样再调一次。
+        在那之前**不要让用户自己把这几篇贴进飞书**: 可能已经建进去了, 再贴就是重复的行;
+      · 上次有几篇不确定导进去没有、这次要导的和它们有重叠(status 是 pending_first): 这次没有建行。把 message 告诉用户,
+        然后自己接着做两步: 先用返回的 ``retry_version_ids`` 原样再导一次(只传 version_ids), 成了再用这次的参数调一次;
+      · 别的(飞书或配置的问题): 不重试, 把 message 原样告诉用户 —— 稿子不受影响, 用户照旧可以自己把稿子贴进飞书。
+        不要因为这一类去重存稿子、换项目或换参数试。这一类里 message 说这几篇不确定建进去没有的是例外(这次或上次
+        提交之后没拿到明确的回答, 行可能已经在表里): 同样不重试, 但**不要让用户直接贴**, 先请用户到飞书表里看一眼
+        这几篇在不在, 不在的再贴。
+    认不出调用者、项目不属于当前调用者时照别的工具一样报错(不重试, 请用户找负责人)。
+    """
+    _require_caller(_user_id, "export_to_feishu", "稿子导不出去")
+    # 故意不包 _safe: 写(往飞书表里建行)。认不出人 / 项目不归调用者照抛; 过了这道闸之后的失败 feishuexport 自己收成
+    # ok=false 的结果加一句给写手看的话, 不抛(导出不成不该变成一次工具故障: 稿子早就存档了, 交付不受影响)。
+    # 时间和是谁在这一层取(台账用, 同 set_comment_mix): 名字是 app 注入的钥匙备注名, 不是钥匙本身。
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return feishuexport.export_to_feishu(core.sb(), project_id, user_id=_user_id, batch_id=batch_id or None,
+                                         version_ids=version_ids, dry_run=dry_run,
+                                         by=(_caller_name or "").strip()[:40], at=at)
+
+
 # 工具注册表 —— app.py 和 cli.py 共用。
 # 值 = (函数, 是否需要服务端注入调用者身份)
 #
@@ -1866,7 +1937,8 @@ TOOLS = {
     "score_comments": (score_comments, True),
     "set_comment_mix": (set_comment_mix, True),  # 用户明说要改项目的评论配比时才调(2026-11-11); 协议冻结, 说明全在 docstring
     "set_delivery_tags": (set_delivery_tags, True),  # 用户明说要改项目以后的话题个数或固定话题时才调(2026-11-28); 协议冻结, 说明全在 docstring
-    "project_context": (project_context, True),  # 存项目背景资料 / 看背景卡(2026-12-01, §3.45); 协议冻结, 落点在 create_project 的 context_next 和几个说明里
+    "export_to_feishu": (export_to_feishu, True),  # 用户明说要把存过档的稿子导进飞书时才调(2026-12-02); 协议冻结, 说明全在 docstring
+    "project_context": (project_context, True),  # 存项目背景资料 / 看背景卡(2026-12-01, §3.47); 协议冻结, 落点在 create_project 的 context_next 和几个说明里
     "ingest_published": (ingest_published, True),
     "record_rule":    (record_rule,    True),
     "record_edit":    (record_edit,    True),

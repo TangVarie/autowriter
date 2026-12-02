@@ -1,4 +1,4 @@
-"""项目背景卡的存取(deskcore/store.py 末尾那一段)和负责人的四个命令(docs/deskcore.md §3.45, runbook §1.20)。
+"""项目背景卡的存取(deskcore/store.py 末尾那一段)和负责人的四个命令(docs/deskcore.md §3.47, runbook §1.20)。
 
 钉住:
   · 存资料: 一段 / 并进攒着的那一版 / 开新的一版带上一版的资料 / 同一段不再存 / 上限整段不收、一行不写 / 放不下先丢带过来的,

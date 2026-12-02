@@ -268,6 +268,10 @@ UNGATED_WITH_REASON = {
                               "页面链接挂进回包, 不读写库; project_id 只当日志标签",
     "_view_session_batches":  "只被 _delivery_and_rule_checks(已过闸的 commit_drafts 调)用: 读本项目近 36 小时里写作台自己存的 batch 的"
                               " id 和时间(store.desk_batches_since 按 project_id 过滤, 别的项目的查不出来), 认同一次交付的前几组; 不写库",
+    # 「本项目的规定」只读页(2026-12-02, docs/deskcore.md §3.46)
+    "rules_page_data":        "GET /v/{令牌} 读库的那一步, 没有调用者身份可核: 调它之前路由已经验过项目级的令牌(HMAC 签名、会过期, "
+                              "只认得这一个项目), 那种令牌只由过了归属闸的 my_rules 发(rules_page_link 收的是闸回来的项目行); "
+                              "只读这一个项目的项目行和规则台账(本项目的项目规则 + 项目 owner 名下的 global 规则), 不写库",
     # 一批笔记的写法检查(2026-11-10, docs/deskcore.md §3.21)
     "_draft_checks":          "只被 _delivery_and_rule_checks(已过闸的 commit_drafts 调)用: 查这次存进去的几篇, 项目行是闸返回的"
                               "那一行; 只在查出重复说法时经 _rule_texts 读规则原文, 不写",
@@ -299,7 +303,7 @@ UNGATED_WITH_REASON = {
                               "assert_project_access; check_rules 过了闸才问): 读 tv_project_map 里这个项目对着的 TV 项目号, "
                               "只给服务端定这一次记哪一组, 不进回包",
     "_project_mapped":        "同 _project_tv_ids(它的布尔版), 调用方同上",
-    # 项目背景卡(2026-12-01, docs/deskcore.md §3.45)
+    # 项目背景卡(2026-12-01, docs/deskcore.md §3.47)
     "_ctx_state":             "只被已过闸的 build_writing_brief 经 _ctx_brief_block 调: 读这个项目的卡(store.current_context "
                               "按 project_id 过滤), 只读, 记进进程备忘",
     "_ctx_meta":              "只被 _commit_side_meta 调: 读进程内存里这个项目最近那次简报带的卡的 {v, level}, 不读写库",

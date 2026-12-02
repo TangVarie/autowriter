@@ -74,7 +74,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from logger_utils import SecretMaskingFormatter
 
-from . import calllog, clientmark, core, dshindex, identity, skillcheck, tools, viewpage, vocab
+from . import calllog, clientmark, core, dshindex, feishuexport, identity, skillcheck, tools, viewpage, vocab
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -454,6 +454,7 @@ _UNAUTHENTICATED_PATHS = frozenset({"/health", "/ready", "", "/dsh/index.json"})
 # 排好版的页面(2026-11-12, viewpage.py): 写手在浏览器里点开链接, 带不了钥匙 —— 链接里那一串令牌自己就是凭据(签了名、会过期、
 # 只认得那 1~4 个 batch)。免鉴权的**只有** ``GET /v/<一段>`` 这一种形状: 别的动词、``/v``、``/v/``、``/v/a/b`` 照旧要钥匙。
 # 判的是路由匹配用的同一个 scope["path"]。令牌对不对由路由自己验(验过才碰库)。
+# 2026-12-02 的「本项目的规定」那一页走的也是这一种形状(另一种令牌, 只认得一个项目), 免钥匙的路由没有多出来。
 _VIEW_PATH = re.compile(r"/v/[^/]+")
 
 
@@ -749,7 +750,7 @@ def _leak_cached() -> dict:
         _leak_inflight.release()
 
 
-# 项目背景卡的计数(migrations/024, §3.45): 各状态几版、几个项目有整理好的卡。只有数 —— /health 不鉴权, 不回项目、
+# 项目背景卡的计数(migrations/024, §3.47): 各状态几版、几个项目有整理好的卡。只有数 —— /health 不鉴权, 不回项目、
 # 不回卡上的任何字。和漏斗同一套护栏: 成功缓存 60 秒、失败 30 秒, 同一时刻只扫一次。不进顶层 ok(表没建只是没有卡)。
 _context_health_cache: dict = {"at": 0.0, "value": None}
 _context_health_inflight = __import__("threading").Lock()
@@ -886,6 +887,9 @@ async def _collect_health() -> dict:
                 "combination_space": vocab.combination_space(),
             },
             "librarian": {"configured": librarian_client.configured()},
+            # 导出到飞书(export_to_feishu, 2026-12-02)的应用凭证配没配: 取值走工具自己用的那个函数(同下面 judge 的说法),
+            # 只回一个布尔。项目各自的导出目标不在这里(看 cli export-target --show)。
+            "feishu_export": {"configured": feishuexport.credentials() is not None},
             # 存档时的判定(score_drafts / commit_drafts 之后发给 judge; D-120 起分数给写手看, 仍不拦)。取值走
             # judge_client 自己那两个函数 —— 与真正发请求的地方同源(docs/deskcore.md §4.2
             # 那条教训: 回显另读一遍 env, 配错时就当场看不见)。只回"接没接"和截止秒数, 不探活:
@@ -901,7 +905,7 @@ async def _collect_health() -> dict:
             # 反映 ok 的, 用 ``/ready`` —— 它不 ready 时返 503。
             "auth": {"ok": auth_ok, "note": auth_note},
             "pipeline": pipeline,
-            # 项目背景卡(§3.45): 各状态几版、几个项目有整理好的卡。只有数; 不进顶层 ok
+            # 项目背景卡(§3.47): 各状态几版、几个项目有整理好的卡。只有数; 不进顶层 ok
             "project_context": context_counts,
             "anonymous_allowed": identity.anonymous_allowed(),
             # 这两条口径配错时的表现都是【客户端侧的传输层错误】, 服务端不留
@@ -1029,6 +1033,11 @@ def _view_html(batch_ids: list[str], expires_at: int, nonce: str) -> str:
     return viewpage.render(core.view_page_data(_view_client(), batch_ids, expires_at), nonce)
 
 
+def _rules_html(project_id: str, expires_at: int, nonce: str) -> str:
+    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。"""
+    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at), nonce)
+
+
 def _view_log_ids(batch_ids) -> str:
     return ",".join(str(b)[:8] for b in batch_ids)
 
@@ -1036,27 +1045,42 @@ def _view_log_ids(batch_ids) -> str:
 @app.get("/v/{token}")
 async def view_page(token: str):
     """一批稿子排好版的页面。令牌不对 / 过期 / 那一批找不到 → 同一张出错页、同一个状态码(不分原因); 读库慢了或者出错 → 503
-    那一页。日志里只有 batch id 的前 8 位, 没有令牌。"""
+    那一页。日志里只有 batch id 的前 8 位, 没有令牌。
+
+    2026-12-02 同一条路上多一种页面: 令牌是项目级的那一种(viewpage.open_rules_token)时, 出的是「本项目的规定」(只读)。
+    两种令牌互相冒充不了(签名的标签和版本号都不同), 所以先按批的验、不是再按项目的验; 两样都不是才是出错页。顺序还是死的:
+    验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。"""
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
 
     def page(html_text: str, status: int = 200) -> HTMLResponse:
         return HTMLResponse(html_text, status_code=status, headers=heads)
 
-    opened = viewpage.open_token(token, viewpage.signing_key(), time.time())
-    if opened is None:
+    key, now = viewpage.signing_key(), time.time()
+    opened = viewpage.open_token(token, key, now)
+    rules = viewpage.open_rules_token(token, key, now) if opened is None else None
+    if opened is not None:
+        batch_ids, expires_at = opened
+        kind, what = "batch", "batches=" + _view_log_ids(batch_ids)
+
+        def build() -> str:
+            return _view_html(batch_ids, expires_at, nonce)
+    elif rules is not None:
+        kind, what = "project", "project=" + rules[0][:8]
+
+        def build() -> str:
+            return _rules_html(rules[0], rules[1], nonce)
+    else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
-    batch_ids, expires_at = opened
     slot = _ViewSlot.claim()
     if slot is None:
-        logger.warning("view page: %d reads still running, not starting another (batches=%s)",
-                       _VIEW_MAX_INFLIGHT, _view_log_ids(batch_ids))
+        logger.warning("view page: %d reads still running, not starting another (%s)", _VIEW_MAX_INFLIGHT, what)
         return page(viewpage.busy_page(nonce), viewpage.BUSY_STATUS)
 
     def _run() -> str:
         slot.started = True
         try:
-            return _view_html(batch_ids, expires_at, nonce)
+            return build()
         finally:
             slot.release()                      # 名额在线程真的退出时才还, 不是在请求超时的那一刻
 
@@ -1064,13 +1088,13 @@ async def view_page(token: str):
         with anyio.fail_after(_VIEW_TIMEOUT):
             html_text = await anyio.to_thread.run_sync(_run, limiter=_VIEW_LIMITER, abandon_on_cancel=True)
     except core.ViewNotFound:
-        logger.info("view page: batch not found (batches=%s)", _view_log_ids(batch_ids))
+        logger.info("view page: %s not found (%s)", kind, what)
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
     except TimeoutError:
-        logger.warning("view page: read timed out >%gs (batches=%s)", _VIEW_TIMEOUT, _view_log_ids(batch_ids))
+        logger.warning("view page: read timed out >%gs (%s)", _VIEW_TIMEOUT, what)
         return page(viewpage.busy_page(nonce), viewpage.BUSY_STATUS)
     except Exception as exc:  # noqa: BLE001 — 异常原文不进日志(驱动的报错里可能带整行稿子, 同 X1a)
-        logger.warning("view page: read failed: %s (batches=%s)", _exc_label(exc), _view_log_ids(batch_ids))
+        logger.warning("view page: read failed: %s (%s)", _exc_label(exc), what)
         return page(viewpage.busy_page(nonce), viewpage.BUSY_STATUS)
     finally:
         if not slot.started:

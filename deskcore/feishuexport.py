@@ -1,0 +1,821 @@
+"""deskcore/feishuexport.py — 一句话把稿子导出到飞书排期表(2026-12-02, 团队会议「改版二」, docs/deskcore.md §3.45)。
+
+写手定下要哪几篇之后说一句话, 服务端直接调飞书接口在排期表里建行, 稿件 ID 一并写进去; 之后在飞书里怎么改字, ID 不变,
+TV 的夜跑按 ID 把帖认回是哪一篇、哪一批(tv-sync 记 tv_lineage), 对账不再靠文本模糊匹配。
+
+历史教训(tvlink.py 文件头, docs/deskcore.md §3.4 / §3.7): 以前的 export_drafts 导出一份带六个 ID 列的表让运营手抄进飞书,
+三周零匹配。所以这里**不产出任何要人粘贴的东西**: 行是服务端建的, ID 是服务端写的。
+
+  · 写进正文那一格的字 = 这个项目交付稿里「笔记」那一格(delivery.rows 的 post; 没有模板的项目是 delivery.plain_rows, 和
+    排好版的页面上「复制笔记」复制出去的同一段代码): 【标题】… / 【正文】… / 话题行。tv-sync 靠这两个标记把帖拆回标题和
+    正文, 不用旧 exporter 的「标题：/正文：」写法。
+  · 六个 lineage 列的列名取 exporter.LINEAGE_COLUMNS(和 TV 的跨仓契约, tests/test_lineage_contract.py 钉着)。表里缺就自动
+    建(只追加, 不改不删已有的列); 正文列是业务列, 不替人建。第一版只写这七列, 不写方向、状态这些单选列。
+  · 导出目标(飞书表标识、正文列名)一个项目一份, 存在 projects.default_params 的 ``feishu_export`` 键里(同 delivery /
+    comment_set 的存法, 不加迁移), 负责人用 ``python -m deskcore.cli export-target`` 设。飞书应用凭证是两个可选的环境变量。
+  · 导出台账记在 batches.params 的 ``feishu_export`` 键里(按目标表分开: 目标表代号 → version_id → 飞书 record_id、导出
+    时刻、调用者备注名; 不加迁移): 同一版再导进同一张表就跳过并说明。另用飞书接口自带的幂等键兜底(同一批版本算出同一个
+    client_token)。幂等键只认同一组: 建行那一步「不确定建进去没有」的那一次另记一条悬着的提交(同一处的 ``pending``),
+    之后有重叠又不是同一组的导出先不建行。
+  · 认不出调用者、项目不归调用者照别的工具一样抛(REST 403 / 404); 过了这道闸之后的所有失败都回一个结构化的结果加一句给
+    写手看的话, 不抛。日志、回包、调用留痕里不出现表标识、凭证、稿子正文。
+
+为什么是新文件、core.py 一行不改: 另一个开着的改动正在动 core / store / tools, 新逻辑放这里冲突最少。所以项目写锁用的是
+``core._project_write_lock``(同一个包里借用, 没有为它另开一个公开的名字)。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import threading
+import uuid
+from datetime import datetime, timezone
+
+import exporter
+from logger_utils import mask_secrets
+
+from . import core, delivery, feishu, store
+
+logger = logging.getLogger("deskcore.feishuexport")
+
+TARGET_KEY = "feishu_export"        # projects.default_params 里: 这个项目导出到哪张表
+LEDGER_KEY = "feishu_export"        # batches.params 里: 这一批哪几版导出过
+PENDING_KEY = "pending"             # 上面那个键里: 建行那一步「不确定建进去没有」、还没核过的那几次提交
+MAX_ROWS = 100                      # 一次最多导出几篇; 超了让写手分批(一批稿子通常十几篇)
+ENV_APP_ID = "DESKCORE_FEISHU_APP_ID"
+ENV_APP_SECRET = "DESKCORE_FEISHU_APP_SECRET"
+VERSION_COLUMN = "_source_autowriter_version_id"
+DATE_COLUMNS = frozenset({"_exported_at"})          # lineage 列里飞书那边是日期型的(TV docs/11); 其余五个是文本
+INGEST_SOURCE = "ingest"            # 补录的 batch(从已发的帖抄回来的): 不导出, 导回去就是飞书 → 写作台 → 飞书转一圈
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 导出目标: 一个项目一份, 负责人设
+# ══════════════════════════════════════════════════════════════════════
+
+class TargetError(ValueError):
+    """导出目标写错了。消息给负责人看(CLI); 不回显收到的表标识。"""
+
+
+# 飞书的 app_token / table_id 只会是字母数字。必须校验字符集(linkcheck 同): 它们会被拼进接口地址, 而那个请求带着
+# tenant_access_token。feishu.Bitable._url 里还有第二道转义。
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]{1,64}")
+_URL_RE = re.compile(r"/(?:base|wiki)/([A-Za-z0-9]+)\S*?[?&]table=([A-Za-z0-9]+)")
+_COLUMN_MAX = 100
+_TARGET_KEYS = ("app_token", "table_id", "content_column")
+
+
+def parse_table(text) -> tuple[str, str]:
+    """``export-target --set`` 的那一段 → ``(app_token, table_id)``。认两种写法: 打开目标数据表时浏览器地址栏那一串
+    (``…/base/xxx?table=tblxxx``, ``/wiki/`` 的也认: 那段 token 接口照样认, linkcheck 实测), 或者 ``app_token:table_id``。"""
+    s = str(text or "").strip()
+    m = _URL_RE.search(s)
+    if m:
+        return m.group(1), m.group(2)
+    if "://" not in s and s.count(":") == 1:
+        app_token, table_id = (p.strip() for p in s.split(":"))
+        if app_token and table_id:
+            return app_token, table_id
+    raise TargetError("这一段提不出表信息: 要么是打开目标数据表时浏览器地址栏那一串(…/base/xxx?table=tblxxx), "
+                      "要么写成 app_token:table_id")
+
+
+def validate_target(raw) -> dict:
+    """校验导出目标, 回规范形状 ``{"app_token", "table_id", "content_column"}``。"""
+    if not isinstance(raw, dict):
+        raise TargetError(f"{TARGET_KEY} 应该是 JSON 对象")
+    bad = [k for k in raw if k not in _TARGET_KEYS]
+    if bad:
+        raise TargetError(f"{TARGET_KEY} 里有不认识的键 {bad}; 只认 {' / '.join(_TARGET_KEYS)}")
+    for key in ("app_token", "table_id"):
+        if not isinstance(raw.get(key), str) or not _TOKEN_RE.fullmatch(raw[key]):
+            raise TargetError(f"{TARGET_KEY}.{key} 不合法: 飞书的表标识只会是字母和数字")
+    col = raw.get("content_column")
+    if not isinstance(col, str) or not col.strip() or len(col.strip()) > _COLUMN_MAX or "\n" in col:
+        raise TargetError(f"{TARGET_KEY}.content_column 是正文写进哪一列的列名: 非空、一行、不超过 {_COLUMN_MAX} 字")
+    if col.strip() in exporter.LINEAGE_HEADERS:
+        raise TargetError(f"{TARGET_KEY}.content_column 不能是稿件 ID 的那几列之一")
+    return {"app_token": raw["app_token"], "table_id": raw["table_id"], "content_column": col.strip()}
+
+
+def target_of(project: dict) -> dict | None:
+    """项目行 → 校验过的导出目标; 没配回 None。配坏了抛 TargetError(default_params 解析不了抛 delivery.TemplateError)。"""
+    raw = delivery.parse_params((project or {}).get("default_params")).get(TARGET_KEY)
+    return None if raw is None else validate_target(raw)
+
+
+def masked(token: str) -> str:
+    """表标识打码: 只留末 4 位和长度(同密钥的提法)。太短的整个不露。"""
+    t = str(token or "")
+    return f"***{t[-4:]}(共 {len(t)} 位)" if len(t) > 8 else "***"
+
+
+def credentials(env=None) -> tuple[str, str] | None:
+    """飞书应用凭证 ``(app_id, app_secret)``; 两个环境变量有一个没配就是 None。每次现读(同 viewpage / calllog)。"""
+    env = os.environ if env is None else env
+    app_id, secret = (env.get(ENV_APP_ID) or "").strip(), (env.get(ENV_APP_SECRET) or "").strip()
+    return (app_id, secret) if app_id and secret else None
+
+
+def _target8(target: dict) -> str:
+    """导出目标的 8 位代号(台账按它分表记, 不记表标识): 换了目标表之后, 以前导出过的版本可以再导进新表; 换回原来那张表,
+    那张表的那一份还在。"""
+    return hashlib.sha256(f"{target['app_token']}:{target['table_id']}".encode("utf-8")).hexdigest()[:8]
+
+
+def export_target(client, project_id: str, *, table: str | None = None, content_column: str | None = None,
+                  clear: bool = False) -> dict:
+    """运维命令 ``cli export-target``: 看 / 设 / 清一个项目的导出目标(``default_params.feishu_export``)。
+
+    不收 user: 同 delivery_format, 跑它的人握着 service_role key; 写手那边没有对应的工具 —— 导到哪张表是负责人定的。
+    ``table`` 不给、``clear`` 为假是只看。写之前先校验; 写回时保留 default_params 里别的键, 仍存成 JSON 字符串;
+    default_params 本身解析不了就拒绝写(delivery.TemplateError: 拿 {} 去合并会把别的键一起抹掉)。回包里表标识一律打码;
+    ``code`` 是这张表的 8 位代号(台账 rows 底下那一层的键, 负责人手工删台账时按它找)。"""
+    project = store.project_row(client, project_id)
+    if project is None:
+        raise core.ProjectNotFound(f"project not found: {project_id}")
+    params = delivery.parse_params(project.get("default_params"))
+    out: dict = {"project_id": project_id, "project_name": project.get("name") or ""}
+    if clear or table is not None:
+        if clear:
+            params = {k: v for k, v in params.items() if k != TARGET_KEY}
+        else:
+            app_token, table_id = parse_table(table)
+            params = {**params, TARGET_KEY: validate_target(
+                {"app_token": app_token, "table_id": table_id, "content_column": content_column})}
+        store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
+        out["written"] = True
+        project = store.project_row(client, project_id) or {}     # 以库里实际的值回报
+    try:
+        target = target_of(project)
+    except (TargetError, delivery.TemplateError) as exc:
+        out.update(target=None, error=str(exc))
+        return out
+    out["target"] = (None if target is None else
+                     {"app_token": masked(target["app_token"]), "table_id": masked(target["table_id"]),
+                      "content_column": target["content_column"], "code": _target8(target)})
+    return out
+
+
+def cli(client, args) -> int:
+    """``python -m deskcore.cli export-target`` 的那一段。写错了打印原因、退出码 1、一个字不写(同 delivery-format)。"""
+    if args.set_table is not None and not (args.content_column or "").strip():
+        print("没写进去: --set 要同时给 --content-column(正文写进飞书表的哪一列, 列名)")
+        return 1
+    try:
+        out = export_target(client, args.project, table=args.set_table, content_column=args.content_column,
+                            clear=args.clear)
+    except core.ProjectNotFound as exc:
+        print(f"项目不存在: {exc}")
+        return 1
+    except (TargetError, delivery.TemplateError) as exc:
+        print(f"没写进去: {exc}")
+        return 1
+    print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+    if out.get("target"):
+        # 凭证配没配这里不报: 这条命令跑在负责人自己的机器上, 读到的环境变量不是线上服务的那一份
+        print(f"\n线上服务的飞书应用凭证({ENV_APP_ID} / {ENV_APP_SECRET})配没配, 看 /health 的 config.feishu_export.configured。")
+    return 1 if out.get("error") else 0
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 给写手看的话(模型原样转告)。不带命令、环境变量名、表标识; 该谁做什么说清。
+# ══════════════════════════════════════════════════════════════════════
+
+OK_NEXT_STEP = ("把 message 原样告诉用户。这几篇已经在飞书表里了: 不用再把稿子贴一遍, 也不用让用户自己往飞书里贴这几篇; "
+                "之后用户在飞书里改字不影响稿件 ID。")
+DRY_NEXT_STEP = "这是试跑, 飞书里什么都没变。把 message 原样告诉用户; 用户确认要导出, 再不带 dry_run 调一次。"
+FAIL_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响; 导出不成时用户可以照旧自己把稿子贴进飞书。"
+                  "message 里说了过一会儿再试的才重试(原样再调一次), 别的不重试、不换参数试。")
+# 飞书忙 / 连不上 / 不确定建进去没有(2026-12-02 复审): 这几种原样再导一次就行, 幂等键兜着不会重复建行; 但行可能已经在表里了,
+# 这时候叫用户「照旧自己贴」, 排期表里同一篇就有两行(一行带 ID、一行不带)。所以这一句不说可以手贴。
+RETRY_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响。过一两分钟原样再调一次(参数不变): 同样这几篇"
+                   "不会重复建行。在那之前不要让用户自己把这几篇贴进飞书 —— 可能已经建进去了, 再贴就是重复的行; 再试还不行, "
+                   "请用户先到飞书表里看一眼这几篇在不在, 再决定贴不贴。")
+# 这几篇里有不确定建进去没有的(行可能已经在表里), 而眼下的问题过一会儿自己不会好(2026-12-02 复审(五))。两种走到这里:
+#   · 上次那一组悬着的提交还没核过, 这次再导(原样再导, 或者照 pending_first 的引导做第 ① 步)撞上的是一个明确的错误、
+#     正文列不在之类: 原来回 FAIL_NEXT_STEP, 「用户可以照旧自己贴」晚一轮照样说出来, 而行在表里;
+#   · 建行那一步不确定, 重发那一次回的是权限 / 凭证 / 表找不到这类明确的错误: 原来回 RETRY_NEXT_STEP, 叫模型过一两分钟
+#     再调, 多半还是那个错。
+# 所以这一句不叫重试, 也不说可以手贴: 请用户先到表里看一眼。
+LOOK_FIRST_NEXT_STEP = ("把 message 原样告诉用户。稿子已经存档, 不受这次导出的影响。这几篇里有不确定建进飞书没有的(可能已经在表里"
+                        "了), 而这次遇到的问题过一会儿自己不会好: 不重试、不换参数试, 也不要让用户直接把这几篇贴进飞书 —— 再贴"
+                        "可能就是重复的行。请用户先到飞书表里看一眼这几篇在不在: 在的不用贴, 不在的再贴。message 里说的问题处理好"
+                        "之后用户再说导出时, 原样再调一次: 不确定的那一次不会因此重复建行。")
+# 入参不对(bad_request / too_many / 没找到可导的稿子)是调用这一边的事: 不念给用户, 改对了再调。
+ARGS_NEXT_STEP = ("这是调用参数的事, 不用把 message 念给用户, 也不用让用户做什么: 照 message 改对了再调一次 —— batch_id / "
+                  "version_ids 原样用最近一次 score_drafts 返回的, 一次超过上限就分几次导。改对了还是不成, 再告诉用户这次"
+                  "没有导出、请找负责人看一下。")
+INGEST_NEXT_STEP = "把 message 原样告诉用户。这几篇本来就在飞书里: 不用重试, 也不用让用户再贴一遍。"
+# 上次有一组「不确定建进去没有」的提交还悬着, 这次要建的和它有重叠又不是同一组(2026-12-02 复审): 幂等键只认同一组, 照这次的
+# 建, 重叠的那几篇在表里就是两行。先原样把那一组再导一次(飞书认得出来), 成了再导这次的 —— 两步都由模型自己做完。
+# 上次其实没建进去时, 第 ① 步会把上次那一整组真的建出来, 里面可能有写手这次没点名的: 第 ① 步建了哪几篇也要告诉用户。
+PENDING_NEXT_STEP = ("把 message 原样告诉用户(只说这一句, 稿件 id 不用念), 然后你自己接着做两步, 不用等用户再说, 也不用用户"
+                     "做什么: ① 先原样把上次那一组再导一次 —— 再调一次这个工具, version_ids 传这次返回的 retry_version_ids"
+                     "(一个不多、一个不少), 不传 batch_id, 不带 dry_run; 同样这几篇不会重复建行。② 那一次的 ok 是 true 之后, "
+                     "用这一次的参数原样再调一次, 把它的 message 告诉用户。第 ① 步的结果也要用一句话转告用户: 它新建了哪几篇"
+                     "(念它返回的 rows 里 outcome 是 created 的标题; 上次其实没建进去的话, 上次那一整组是这一步才建出来的, "
+                     "里面可能有用户这次没点名的), 一篇都没新建就照它的 message 说。"
+                     "第 ① 步没成就照它自己的 next_step 做, 先不做第 ② 步; "
+                     "第 ① 步回的还是这种结果就照它新给的 retry_version_ids 再做一遍, 两轮还不成就停下, 请用户找负责人看一下。"
+                     "两步做完之前不要让用户自己把这几篇贴进飞书(第 ① 步的 next_step 说可以自己贴的也一样: 先请用户到飞书表里"
+                     "看一眼这几篇在不在)。")
+_ARGS_STATUSES = frozenset({"bad_request", "too_many", "nothing_to_export"})
+
+MSG_NEED_IDS = "要导出哪几篇? 传 score_drafts 返回的 batch_id(整批), 或者要的那几篇的 version_ids。这次没有导出。"
+MSG_BAD_BATCH = "batch_id 要原样用 score_drafts 返回的那个, 现在这个不是。这次没有导出。"
+MSG_BAD_IDS = "version_ids 要是一组 score_drafts 返回的 id(字符串列表)。这次没有导出。"
+MSG_TOO_MANY = "一次最多导出 {max} 篇, 这次要导的超过了。请分几次导: 每次传不超过 {max} 个 version_ids。这次没有导出。"
+MSG_NOT_CONFIGURED = ("写作台还没接上飞书(负责人还没配置飞书应用), 这次没有导出。请找负责人配置; 配好之前稿子照旧自己贴进飞书, "
+                      "存档和对账不受影响。")
+MSG_NO_TARGET = ("「{name}」还没有设置导出到哪张飞书表, 这次没有导出。请找负责人给这个项目配置导出目标; 配好之前稿子照旧"
+                 "自己贴进飞书。")
+MSG_TARGET_BROKEN = "「{name}」的导出设置读不了, 这次没有导出。请找负责人看一下这个项目的导出设置, 不用重试。"
+MSG_NOTHING = ("没找到可以导出的稿子: 给的 id 不属于这个项目, 或者那几篇还没存档。先用 score_drafts 存档, 再用它返回的 id 导出。"
+               "这次没有导出。")
+MSG_ONLY_INGESTED = "这几篇是从已经发出去的帖补录进写作台的, 本来就在飞书里, 不用导出。这次没有导出。"
+MSG_COLUMN_MISSING = ("飞书表里没有「{col}」这一列(正文要写进去的那一列), 这次没有导出, 一行都没建。请找负责人核对: 是表里的列"
+                      "改了名, 还是导出设置里的列名写错了。")
+MSG_COLUMN_NOT_TEXT = "飞书表里「{col}」这一列不是文本类型, 正文写不进去, 这次没有导出, 一行都没建。请找负责人看一下。"
+MSG_LINEAGE_NOT_TEXT = ("飞书表里的 {cols} 不是文本类型, 稿件 ID 写不进去, 这次没有导出, 一行都没建。请找负责人把这几列改成"
+                        "文本类型。")
+MSG_DESK_ERROR = ("写作台这边出了点问题, 这次没有导出。稿子已经存档, 不受影响; 过一会儿再试一次, 还不行请找负责人。")
+MSG_FEISHU = {
+    feishu.KIND_AUTH: "飞书应用的凭证不对或应用还没发布, 这次没有导出。请找负责人看一下飞书应用的配置, 不用重试。",
+    feishu.KIND_PERMISSION: ("写作台的飞书应用还没有这张表的编辑权限, 这次没有导出。请找负责人在那张表里把应用加成可编辑的"
+                             "协作者, 不用重试。"),
+    feishu.KIND_NOT_FOUND: ("导出设置里的那张飞书表找不到(可能被删了、挪了, 或者设置写错了), 这次没有导出。请找负责人核对"
+                            "导出设置, 不用重试。"),
+    feishu.KIND_FIELD: ("飞书表里的列和写作台要写的对不上(列被改了名或改了类型), 这次没有导出。请找负责人看一下, 不用重试。"),
+    feishu.KIND_BUSY: "飞书那边这会儿正忙, 这次没有导进去。过一两分钟再说一次导出就行: 同样这几篇不会重复建行。",
+    feishu.KIND_NETWORK: "这会儿连不上飞书, 这次没有导出, 一行都没建。过一两分钟再说一次导出就行。",
+    feishu.KIND_OTHER: "飞书没有接受这次导出(错误码 {code}), 这次没有导出。请把这句话转给负责人看一下, 不用重试。",
+}
+MSG_FEISHU_ODD = "飞书回的内容写作台读不懂, 这次没有导出。请把这句话转给负责人看一下, 不用重试。"
+MSG_FEISHU_IN_DOUBT = ("飞书没有给出明确的回答, 不确定这几篇建进去没有。过一两分钟再说一次导出就行: 同样这几篇不会重复建行; "
+                       "在那之前先不要自己把这几篇贴进飞书, 免得重复。")
+# 建行那一步不确定, 而重发那一次回的是一个明确的错误(2026-12-02 复审(五)): 过一两分钟再导多半还是这个错, 不说「过一两
+# 分钟再说一次导出就行」; 该找谁照那一类错误说({why} 取 MSG_FEISHU_WHY: 说的是 MSG_FEISHU 里同一类的那件事, 用例钉着)。
+MSG_FEISHU_IN_DOUBT_THEN = ("不确定这几篇建进去没有: 第一次提交飞书没有给出明确的回答, 再提交时遇到的是另一个问题 —— {why}。"
+                            "这个问题过一会儿自己不会好, 不用马上重试。先不要自己把这几篇贴进飞书, 免得重复: 可以先到飞书表里"
+                            "看一眼这几篇在不在。负责人处理好之后再说一次导出就行: 同样这几篇不会重复建行。")
+MSG_FEISHU_WHY = {
+    feishu.KIND_AUTH: "飞书应用的凭证不对或应用还没发布, 请找负责人看一下飞书应用的配置",
+    feishu.KIND_PERMISSION: "写作台的飞书应用还没有这张表的编辑权限, 请找负责人在那张表里把应用加成可编辑的协作者",
+    feishu.KIND_NOT_FOUND: "导出设置里的那张飞书表找不到(可能被删了、挪了, 或者设置写错了), 请找负责人核对导出设置",
+    feishu.KIND_FIELD: "飞书表里的列和写作台要写的对不上(列被改了名或改了类型), 请找负责人看一下",
+    feishu.KIND_OTHER: "飞书没有接受这次导出(错误码 {code}), 请把这句话转给负责人看一下",
+}
+# 这次没建成、也不是这一次的不确定, 但要建的里有上次不确定建进去没有的(悬着的提交还没核过): 接在那一句后面
+MSG_UNSETTLED = "另外, 这几篇里有上次导出时不确定建进去没有的: 自己往飞书里贴之前, 请先到飞书表里看一眼在不在, 在的就不用再贴。"
+MSG_PENDING_FIRST = ("上次导出时有 {n} 篇不确定导进飞书没有, 这次要导的和它们有重叠。写作台先把那 {n} 篇核一遍, 再导这次要的, "
+                     "免得同一篇在表里出现两行; 眼下这次还没有建行, 也先不要自己把这几篇贴进飞书。")
+MSG_COLUMNS_ADDED = "(表里原来没有的 {n} 个稿件 ID 列这次已经建好, 留着不用删。)"
+MSG_LEDGER_WARNING = ("这几篇已经导进飞书了, 但写作台没记上「已导出」: 请不要对这几篇再说一次导出, 否则会重复建行; "
+                      "顺便告诉负责人一声。")
+
+
+def _fail(status: str, message: str, *, next_step: str | None = None, **extra) -> dict:
+    """没导成的回包: ``ok`` false, ``error`` / ``status`` 是机器字段(一个固定的词), ``message`` 是给写手的那一句(入参不对的
+    那几种是给模型的, 见 ``ARGS_NEXT_STEP``)。``next_step`` 不给时按 status 取。"""
+    return {"ok": False, "status": status, "error": status, "message": message, "created": 0, **extra,
+            "next_step": next_step or (ARGS_NEXT_STEP if status in _ARGS_STATUSES else FAIL_NEXT_STEP)}
+
+
+def _exc_label(exc: BaseException) -> str:
+    """异常的类型名 + 错误码(有才带), **不带异常消息**(同 app._exc_label; docs/deskcore.md §2.2.1 外部评审 11-04 X1a:
+    PostgREST 的 ``Failing row contains (…)`` 就是整行稿子, batches.params 里还有话题和评论, 原文不进日志)。"""
+    label = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
+        label += f" code={str(code)[:16]}"
+    return label
+
+
+def _done(status: str, message: str, created: int, base: dict, rows: list[dict], next_step: str, **extra) -> dict:
+    """照预期做完的回包(建了行 / 都导过了 / 试跑): ``message`` 放在前面, 模型先读到要转告的那一句。"""
+    return {"ok": True, "status": status, "message": message, "created": created, **base, **extra, "rows": rows,
+            "next_step": next_step}
+
+
+def _scrub(text, *secrets) -> str:
+    """要进日志的一段字: 给的几个值换成 ***, 再过一遍通用的脱敏, 截到 300 字。"""
+    s = str(text if text is not None else "")
+    for secret in secrets:
+        if secret:
+            s = s.replace(str(secret), "***")
+    return str(mask_secrets(s))[:300]
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 导出
+# ══════════════════════════════════════════════════════════════════════
+
+_EXPORT_LOCKS: dict[str, threading.Lock] = {}
+_EXPORT_LOCKS_GUARD = threading.Lock()
+
+
+def _export_lock(pid: str) -> threading.Lock:
+    """一个项目的导出在进程里排队(线上是单进程): 排到了再读台账, 同一版不会被两次同时进来的调用各建一行。只在过了归属
+    校验之后按真的项目 id 取, 锁的个数不超过项目数(同 core._mix_lock)。"""
+    with _EXPORT_LOCKS_GUARD:
+        return _EXPORT_LOCKS.setdefault(pid, threading.Lock())
+
+
+def _uuid(value) -> str | None:
+    """写作台给的 id → 规范写法(小写、带连字符); 不是 UUID 回 None。形状不对的不送进查询: ``versions.id`` 是 uuid 列,
+    一个打错的 id 会让 PostgreSQL 在解析阶段拒掉整条查询, 连累同一批里好的(同 core._is_uuid)。"""
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: str | None = None,
+                     version_ids: list[str] | None = None, dry_run: bool = False, by: str = "",
+                     at: str | None = None) -> dict:
+    """把这个项目里存过档的几版稿子导进它的飞书表: 一版一行, 正文列写交付稿的笔记那一格, 六个 lineage 列写稿件 ID。
+
+    ``batch_id``: 导这一批里每篇现在的那一版; ``version_ids``: 只导点名的这几版(两个都给时以点名的为准, 不再按 batch_id 筛:
+    score_drafts 回的 batch_id 只是那次新建的一批, version_ids 里还有挂在旧批上的改稿)。``dry_run``:
+    读表、算要建几行, 什么都不写(不建列、不建行、不记台账)。``by`` / ``at``: 台账里记的调用者备注名和时刻(UTC ISO),
+    工具层传进来。归属校验不过照抛; 之后的失败都回 ``{"ok": false, "status", "message", …}``, 不抛。"""
+    project = core.assert_project_access(client, project_id, user_id=user_id)
+    pid = str(project["id"])
+    target = None
+    want_batch = want_versions = None
+    try:
+        problem, want_batch, want_versions, invalid = _wanted(batch_id, version_ids)
+        if problem:
+            return _fail(*problem)
+
+        def _early(status: str, message: str) -> dict:
+            """还没走到 _export 读悬着的提交就没成的那几个出口: 这次要导的里有上次不确定建进去没有的, 同 _export 里的
+            _stop(补半句、先看表); 查不了照原来的回(Codex 复审 P2)。"""
+            if _unsettled_before(client, pid, want_batch, want_versions):
+                return _fail(status, message + MSG_UNSETTLED, next_step=LOOK_FIRST_NEXT_STEP)
+            return _fail(status, message)
+
+        creds = credentials()
+        if creds is None:
+            logger.warning("export_to_feishu: 飞书应用凭证没配(%s / %s), 没有导出 (project=%s)",
+                           ENV_APP_ID, ENV_APP_SECRET, pid[:8])
+            return _early("not_configured", MSG_NOT_CONFIGURED)
+        name = project.get("name") or ""
+        try:
+            target = target_of(project)
+        except (TargetError, delivery.TemplateError) as exc:
+            logger.warning("export_to_feishu: 项目 %s 的导出目标读不了, 没有导出: %s", pid[:8], _scrub(exc))
+            return _early("target_broken", MSG_TARGET_BROKEN.format(name=name))
+        if target is None:
+            logger.warning("export_to_feishu: 项目 %s 没配导出目标(cli export-target), 没有导出", pid[:8])
+            return _early("no_target", MSG_NO_TARGET.format(name=name))
+        with _export_lock(pid):
+            return _export(client, project, pid, target, creds, user_id=user_id, batch_id=want_batch,
+                           version_ids=want_versions, invalid=invalid, dry_run=bool(dry_run), by=by,
+                           at=at or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    except Exception as exc:                            # noqa: BLE001 — 导出不成不能变成一次工具故障; 稿子早就存档了
+        logger.error("export_to_feishu: 没导成 (project=%s): %s", pid[:8], _exc_label(exc))    # 只记类型和错误码
+        # 这一句本来就说过一会儿再试: 有悬着的提交、或者查不了(多半是库读不了)时, 同 _export 里过一会儿再试的那几种, 回
+        # RETRY_NEXT_STEP(不叫手贴); 查得了、确实没有的照原来的(Codex 复审 P2)
+        clear = _unsettled_before(client, pid, want_batch, want_versions) is False
+        return _fail("desk_error", MSG_DESK_ERROR, next_step=None if clear else RETRY_NEXT_STEP)
+
+
+def _wanted(batch_id, version_ids) -> tuple[tuple[str, str] | None, str | None, list[str] | None, list[str]]:
+    """入参 → ``((status, 那一句) | None, batch_id | None, 形状对的 version_ids | None, 形状不对的那几个)``。"""
+    batch = None
+    if not (batch_id is None or (isinstance(batch_id, str) and not batch_id.strip())):   # 没传 / 空字符串(模型常拿 "" 填缺省)
+        batch = _uuid(batch_id) if isinstance(batch_id, str) else None
+        if batch is None:
+            return ("bad_request", MSG_BAD_BATCH), None, None, []
+    if version_ids is None or version_ids == "" or version_ids == []:
+        return (None, batch, None, []) if batch else (("bad_request", MSG_NEED_IDS), None, None, [])
+    if isinstance(version_ids, str):
+        version_ids = [version_ids]
+    if not isinstance(version_ids, (list, tuple)) or not all(isinstance(v, str) for v in version_ids):
+        return ("bad_request", MSG_BAD_IDS), None, None, []
+    ids = list(dict.fromkeys(_uuid(v) or v.strip() for v in version_ids if v.strip()))
+    if not ids:                                         # [""] / ["  "](模型拿空串填列表): 同没传, 不是「点名了 0 篇」
+        return (None, batch, None, []) if batch else (("bad_request", MSG_NEED_IDS), None, None, [])
+    if len(ids) > MAX_ROWS:
+        return ("too_many", MSG_TOO_MANY.format(max=MAX_ROWS)), None, None, []
+    return None, batch, [v for v in ids if _uuid(v)], [v[:60] for v in ids if not _uuid(v)]
+
+
+def _ledger_tables(params: dict) -> dict[str, dict]:
+    """这一批的导出台账(``batches.params.feishu_export.rows``), 按目标表分开: ``{目标表的 8 位代号: {version_id: 那一条}}``。
+    同一版在不同的表各有一条, 互不覆盖(Codex 复审 P2: 原来一版只记一条, 换表再导把原来那张表的那一条盖掉, 换回去就认不出
+    导过)。本分支早先的写法 ``{version_id: {…, "target": 代号}}`` 照它记的代号归进去(同一处新写法的那一条优先); 读不懂的
+    条目当没有。"""
+    rec = (params or {}).get(LEDGER_KEY)
+    rows = rec.get("rows") if isinstance(rec, dict) else None
+    out: dict[str, dict] = {}
+    for key, val in (rows.items() if isinstance(rows, dict) else ()):
+        if not isinstance(val, dict):
+            continue
+        if isinstance(val.get("target"), str):          # 早先的写法: 键是 version_id, 代号记在条目里
+            out.setdefault(val["target"], {}).setdefault(key, val)
+            continue
+        for vid, entry in val.items():
+            if isinstance(entry, dict):
+                out.setdefault(key, {})[vid] = entry
+    return out
+
+
+def _pending(params: dict) -> list[dict]:
+    """这一批记着的悬着的提交(``batches.params.feishu_export.pending``): 建行那一步不确定建进去没有的那几次, 每条
+    ``{"versions": 那一次送去的全部 version id(照送去的先后), "target": 目标表的 8 位代号, "at": 时刻}``。那一次涉及几个批,
+    每个批里都记着同样的一条(从哪个批看都查得到整组)。形状不对的不认。"""
+    rec = (params or {}).get(LEDGER_KEY)
+    raw = rec.get(PENDING_KEY) if isinstance(rec, dict) else None
+    return [r for r in raw if isinstance(r, dict) and isinstance(r.get("target"), str)
+            and isinstance(r.get("versions"), list) and r["versions"]
+            and all(isinstance(v, str) for v in r["versions"])] if isinstance(raw, list) else []
+
+
+def _unsettled_before(client, pid: str, batch_id: str | None, version_ids: list[str] | None) -> bool | None:
+    """还没走到 ``_export`` 就没成时用(没配凭证 / 没配目标 / 设置读不了 / 写作台出错): 这次点名的几版所在的批里, 有没有和
+    它们重叠的悬着的提交; 只给 batch_id 的, 那一批里有一条就算。读法同 ``_export``(只认本项目的批); 这时候不一定知道是
+    哪张表, 不按目标表筛(宁可多提醒一句)。查不了回 None, 不抛。"""
+    try:
+        if version_ids is not None:
+            rows = store.drafts_for_export(client, pid, version_ids=version_ids, limit=MAX_ROWS) if version_ids else []
+            bids = {str(r["batch_id"]) for r in rows if r.get("batch_id")}
+        else:
+            bids = {batch_id} if batch_id else set()
+        info = store.batch_drafts(client, pid, sorted(bids)) if bids else {}
+        want = set(version_ids or ())
+        return any(not want or want & set(r["versions"]) for b in info.values() for r in _pending(b["params"]))
+    except Exception as exc:                            # noqa: BLE001 — 查不了照原来的回, 不能让这次的结果变得更糟
+        logger.warning("export_to_feishu: 没查成有没有悬着的提交 (project=%s): %s", pid[:8], _exc_label(exc))
+        return None
+
+
+def _salt(params: dict) -> str:
+    """这一批的重导盐(``batches.params.feishu_export.salt``; 平时没有, 负责人要重导时手工设一个, 见 docs「已知限制」)。它掺进
+    幂等键: 只删台账的话同一组版本算出的还是原来那个键, 飞书照旧回「幂等键重复」, 一行都不建。"""
+    rec = (params or {}).get(LEDGER_KEY)
+    salt = rec.get("salt") if isinstance(rec, dict) else None
+    return salt.strip()[:40] if isinstance(salt, str) else ""
+
+
+def _part_for(tpl, parts: dict, version_ids: list[str], vid: str) -> dict:
+    """这一版交付时的话题 / 评论 / 方向(batch 里记的那一份, core.DELIVERY_PARTS_KEY)。同排好版的页面(core.view_page_data):
+    有模板的项目用这一版记的, 没记就用这一篇别的版本里版本号最大的那一份; 没有模板的项目按样叠(这一版没传的那几样沿用
+    更早的版本记的, 叠到这一版为止)。"""
+    if tpl is None:
+        part: dict = {}
+        for v in version_ids:
+            if isinstance(parts.get(v), dict):
+                part.update(parts[v])
+            if v == vid:
+                break
+        return part
+    if isinstance(parts.get(vid), dict):
+        return parts[vid]
+    return next((parts[v] for v in reversed(version_ids) if isinstance(parts.get(v), dict)), {})
+
+
+def _lineage_plan(fields: dict) -> tuple[list[tuple[str, int]], list[str], str]:
+    """表里现有的列 → ``(要新建的 lineage 列 [(列名, 类型码)], 类型不对、ID 写不进去的列, 导出时刻那一列怎么写)``。
+    导出时刻: ``date``(日期列, 写毫秒时间戳; 缺了就建成日期列)/ ``text``(有人把它建成了文本, 写 ISO 字符串)/ ``skip``
+    (别的类型: 这一格不写, 不为它拦导出)。已有的列不改类型、不删。"""
+    to_add, wrong, stamp = [], [], "date"
+    for name in exporter.LINEAGE_HEADERS:
+        want = feishu.TYPE_DATE if name in DATE_COLUMNS else feishu.TYPE_TEXT
+        have = fields.get(name)
+        if have is None:
+            to_add.append((name, want))
+        elif name in DATE_COLUMNS:
+            stamp = "date" if have.get("type") == feishu.TYPE_DATE else \
+                "text" if have.get("type") == feishu.TYPE_TEXT else "skip"
+        elif have.get("type") != feishu.TYPE_TEXT:
+            wrong.append(name)
+    return to_add, wrong, stamp
+
+
+def _stamp_value(mode: str, at: str):
+    if mode == "text":
+        return at
+    if mode == "skip":
+        return None
+    try:
+        when = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        when = datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return int(when.timestamp() * 1000)
+
+
+def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str], *, user_id, batch_id, version_ids,
+            invalid: list[str], dry_run: bool, by: str, at: str) -> dict:
+    """``export_to_feishu`` 过了入参和配置之后的那一段(调用方持这个项目的导出锁)。"""
+    name = project.get("name") or ""
+    # ── 1. 要导的那几版(只认本项目的: 归属由查询里的 inner join 钉死, 别的项目的版本查不出来) ──────────────────
+    if version_ids is not None:
+        # 点名了就以点名的为准, 不再按 batch_id 筛(2026-12-02 复审): score_drafts 回的 batch_id 只是那次新建的一批, 而
+        # version_ids 里还有挂在旧批上的改稿、同一次交付分几次存的前几批 —— 取交集会把它们报成「没找到」。归属照旧由查询钉死
+        rows = store.drafts_for_export(client, pid, version_ids=version_ids, limit=MAX_ROWS) if version_ids else []
+        at_pos = {v: k for k, v in enumerate(version_ids)}
+        rows.sort(key=lambda r: at_pos.get(str(r.get("version_id")), len(at_pos)))    # 照写手点名的先后
+    else:
+        rows = store.drafts_for_export(client, pid, batch_id=batch_id, limit=MAX_ROWS + 1)
+        if len(rows) > MAX_ROWS:
+            return _fail("too_many", MSG_TOO_MANY.format(max=MAX_ROWS))
+    rows = [r for r in rows if r.get("version_id") and r.get("item_id") and r.get("batch_id")]
+    found = {str(r["version_id"]) for r in rows}
+    missing = invalid + [v for v in (version_ids or []) if v not in found]
+    info = store.batch_drafts(client, pid, sorted({str(r["batch_id"]) for r in rows})) if rows else {}
+
+    # ── 2. 每一版: 所在的 batch、是不是这篇现在的那一版、交付稿里笔记那一格 ──────────────────────────────────
+    try:
+        tpl = delivery.template_of(project)
+    except Exception:                                   # noqa: BLE001 — 模板坏了照没有模板拼(同排好版的页面)
+        logger.warning("export_to_feishu: 项目 %s 的交付模板用不了, 笔记那一格按没有模板拼", pid[:8])
+        tpl = None
+    t8 = _target8(target)
+    picked: list[dict] = []
+    skipped_ingest = 0
+    for r in rows:
+        vid, bid = str(r["version_id"]), str(r["batch_id"])
+        batch = info.get(bid)
+        if batch is None:
+            missing.append(vid)
+            continue
+        if batch["params"].get("source") == INGEST_SOURCE:
+            skipped_ingest += 1
+            continue
+        item = next((it for it in batch["items"] if it["item_id"] == str(r["item_id"])), None)
+        versions = item["version_ids"] if item else [vid]
+        rec = batch["params"].get(core.DELIVERY_PARTS_KEY)
+        rec = rec if isinstance(rec, dict) else {}
+        parts = rec.get("parts") if isinstance(rec.get("parts"), dict) else {}
+        order = [str(v) for v in rec["order"]] if isinstance(rec.get("order"), list) else []
+        ledger = _ledger_tables(batch["params"]).get(t8, {})       # 只看这次的目标表那一份
+        mine = ledger.get(vid)
+        older = versions[:versions.index(vid)] if vid in versions else []      # versions 按版本号从旧到新
+        picked.append({
+            "row": r, "vid": vid, "bid": bid, "ledger": mine, "salt": _salt(batch["params"]),
+            "draft": {**_part_for(tpl, parts, versions, vid), "title": r.get("title") or "", "body": r.get("body") or ""},
+            # 这一版不是这篇现在的那一版(后来改过重存): 照点名的导, 回包里说一句
+            "superseded": bool(item and item.get("current") and item["current"]["id"] != vid),
+            # 这一篇**更早的**版本以前导进过同一张表: 这次另建一行, 旧的那一行写作台不动, 回包里说一句。只认更早的: 先导了
+            # 新版、再点名导旧版时, 表里那一行是新版, 不能叫用户「把旧的那一行删掉」
+            "earlier": any(v in ledger for v in older),
+            "pos": next((k for k, v in enumerate(order) if v in versions), len(order)),
+        })
+    if version_ids is None:
+        # 整批导: 照存档时记的先后(交付稿里的顺序); 没记顺序的排在后面, 保持读出来的先后(按每篇建的时刻)
+        created_at = {b: str(info[b].get("created_at") or "") for b in info}
+        picked.sort(key=lambda p: (created_at.get(p["bid"], ""), p["bid"], p["pos"]))
+    if not picked:
+        if skipped_ingest and not missing:
+            return _fail("nothing_to_export", MSG_ONLY_INGESTED, next_step=INGEST_NEXT_STEP, not_exportable=skipped_ingest)
+        return _fail("nothing_to_export", MSG_NOTHING, **({"missing_version_ids": missing} if missing else {}))
+    drafts = [p["draft"] for p in picked]
+    cells = delivery.rows(tpl, drafts)[0] if tpl is not None else delivery.plain_rows(drafts)
+    for p, cell in zip(picked, cells):
+        p["post"], p["title"] = cell["post"], cell["title"]
+    todo = [p for p in picked if p["ledger"] is None]
+    done = [p for p in picked if p["ledger"] is not None]
+
+    def _row(p: dict, outcome: str, record_id=None) -> dict:
+        out = {"version_id": p["vid"], "title": p["title"], "outcome": outcome}
+        if record_id:
+            out["record_id"] = record_id
+        if p["ledger"] is not None:
+            out["exported_at"] = p["ledger"].get("at")
+            if p["ledger"].get("record_id"):
+                out["record_id"] = p["ledger"]["record_id"]
+        if p["superseded"]:
+            out["superseded"] = True
+        if p["earlier"] and p["ledger"] is None:
+            out["earlier_version_exported"] = True
+        return out
+
+    base = {"project_id": pid, "project_name": name, "dry_run": dry_run, "content_column": target["content_column"],
+            "skipped": len(done)}
+    if missing:
+        base["missing_version_ids"] = missing
+    if skipped_ingest:
+        base["not_exportable"] = skipped_ingest
+    tail = _tail(done=len(done), missing=len(missing), ingest=skipped_ingest,
+                 superseded=sum(1 for p in todo if p["superseded"]), earlier=sum(1 for p in todo if p["earlier"]))
+    if not todo:
+        latest = max((str(p["ledger"].get("at") or "") for p in done), default="")
+        return _done("nothing_new", (f"这 {len(done)} 篇之前都导进「{name}」的飞书表了"
+                                     + (f"(最近一次 {latest[:10]})" if latest else "") + ", 这次没有再建行。"
+                                     + _tail(missing=len(missing), ingest=skipped_ingest)),
+                     0, base, [_row(p, "already_exported") for p in picked], OK_NEXT_STEP)
+    if not dry_run:
+        # 悬着的提交(_pending): 上次有一组不确定建进去没有。幂等键只认同一组 —— 这次要建的和它完全相同就照常提交(飞书认得
+        # 出来, 成了之后 _record_ledger 把它清掉); 有重叠又不相同的先不建行, 让模型先原样把那一组再导一次。只看同一张目标表
+        # 的; 那一组里台账已经记成导出过的不算(都记上了就不再拦)。试跑不建行, 不拦也不清(只在没成时的那一句里看, 见下)。
+        want, settled = {p["vid"] for p in todo}, {p["vid"] for p in done}
+        for rec in (r for b in info.values() for r in _pending(b["params"]) if r["target"] == t8):
+            live = set(rec["versions"]) - settled
+            if live & want and live != want:
+                logger.warning("export_to_feishu: 上次有一组不确定建进去没有的提交还没核过, 这次要建的和它有重叠, 先不建行 "
+                               "(project=%s pending=%d todo=%d)", pid[:8], len(rec["versions"]), len(todo))
+                return _fail("pending_first", MSG_PENDING_FIRST.format(n=len(rec["versions"])),
+                             next_step=PENDING_NEXT_STEP, retry_version_ids=list(rec["versions"]), **base)
+    # unsettled: 这次要建的里有悬着的那几篇(走到这里的只有同一组放行的, 和上面不拦的试跑)。之后要是没建成、又不是这一次的
+    # 不确定, 行可能早就在表里了 —— 那几个出口不说「照旧自己贴」, 说先到表里看一眼(2026-12-02 复审(五): 原来明确的错误还在
+    # 时, 「叫用户照旧手贴、其实行在表里」那句话晚一轮照样说出来)。没走到这里的那几种(没配凭证 / 没配目标 / 读库出错)
+    # 由 export_to_feishu 用 _unsettled_before 另查。
+    unsettled = any(set(r["versions"]) & {p["vid"] for p in todo}
+                    for b in info.values() for r in _pending(b["params"]) if r["target"] == t8)
+
+    def _stop(status: str, message: str) -> dict:
+        """读了表头、发现建不了的那几个出口(正文列不在 / 列的类型不对)。"""
+        if unsettled:
+            return _fail(status, message + MSG_UNSETTLED, next_step=LOOK_FIRST_NEXT_STEP, **base)
+        return _fail(status, message, **base)
+
+    # ── 3. 飞书: 读表头 → 缺的 lineage 列建上 → 建行 ──────────────────────────────────────────────────────
+    table = feishu.Bitable(creds[0], creds[1], target["app_token"], target["table_id"])
+    col = target["content_column"]
+    added: list[str] = []
+    step = "fields"
+    try:
+        fields = table.fields()
+        if col not in fields:
+            return _stop("content_column_missing", MSG_COLUMN_MISSING.format(col=col))
+        if fields[col].get("type") != feishu.TYPE_TEXT:
+            return _stop("content_column_not_text", MSG_COLUMN_NOT_TEXT.format(col=col))
+        to_add, wrong, stamp = _lineage_plan(fields)
+        if wrong:
+            return _stop("lineage_column_not_text",
+                         MSG_LINEAGE_NOT_TEXT.format(cols="、".join(f"「{c}」" for c in wrong)))
+        if dry_run:
+            return _done("dry_run", (f"试跑, 飞书里什么都没变: 会在「{name}」的飞书表里新建 {len(todo)} 行(正文写进「{col}」, "
+                                     "带稿件 ID)"
+                                     + (f", 表里缺的 {len(to_add)} 个稿件 ID 列到时会自动建" if to_add else "") + "。" + tail),
+                         0, base,
+                         [_row(p, "already_exported" if p["ledger"] is not None else "would_create") for p in picked],
+                         DRY_NEXT_STEP, would_create=len(todo), would_add_columns=[n for n, _t in to_add])
+        step = "create_field"
+        for field_name, type_code in to_add:
+            table.create_field(field_name, type_code)
+            added.append(field_name)
+        stamp_value = _stamp_value(stamp, at)
+        records = []
+        for p in todo:
+            cell = {col: p["post"]}
+            for field_name, key in exporter.LINEAGE_COLUMNS:
+                value = stamp_value if key is None else str(p["row"].get(key) or "")
+                if value not in ("", None):
+                    cell[field_name] = value
+            records.append({"fields": cell})
+        step = "batch_create"
+        # 幂等键: 同一张表、同样这几版 → 同一个键。台账没记上(或者上一次的回答没回来)时原样再导一次, 飞书认得出来。
+        # 这几版所在的批设了重导盐的(_salt, 平时没有)掺进去: 负责人删了台账要重导时, 换一个盐才是一次新的提交。
+        salts = sorted({p["salt"] for p in todo if p["salt"]})
+        token = feishu.idempotency_key("deskcore-export:" + t8 + ":" + ",".join(sorted(p["vid"] for p in todo))
+                                       + "".join(":" + s for s in salts))
+        created = table.batch_create(records, client_token=token)
+        record_ids = [str(r.get("record_id") or "") or None for r in created]
+        via = None
+    except feishu.FeishuError as exc:
+        if exc.kind != feishu.KIND_DUPLICATE or step != "batch_create":
+            logger.warning("export_to_feishu: 飞书这一步没成 (project=%s step=%s kind=%s code=%s request_id=%s in_doubt=%s "
+                           "added_columns=%d): %s", pid[:8], exc.step, exc.kind, exc.code, exc.request_id or "-",
+                           exc.in_doubt, len(added), exc.detail or "-")
+            # 建行那一步「可能已经建进去了」(发出去了没拿到能认的回答 / 飞书回的是可能其实写进去了的码 / 前一次是这样、重发
+            # 拿到的是权限这类说明不了前一次的明确错误): 照不确定说。feishu_kind / feishu_code 照旧是最后那一次回的
+            in_doubt = step == "batch_create" and exc.in_doubt
+            if in_doubt:
+                _record_pending(client, pid, todo, t8, at)      # 记不上照旧往下走(回的还是下面这个结果)
+            odd = exc.kind == feishu.KIND_OTHER and exc.code < 0                        # 回的内容读不懂
+            # 那一句说的是过一会儿再试: 忙 / 连不上; 不确定而最后回的又读不懂。不确定而最后回的是一个明确的错误(权限 / 凭证 /
+            # 表找不到 / 列对不上 / 不认识的码)不在此列 —— 过一两分钟再导多半还是它, 说该找谁(2026-12-02 复审(五))
+            again = exc.kind in (feishu.KIND_BUSY, feishu.KIND_NETWORK) or (in_doubt and odd)
+            msg = (MSG_FEISHU_IN_DOUBT if in_doubt and again else
+                   MSG_FEISHU_IN_DOUBT_THEN.format(why=MSG_FEISHU_WHY.get(exc.kind, MSG_FEISHU_WHY[feishu.KIND_OTHER]))
+                   if in_doubt else
+                   MSG_FEISHU_ODD if odd else
+                   MSG_FEISHU.get(exc.kind, MSG_FEISHU[feishu.KIND_OTHER]))
+            # 行可能在表里(这一次不确定, 或者上次那一组还悬着)而这次又不是过一会儿再试的: 不说「照旧自己贴」。过一会儿再试
+            # 的那几种照旧(RETRY_NEXT_STEP 本来就不叫手贴)
+            look_first = not again and (in_doubt or unsettled)
+            return _fail("feishu_error",
+                         msg.format(code=exc.code) + (MSG_UNSETTLED if look_first and not in_doubt else "")
+                         + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+                         next_step=RETRY_NEXT_STEP if again else LOOK_FIRST_NEXT_STEP if look_first else None,
+                         feishu_kind=exc.kind, feishu_code=exc.code, feishu_step=exc.step,
+                         **({"added_columns": added} if added else {}), **base)
+        # 幂等键重复: 同样这几版之前已经提交成过一次(多半是那一次的回答没回来, 或者台账没记上)。没有重复建行;
+        # 行号这次拿不到, 台账照记(record_id 空着, via 记下是幂等键认出来的), 以后再导同样跳过。
+        logger.warning("export_to_feishu: 飞书按幂等键认出这一批之前提交过, 没有重复建行 (project=%s rows=%d)",
+                       pid[:8], len(todo))
+        record_ids, via = [None] * len(todo), "client_token"
+    if len(record_ids) != len(todo):
+        # 飞书说成了、回的行数却和送去的不一样(空的 records、中间一层改过的回包): 建进去几行说不准。不记台账 —— 记了以后
+        # 永远是「之前都导进了」, 而表里可能一行都没有; 照「不确定」说, 原样再导时幂等键认得出来(2026-12-02 复审)
+        logger.warning("export_to_feishu: 飞书回的行数和送去的不一样 (project=%s sent=%d got=%d), 不记台账, 按不确定报",
+                       pid[:8], len(todo), len(record_ids))
+        _record_pending(client, pid, todo, t8, at)
+        return _fail("feishu_error", MSG_FEISHU_IN_DOUBT + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+                     next_step=RETRY_NEXT_STEP, feishu_kind=feishu.KIND_OTHER, feishu_code=0, feishu_step="batch_create",
+                     **({"added_columns": added} if added else {}), **base)
+
+    # ── 4. 台账: 这几版导出过了。行已经在飞书里, 记不上只能照实说, 不能回滚 ─────────────────────────────────
+    who = (by or "").strip() or f"user {str(user_id)[:8]}"
+    entries: dict[str, dict] = {}
+    for p, rid in zip(todo, record_ids):
+        entry = {"record_id": rid, "at": at, "by": who, "target": t8}
+        if via:
+            entry["via"] = via
+        entries.setdefault(p["bid"], {})[p["vid"]] = entry
+    ledger_ok = _record_ledger(client, pid, entries, t8)
+    logger.info("export_to_feishu: 导出 (project=%s user=%s created=%d skipped=%d missing=%d added_columns=%d via=%s "
+                "ledger=%s)", pid[:8], str(user_id)[:8], len(todo), len(done), len(missing), len(added), via or "create",
+                "ok" if ledger_ok else "failed")
+    rid_of = {p["vid"]: rid for p, rid in zip(todo, record_ids)}
+    if via is None:
+        message = (f"已把 {len(todo)} 篇导进「{name}」的飞书表: 一篇一行, 正文在「{col}」那一列, 每行都带稿件 ID。"
+                   + tail + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""))
+    else:
+        message = (f"这 {len(todo)} 篇之前已经提交到「{name}」的飞书表过一次(飞书认出是同一批), 这次没有重复建行。"
+                   "请用户在飞书表里看一眼这几篇在不在; 不在的话告诉负责人。" + tail)
+    extra: dict = {"added_columns": added} if added else {}
+    if not ledger_ok:
+        message += MSG_LEDGER_WARNING
+        extra["ledger_warning"] = MSG_LEDGER_WARNING
+    return _done("exported" if via is None else "already_submitted", message, len(todo) if via is None else 0, base,
+                 [_row(p, "already_exported") if p["ledger"] is not None else
+                  _row(p, "created" if via is None else "already_submitted", rid_of.get(p["vid"])) for p in picked],
+                 OK_NEXT_STEP, **extra)
+
+
+def _tail(*, done: int = 0, missing: int = 0, ingest: int = 0, superseded: int = 0, earlier: int = 0) -> str:
+    """message 后面跟的几句: 跳过的、没找到的、旧版的、上一版导出过的。没有的不说。"""
+    out = []
+    if done:
+        out.append(f"另有 {done} 篇之前导出过, 这次跳过了, 没有重复建行。")
+    if missing:
+        out.append(f"点名的 {missing} 篇没找到(不属于这个项目, 或者还没存档), 没有导出。")
+    if ingest:
+        out.append(f"{ingest} 篇是从已发的帖补录进来的, 不导出。")
+    if superseded:
+        out.append(f"其中 {superseded} 篇后来改过重存, 这次照点名的那一版导出的, 不是最新的一版; 要最新的用最近一次 "
+                   "score_drafts 返回的 version_ids 再导。")
+    if earlier:
+        out.append(f"其中 {earlier} 篇的上一版之前导出过: 这次另建了一行, 飞书里旧的那一行还在(写作台不改不删飞书里已有的行), "
+                   "请用户把旧的那一行删掉。")
+    return "".join(out)
+
+
+def _record_ledger(client, pid: str, entries: dict[str, dict], t8: str) -> bool:
+    """把这次导出的几版记进各自 batch 的台账(``batches.params.feishu_export.rows``, 记在这次的目标表那一份里, 别的表的
+    原样留着; 写回时一律是 ``_ledger_tables`` 的形状)。拿项目写锁、锁里重读再并: 存档那条路
+    (改稿重存记话题 / 评论)也是读、并、写这一列, 不排在同一个队里会互相盖掉。``feishu_export`` 里别的键(重导盐)原样留着;
+    悬着的提交(``_pending``)里同一张表、含这次记上的版本的那几条就此结了, 一并清掉。
+    记不上回 False, **不抛**; 日志里只有异常的类型和错误码(``_exc_label``)。"""
+    try:
+        with core._project_write_lock(client, pid, f"feishu-export:{uuid.uuid4().hex[:8]}"):
+            current = store.batch_params(client, list(entries))
+            recorded = {vid for new in entries.values() for vid in new}
+            for bid, new in entries.items():
+                rec = (current.get(bid) or {}).get(LEDGER_KEY)
+                rec = {k: v for k, v in rec.items() if k != PENDING_KEY} if isinstance(rec, dict) else {}
+                left = [r for r in _pending(current.get(bid)) if r["target"] != t8 or not recorded & set(r["versions"])]
+                tables = _ledger_tables(current.get(bid))
+                tables[t8] = {**tables.get(t8, {}), **new}
+                store.merge_batch_params(client, bid, {LEDGER_KEY: {
+                    **rec, **({PENDING_KEY: left} if left else {}), "rows": tables}})
+        return True
+    except Exception as exc:                            # noqa: BLE001 — 行已经建了, 这里只能照实报
+        logger.error("export_to_feishu: 飞书里的行建好了, 台账没记上 (project=%s batches=%d): %s", pid[:8], len(entries),
+                     _exc_label(exc))
+        return False
+
+
+def _record_pending(client, pid: str, todo: list[dict], t8: str, at: str) -> bool:
+    """建行那一步不确定建进去没有: 把这一次记成一条悬着的提交(``_pending``), 涉及的每个批里都记同样的一条(整组 version id、
+    目标表代号、时刻; 同一组已经记着的换成这一条)。之后有重叠又不是同一组的导出先不建行(见 ``_export``)。同 ``_record_ledger``
+    拿项目写锁、锁里重读再并。记不上回 False, **不抛**: 调用方照旧回「不确定」的那个结果, 只是少了这一道拦。"""
+    batch_ids = sorted({p["bid"] for p in todo})
+    # 照送去的先后记, 不排序: 回给模型的 retry_version_ids 就是这一串, 上次其实没建进去时照它重导, 表里这一组行的先后要和
+    # 原来一样(照写手点名的先后 / 照存档时记的先后)。是不是同一组一律按集合比, 不看先后。
+    new = {"versions": [p["vid"] for p in todo], "target": t8, "at": at}
+    try:
+        with core._project_write_lock(client, pid, f"feishu-export:{uuid.uuid4().hex[:8]}"):
+            current = store.batch_params(client, batch_ids)
+            for bid in batch_ids:
+                rec = (current.get(bid) or {}).get(LEDGER_KEY)
+                keep = [r for r in _pending(current.get(bid))
+                        if r["target"] != t8 or set(r["versions"]) != set(new["versions"])]
+                store.merge_batch_params(client, bid, {LEDGER_KEY: {
+                    **(rec if isinstance(rec, dict) else {}), PENDING_KEY: keep + [new]}})
+        return True
+    except Exception as exc:                            # noqa: BLE001 — 记不上不能让这次的结果变得更糟
+        logger.error("export_to_feishu: 不确定建进去没有的这一次没记上, 之后换一组有重叠的再导拦不住 (project=%s batches=%d): %s",
+                     pid[:8], len(batch_ids), _exc_label(exc))
+        return False

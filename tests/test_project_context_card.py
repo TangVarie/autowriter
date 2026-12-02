@@ -1,4 +1,4 @@
-"""项目背景卡(``ctx_card_v1``)的校验和渲染: deskcore/context.py(docs/deskcore.md §3.45)。
+"""项目背景卡(``ctx_card_v1``)的校验和渲染: deskcore/context.py(docs/deskcore.md §3.47)。
 
 钉住: 闭集只认 TV 词表(vendor 副本)里的词; 每个字段的上限; 卡上的数字只能来自事实的出处原文(整串比、中文数字写的量
 也算、红线的 instead 也查); 给了资料原文时出处要是资料里的原文; 明摆着的元指令(全角、零宽字符拆开的、换了动词的)
@@ -504,7 +504,7 @@ def test_a_thin_card_is_category_and_gaps_only():
 
 # 三省六部仓 context_card/desk_contract/context.py 是本文件的逐字节副本(那边落 ready 前用它的 validate / _assemble 把关)。
 # 改了 deskcore/context.py: 把新文件原样拷过去、改那边的 AW_COMMIT 和 CONTEXT_SHA256, 再把这里的值换成新的 sha。
-SSLL_COPY_SHA256 = "6dd707f2e087af963d00650379e93f345d61896e196ad3df75a64e355cf61780"
+SSLL_COPY_SHA256 = "0c2904a931a47732fbbf367ca766f7a09d575fb32bca374092ea3a04014d120a"
 
 
 def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():

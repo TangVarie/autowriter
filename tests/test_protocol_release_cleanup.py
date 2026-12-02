@@ -320,7 +320,7 @@ def _server_texts() -> dict[str, str]:
                   "REFERENCE_SKIPPED_NOTE", "CHECK_NEXT_STEP_WARN_REFERENCE",
                   "DESK_FIRST_POSTS", "DESK_FIRST_COMMENTS", "ANGLES_NOT_DRAWN_NOTE", "CONTEXT_NEXT"):
         texts[f"tools.{const}"] = getattr(T, const)
-    # 项目背景卡(2026-12-01, §3.45): project_context 回给模型的几句
+    # 项目背景卡(2026-12-01, §3.47): project_context 回给模型的几句
     for const in ("CONTEXT_STORED_NOTE", "CONTEXT_DUPLICATE_NOTE", "CONTEXT_NOT_STORED_NOTE", "CONTEXT_UPDATING_TAIL",
                   "CONTEXT_DROPPED_TAIL", "CONTEXT_DIRECTION_ONLY_NOTE", "CONTEXT_DUPLICATE_DIRECTION_NOTE"):
         texts[f"core.{const}"] = getattr(core, const)

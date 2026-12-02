@@ -19,6 +19,9 @@
 
 ⚠️ 令牌和整条链接**不进日志、不进任何一张表**: 拿到链接就能看那一批稿子, 它和钥匙是一类东西。要留痕只留「发没发」和
 batch id 的前 8 位。平台自己的访问日志会记请求路径, 那一层这里管不到(见 docs/deskcore.md §3.29)。
+
+2026-12-02 同一条路由上多一种页面: 「本项目的规定」(项目级, 只读; 文件后半「本项目的规定」那一段, docs/deskcore.md §3.46)。
+它的令牌带的是一个项目的 id, 和按批的令牌是两种, 互相冒充不了; 钥匙、对外地址、总开关、响应头都是上面这一套。
 """
 
 from __future__ import annotations
@@ -163,8 +166,8 @@ def status(env=None) -> dict:
 # 令牌
 # ══════════════════════════════════════════════════════════════════════
 
-def _sign(payload: bytes, key: bytes) -> bytes:
-    return hmac.new(key, _SIG_LABEL + payload, hashlib.sha256).digest()[:SIG_BYTES]
+def _sign(payload: bytes, key: bytes, label: bytes = _SIG_LABEL) -> bytes:
+    return hmac.new(key, label + payload, hashlib.sha256).digest()[:SIG_BYTES]
 
 
 def make_token(batch_ids, expires_at: int, key: bytes) -> str:
@@ -228,6 +231,73 @@ def mint(batch_ids, *, now: float | None = None, env=None) -> dict | None:
     url = f"{base}/v/{token}"
     return {"url": url, "expires": datetime.fromtimestamp(exp, _BEIJING).isoformat(timespec="seconds"),
             "note": NOTE.format(url=url)}
+
+
+# ── 项目级的令牌(2026-12-02, 「本项目的规定」那一页用) ─────────────────────────────────────────────
+# 带的是一个项目的 id, 不是 batch。和按批的令牌分得开靠两样, 都在签名管着的范围里: 版本号不同(1 / 2), 签名时垫的标签也不同
+# —— 拿按批的令牌当项目的(或者反过来), 签名对不上; 光改版本号那一个字节, 签名也对不上。不靠长度分: 带一个 batch 的令牌和
+# 它一样长(都是 37 字节)。有效期 RULES_VALID_DAYS 天, 不长于按批的那种: 这一页上是项目的全部规定, 比一批稿子更该早点过期;
+# 过期了写手再问一句就有新的。
+RULES_VALID_DAYS = 7
+RULES_TOKEN_VERSION = 2
+_RULES_SIG_LABEL = b"deskcore.viewpage.rules-token.v1"
+_RULES_TOKEN_SIZE = 1 + 4 + 16 + SIG_BYTES
+# 回包里那一句(my_rules 的 page.note)。开头和 NOTE 是同一个词: 这一行万一被连着稿子一起存回来、贴进飞书, 认 NOTE 的那段
+# 正则(tvlink._VIEW_NOTE_RE)同样把它整行拿掉, 链接不进 versions、指纹、底稿(tests/test_rules_page.py 钉着)。
+RULES_NOTE = "排好版的页面(这个项目现在的规定, 只读, 规定改了之后刷新就是最新): {url}"
+
+
+def make_rules_token(project_id, expires_at: int, key: bytes) -> str:
+    """一个项目的 id + 到期时间(unix 秒) → 项目级的令牌。id 不是 UUID、时间装不下、钥匙太短都抛 ValueError。"""
+    pid = uuid.UUID(str(project_id))
+    exp = int(expires_at)
+    if not 0 < exp < 2 ** 32:
+        raise ValueError("expiry out of range")
+    if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
+        raise ValueError("signing key too short")
+    payload = bytes([RULES_TOKEN_VERSION]) + exp.to_bytes(4, "big") + pid.bytes
+    return base64.urlsafe_b64encode(payload + _sign(payload, bytes(key), _RULES_SIG_LABEL)).rstrip(b"=").decode("ascii")
+
+
+def open_rules_token(token, key: bytes | None, now: float) -> tuple[str, int] | None:
+    """项目级的令牌 → (项目 id, 到期时间); 形状不对、被改过、过期、不是这一种令牌、钥匙不对都是 None(不分原因)。
+    每一步同 open_token; 按批的令牌在这里验不过(标签和版本号都不一样)。"""
+    if not key or not isinstance(token, str) or not 0 < len(token) <= _TOKEN_MAX_CHARS \
+            or not _TOKEN_RE.fullmatch(token):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    except (ValueError, TypeError):
+        return None
+    if len(raw) != _RULES_TOKEN_SIZE or base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != token:
+        return None
+    payload, sig = raw[:-SIG_BYTES], raw[-SIG_BYTES:]
+    if not hmac.compare_digest(sig, _sign(payload, bytes(key), _RULES_SIG_LABEL)):
+        return None
+    if payload[0] != RULES_TOKEN_VERSION:
+        return None
+    exp = int.from_bytes(payload[1:5], "big")
+    if exp <= now:
+        return None
+    return str(uuid.UUID(bytes=payload[5:21])), exp
+
+
+def mint_rules(project_id, *, now: float | None = None, env=None) -> dict | None:
+    """给一个项目发「本项目的规定」那一页的链接: ``{"url", "expires", "note"}``; 发不了是 None(同 mint: 总开关关了、没有能用
+    的秘密、对外地址定不下来、id 不是 UUID)。⚠️ 回来的 url / note 不要记日志、不要落库: 拿到链接就能看这个项目的全部规定。"""
+    env = os.environ if env is None else env
+    key, base = signing_key(env), public_base(env)
+    if not key or not base:
+        return None
+    import time
+    exp = int(time.time() if now is None else now) + RULES_VALID_DAYS * 86400
+    try:
+        token = make_rules_token(project_id, exp, key)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    url = f"{base}/v/{token}"
+    return {"url": url, "expires": datetime.fromtimestamp(exp, _BEIJING).isoformat(timespec="seconds"),
+            "note": RULES_NOTE.format(url=url)}
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -368,14 +438,14 @@ put(t).then(function(){say(b,'已复制',1)},function(){say(b,'没复制上, 请
 """.strip()
 
 
-def _doc(title: str, body: str, nonce: str, script: bool) -> str:
+def _doc(title: str, body: str, nonce: str, script: bool, css: str = _CSS) -> str:
     n = _e(nonce)
     return ("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
             "<meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"referrer\" content=\"no-referrer\">"
             "<meta name=\"color-scheme\" content=\"light dark\">"
             "<link rel=\"icon\" href=\"data:,\">"       # 不然浏览器会自己去要 /favicon.ico: 那条路要钥匙, 每开一次页面记一次被拒
-            f"<title>{_e(title)}</title><style nonce=\"{n}\">{_CSS}</style></head>\n<body>\n{body}\n"
+            f"<title>{_e(title)}</title><style nonce=\"{n}\">{css}</style></head>\n<body>\n{body}\n"
             + (f"<script nonce=\"{n}\">{_JS}</script>\n" if script else "") + "</body></html>\n")
 
 
@@ -455,6 +525,149 @@ def render(page: dict, nonce: str | None = None) -> str:
     return _doc(f"{project} · {len(posts) + more} 篇", "\n".join(body), nonce, script=True)
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 本项目的规定(2026-12-02): 项目级的只读页
+# ══════════════════════════════════════════════════════════════════════
+# 写手 12-02: 「最初那版写作台有一个入口, 我可以看到我这个项目的硬性规定是哪些。现在这些规定它自己知道, 但是它什么时候录
+# 进去的、通过什么内容录进去的, 我不是特别知道 …… 最好是我问一句话, 它给我一个网页。」
+# 写手眼里的「硬性规定」分在四处, 一页上都列: 规则(memories)、交付模板的话题、评论配比、项目基线。只列规则会误导 ——
+# 11-27 有个项目就是规则停了、模板里的固定话题照出。数据由 core.rules_page_data 读库拼好, 这里只管排版和转义。
+#   · 只读: 没有表单、没有按钮、没有脚本。每条规则下面那一句(「停用这条规则(编号 …): …」)是给写手复制回对话里的, 由写手
+#     那边的模型用现有的工具照做; 那一句整句一点就选中(user-select:all), 不靠脚本。
+#   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、基线开头)都过 _e。
+_RULES_CSS = _CSS + """
+.rules .blk{margin-top:18px;padding:20px 24px 8px}
+.rules h2{margin:0 0 4px}
+.rules h3{margin:16px 0 6px;font-size:15px}
+.hint{margin:0 0 12px;color:var(--sub);font-size:14px}
+.empty{margin:0 0 12px;color:var(--faint);font-size:14px}
+.rule{padding:16px 0;border-top:1px solid var(--line)}
+.rule .body p{margin:0 0 6px}
+.rule.off .body{color:var(--sub)}
+.marks{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.chip{display:inline-block;padding:2px 10px;border-radius:6px;background:var(--head-bg);color:var(--sub);font-size:13px;line-height:1.7}
+.chip.on{background:var(--pill-bg);color:var(--pill);font-weight:600}
+.said{margin:8px 0 0;padding:9px 14px;background:var(--cmt-bg);border-left:3px solid var(--author);border-radius:0 8px 8px 0;font-size:14px}
+.said b,.kv b{margin-right:8px;font-weight:600}
+.ask{margin:10px 0 4px;color:var(--faint);font-size:13px}
+.say{margin:0;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:6px;font-size:14px;-webkit-user-select:all;user-select:all}
+.kv,.log{margin:0 0 12px;padding:0;list-style:none}
+.kv li{padding:5px 0}
+.log li{padding:3px 0;color:var(--sub);font-size:14px}
+@media (max-width:820px){.rules .blk{padding:16px 16px 4px}}
+""".rstrip()
+
+_RULE_STATE_HINT = ("生效中: 每次写稿都带着。方向不符: 是另一个方向(产品向 / 流量向)的规则, 这个项目不用。"
+                    "试用: 还没生效。已停用: 现在停着, 到期自动恢复。")
+_RULE_SCOPES = {"global": "所有项目通用", "project": "只管本项目"}
+SAID_MISSING = "当时没有记"
+
+
+def _day(value) -> str:
+    d = _beijing(value)
+    return f"{d.year} 年 {d.month} 月 {d.day} 日" if d else ""
+
+
+def _hashtags(tags) -> str:
+    shown = [str(t).strip() for t in (tags if isinstance(tags, (list, tuple)) else []) if str(t).strip()]
+    return " ".join("#" + t for t in shown) if shown else "没有"
+
+
+def _rule_html(r: dict) -> str:
+    state = str(r.get("state") or "").strip()
+    until = _beijing(r.get("muted_until")) if state == "已停用" else None
+    day = _day(r.get("created_at"))
+    marks = [(state + (f"(到 {until.month} 月 {until.day} 日)" if until else ""), state == "生效中"),
+             ("方向: " + (str(r.get("direction") or "").strip() or "通用"), False),
+             (_RULE_SCOPES.get(str(r.get("scope") or ""), _RULE_SCOPES["project"]), False),
+             (f"{day}录入" if day else "录入日期不详", False)]
+    said = str(r.get("said") or "").strip()
+    lines = [ln.strip() for ln in str(r.get("content") or "").split("\n") if ln.strip()]
+    out = [f"<article class=\"rule{'' if state == '生效中' else ' off'}\"><div class=\"marks\">",
+           "".join(f"<span class=\"chip{' on' if on else ''}\">{_e(text)}</span>" for text, on in marks if text.strip()),
+           "</div><div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in lines) + "</div>",
+           f"<p class=\"said\"><b>录入时的原话</b>{_e(said or SAID_MISSING)}</p>"]
+    copy = str(r.get("copy") or "").strip()
+    if copy:
+        out.append("<p class=\"ask\">要改它, 把下面这一句复制回写作台的对话里:</p>"
+                   f"<p class=\"say\">{_e(copy)}</p>")
+    out.append("</article>")
+    return "".join(out)
+
+
+def _rules_block(title: str, hint: str, rules: list[dict]) -> str:
+    return (f"<section class=\"sheet blk\"><h2>{_e(title)}({len(rules)} 条)</h2><p class=\"hint\">{_e(hint)}</p>"
+            + ("".join(_rule_html(r) for r in rules) if rules else "<p class=\"empty\">现在没有。</p>") + "</section>")
+
+
+def _tags_block(tags) -> str:
+    head = "<section class=\"sheet blk\"><h2>交付稿的话题</h2>"
+    if not isinstance(tags, dict):
+        return head + "<p class=\"empty\">这个项目没有交付模板: 话题照上面的规则写。</p></section>"
+    if tags.get("broken"):
+        return head + "<p class=\"empty\">交付模板现在读不出来, 请找负责人看一下。</p></section>"
+    if tags.get("unmanaged"):
+        return head + "<p class=\"empty\">这个项目的交付模板不管话题: 话题照上面的规则写。</p></section>"
+    conds = [c for c in tags.get("conditional") or [] if isinstance(c, dict)]
+    cond = "; ".join("标题或正文提到" + "".join(f"「{w}」" for w in c.get("when_any") or []) + f"时加 #{c.get('add')}"
+                     for c in conds) or "没有"
+    rows = [("每篇自己写", f"{tags.get('content')} 个话题"),
+            ("固定话题(每篇都带)", _hashtags(tags.get("fixed"))),
+            ("锁定的固定话题(负责人锁的, 对话里去不掉)", _hashtags(tags.get("locked"))),
+            ("按条件加的话题(负责人定的)", cond)]
+    log = [e for e in tags.get("log") or [] if isinstance(e, dict)]
+    out = [head, "<p class=\"hint\">每篇带几个话题、固定带哪几个, 交付稿按这里的设置拼; 上面的规则里写了别的个数或固定话题的, "
+                 "以这里为准。话题该写什么内容照规则。</p><ul class=\"kv\">",
+           "".join(f"<li><b>{_e(k)}</b>{_e(v)}</li>" for k, v in rows), "</ul><h3>最近的改动</h3>"]
+    if log:
+        out.append("<ul class=\"log\">")
+        for e in log:
+            when = _beijing(e.get("at"))
+            stamp = f"{_day(e.get('at'))} {when:%H:%M}" if when else "时间不详"
+            who = str(e.get("by") or "").strip() or "不详"
+            what = "; ".join(str(c) for c in e.get("changes") or []) or "没有记下改了什么"
+            out.append(f"<li>{_e(stamp)} · {_e(who)}: {_e(what)}</li>")
+        out.append("</ul>")
+    else:
+        out.append("<p class=\"empty\">还没有人在对话里改过。</p>")
+    out.append("<p class=\"hint\">要改每篇写几个话题、固定带哪几个, 在写作台的对话里直接说(比如「这个项目以后每篇写 4 个话题」); "
+               "锁定的和按条件加的找负责人。</p></section>")
+    return "".join(out)
+
+
+def render_rules(page: dict, nonce: str | None = None) -> str:
+    """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。只读: 没有脚本、没有表单、没有按钮。
+    ``nonce`` 同 ``render``。库里来的字全部转义。"""
+    nonce = nonce or secrets.token_urlsafe(16)
+    project = str(page.get("project") or "").strip() or "写作台"
+    rules = [r for r in page.get("rules") or [] if isinstance(r, dict)]
+    hard = [r for r in rules if r.get("severity") == "hard"]
+    soft = [r for r in rules if r.get("severity") != "hard"]
+    until = _beijing(page.get("expires_at"))
+    sub = ["只能看, 不能在这里改"] + ([f"链接到 {until.month} 月 {until.day} 日前有效"] if until else [])
+    comments = [str(x) for x in page.get("comments") or [] if str(x).strip()]
+    base = page.get("baseline") if isinstance(page.get("baseline"), dict) else {}
+    chars = int(base.get("chars") or 0)
+    body = ["<main class=\"wrap single rules\">",
+            f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
+            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>",
+            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard),
+            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft),
+            _tags_block(page.get("tags")),
+            "<section class=\"sheet blk\"><h2>评论</h2>"
+            + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
+               else "<p class=\"empty\">这个项目没有另外定评论的条数和配比。</p>")
+            + "<p class=\"hint\">要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。</p></section>",
+            "<section class=\"sheet blk\"><h2>项目基线</h2>"
+            "<p class=\"hint\">负责人建项目时写下的整体要求, 每次写稿都带着; 要改找负责人。</p>"
+            + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
+               f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
+               else "<p class=\"empty\">没有内容。</p>") + "</section>",
+            "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>"
+            "</main>"]
+    return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False, css=_RULES_CSS)
+
+
 ERROR_STATUS = 404
 BUSY_STATUS = 503
 
@@ -466,7 +679,8 @@ def error_page(nonce: str | None = None) -> str:
     补发一个链接」这一步(链接只在存稿的回包里发), 改任意一篇之后的回包里有新的。"""
     return _doc("链接打不开", "<main class=\"msg\"><h1>这个链接打不开了</h1>"
                 "<p>链接可能不完整, 或者已经过期。先回到写作台, 把原来那一行链接完整地再复制一次; 还是打不开, 多半是"
-                "过期了: 稿子都还在, 让写作台改其中任意一篇, 改好的那次会带一个新的链接。</p></main>",
+                "过期了: 稿子都还在, 让写作台改其中任意一篇, 改好的那次会带一个新的链接。打不开的是项目规定那一页的话, "
+                "在写作台里再问一次这个项目有哪些规定, 回答里会带一个新的链接。</p></main>",
                 nonce or secrets.token_urlsafe(16), script=False)
 
 
