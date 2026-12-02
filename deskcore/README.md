@@ -9,7 +9,7 @@
 > **库里各表的实时行数不要照抄本文件或 runbook 的快照**——那些是写下那天的点位，会漂。要当前状态就跑
 > `python -m deskcore.cli doctor [--project <uuid>]` 查库。上线 / 回填 / 对接步骤看 runbook §2。
 
-> **2026-12-01 · 项目背景卡（D-193）**：新建项目时模型问一次有没有这个项目的 brief / 产品资料 / 策略方向，有就原样交给新工具 **`project_context`**（存进 `project_context` 表，`migrations/024`）；三省六部的 worker 在后台整理成这个项目的背景卡，以后打开项目 `stable` 里就带着它（项目规则 ≥ 10 条、或者 `open_project` 回包放了全版就太长时用精简版），发给馆员的只多一行品类和人群的词表词（2027-02-08 之前只给没接 TV 的项目；`DESKCORE_CONTEXT_LIBRARIAN` **默认关**，TV 的成熟度 #4（别的客户的卡只给结构，D-191）上线后设 =1）。写作台仍然一次模型都不调；协议没动。整段的开关 `DESKCORE_CONTEXT_CARD`（默认开）。见 `docs/deskcore.md` §3.47。
+> **2026-12-01 · 项目背景卡（D-193）**：新建项目时模型问一次有没有这个项目的 brief / 产品资料 / 策略方向，有就原样交给新工具 **`project_context`**（存进 `project_context` 表，`migrations/024`）；三省六部的 worker 在后台整理成这个项目的背景卡，以后打开项目 `stable` 里就带着它（项目规则 ≥ 10 条、或者 `open_project` 回包放了全版就太长时用精简版），发给馆员的只多一行品类和人群的词表词（2027-02-08 之前只给没接 TV 的项目；`DESKCORE_CONTEXT_LIBRARIAN` **默认关**，TV 的成熟度 #4（别的客户的卡只给结构，D-191）上线后设 =1）。写作台仍然一次模型都不调；协议没动。卡进简报的开关 `DESKCORE_CONTEXT_CARD` **默认关**（影子试跑过目之后设 =1；关着时资料照存）。见 `docs/deskcore.md` §3.47。
 
 > **2026-10-19 · D-120 写手侧改版**（写作台工具面以这一段为准，下面表格里的旧行保留作历史）：
 > - 写完过 `check_drafts` 就调 **`score_drafts`**：存档（指纹、销角度、底稿）+ Jev 参考分（满分 100，每篇最多 3 条修改建议），**不拦交付**。`commit_drafts` 是它的旧名，过渡期保留。2026-11-10 起同一批里的重复说法和正文里混进来的版式残留带 `draft_checks`（先改再交）、开头一样的带 `batch_hints`（只提示），见 `docs/deskcore.md` §3.21。

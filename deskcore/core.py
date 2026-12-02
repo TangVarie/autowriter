@@ -564,7 +564,8 @@ def _patterns_usage_for(project_id, user_id, k: int) -> str:
 #     (缓存键、并到同一次选卡的键都不变); 进程重启过、或者 W-62 的开关关着又过了 10 分钟, borrow_lessons 那一次就不带这一行;
 #   · 存档那一行指标里记这一场简报里的卡是哪一版、哪一档(_commit_side_meta 的 context 块), 只有版本号和档位; 最近那次
 #     简报没带卡(退掉了、不合格了、开关关了)就清掉, 不拿旧的充数;
-#   · 两个开关: DESKCORE_CONTEXT_CARD(默认开; =0 简报不带卡, 和这一节之前一字不差), DESKCORE_CONTEXT_LIBRARIAN(**默认关**,
+#   · 两个开关: DESKCORE_CONTEXT_CARD(**默认关**, 12-02 定: 影子试跑期间三省六部照样整理、负责人先过目, 卡不进简报;
+#     =1 才带, 关着时和这一节之前一字不差; 存资料不受它管), DESKCORE_CONTEXT_LIBRARIAN(**默认关**,
 #     =1 才给馆员那一行): 那一行会让同品类的卡多借一些, 前提是成熟度计划 #4(别的客户的卡只给结构, D-191)已经在 TV 上线 ——
 #     TV 那边的事写作台看不见, 所以默认关着, 负责人确认 #4 上线了再打开。
 #   · 写作台一次模型都不调, 这里也不。读挂了只记异常类型, 简报照给。
@@ -586,7 +587,8 @@ def _switch_on(name: str, default: str = "1") -> bool:
 
 
 def context_card_on() -> bool:
-    return _switch_on(CONTEXT_CARD_ENV)
+    """卡进简报的开关, **默认关**(12-02): 影子试跑期间卡照样整理、负责人先过目, 设 =1 部署一次才进简报。"""
+    return _switch_on(CONTEXT_CARD_ENV, "0")
 
 
 def context_librarian_on() -> bool:
@@ -830,6 +832,8 @@ CONTEXT_DIRECTION_ONLY_NOTE = "策略方向收到{n}字，背景卡几分钟后�
 # new_direction)
 CONTEXT_DUPLICATE_DIRECTION_NOTE = ("这一段资料之前已经收到过了，不用再贴；这次给的策略方向（{n}字）记下了，背景卡几分钟后按它重新整理，"
                                     "以后打开这个项目会带上；这一场照用户说的方向写。")
+# 卡进简报的开关还关着(影子试跑, 12-02): 资料照存, 回给写手的那句话照实说卡要过一阵才带
+CONTEXT_TRIAL_TAIL = "（背景卡还在试运行：整理好之后负责人先过目，过一阵才会带进简报。）"
 
 
 def project_context(client, project_id: str, *, materials: str = "", direction: str = "",
@@ -879,6 +883,8 @@ def project_context(client, project_id: str, *, materials: str = "", direction: 
         if r.get("dropped"):
             out["dropped_parts"] = r["dropped"]
             out["note"] += CONTEXT_DROPPED_TAIL.format(n=r["dropped"])
+        if not context_card_on():
+            out["note"] += CONTEXT_TRIAL_TAIL
         return out
 
     try:

@@ -54,7 +54,8 @@ def fresh(monkeypatch):
     monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
     monkeypatch.setattr(config, "RULE_COMPILE_AUTO", False)
     monkeypatch.setattr(core, "flywheel_arm", lambda pid, uid, **kw: "patterns")
-    monkeypatch.delenv(core.CONTEXT_CARD_ENV, raising=False)
+    # 卡进简报的开关默认关(12-02, 影子试跑); 这里的用例大多要看它开着时的样子, 默认关着的单独测
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
     # 给馆员那一行的开关默认关(前提是 TV 的成熟度 #4 上线, D-191); 这里的用例大多要看它开着时的样子, 关着的单独测
     monkeypatch.setenv(core.CONTEXT_LIBRARIAN_ENV, "1")
     monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 20, 6, tzinfo=timezone.utc))
@@ -133,7 +134,7 @@ def test_without_a_card_the_brief_is_byte_identical(monkeypatch, librarian, how)
     baseline = _strip_volatile(_brief(_client(system_prompt=SYNTHETIC_PROMPT)))
     assert "context" not in baseline["counts"]
     assert baseline["stable"] == memory._PROMPT_INJECTION_GUARD + "\n\n" + SYNTHETIC_PROMPT
-    monkeypatch.delenv(core.CONTEXT_CARD_ENV)
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
     core._ctx_memo.clear()
     if how == "no_rows":
         c = _client(system_prompt=SYNTHETIC_PROMPT)
@@ -663,6 +664,27 @@ def tool_client(monkeypatch):
     c = _client()
     monkeypatch.setattr(core, "sb", lambda: c)
     return c
+
+
+def test_card_switch_is_off_by_default_and_the_tool_says_the_card_is_on_trial(monkeypatch, tool_client):
+    """12-02: 卡进简报的开关默认关(影子试跑: 三省六部照样整理, 负责人先过目)。关着时资料照存, 回给写手的话照实说卡要过一阵才带。"""
+    monkeypatch.delenv(core.CONTEXT_CARD_ENV)
+    assert core.context_card_on() is False
+    out = tools.project_context(PID, materials="栖木课堂的课程资料。", _user_id=ME)
+    assert out["status"] == "queued" and len(tool_client.rows["project_context"]) == 1
+    assert out["note"].endswith(core.CONTEXT_TRIAL_TAIL)
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
+    out = tools.project_context(PID, materials="栖木课堂的第二段资料。", _user_id=ME)
+    assert core.CONTEXT_TRIAL_TAIL not in out["note"]
+
+
+def test_default_off_brief_is_byte_identical_even_with_a_ready_card(monkeypatch):
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "0")
+    want = _strip_volatile(_brief(_client(system_prompt=SYNTHETIC_PROMPT)))
+    monkeypatch.delenv(core.CONTEXT_CARD_ENV)
+    core._ctx_memo.clear()
+    got = _strip_volatile(_brief(_client(system_prompt=SYNTHETIC_PROMPT, ctx=[_ctx_row(1, "ready", card())])))
+    assert got == want and "context" not in got["counts"]
 
 
 def test_tool_stores_a_paste_and_answers_with_numbers_only(tool_client, caplog):
