@@ -163,10 +163,15 @@ TV_CATEGORY_BY_EXT: dict[str, str] = {
 
 def context_category_hint(project) -> dict | None:
     """背景卡那一版的品类线索: 品牌表认出的外部品类换成 TV 品类词, ``{"tv": 品类词, "basis": "brand"}``; 认不出是 None
-    (这一列空着)。TV 项目映射那一档三省六部自己读(tv_project_map), 比这一列优先, 这里不写。"""
-    ext = external_category(project)
-    tv = TV_CATEGORY_BY_EXT.get(ext) if ext else None
-    return {"tv": tv, "basis": "brand"} if tv else None
+    (这一列空着)。TV 项目映射那一档三省六部自己读(tv_project_map), 比这一列优先, 这里不写。
+
+    口径同 TV librarian/tiers.py 的 resolve_category(品牌表那一步): 命中的每个外部品类都换得出词、换出来只有一个词才算;
+    命中两个品类、换出两个不同的词(比如两家的联名)就不给线索 —— 表里的先后不算数, 让三省六部往下走模型猜的那一档
+    (复审 12-02: 原来取表里靠前的那个, 红线基线会照它挑)。"""
+    words = [TV_CATEGORY_BY_EXT.get(c) for c in external_categories(project)]
+    if not words or not all(words) or len(set(words)) != 1:
+        return None
+    return {"tv": words[0], "basis": "brand"}
 
 
 def registered_brands() -> tuple[str, ...]:

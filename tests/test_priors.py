@@ -491,6 +491,11 @@ def test_context_category_hint_maps_the_brand_table_to_tv_words():
     assert priors.context_category_hint({"brand": "", "name": "Hatherine痘痘贴"}) == {"tv": "个护", "basis": "brand"}
     assert priors.context_category_hint({"brand": "某家电", "name": "x"}) is None
     assert priors.context_category_hint(None) is None
+    # 同 TV tiers 的品牌表那一步: 命中两个品类、换出两个不同的词不给线索(表里的先后不算数); 换出同一个词照给
+    assert priors.context_category_hint({"brand": "途鸽", "name": "途鸽x西屋 联名"}) is None
+    assert priors.context_category_hint({"brand": "力克雷", "name": "力克雷 sportsix 联名"}) is None
+    assert priors.context_category_hint({"brand": "百健士", "name": "百健士 sportsix 联名"}) == \
+        {"tv": "保健品", "basis": "brand"}
 
 
 def test_ref_last_used_reads_the_draw_block():
