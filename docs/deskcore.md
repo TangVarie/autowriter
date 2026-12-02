@@ -2899,7 +2899,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **字段和叫法。** 每篇 draft 可选的 `cover_text`：一行字，要和标题不一样。给人看的叫法只有一处常量 `delivery.COVER_LABEL = "封面文案"`：交付稿的表头、一篇一段那一行的开头、页面上那一行和按钮、飞书表的列名都用它。读法也只有一处 `delivery.cover_of`：去首尾空白、`\r\n` 统一成 `\n`；没传、`null`、空的、不是字符串的都当没有。
 
-**存在哪。** 和话题、评论、方向一样进 `batches.params.delivery_parts`（`core.DELIVERY_FIELDS` 多一项，不加迁移、不加环境变量）：存档时记；改稿重存时并进原来那一批——没有交付模板的项目这次没传的沿用上一版记的（同 §3.29 的沿用），有模板的项目和 `tags` / `comments` 一样改稿时要再传一遍；改稿时拼回整批、页面、导出都从这一份读。不进 `versions`，**不发给 judge**（`tests/test_delivery.py` 发给 judge 的那一条钉着）。
+**存在哪。** 和话题、评论、方向一样进 `batches.params.delivery_parts`（`core.DELIVERY_FIELDS` 多一项，不加迁移、不加环境变量）：存档时记；改稿重存时并进原来那一批——没有交付模板的项目这次没传的沿用上一版记的（同 §3.29 的沿用；沿用下来的这次回包也看得见：`commit_drafts` 把它并进一份稿子副本交给代码查规则、`next_step` 那两句、指标和跨项目检查，存档和 judge 不动），有模板的项目和 `tags` / `comments` 一样改稿时要再传一遍；改稿时拼回整批、页面、导出都从这一份读。不进 `versions`，**不发给 judge**（`tests/test_delivery.py` 发给 judge 的那一条钉着）。
 
 **出来的样子。** 一篇都没带时，所有输出和原来一字不差：交付稿、页面、导出的行、`score_drafts` 的回包和 `next_step`、`batch_metrics`、`check_rules` 的回包（测试逐样钉着）。带了的时候：
 
@@ -2907,9 +2907,9 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 - 一篇一段：带了的那篇第一行是 `封面文案：…`，在 `【标题】` 前面。`tvlink.parse_raw` 只认 `【标题】` / `【正文】`，拆出来的标题、正文和没有这一行时一样；
 - 笔记那一格（`post`）不变；`delivery.rows` / `plain_rows` 每行多一个 `cover`（没有是 `""`）；
 - `delivery.problems` 多三种：`cover_text` 不是字符串（没拼进去）、里面带着 `【标题】` / `【正文】`、和标题一样（去掉空白之后比）——最后这种报「封面文案和标题一样，要换一句」；
-- 没有交付模板的项目：这一批有带的，`next_step` 里那句默认排法后面多一句（在【标题】上面单独一行写「封面文案：」）；
+- 没有交付模板的项目：这一批有带的（改稿没传、沿用上一版的也算），`next_step` 里那句默认排法后面多一句（在【标题】上面单独一行写「封面文案：」）；
 - 排好版的页面：标题上面一行（`_chrome` 画的，拖选一篇贴进飞书时带不走），旁边一个「复制封面文案」按钮（`data-kind="cover"`）；「复制全部笔记」照旧只收每篇的笔记；这一行的样式只在有一篇带时才加进页面；
-- `batch_metrics.meta.cover_text`：这次存进去的几篇里带了几篇，0 篇不记。
+- `batch_metrics.meta.cover_text`：这次存进去的几篇里带了几篇（没有模板的改稿沿用的也算），0 篇不记。
 
 **哪些检查看它，哪些不看。**
 
@@ -2928,7 +2928,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **和 TV 读封面图上的字（I-38）是什么关系。** 不是重复：写作台这一格是发之前的**建议**（写手和模型定下的那一行字），TV 的 I-38 是发出去之后从**真的封面图**上读出来的字。两样以后可以对一对（建议的那行字用上没有、改成了什么），这次不做。
 
-**回归**：`tests/test_cover_text.py`——`cover_of` 的口径；没带时交付稿钉死的字面值、带空的和没带一样；表格最后一列和转义、一篇一段的第一行和 `parse_raw`；`post` 不变；三种 problems；四种规则各看不看它、`PARTS` 和 `record_rule` 的 where 不变；跨项目检查；`score_drafts` 没带时 `next_step` / 指标 / 交付稿不变、带了只多那一两句、`rule_checks` 报 `cover`；没有模板的改稿沿用、有模板的要再传；页面没带时逐字节一样、带了的那一行和按钮、转义、拖选带不走；`check_rules` 读到了查、读不了回包不变、不知道 batch 不多查库、改稿复查记数；导出有这一列写、没带还是七列、没有这一列 / 不是文本 / 正文列同名时行照建并照实说一句、`dry_run`、幂等键和台账不变；工具说明。`tests/test_delivery.py` 发给 judge 的那一条加了 `cover_text`，`tests/test_viewpage.py` 每行多一个 `cover`。
+**回归**：`tests/test_cover_text.py`——`cover_of` 的口径；没带时交付稿钉死的字面值、带空的和没带一样；表格最后一列和转义、一篇一段的第一行和 `parse_raw`；`post` 不变；三种 problems；四种规则各看不看它、`PARTS` 和 `record_rule` 的 where 不变；跨项目检查；`score_drafts` 没带时 `next_step` / 指标 / 交付稿不变、带了只多那一两句、`rule_checks` 报 `cover`；没有模板的改稿沿用、有模板的要再传；没有模板的改稿没传时沿用的那一份回包里照样查、照样说、照样记数，传了空的就清掉；页面没带时逐字节一样、带了的那一行和按钮、转义、拖选带不走；`check_rules` 读到了查、读不了回包不变、不知道 batch 不多查库、改稿复查记数；导出有这一列写、没带还是七列、没有这一列 / 不是文本 / 正文列同名时行照建并照实说一句、`dry_run`、幂等键和台账不变；工具说明。`tests/test_delivery.py` 发给 judge 的那一条加了 `cover_text`，`tests/test_viewpage.py` 每行多一个 `cover`。
 
 ## 4. 接入
 

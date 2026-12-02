@@ -282,6 +282,53 @@ def test_a_template_less_revision_keeps_the_cover_a_template_revision_passes_it_
     assert again["delivery"]["text"].startswith(f"{LABEL}：{COVER}\n【标题】")
 
 
+BAD_COVER = "封面上有示例禁词和示例专属词"
+
+
+def _revise(first_extra: dict, again_extra: dict):
+    """没有模板的项目: 先存一篇, 再改稿重存一次。回 (改稿那次的回包, 那一行 batch_metrics.meta, 新版记的那一份)。"""
+    c = desk_client(memories=[_rule(1, "forbidden_word", {"words": ["示例禁词"]})])
+    c.rows["projects"].append({"id": "proj-other", "name": "示例项目乙", "brand": "示例品牌乙", "owner_id": ME,
+                               "default_params": json.dumps({"isolation_terms": ["示例专属词"]}, ensure_ascii=False)})
+    d = distinct_drafts(1, seed=47)[0]
+    first = core.commit_drafts(c, PROJ, [{**d, **first_extra}], user_id=ME)
+    _embed(c)
+    draft = {**d, "body": d["body"] + "后来补了一句。", "replaces_version_id": first["version_ids"][0], **again_extra}
+    sent = dict(draft)
+    out = core.commit_drafts(c, PROJ, [draft], user_id=ME)
+    assert out["replaced"] and draft == sent, "写手传的那份稿子不被改"
+    parts = c.rows["batches"][0]["params"][core.DELIVERY_PARTS_KEY]["parts"]
+    return out, c.rows["batch_metrics"][-1]["meta"], parts[out["replaced"][0]["version_id"]]
+
+
+def test_a_template_less_revision_that_keeps_the_cover_still_checks_and_mentions_it():
+    """改稿只传标题正文时沿用下来的封面文案, 存档、页面、导出里有, 这次回包也看得见: 查规则、那两句、记数、跨项目检查,
+    和把它再传一遍一样。"""
+    kept, meta, part = _revise({"cover_text": BAD_COVER}, {})
+    assert part[delivery.COVER_FIELD] == BAD_COVER
+    assert [(h["index"], h["where"], h["what"]) for h in kept["rule_checks"]] == [
+        (0, "cover", f"必须改: {LABEL}里有禁用词「示例禁词」")]
+    assert core.PLAIN_LAYOUT_COVER_NEXT_STEP in kept["next_step"] and core.COVER_NOT_JUDGED_NEXT_STEP in kept["next_step"]
+    assert meta[delivery.COVER_FIELD] == 1
+    assert [f["index"] for f in kept["project_isolation"]["flags"]] == [0]
+    passed, meta_p, _ = _revise({"cover_text": BAD_COVER}, {"cover_text": BAD_COVER})
+    assert (kept["next_step"], kept["rule_checks"], kept["project_isolation"]) == \
+        (passed["next_step"], passed["rule_checks"], passed["project_isolation"]), "沿用的和再传一遍的一样"
+    assert meta_p[delivery.COVER_FIELD] == 1
+
+
+def test_a_revision_without_a_cover_or_clearing_it_is_unchanged():
+    plain, meta0, part0 = _revise({}, {})
+    cleared, meta1, part1 = _revise({"cover_text": BAD_COVER}, {"cover_text": ""})
+    assert delivery.COVER_FIELD not in part0 and part1[delivery.COVER_FIELD] == "", "传了空的就清掉, 不沿用"
+    for out, meta in ((plain, meta0), (cleared, meta1)):
+        assert "rule_checks" not in out and out["project_isolation"]["flags"] == []
+        assert core.PLAIN_LAYOUT_COVER_NEXT_STEP not in out["next_step"]
+        assert core.COVER_NOT_JUDGED_NEXT_STEP not in out["next_step"]
+        assert delivery.COVER_FIELD not in meta
+    assert plain["next_step"] == cleared["next_step"]
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 4 · 排好版的页面
 # ══════════════════════════════════════════════════════════════════════

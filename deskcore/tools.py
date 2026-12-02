@@ -1821,7 +1821,7 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
         飞书里的 ``record_id``
       · missing_version_ids —— 【有才出现】点名了但没导的: 不属于这个项目, 或者还没存档
       · added_columns —— 【有才出现】表里原来没有、这次自动建好的稿件 ID 列
-      · cover_not_written —— 【有才出现】带封面文案的几篇, 封面文案没写进飞书(表里没有「封面文案」这一文本列; 有就写进
+      · cover_not_written —— 【有才出现】带封面文案的几篇, 封面文案没写进飞书(表里没有对应的那一列文本列; 有就写进
         去)。行照样建了, 照 message 说一句就行, 不用让用户做什么
       · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
       · next_step —— 接下来怎么做

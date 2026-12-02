@@ -5609,7 +5609,8 @@ def _delivery_fields(d: dict) -> dict:
 
 
 def _record_revised_parts(client, project_id: str, revised: dict[int, str], drafts: list[dict],
-                          minted_ids: dict[int, str], *, inherit_from: dict[int, str] | None = None) -> dict[str, str]:
+                          minted_ids: dict[int, str], *, inherit_from: dict[int, str] | None = None,
+                          kept_covers: dict[int, str] | None = None) -> dict[str, str]:
     """改稿挂上旧 item 的那几篇: 新的那一版的话题 / 评论 / 方向并进旧 batch 记的那一份(调用方持项目写锁, 同一 batch 不会
     并发改)。旧 batch 没记过的不补: 没有当初的顺序, 补了也拼不回整批。**不抛**: 记不上只是下次改同一批时退回只拼改过的几篇。
 
@@ -5617,6 +5618,9 @@ def _record_revised_parts(client, project_id: str, revised: dict[int, str], draf
     delivery.problems 提醒模型把三样再传一遍, 改稿常常只传标题正文; 照「传了哪样记哪样」记下来的是一份空的, 页面上这一篇的
     话题、评论、小标签就全没了, 「复制笔记」也少了话题那一行。所以这次没传的那几样沿用被替换的那一版记的; 传了的(包括传
     ``tags: []`` 清空)照这次的。有模板的项目不给: 那边页面要和 delivery.text 一字不差, 少传了由 delivery.problems 报。
+
+    ``kept_covers``(2026-12-02, §3.47): 给了就把这次没传 ``cover_text``、沿用上一版记的封面文案填进去(``{第几篇: 文案}``,
+    写进了存档的才填)。存档里有了它, 页面、导出、check_rules 都读得到; 调用方拿它让这次回包里的查规则、next_step、指标也看见。
 
     回 ``{旧 item: 它所在的 batch}``(查到多少回多少; 这一步本来就要查, 排好版的页面的链接跟着用, 不再多查一次)。"""
     of_item: dict[str, str] = {}
@@ -5632,10 +5636,16 @@ def _record_revised_parts(client, project_id: str, revised: dict[int, str], draf
             if not (isinstance(rec, dict) and isinstance(rec.get("parts"), dict)):
                 continue
             parts = {}
+            kept = {}
             for i in idxs:
                 prev = rec["parts"].get((inherit_from or {}).get(i))
-                parts[minted_ids[i]] = {**(prev if isinstance(prev, dict) else {}), **_delivery_fields(drafts[i])}
+                mine = _delivery_fields(drafts[i])
+                parts[minted_ids[i]] = {**(prev if isinstance(prev, dict) else {}), **mine}
+                if delivery.COVER_FIELD not in mine and delivery.cover_of(parts[minted_ids[i]]):
+                    kept[i] = parts[minted_ids[i]][delivery.COVER_FIELD]
             store.merge_batch_params(client, bid, {DELIVERY_PARTS_KEY: {**rec, "parts": {**rec["parts"], **parts}}})
+            if kept_covers is not None:
+                kept_covers.update(kept)
     except Exception:                                   # noqa: BLE001 — 增强项, 存档已经成了
         logger.warning("commit_drafts: 改稿的话题 / 评论 / 方向没记进原来那一批(project=%s), 下次改这一批时只拼改过的几篇",
                        project_id, exc_info=True)
@@ -5789,8 +5799,8 @@ PLAIN_LAYOUT_NEXT_STEP = ("这个项目没有交付模板。项目规则或简�
                           "这篇的最后, 和上面空一行, 一条一行, 每条前面的标签照项目规则的叫法(规则没说的用「读者：」「作者回复：」); "
                           "篇与篇之间空一行。不用表格, 标题和正文不加别的标记。")
 # 这一批有带封面文案的才接在上面那句后面(2026-12-02): 和有模板的项目一篇一段的排法同一个位置、同一个写法
-PLAIN_LAYOUT_COVER_NEXT_STEP = (f"带了 {delivery.COVER_FIELD} 的那几篇, 在【标题】那一行的上面单独一行写"
-                                f"「{delivery.COVER_LABEL}：」接封面文案; 没带的不写这一行。")
+PLAIN_LAYOUT_COVER_NEXT_STEP = (f"带了 {delivery.COVER_FIELD} 的那几篇(改稿时没传、沿用上一版的也算), "
+                                f"在【标题】那一行的上面单独一行写「{delivery.COVER_LABEL}：」接封面文案; 没带的不写这一行。")
 # 这一批有带封面文案的才说(2026-12-02, 只这一句): 参考分和 Jev 的规则题只看标题和正文
 COVER_NOT_JUDGED_NEXT_STEP = (f"参考分和 Jev 的规则题都看不到{delivery.COVER_LABEL}({delivery.COVER_FIELD}): 它们说到"
                               f"{delivery.COVER_LABEL}的(比如说没有封面字)不算数, 也不要为了这个把{delivery.COVER_LABEL}"
@@ -6189,7 +6199,8 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
        这一批哪一篇都不管的规则不查、不报、不数; 一篇都没标就和原来一字不差。
     3. 写法检查(2026-11-10, _draft_checks): 同一批里的重复说法和正文里混进来的版式残留(``out["draft_checks"]``)、开头一样的
        提示(``out["batch_hints"]``), 都是有才带。和合规检查、参考分分开算。
-    4. 封面文案(2026-12-02, §3.47): 存进去的几篇里有带 ``cover_text`` 的, 指标里记篇数, next_step 末尾多一句
+    4. 封面文案(2026-12-02, §3.47): 存进去的几篇里有带 ``cover_text`` 的(没有模板的项目改稿没传、沿用上一版的, commit_drafts
+       已经并进 ``drafts`` 的副本, 也算), 指标里记篇数, 代码查规则顺带查它, next_step 末尾多一句
        (COVER_NOT_JUDGED_NEXT_STEP; 没有模板的项目那句默认排法后面另接一句 PLAIN_LAYOUT_COVER_NEXT_STEP)。一篇都没带时一个字不变。
 
     几样都只是参考: 入库到这里已经成功了, 这一步任何失败都不许把它变成失败(同判定那一段的纪律)。
@@ -6641,11 +6652,13 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             # 2026-11-12: 每个项目都记(原来只在有交付模板时记), 见 DELIVERY_PARTS_KEY 上面那段。顺手拿回旧 item 各在哪个
             # batch: 排好版的页面的链接要带上它们(_view_batches)
             revised_batch_of: dict[str, str] = {}
+            kept_covers: dict[int, str] = {}            # 没有模板的改稿没传、沿用上一版的封面文案(§3.47), 下面回包要看见
             if replaced_ok:
                 revised_batch_of = _record_revised_parts(
                     client, project_id, replaced_ok, drafts, minted_ids,
                     inherit_from=(None if _has_delivery_template(project)
-                                  else {i: replace[i]["old_version_id"] for i in replaced_ok}))
+                                  else {i: replace[i]["old_version_id"] for i in replaced_ok}),
+                    kept_covers=kept_covers)
             lap = _lap(commit_parts, "replace_versions", lap)
 
             minted = {"batch_id": None, "versions": {}, "error": None}
@@ -7056,7 +7069,11 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 改稿重存、真存进去了的那几篇 → 它们挂的旧 item: 有它们就把原来那一整批拼回来(挂旧 item 半途失败的那篇也算, 写手要的是
     # 改过的这一版换在原位)
     # 排好版的页面的链接带哪几个 batch(2026-11-12): 改稿真挂上的旧 batch + 这次真建成了底稿的新 batch
-    post_meta = _delivery_and_rule_checks(client, project, project_id, user_id, drafts, sorted(inserted_idx), out,
+    # 封面文案(2026-12-02, §3.47): 没有模板的项目改稿没传、沿用上一版的那几篇, 存档、页面、导出里都有它; 查规则、next_step、
+    # 指标、跨项目检查看的是并上它的一份副本(存档和判定照旧用 drafts)。没有沿用的就是 drafts 本身
+    drafts_seen = ([{**d, delivery.COVER_FIELD: kept_covers[i]} if i in kept_covers else d
+                    for i, d in enumerate(drafts)] if kept_covers else drafts)
+    post_meta = _delivery_and_rule_checks(client, project, project_id, user_id, drafts_seen, sorted(inserted_idx), out,
                                           tactic=tactic,
                                           revised={i: replace[i]["item_id"] for i in sorted(inserted_idx) if i in replace},
                                           layers=draft_layers,
@@ -7101,7 +7118,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 不拆开的话一次等锁就把分位数带歪。
     isolation_started = time.monotonic()
     excluded = {drafts[i].get("version_id") or minted_ids.get(i) for i in inserted_idx}
-    out["project_isolation"] = _cross_project_shadow_bounded(client, project_id, user_id, drafts, vecs, excluded)
+    out["project_isolation"] = _cross_project_shadow_bounded(client, project_id, user_id, drafts_seen, vecs, excluded)
     out["elapsed_ms"] = _ms_since(started)
     out["phase_ms"] = {"lock_wait": lock_wait_ms, "commit": commit_ms, "delivery_rules": delivery_rules_ms,
                        "judge": judge_ms, "project_isolation": _ms_since(isolation_started), "total": out["elapsed_ms"]}
