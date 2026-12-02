@@ -25,7 +25,7 @@ payload 形状(写入时 ``normalize_check`` 校验; 读出来时 ``spec_of`` �
   max_len          {"max": N, "min": M, "where": "body"}   max / min 至少给一个; 字数去掉空白和 #话题 再数
 validator.py 的老形状({"target": X} / {"scope": "标题", "n": N} / {"pattern": P})读的时候也认。
 
-封面文案(2026-12-02, docs/deskcore.md §3.47): 稿子带 ``cover_text`` 时, where 含标题或正文的 forbidden_word 也查它, where
+封面文案(2026-12-02, docs/deskcore.md §3.48): 稿子带 ``cover_text`` 时, where 含标题或正文的 forbidden_word 也查它, where
 标题和正文都含的 forbidden_regex 也查它; required_phrase、max_len 不看它。命中的 where 报 ``"cover"``。``cover`` 不进
 ``PARTS``: record_rule 能写的 where、validator、Jev 编出来的检查都不认它, 这里只是顺带查。
 """

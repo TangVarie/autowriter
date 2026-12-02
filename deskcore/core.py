@@ -3322,7 +3322,7 @@ def _recheck_digest(results: list[dict]) -> dict:
     return out
 
 
-# check_rules 读封面文案的那一小份数(2026-12-02, §3.47): 读到几篇 / 没读成。只有后台的改稿复查放一个 dict 进来收(并进它那一行
+# check_rules 读封面文案的那一小份数(2026-12-02, §3.48): 读到几篇 / 没读成。只有后台的改稿复查放一个 dict 进来收(并进它那一行
 # batch_metrics); 写手调的那次没人收, 只有日志 —— 回包一个字不变。
 _COVER_METRICS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("deskcore_check_rules_cover", default=None)
 
@@ -3696,7 +3696,7 @@ def _cross_project_shadow(client, project_id, user_id, drafts, vectors, exclude_
     live = [p for p in projects if p is target or not project_archived(p)]
     archived_skipped = len(projects) - len(live)
     projects = live
-    # 封面文案(2026-12-02, §3.47)有才接在后面一起看: 别家的品牌名写在封面上一样是串了项目
+    # 封面文案(2026-12-02, §3.48)有才接在后面一起看: 别家的品牌名写在封面上一样是串了项目
     flags = [{"index": i, "markers": foreign_markers((d.get("title") or "") + "\n" + (d.get("body") or "")
                                                       + (("\n" + delivery.cover_of(d)) if delivery.cover_of(d) else ""),
                                                       target, projects)} for i, d in enumerate(drafts)]
@@ -5595,7 +5595,7 @@ BATCH_HINTS_NEXT_STEP = ("batch_hints 是这一批整体的写法提示(比如�
 # 这之前存的 batch、补录的、底稿转正的都没有这一份: 改它们的稿子时照旧只拼改过的几篇, 回包里 delivery.scope = this_call、
 # scope_fallback 说为什么; 页面上它们按每篇建的先后排(items.created_at: 一批里的 item 是照写手传的顺序一篇一篇建的)。
 DELIVERY_PARTS_KEY = "delivery_parts"
-# 封面文案(cover_text, 2026-12-02, docs/deskcore.md §3.47)同这三样: 不进 versions、不发给 judge, 跟着这一份记、拼、导
+# 封面文案(cover_text, 2026-12-02, docs/deskcore.md §3.48)同这三样: 不进 versions、不发给 judge, 跟着这一份记、拼、导
 DELIVERY_FIELDS = ("tags", "comments", "direction", delivery.COVER_FIELD)
 DELIVERY_SCOPE_WHOLE = "whole_batch"
 DELIVERY_SCOPE_THIS_CALL = "this_call"
@@ -5619,7 +5619,7 @@ def _record_revised_parts(client, project_id: str, revised: dict[int, str], draf
     话题、评论、小标签就全没了, 「复制笔记」也少了话题那一行。所以这次没传的那几样沿用被替换的那一版记的; 传了的(包括传
     ``tags: []`` 清空)照这次的。有模板的项目不给: 那边页面要和 delivery.text 一字不差, 少传了由 delivery.problems 报。
 
-    ``kept_covers``(2026-12-02, §3.47): 给了就把这次没传 ``cover_text``、沿用上一版记的封面文案填进去(``{第几篇: 文案}``,
+    ``kept_covers``(2026-12-02, §3.48): 给了就把这次没传 ``cover_text``、沿用上一版记的封面文案填进去(``{第几篇: 文案}``,
     写进了存档的才填)。存档里有了它, 页面、导出、check_rules 都读得到; 调用方拿它让这次回包里的查规则、next_step、指标也看见。
 
     回 ``{旧 item: 它所在的 batch}``(查到多少回多少; 这一步本来就要查, 排好版的页面的链接跟着用, 不再多查一次)。"""
@@ -6199,7 +6199,7 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
        这一批哪一篇都不管的规则不查、不报、不数; 一篇都没标就和原来一字不差。
     3. 写法检查(2026-11-10, _draft_checks): 同一批里的重复说法和正文里混进来的版式残留(``out["draft_checks"]``)、开头一样的
        提示(``out["batch_hints"]``), 都是有才带。和合规检查、参考分分开算。
-    4. 封面文案(2026-12-02, §3.47): 存进去的几篇里有带 ``cover_text`` 的(没有模板的项目改稿没传、沿用上一版的, commit_drafts
+    4. 封面文案(2026-12-02, §3.48): 存进去的几篇里有带 ``cover_text`` 的(没有模板的项目改稿没传、沿用上一版的, commit_drafts
        已经并进 ``drafts`` 的副本, 也算), 指标里记篇数, 代码查规则顺带查它, next_step 末尾多一句
        (COVER_NOT_JUDGED_NEXT_STEP; 没有模板的项目那句默认排法后面另接一句 PLAIN_LAYOUT_COVER_NEXT_STEP)。一篇都没带时一个字不变。
 
@@ -6207,7 +6207,7 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
     """
     meta: dict = {}
     picked = [drafts[i] for i in indices]
-    # 封面文案(2026-12-02, §3.47): 这次存进去的几篇里有几篇带。0 篇时回包、next_step、指标都和原来一字不差
+    # 封面文案(2026-12-02, §3.48): 这次存进去的几篇里有几篇带。0 篇时回包、next_step、指标都和原来一字不差
     covers = sum(1 for d in picked if delivery.cover_of(d))
     if covers:
         meta[delivery.COVER_FIELD] = covers
@@ -6652,7 +6652,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             # 2026-11-12: 每个项目都记(原来只在有交付模板时记), 见 DELIVERY_PARTS_KEY 上面那段。顺手拿回旧 item 各在哪个
             # batch: 排好版的页面的链接要带上它们(_view_batches)
             revised_batch_of: dict[str, str] = {}
-            kept_covers: dict[int, str] = {}            # 没有模板的改稿没传、沿用上一版的封面文案(§3.47), 下面回包要看见
+            kept_covers: dict[int, str] = {}            # 没有模板的改稿没传、沿用上一版的封面文案(§3.48), 下面回包要看见
             if replaced_ok:
                 revised_batch_of = _record_revised_parts(
                     client, project_id, replaced_ok, drafts, minted_ids,
@@ -7069,7 +7069,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 改稿重存、真存进去了的那几篇 → 它们挂的旧 item: 有它们就把原来那一整批拼回来(挂旧 item 半途失败的那篇也算, 写手要的是
     # 改过的这一版换在原位)
     # 排好版的页面的链接带哪几个 batch(2026-11-12): 改稿真挂上的旧 batch + 这次真建成了底稿的新 batch
-    # 封面文案(2026-12-02, §3.47): 没有模板的项目改稿没传、沿用上一版的那几篇, 存档、页面、导出里都有它; 查规则、next_step、
+    # 封面文案(2026-12-02, §3.48): 没有模板的项目改稿没传、沿用上一版的那几篇, 存档、页面、导出里都有它; 查规则、next_step、
     # 指标、跨项目检查看的是并上它的一份副本(存档和判定照旧用 drafts)。没有沿用的就是 drafts 本身
     drafts_seen = ([{**d, delivery.COVER_FIELD: kept_covers[i]} if i in kept_covers else d
                     for i, d in enumerate(drafts)] if kept_covers else drafts)
@@ -10553,7 +10553,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     拿不准 / 没判出来的每篇只有条数, 偏向没守住的拿不准按规则汇成最外层的 ``unsure_rules``(最多
     CHECK_RULES_MAX_UNSURE_RULES 条)。_recheck_digest 读的 ``counts`` / ``summary`` / ``violations[].rule_id`` 都还在。
 
-    5. 封面文案(2026-12-02, §3.47): 走到真查的那一步时, 从每版所在 batch 记的那一份里读 ``cover_text``(_version_covers):
+    5. 封面文案(2026-12-02, §3.48): 走到真查的那一步时, 从每版所在 batch 记的那一份里读 ``cover_text``(_version_covers):
        读到了, 代码检查顺带查它(同 score_drafts 的 rule_checks), next_step 末尾多一句 COVER_NOT_JUDGED_NEXT_STEP; Jev 的规则题
        照旧只发标题和正文。读不了只记日志, 回包一个字不变。后台的改稿复查(_revision_rule_recheck)另收一份数: 读到几篇
        (``cover_text``)或没读成(``cover_text_read_failed``), 跟着进那一行 batch_metrics(_COVER_METRICS)。
@@ -10779,7 +10779,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
             out["next_step"] += _check_rules_remaining_step(rest)
         return out
 
-    # ── 封面文案(2026-12-02, §3.47): 版本行里没有, 从每版所在 batch 记的那一份里读(parts[version_id].cover_text)。读不到当
+    # ── 封面文案(2026-12-02, §3.48): 版本行里没有, 从每版所在 batch 记的那一份里读(parts[version_id].cover_text)。读不到当
     #    没有: 只记日志(和 metrics), 回包、next_step 一个字不变; 读到了才让代码检查顺带查它、next_step 多一句 ──
     covers = _version_covers(client, project_id, {vid: (found.get(vid) or {}).get("batch_id") for vid, _ in targets})
     sink = _COVER_METRICS.get()
