@@ -2959,7 +2959,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 - 列名不能叫「作者」：linkcheck 的新表模板里已经有一列「作者」，是单选，记的是发帖的账号。
 - **名字也会进 truth-vault 的库。** TV 夜跑读的就是导出写进去的那张表（§3.45 的正文列就是 TV 读正文的那一列）。表里没声明的列，TV 把值原样收进 `notes.raw_extra._undeclared`、行照常入库（D-055），所以这一格填上之后的下一次夜跑，名字就在 TV 的 `notes` 里，映不映射都一样。TV 那边声明这一列之前，只要表里有一行填了这一格，这个项目的每次夜跑都会报一条「运营新加了 N 个未声明列」的警告，里面有「撰稿人」；哪一轮核心列没读到，它也会列在「是不是改了名」的候选里。这两样是预料之中的，不影响同步。要让它不再报，得在 TV 的 mapping 里把这一列声明掉（丢掉，还是特意放进 `raw_extra`，TV 那边定）：这是 TV 的一条待办，这次没改 TV。
 
-**负责人怎么配。** 在每张导出目标表里加一列**多行文本**，列名逐字是「撰稿人」；核一遍 `DESKCORE_KEYS` 里每一行的 `name` 是团队里对她的叫法。别的不用配：不加迁移、不加环境变量。
+**负责人怎么配。** 在每张导出目标表里加一列**多行文本**，列名逐字是「撰稿人」；核一遍 `DESKCORE_KEYS` 里每一行的 `name` 是团队里对这位写手的叫法。别的不用配：不加迁移、不加环境变量。
 
 **回归**：`tests/test_export_to_feishu.py` 第 13 节——有这一列每行写名字、七列之外只多这一格、`message` 和原来的字面值一样；没有这一列 / 日期 / 人员 / 单选时行照建、只说一句、不建列不改类型；正文列同名不盖；没名字（空的、全是空白、`default`、`dev`）不写、台账照旧；占位名和 `identity` 对得上；`dry_run` 两种；幂等键和台账不随这一格变；飞书认出同一批（`already_submitted`）时回包不提这一格、日志记 `writer=-`；建行失败时名字不进日志和回包；和封面文案一起时各按各的、两句的先后。第 9 节「念给写手的话里没有命令」那一条把 `COVER_WHY` / `WRITER_WHY` 也查上了，禁词多了「调用者」；第 10 节工具层和 REST 那两条加查了这一格写的是钥匙的名字（调用方传的 `_caller_name` 进不来）、没有名字时不写 `user` 前 8 位。
 
@@ -2974,7 +2974,7 @@ env：
 | 变量 | 必需 | 说明 |
 |---|---|---|
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | ✅ | service_role，绕 RLS |
-| `DESKCORE_KEYS` | 生产必需 | `{"k-xxx": {"user_id": "<团队身份的 uuid>", "name": "Ziao"}}`。钥匙一人一把，`user_id` 全填团队身份（2026-11-02 D-136）；加写手就加一行，见 runbook「加一个写手」。`name` 是给人看的备注：台账、留痕里记它，导出到飞书时表里有「撰稿人」这一列文本列的也写它（§3.49），所以填团队里对她的叫法 |
+| `DESKCORE_KEYS` | 生产必需 | `{"k-xxx": {"user_id": "<团队身份的 uuid>", "name": "Ziao"}}`。钥匙一人一把，`user_id` 全填团队身份（2026-11-02 D-136）；加写手就加一行，见 runbook「加一个写手」。`name` 是给人看的备注：台账、留痕里记它，导出到飞书时表里有「撰稿人」这一列文本列的也写它（§3.49），所以填团队里对这位写手的叫法 |
 | `GOOGLE_API_KEY` | 强烈建议 | embedding。不设则查重降级为纯确定性 |
 | `LIBRARIAN_URL` / `LIBRARIAN_API_KEY` | 可选 | 借爆款经验卡；不设则 `open_project` 的 `lessons` 与 `borrow_lessons` 都返回空，`status` 为 `not_configured`，服务日志记 WARN。馆员回 200 但 `status` 是 `degraded` / `error`（TV 侧选卡失败）记 `error` 不记 `empty` |
 | `OPEN_PROJECT_BORROW_SEC` | 可选 | 默认 `15`（2026-10-30 起，原 10；最近冷借 14–18 秒），夹在 1–20。`open_project` 随简报借卡**最多等这么久**，而且不超过整次回包目标 `OPEN_PROJECT_RESPONSE_BUDGET_SEC`（20 秒，不开 env）扣掉借阅之前已用的时间和借阅之后几步的预留（`core.OPEN_PROJECT_TAIL_RESERVE_SEC`，2.5 秒）剩下的那段；到点先交简报（`lessons_status.status=timeout`，`detail` 里叫模型动笔之前用同样的参数调一次 `borrow_lessons`，命中缓存即回；只调一次，还没有就照常写）；借阅线程继续跑完，TV 那边照样写缓存。MCP 客户端只容忍 ~22 秒，超过的是整份简报连 P0 一起丢。`borrow_lessons` 工具有自己的等待上限（下一行；2026-11-11 之前等满 `LIBRARIAN_TIMEOUT_SEC`），2026-10-30 起也收 `extra_instructions`（它在馆员的缓存键里） |
