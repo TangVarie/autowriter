@@ -1570,7 +1570,7 @@ def test_the_app_secret_is_on_the_log_masking_list(monkeypatch):
 def test_nothing_said_to_the_writer_carries_an_engineering_instruction():
     """同 tests/test_writer_facing_text.py 的口径: 念给写手的话里没有命令、环境变量名、「运维」。"""
     forbidden = ("python -m", "deskcore.cli", "export-target", "运维", "工程侧", "服务端日志", "堆栈", "migrations/",
-                 "DESKCORE_", "app_token", "table_id", "tenant")
+                 "DESKCORE_", "app_token", "table_id", "tenant", "调用者")
     said = [v for k, v in vars(fx).items() if k.startswith("MSG_") or k.endswith(("_NEXT_STEP", "_WHY"))]
     texts = [t for v in said for t in (v.values() if isinstance(v, dict) else [v])]
     assert len(texts) > 20
@@ -1829,7 +1829,7 @@ def test_without_a_name_on_the_key_the_cell_stays_empty_and_the_ledger_is_as_bef
     db = _db()
     out = _export(db, batch_id=BATCH, by=by)
     assert out["status"] == "exported" and all(WRITER not in r["fields"] for r in fs.records)
-    assert out["writer_not_written"] == 3 and out["message"] == PLAIN + _writer_said("写作台这边没登记调用者的名字")
+    assert out["writer_not_written"] == 3 and out["message"] == PLAIN + _writer_said("写作台不知道这次是谁导出的")
     assert _ledger(db)[VERS[0]]["by"] == (by.strip() or f"user {ME[:8]}"), "台账照旧"
 
 
@@ -1868,6 +1868,19 @@ def test_the_idempotency_key_and_ledger_do_not_depend_on_the_writer_cell(fs):
     _export(without, batch_id=BATCH)
     assert fs.seen_tokens == token
     assert _ledger(with_cell) == _ledger(without), "台账一样(假飞书清空后行号从头编)"
+
+
+def test_when_feishu_recognises_the_batch_the_reply_and_log_say_nothing_about_the_writer_cell(fs, caplog):
+    """飞书按幂等键认出同一批、这次没建行(台账没了再导): 表里那一格是前一次建行时的样子, 回包不提它, 日志记 writer=-。"""
+    db = _db()
+    _export(db, batch_id=BATCH)                             # 表里没有这一列: 第一次照说一句
+    _batch(db)["params"].pop(fx.LEDGER_KEY)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        again = _export(db, batch_id=BATCH)
+    assert again["status"] == "already_submitted" and len(fs.records) == 3
+    assert "writer_not_written" not in again and WRITER not in again["message"]
+    assert "writer=-" in caplog.text and "writer=missing" not in caplog.text
 
 
 def test_a_failed_create_keeps_the_name_out_of_the_logs_and_the_reply(fs, caplog):

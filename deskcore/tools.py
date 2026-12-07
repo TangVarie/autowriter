@@ -1825,6 +1825,8 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
         去)。行照样建了, 照 message 说一句就行, 不用让用户做什么
       · writer_not_written —— 【有才出现】这次建的几行「撰稿人」那一格没填(表里没有这一列文本列, 或者写作台没登记调用者
         的名字)。行照样建了, 照 message 说一句就行, 不用让用户做什么
+      · would_write_writer / would_write_cover —— 【dry_run 才有; 后一个是要导的里有带封面文案的才有】真导出时会不会填
+        「撰稿人」那一格 / 写封面文案(true / false); 不会的同样带 writer_not_written / cover_not_written
       · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
       · next_step —— 接下来怎么做
     同一版重复导出不会重复建行: 之前导过的跳过, message 里会说。飞书里已有的行写作台不改不删: 一篇稿子导出之后又改过重存

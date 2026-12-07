@@ -296,7 +296,7 @@ COVER_WHY = {"missing": "表里没有这一列", "not_text": "表里这一列不
 # 不叫谁手填; 不带名字。{why} 取 WRITER_WHY
 MSG_WRITER_NOT_WRITTEN = "这 {n} 行的「" + WRITER_COLUMN + "」没填（{why}）。"
 MSG_WRITER_DRY_NOT = "这 {n} 行的「" + WRITER_COLUMN + "」不会填（{why}）。"
-WRITER_WHY = {**COVER_WHY, "no_name": "写作台这边没登记调用者的名字"}
+WRITER_WHY = {**COVER_WHY, "no_name": "写作台不知道这次是谁导出的"}
 
 
 def _fail(status: str, message: str, *, next_step: str | None = None, **extra) -> dict:
@@ -807,9 +807,10 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             entry["via"] = via
         entries.setdefault(p["bid"], {})[p["vid"]] = entry
     ledger_ok = _record_ledger(client, pid, entries, t8)
+    # writer=: 飞书认出同一批、这次没建行的记 -(表里那一格是前一次建行时的样子, 和这一次的原因无关; 回包同样不提)
     logger.info("export_to_feishu: 导出 (project=%s user=%s created=%d skipped=%d missing=%d added_columns=%d via=%s "
                 "ledger=%s writer=%s)", pid[:8], str(user_id)[:8], len(todo), len(done), len(missing), len(added),
-                via or "create", "ok" if ledger_ok else "failed", writer_why or "ok")
+                via or "create", "ok" if ledger_ok else "failed", "-" if via else writer_why or "ok")
     rid_of = {p["vid"]: rid for p, rid in zip(todo, record_ids)}
     if via is None:
         message = (f"已把 {len(todo)} 篇导进「{name}」的飞书表: 一篇一行, 正文在「{col}」那一列, 每行都带稿件 ID。"
