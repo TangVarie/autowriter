@@ -460,6 +460,60 @@ def test_a_lag_fill_after_the_repoint_does_not_hide_a_content_link():
         assert core.tv_sync(c, TV, recheck_repointed="dry")["drift"]["repoint_selected"] == 0
 
 
+def _failing_clear(monkeypatch, *, commit=False):
+    """撤回 RPC 抛错; commit=True: 库里真清了、客户端才超时(提交了却报错)。"""
+    real = store.tv_clear_lineage
+
+    def boom(client, links):
+        if commit:
+            real(client, links)
+        raise RuntimeError("synthetic: clear lineage timed out")
+    monkeypatch.setattr(store, "tv_clear_lineage", boom)
+    return real
+
+
+def test_a_failed_clear_keeps_a_link_picked_by_its_sync_mark_eligible(monkeypatch):
+    """补过 lag(updated_at 晚于改指)、只靠回填标记挑出来的按内容对照: apply + --write-tv 那晚撤回失败, 回填标记不能先被清掉,
+    不然明晚两个条件都不成立, 字又没变, 它就一直连在错的那版上(codex review on aw#197)。"""
+    c, notes = _content_fixture()
+    D._link(c, "n1")["updated_at"] = AFTER_RP
+    real = _failing_clear(monkeypatch)
+    out = core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    assert out["drift"]["clear_error"] and out["drift"]["deferred"] == 1 and out["drift"]["repoint_moved"] == 0
+    l = D._link(c, "n1")
+    assert (l["version_id"], l["synced_to_tv_at"]) == ("v2", OLD_UPD), "没挪成: 回填标记原样留着"
+    monkeypatch.setattr(store, "tv_clear_lineage", real)
+    dry = core.tv_sync(c, TV, recheck_repointed="dry", write_tv=True)
+    assert (dry["drift"]["repoint_selected"], dry["drift"]["repoint_would_move"]) == (1, 1), "dry 那晚还挑得出来"
+    assert D._link(c, "n1")["synced_to_tv_at"] == OLD_UPD
+    out = core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    assert out["drift"]["repoint_moved"] == 1 and D._link(c, "n1")["version_id"] == "v1"
+    assert D._lineage(notes, "n1") == ("v1", "i1")
+    # 靠 updated_at 挑出来的(没补过 lag)照旧先标没回填(W-34 的做法不变), 明晚照样挑得出来
+    c2, _ = _content_fixture()
+    _failing_clear(monkeypatch)
+    core.tv_sync(c2, TV, recheck_repointed="apply", write_tv=True)
+    assert D._link(c2, "n1")["synced_to_tv_at"] is None and D._link(c2, "n1")["version_id"] == "v2"
+    monkeypatch.setattr(store, "tv_clear_lineage", real)
+    assert core.tv_sync(c2, TV, recheck_repointed="dry")["drift"]["repoint_selected"] == 1
+
+
+def test_a_clear_that_committed_but_errored_is_moved_on_the_next_apply_night(monkeypatch):
+    """撤回在库里提交了、客户端却报错: TV 那两列空了, 对照没挪。回填标记还在, 中间 dry 那晚不把错的那版回填回 TV; 下一个 apply
+    夜还挑得出来, TV 里已经没有我们写的血缘, 不用再撤, 直接挪到对的那版、回填。"""
+    c, notes = _content_fixture()
+    D._link(c, "n1")["updated_at"] = AFTER_RP
+    real = _failing_clear(monkeypatch, commit=True)
+    core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    assert D._lineage(notes, "n1") == (None, None) and D._link(c, "n1")["version_id"] == "v2"
+    monkeypatch.setattr(store, "tv_clear_lineage", real)
+    core.tv_sync(c, TV, recheck_repointed="dry", write_tv=True)
+    assert D._lineage(notes, "n1") == (None, None), "dry 那晚不回填错的那版"
+    out = core.tv_sync(c, TV, recheck_repointed="apply", write_tv=True)
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_moved"]) == (1, 1)
+    assert D._link(c, "n1")["version_id"] == "v1" and D._lineage(notes, "n1") == ("v1", "i1")
+
+
 def test_a_dry_night_does_not_fill_lag_on_a_selected_link_so_apply_still_finds_it():
     """回填标记是空的(没回填过)、lag 也是空的按内容对照: dry 那晚要是补了 lag, updated_at 就推到改指之后, apply 那晚再也挑不出它
     (codex review on aw#197)。挑出来、这晚没定下来的不补 lag; 挪了的照常补。"""

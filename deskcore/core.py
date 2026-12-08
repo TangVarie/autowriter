@@ -12527,32 +12527,36 @@ def _repoint_selection(client, existing: dict, notes_by_id: dict) -> dict:
     早于改指 —— 补 lag 那一步(store.tv_links_set_lag)只改 lag_days 也推 updated_at, 不重对; tv_sync 每次重写对照都把
     synced_to_tv_at 清空、cron 的 --write-tv 当晚再标成「现在」, 所以它早于改指就是改指之后没重写过(12-01 途鸽那条 title_exact
     就是这样: 改指之后 5 个多小时补了 lag, updated_at 晚于改指, synced_to_tv_at 早 1,000 多小时)。补录的不回填、也不补 lag,
-    只看 updated_at。回 ``{"selected": frozenset, "error": str | None}``; audit_log 或对照的 updated_at 读不到就一条都不选、
-    记 error(这晚不重对, 别的照常)。"""
+    只看 updated_at。回 ``{"selected": frozenset, "by_synced": frozenset, "error": str | None}``(by_synced: 只靠回填标记
+    挑出来的, updated_at 不早于改指 —— 挪对照那一步不先把它们标成没回填, 见 tv_sync 撤回那段); audit_log 或对照的 updated_at
+    读不到就一条都不选、记 error(这晚不重对, 别的照常)。"""
     cand = sorted(nid for nid, l in existing.items()
                   if nid in notes_by_id and l.get("version_id") and l.get("match_kind") in _REPOINT_KINDS
                   and not _decision_pinned(l))
     if not cand:
-        return {"selected": frozenset(), "error": None}
+        return {"selected": frozenset(), "by_synced": frozenset(), "error": None}
     rows = store.tv_repoint_rows(client, cand)
     if rows is None:
         logger.warning("tv_sync: 改指重对读不到 truth_vault.audit_log, 这晚不重对")
-        return {"selected": frozenset(), "error": "读不到 truth_vault.audit_log"}
+        return {"selected": frozenset(), "by_synced": frozenset(), "error": "读不到 truth_vault.audit_log"}
     times = tvlink.repoint_times(rows)
     if not times:
-        return {"selected": frozenset(), "error": None}
+        return {"selected": frozenset(), "by_synced": frozenset(), "error": None}
     upd = store.tv_links_updated_at(client, sorted(times))
     if upd is None:
         logger.warning("tv_sync: 改指重对读不到对照的 updated_at, 这晚不重对")
-        return {"selected": frozenset(), "error": "读不到对照的 updated_at"}
-    sel = set()
+        return {"selected": frozenset(), "by_synced": frozenset(), "error": "读不到对照的 updated_at"}
+    sel, by_synced = set(), set()
     for nid, t in times.items():
         u = tvlink._as_dt(upd.get(nid))
         l = existing.get(nid) or {}
         s = tvlink._as_dt(l.get("synced_to_tv_at")) if l.get("match_kind") in _CONTENT_KINDS else None
-        if (u is not None and u < t) or (s is not None and s < t):
+        if u is not None and u < t:
             sel.add(nid)
-    return {"selected": frozenset(sel), "error": None}
+        elif s is not None and s < t:
+            sel.add(nid)
+            by_synced.add(nid)
+    return {"selected": frozenset(sel), "by_synced": frozenset(by_synced), "error": None}
 
 
 # ── 对照用的那一版对不上, 再对 item 存过的另一版(2026-11-26) ─────────────────────────────────────────
@@ -13767,6 +13771,7 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
     # AU-F02b: 改指之前配上的对照(只在带了 recheck_repointed 时读 audit_log)。按内容的那几条连着的版本不在索引里也要取正文
     rp = _repoint_selection(client, existing, notes_by_id) if recheck_repointed else None
     rp_sel: frozenset = rp["selected"] if rp else frozenset()
+    rp_by_synced: frozenset = rp["by_synced"] if rp else frozenset()
     rp_moves: set[str] = set()           # apply: 这晚排进 moved 的(补录的挪的时候不走底稿那一步, 见 _apply 的 hold_older)
     rp_decided: set[str] = set()         # apply: 重对过、定了不挪的(这晚照常补 lag; 没定下来的不补, 见 _tv_edit_diffs 的 hold_lag)
     linked_text = _linked_versions_outside_index(client, existing, notes, fp_now, known, rematch=rematch)
@@ -14091,7 +14096,10 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
                 # 先把这几条对照标成"没回填过"(review on aw#128): 撤回一提交, TV 就是 NULL 了; 之后挪对照那一步要是没落地
                 # (写库失败 / 进程被杀 / RPC 提交了但客户端超时), 第二天正文又改回来的话, 指纹不变、对照不重写, TV 就一直空着。
                 # 标过之后, 不管哪一步断, 回填都会把对照现在那一版补回去(只填 NULL, 安全)。
-                store.tv_links_mark_unsynced(client, [n.note_id for n, _ in need])
+                # AU-F02b 只靠回填标记挑出来的(rp_by_synced)不先标: 那个标记就是明晚再挑它的依据, 撤回失败时一清就再也挑不出来,
+                # 字又没变, 平时那条路也不重对(codex review on aw#197)。撤回提交了、挪没落地的, 明晚照样挑出来再挪, 撤回对不上
+                # 我们写的那一对, 记 clear_missed 要人看 —— 不会悄悄把旧版回填回去。
+                store.tv_links_mark_unsynced(client, [n.note_id for n, _ in need if n.note_id not in rp_by_synced])
                 cleared = store.tv_clear_lineage(client, [
                     {"note_id": n.note_id, "version_id": prev["version_id"], "item_id": prev.get("item_id")}
                     for n, prev in need])
