@@ -61,7 +61,7 @@ def _note(nid, title, body, days=2, **extra):
 
 def _client(notes, snaps, *, with_target=True, ledger=None, links=None):
     c = FakeClient(rows={
-        "projects": [{"id": P1, "name": "途鸽", "brand": "途鸽", "owner_id": ME,
+        "projects": [{"id": P1, "name": "TUGE", "brand": "TUGE", "owner_id": ME,
                       "calibration_notes": "", "tactics": "[]", "custom_roles": []}],
         "tv_project_map": [{"tv_project_id": TV, "project_id": P1, "ingest_target": with_target, "note": ""}],
         "batches": [{"id": "b1", "project_id": P1, "user_id": ME, "params": {"source": "deskcore"}}],
@@ -297,7 +297,7 @@ def test_short_posts_are_not_matched():
 
 def _desk(rows=None):
     return FakeClient(rows={
-        "projects": [{"id": P1, "name": "途鸽", "owner_id": WRITER, "calibration_notes": "",
+        "projects": [{"id": P1, "name": "TUGE", "owner_id": WRITER, "calibration_notes": "",
                       "tactics": "[]", "custom_roles": []}],
         "draft_fingerprints": [], "draft_snapshots": [], **(rows or {})})
 

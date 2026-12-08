@@ -1,6 +1,6 @@
 """tv-sync 每晚顺手补标题向量(2026-10-30 发布收尾复审)。
 
-sportsix 有一条有标题、没向量的指纹, 之后每一批 check_drafts / score_drafts 都报 ``semantic_degraded``(标题语义没比全);
+SPX 有一条有标题、没向量的指纹, 之后每一批 check_drafts / score_drafts 都报 ``semantic_degraded``(标题语义没比全);
 补它的 ``reembed`` 是运维命令, 没有任何东西排着跑。``tv-sync --all`` 是每晚的 cron(railway.cron.json), 本来就带着
 embedding 的 key, 同步完顺手补 —— core.reembed_after_sync。这里钉的是:
 
@@ -47,7 +47,7 @@ def embed_on(monkeypatch):
 
 def test_it_fills_titled_rows_across_projects_and_leaves_good_and_untitled_rows_alone(embed_on):
     c = FakeClient(rows={"draft_fingerprints": [
-        _fp("absent", P1, "缺向量的那条"),                                 # sportsix 那一条的形状
+        _fp("absent", P1, "缺向量的那条"),                                 # SPX 那一条的形状
         _fp("unattr", P2, "来路不明", vec=[0.1, 0.2]),
         _fp("stale", P2, "老模型", vec=[0.1, 0.2], model=OLD),
         _fp("good", P1, "好的", vec=[0.9, 0.1], model=CUR),
@@ -66,7 +66,7 @@ def test_it_fills_titled_rows_across_projects_and_leaves_good_and_untitled_rows_
 
 
 def test_a_healed_project_no_longer_reports_semantic_degraded(embed_on):
-    """补完那一行, 这个项目下一批查重就比全了 —— 这正是 sportsix 每批都报 degraded 的那件事。"""
+    """补完那一行, 这个项目下一批查重就比全了 —— 这正是 SPX 每批都报 degraded 的那件事。"""
     c = FakeClient(rows={
         "projects": [{"id": P1, "name": "示例运动", "brand": "示例", "owner_id": "u1", "calibration_notes": "",
                       "tactics": "[]", "custom_roles": []}],

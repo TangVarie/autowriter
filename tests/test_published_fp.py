@@ -47,7 +47,7 @@ def _fp_row(rid, vid, body, *, title=TITLE, days=0, user=WRITER, key=KEY):
 
 def _client(notes, *, draft=DRAFT, fps=None, links=None):
     c = FakeClient(rows={
-        "projects": [{"id": P1, "name": "sportsix", "brand": "sportsix", "owner_id": ME,
+        "projects": [{"id": P1, "name": "SPX", "brand": "SPX", "owner_id": ME,
                       "calibration_notes": "", "tactics": "[]", "custom_roles": []}],
         "tv_project_map": [{"tv_project_id": TV, "project_id": P1, "ingest_target": True, "note": ""}],
         "batches": [{"id": "b1", "project_id": P1, "user_id": WRITER}],

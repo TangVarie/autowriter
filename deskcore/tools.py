@@ -628,9 +628,9 @@ def borrow_lessons(project_id: str, tactic: str = "", draft_topic: str = "",
 # 写稿后
 # ══════════════════════════════════════════════════════════════════════
 
-# 11-02 owner 实测(西屋911gt, 16:14 北京): 开项目 → 发 5 张牌 → check_drafts 5 篇全过, 之后 score_drafts 一次都没调, 模型却跟
+# 11-02 owner 实测(XIWU型号B, 16:14 北京): 开项目 → 发 5 张牌 → check_drafts 5 篇全过, 之后 score_drafts 一次都没调, 模型却跟
 # 用户说「已存档并打分」, 报了 88 / 92 分和几条建议 —— 全是编的(库里 0 批、0 条 batch_metrics), 稿子也没先给用户看。和 10-28
-# 途鸽那轮(W-29 / W-38)同一个形状: 查完重就当交付了。docstring 里写了「交给用户之前调 score_drafts」, 但模型读的是返回值,
+# TUGE那轮(W-29 / W-38)同一个形状: 查完重就当交付了。docstring 里写了「交给用户之前调 score_drafts」, 但模型读的是返回值,
 # 所以把下一步写进返回值本身: 这几篇还没存、还没有分数和合规结论, 那些只在 score_drafts 的返回里。只改服务端说的话, 协议不动。
 CHECK_NEXT_STEP = ("这 {n} 篇还没存档, 也还没有参考分和合规结论 —— 那些只在 score_drafts 的返回里。下一步: 把要交付的这几篇"
                    "原样(同样的标题、正文、angle_key, 改稿的带同样的 replaces_version_id)交给 score_drafts, 再把它返回的交付稿"

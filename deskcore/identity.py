@@ -6,7 +6,7 @@ WorkBuddy / Claude Code 那边没有统一的用户身份可透传, 所以用最
 
 配置(二选一, 优先 DESKCORE_KEYS):
 
-  DESKCORE_KEYS='{"k-ziao-xxxx": {"user_id": "<uuid>", "name": "Ziao"},
+  DESKCORE_KEYS='{"k-owner-xxxx": {"user_id": "<uuid>", "name": "owner"},
                   "k-xiaoyu-yyy": {"user_id": "<uuid>", "name": "小鱼"}}'
 
   或单用户模式:

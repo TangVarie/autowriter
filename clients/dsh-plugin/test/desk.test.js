@@ -82,7 +82,7 @@ test('拦截：没开项目就拦发牌 / 查重 / 存档，旧名字也拦', ()
   assert.equal(gate(state, t('list_projects'), {}).kind, 'allow')
   assert.equal(gate(state, 'bash', {}).kind, 'allow')
 
-  observe(state, t('open_project'), { project_id: 'p1' }, { isError: false, value: { structuredContent: { project_name: '途鸽' } } })
+  observe(state, t('open_project'), { project_id: 'p1' }, { isError: false, value: { structuredContent: { project_name: 'TUGE' } } })
   assert.equal(gate(state, t('check_drafts'), { project_id: 'p1' }).kind, 'allow')
   // 别的项目还没开过，照样拦。
   assert.equal(gate(state, t('check_drafts'), { project_id: 'p2' }).kind, 'deny')

@@ -1,6 +1,6 @@
 """交闸这一刻把「你还挂着哪几个坐标」摆出来 —— 不依赖客户端的 skill 版本。
 
-2026-09-21 实查生产库, Hatherine痘痘贴:
+2026-09-21 实查生产库, HATHERINE痘痘贴:
 
   · 9-14 / 9-15 三次 ``draw_angles`` 共抽了 24 张牌, 一张没销账;
   · 9-21 04:01 另一场会话一次 ``commit_drafts`` 交了 7 篇 —— 七条指纹同一微秒
@@ -229,7 +229,7 @@ def test_debt_lookup_failure_never_turns_a_written_commit_into_an_error():
 # ══════════════════════════════════════════════════════════════════════
 # 4 · 带了 key、台账却对不上(W-31, 10-27)
 #
-# 10-26 sportsix: 发牌 20 张, 5 批存了 19 篇, 每篇都带 angle_key, 可一条都不在台账里(台账的 key 都是 20 位,
+# 10-26 SPX: 发牌 20 张, 5 批存了 19 篇, 每篇都带 angle_key, 可一条都不在台账里(台账的 key 都是 20 位,
 # 这 19 条是 7~8 位带下划线的编号 15 条、53 位的 4 条)。consume_angle 只记 warning, unattributed 只数没带 key 的,
 # 回包只有 consumed_angles < written —— 写手那边的 AI 一直不知道 key 是错的, 20 张牌一天后回了池子。
 #

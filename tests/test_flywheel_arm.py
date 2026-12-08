@@ -398,7 +398,7 @@ def test_tool_docs_explain_external_reference_cards():
 
 
 # ── 模型传回的臂和服务端借卡记的对不上: 以服务端为准 (W-31, 10-27) ──────────────────────────────
-# 10-26 sportsix: 那场借卡是 explore (TV 缓存键 `:explore`, 没给规律), 5 批里 4 批模型传回的是 patterns, 照单记成
+# 10-26 SPX: 那场借卡是 explore (TV 缓存键 `:explore`, 没给规律), 5 批里 4 批模型传回的是 patterns, 照单记成
 # patterns, 来源 brief —— 只有没传臂的那一批 (来源 borrow) 记对了。对照组被污染, 只能事后手工剔。
 
 def _commit_out(monkeypatch, **kw):

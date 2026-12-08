@@ -91,9 +91,9 @@ def test_someone_elses_project_with_the_same_name_does_not_block_me():
     查全库既拦错了人, 又等于把别人的项目名暴露给调用方 —— 那正是审计 COR-015
     堵掉的洞。
     """
-    sb = _client([{"id": "p-other", "name": "途鸽", "brand": "途鸽",
+    sb = _client([{"id": "p-other", "name": "TUGE", "brand": "TUGE",
                    "owner_id": OTHER}])
-    out = core.create_project(sb, "途鸽", brand="途鸽", user_id=ME)
+    out = core.create_project(sb, "TUGE", brand="TUGE", user_id=ME)
     assert out["created"] is True, "被别人的同名项目拦住了"
     assert out["project_id"] != "p-other"
 
@@ -103,10 +103,10 @@ def test_someone_elses_project_with_the_same_name_does_not_block_me():
 # ══════════════════════════════════════════════════════════════════════
 
 def test_same_name_returns_the_existing_one_instead_of_creating_a_twin():
-    sb = _client([{"id": "p-1", "name": "途鸽-D8", "brand": "途鸽",
+    sb = _client([{"id": "p-1", "name": "TUGE-D8", "brand": "TUGE",
                    "owner_id": ME}])
     before = len(sb.rows["projects"])
-    out = core.create_project(sb, "途鸽-D8", brand="途鸽", user_id=ME)
+    out = core.create_project(sb, "TUGE-D8", brand="TUGE", user_id=ME)
     assert out["created"] is False
     assert out["project_id"] == "p-1", "没把已有的那个还回去"
     assert len(sb.rows["projects"]) == before, "撞名了还是建了第二个"
@@ -114,32 +114,32 @@ def test_same_name_returns_the_existing_one_instead_of_creating_a_twin():
 
 
 def test_name_is_stripped_before_the_duplicate_check():
-    """前后空格不该骗过撞名检查 —— 「途鸽 」和「途鸽」是同一个项目。"""
-    sb = _client([{"id": "p-1", "name": "途鸽", "brand": "途鸽", "owner_id": ME}])
-    out = core.create_project(sb, "  途鸽  ", user_id=ME)
+    """前后空格不该骗过撞名检查 —— 「TUGE 」和「TUGE」是同一个项目。"""
+    sb = _client([{"id": "p-1", "name": "TUGE", "brand": "TUGE", "owner_id": ME}])
+    out = core.create_project(sb, "  TUGE  ", user_id=ME)
     assert out["created"] is False and out["project_id"] == "p-1"
 
 
 @pytest.mark.parametrize("existing, asked", [
-    ("Sportsix", "sportsix"),          # 库里首字母大写, 又建一个小写的
-    ("sportsix", "SPORTSIX"),          # 反过来, 且全大写
-    ("RIO轻享", "rio轻享"),             # 中英混排, 只有英文那半差大小写
-    ("途鸽 ", "途鸽"),                  # 库里那条带尾随空格(老工作台没 strip 就写进去了)
-    (" 途鸽", "途鸽 "),                 # 两边都带空格
+    ("Spx", "spx"),          # 库里首字母大写, 又建一个小写的
+    ("spx", "SPX"),          # 反过来, 且全大写
+    ("RIO某产品线", "rio某产品线"),             # 中英混排, 只有英文那半差大小写
+    ("TUGE ", "TUGE"),                  # 库里那条带尾随空格(老工作台没 strip 就写进去了)
+    (" TUGE", "TUGE "),                 # 两边都带空格
 ])
 def test_case_and_whitespace_do_not_create_a_twin(existing, asked):
     """**这是自审揪出的唯一真 bug。**
 
     原来的判据是服务端 ``.eq("name", name)``, 而 PG 的 ``=`` 对文本大小写敏感。
-    于是先建 ``Sportsix`` 再建 ``sportsix``, 第二次 ``created=True``, 库里两行,
+    于是先建 ``Spx`` 再建 ``spx``, 第二次 ``created=True``, 库里两行,
     **不报错**。零脏数据即可复现。
 
     代价不是多一行: 两个同名项目 = 两套互不可见的历史库, ``check_drafts`` 按
     project_id 比, 从此对这个方向永久失效 —— 而这恰恰是 create_project 的
     docstring 里承诺"同名不建第二个"要防的那件事, 被自己的判据破掉了。
 
-    空格那半同理: 老工作台的项目名输入框不 strip, 库里存着 ``"途鸽 "`` 时,
-    再建一个 ``"途鸽"`` 照样是两行。
+    空格那半同理: 老工作台的项目名输入框不 strip, 库里存着 ``"TUGE "`` 时,
+    再建一个 ``"TUGE"`` 照样是两行。
     """
     sb = _client([{"id": "p-1", "name": existing, "brand": "", "owner_id": ME}])
     before = len(sb.rows["projects"])
@@ -152,8 +152,8 @@ def test_case_and_whitespace_do_not_create_a_twin(existing, asked):
 
 def test_genuinely_different_names_still_get_created():
     """别矫枉过正: 只是长得像不算撞名, 否则新方向开不出来。"""
-    sb = _client([{"id": "p-1", "name": "途鸽-D1", "brand": "途鸽", "owner_id": ME}])
-    out = core.create_project(sb, "途鸽-D2", brand="途鸽", user_id=ME)
+    sb = _client([{"id": "p-1", "name": "TUGE-D1", "brand": "TUGE", "owner_id": ME}])
+    out = core.create_project(sb, "TUGE-D2", brand="TUGE", user_id=ME)
     assert out["created"] is True and out["project_id"] != "p-1"
 
 
@@ -170,9 +170,9 @@ def test_empty_name_is_refused():
 # ══════════════════════════════════════════════════════════════════════
 
 def test_same_brand_still_creates_but_surfaces_the_siblings():
-    """「途鸽」已经有 D-1..D-7, 再建一个多半是误操作 —— 但也可能是真要开新
+    """「TUGE」已经有 D-1..D-7, 再建一个多半是误操作 —— 但也可能是真要开新
     方向。只有人能判断, 所以给信息不拦。"""
-    rows = [{"id": f"p-{i}", "name": f"途鸽-D{i}", "brand": "途鸽",
+    rows = [{"id": f"p-{i}", "name": f"TUGE-D{i}", "brand": "TUGE",
              "owner_id": ME} for i in range(1, 8)]
     # ⚠️ 两条诱饵。没有它们的话, projects_with_brand 的 owner_id 和 brand
     # 两个过滤【删掉任意一个全仓测试都不红】—— 自审实测。这个函数持
@@ -180,14 +180,14 @@ def test_same_brand_still_creates_but_surfaces_the_siblings():
     rows += [
         # 别人名下的同品牌: 漏 owner 过滤 = 把别人的项目名和 project_id 交出去
         # (审计 COR-015 堵的正是这个)。
-        {"id": "p-other", "name": "途鸽-别人的内部方向", "brand": "途鸽",
+        {"id": "p-other", "name": "TUGE-别人的内部方向", "brand": "TUGE",
          "owner_id": OTHER},
-        # 自己名下的别的品牌: 漏 brand 过滤 = 给 RIO 建项目时列出七个途鸽兄弟,
+        # 自己名下的别的品牌: 漏 brand 过滤 = 给 RIO 建项目时列出七个TUGE兄弟,
         # 模型照着停下来问一个根本不存在的问题。
         {"id": "p-rio", "name": "RIO-破圈", "brand": "RIO", "owner_id": ME},
     ]
     sb = _client(rows)
-    out = core.create_project(sb, "途鸽-D8薪资谈判", brand="途鸽", user_id=ME)
+    out = core.create_project(sb, "TUGE-D8薪资谈判", brand="TUGE", user_id=ME)
     assert out["created"] is True
     names = {s["name"] for s in out["siblings"]}
     ids = {s["project_id"] for s in out["siblings"]}
@@ -204,8 +204,8 @@ def test_the_brand_lookup_really_filters_by_owner_in_the_query():
     只断结果的话, 将来有人把两条查询合成一句 ``.or_()``(store.py 的注释里正好
     邀请过这件事)照样绿 —— 假件把 ``.or_()`` 当无操作。
     """
-    sb = _client([{"id": "p-x", "name": "别人的", "brand": "途鸽", "owner_id": OTHER}])
-    core.create_project(sb, "途鸽-新方向", brand="途鸽", user_id=ME)
+    sb = _client([{"id": "p-x", "name": "别人的", "brand": "TUGE", "owner_id": OTHER}])
+    core.create_project(sb, "TUGE-新方向", brand="TUGE", user_id=ME)
     proj_queries = [c for c in sb.calls
                     if c["table"] == "projects" and c["op"] == "select"]
     assert proj_queries, "根本没查 projects"
@@ -295,7 +295,7 @@ def test_a_live_project_whose_name_differs_only_in_spelling_is_returned_with_a_c
 
 
 def test_a_live_spelling_namesake_wins_over_an_idle_one():
-    """复审 2026-10-30: 在用的「途鸽 D1」和暂时不用的「途鸽-D1」都在时, 回在用的那个(原来只找暂时不用的, 稿子会写进旧库)。"""
+    """复审 2026-10-30: 在用的「TUGE D1」和暂时不用的「TUGE-D1」都在时, 回在用的那个(原来只找暂时不用的, 稿子会写进旧库)。"""
     sb = _client([{"id": "p-idle", "name": "示例-D1", "brand": "示例", "owner_id": ME, "default_params": _IDLE},
                   {"id": "p-live", "name": "示例 D1", "brand": "示例", "owner_id": ME}])
     out = core.create_project(sb, "示例D1", brand="示例", user_id=ME)

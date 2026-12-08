@@ -22,7 +22,7 @@ def markers(project: dict) -> set[str]:
     if not isinstance(terms, list):
         terms = []
     out = {brand, name} | {normalize(t) for t in terms if isinstance(t, str)}
-    # A named product after its brand (e.g. Hatherine-痘痘贴) is also an explicit marker.
+    # A named product after its brand (e.g. HATHERINE-痘痘贴) is also an explicit marker.
     if brand and name.startswith(brand):
         suffix = name[len(brand):].strip(" -_/·:：")
         if re.fullmatch(r"[\u3400-\u9fff]{3,12}", suffix):

@@ -126,7 +126,7 @@ EXT_CATEGORY_BY_PROJECT: dict[str, tuple[str, ...]] = {
     "鼻炎": ("雷诺考特",),
     "运动补给": ("sportsix",),
     "术后营养": ("大象集团", "nucare"),
-    "求职留学": ("途鸽", "路觅"),       # 路觅 12-01 owner 定挂这里(TV D-189 补, W-69 ①): 发牌参考的是求职留学那一类帖
+    "求职留学": ("途鸽", "路觅"),       # LUMI 12-01 owner 定挂这里(TV D-189 补, W-69 ①): 发牌参考的是求职留学那一类帖
     # 2026-11-02 起 Jev 加抓的三个品类(TV D-138 / TangVarie/truth-vault#261 的书架表, 一字不差地对齐)
     "家居家电": ("西屋",),
     "个护": ("hatherine",),
@@ -647,8 +647,8 @@ def title_lift(gt, current: str | None, *, brand_ids=(), params: dict = PARAMS, 
     B_T(c) = (O_Br,c + 8)/(E_Br,c + 8); L_T(c) = (O_Pc + k·B_T(c))/(E_Pc + k) → 截 [0.6, 1.6]。没有全局 / 品类层:
     跨项目方向不一致(6 个项目问句占优, 8 个相反), 品类层把回测 AUC 拉到 0.45。
 
-    ⚠️ k 取 8 个期望成功数(PARAMS["ttl_project_k"]), 不是 §2.2 公式字面上的 60·r_P: 按 60·r_P(西屋 r≈5.4% 时
-    才 3.2)算, 西屋会是 L_T(Q)=0.67 / L_T(NQ)=1.54、P* 0.46、被带子托在 0.51; spec 自己的算例(L_T 0.91 / 1.16,
+    ⚠️ k 取 8 个期望成功数(PARAMS["ttl_project_k"]), 不是 §2.2 公式字面上的 60·r_P: 按 60·r_P(XIWU r≈5.4% 时
+    才 3.2)算, XIWU会是 L_T(Q)=0.67 / L_T(NQ)=1.54、P* 0.46、被带子托在 0.51; spec 自己的算例(L_T 0.91 / 1.16,
     P(疑问句)=0.60)和 §0、§6 的金标准用例都只有 k=8 才对得上。"""
     signal = signal or params["lift_signal"]
     br = [p for p in brand_ids if p != current]

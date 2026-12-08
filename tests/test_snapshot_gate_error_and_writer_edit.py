@@ -238,7 +238,7 @@ class _EditClient(FakeClient):
 
 def _rec_client():
     return _EditClient(rows={
-        "projects": [{"id": P1, "name": "途鸽", "owner_id": WRITER, "calibration_notes": "",
+        "projects": [{"id": P1, "name": "TUGE", "owner_id": WRITER, "calibration_notes": "",
                       "tactics": "[]", "custom_roles": []}],
         "draft_snapshots": [], "style_edits": [], "user_calibration_notes": []})
 
