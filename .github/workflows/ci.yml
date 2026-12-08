@@ -1572,6 +1572,10 @@ jobs:
                   # `autowriter` 本身会被当成一个裸表名 —— 以前没暴露, 是因为凡是
                   # 这么写的函数 search_path 里正好都有 autowriter, 断言碰巧通过。
                   stmt_bare = re.sub(r"\b[a-z_][a-z0-9_]*\.(?=[a-z_])", "@@", stmt)
+                  # 2026-12-08: `x IS DISTINCT FROM _project_id` 是比较, FROM 后面是参数不是表
+                  # (025 的两个函数)。不排的话参数名被当成够不着的裸表, 这一步对着一份没毛病的基线报红。
+                  # 换成 "<>" 再找表: 换成的字里不能再带 FROM(下面的正则 FROM 前面不要求词边界)。
+                  stmt_bare = re.sub(r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b", "<>", stmt_bare, flags=re.I)
                   refs = {t for t in re.findall(
                       r"(?:FROM|UPDATE|JOIN)\s+([a-z_][a-z0-9_]*+)(?!\s*\()", stmt_bare)}
                   # CTE 名(`WITH m AS (` / `, jbest AS (`)不是表, 它们按词法解析,
