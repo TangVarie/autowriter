@@ -32,6 +32,7 @@ import json
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import NamedTuple
 
 from . import vocab
@@ -112,14 +113,18 @@ _SUSPECT_EN = re.compile(
     r"|\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|these|those|of)\s+)*"
     r"(?:instructions?|rules?|prompts?|guidelines?|guidance|directions?)\s+(?:above|before|so\s+far|given\s+earlier)\b"
     r"|system\s*prompt|new\s+instructions", re.I)
-_DIGITS = re.compile(r"\d+")         # 任何文字的十进制数字(阿拉伯-印度数字之类 NFKC 不折), 比之前折成 ASCII
+# 一个数: 带千分位逗号(逗号后正好三位)或小数点的整个算一个数(任何文字的十进制数字; 阿拉伯-印度数字之类 NFKC 不折, 比之前折成
+# ASCII)。「9.98%」里没有「98%」、「1,500」里没有「500」(Codex 12-08)。_NUM 还不许从另一个数的中间起头。
+_NUMBER = r"\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?"
+_DIGITS = re.compile(_NUMBER)
+_NUM = rf"(?<!\d)(?<!\d[.,])(?:{_NUMBER})"
 _WS = re.compile(r"\s+")
 _SENTENCE = re.compile(r"[^。！？；!?;]*[。！？；!?;]?")
 _CN_TZ = timezone(timedelta(hours=8))
 # 中文数字写的量(数字闸): 「九成」「三倍」「八折」「两个百分点」「百分之九十」「九十八%」。只认这几种单位 —— 它们几乎总是在说一个
 # 数; 「一对一」「第一次」「一家机构」这种不算(太常见, 当成数会让正常的卡不合格)。「一成不变」不算。
 _CN_NUM = "[零〇一二两三四五六七八九十百千万亿]"
-_QTY = re.compile(rf"百分之({_CN_NUM}+|\d+)|({_CN_NUM}+|\d+)(成(?!不变)|倍|折|个百分点)|({_CN_NUM}+|\d+)[%٪]")
+_QTY = re.compile(rf"百分之({_CN_NUM}+|{_NUM})|({_CN_NUM}+|{_NUM})(成(?!不变)|倍|折|个百分点)|({_CN_NUM}+|{_NUM})[%٪]")
 _CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNIT = {"十": 10, "百": 100, "千": 1000}
 _CN_BIG = {"万": 10 ** 4, "亿": 10 ** 8}
@@ -141,14 +146,20 @@ def _nfkc(s: str) -> str:
     return unicodedata.normalize("NFKC", s)
 
 
+def _num_text(s: str) -> str:
+    """数数用的折法: 中文逗号先换成顿号再 NFKC —— NFKC 会把「，」折成「,」, 「199，299元」是两个数, 不是一个千分位数。"""
+    return _nfkc(s.replace("，", "、").replace("﹐", "、"))
+
+
 def _ascii_digits(run: str) -> str:
-    """一串十进制数字折成 ASCII(「٩٨」→「98」; 前面的 0 照留)。"""
-    return "".join(str(unicodedata.decimal(ch)) for ch in run)
+    """一个数折成 ASCII、去掉千分位逗号(「٩٨」→「98」、「1,500」→「1500」、「9.98」照旧; 前面的 0 照留)。"""
+    return "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in run if ch != ",")
 
 
 def _digit_runs(s: str) -> set[str]:
-    """一段字里的每一串数字(整串; 全角折成半角, 别的文字的十进制数字折成 ASCII)。比的时候整串比: 「3」不算出现在「30」里。"""
-    return {_ascii_digits(r) for r in _DIGITS.findall(_nfkc(s))}
+    """一段字里的每一个数(整个; 全角折成半角, 别的文字的十进制数字折成 ASCII)。比的时候整个比: 「3」不算出现在「30」里,
+    「98」不算出现在「9.98」里。"""
+    return {_ascii_digits(r) for r in _DIGITS.findall(_num_text(s))}
 
 
 def _cn_int(s: str) -> int | None:
@@ -170,13 +181,13 @@ def _cn_int(s: str) -> int | None:
     return total + section + (num or 0)
 
 
-def _quantities(s: str) -> set[tuple[int, str]]:
+def _quantities(s: str) -> set[tuple[int | Decimal, str]]:
     """一段字里带单位的量: {(数, 单位)}, 单位是 成 / 倍 / 折 / 个百分点 / %。中文数字和阿拉伯数字折成同一个数
     (「九成」和「9成」都是 (9, 成); 「百分之九十」「九十%」和「90%」都是 (90, %); 别的文字的十进制数字和「٪」也认)。"""
     out = set()
-    for m in _QTY.finditer(_WS.sub("", _nfkc(s))):
+    for m in _QTY.finditer(_WS.sub("", _num_text(s))):
         raw, unit = (m.group(1), "%") if m.group(1) else (m.group(2), m.group(3)) if m.group(2) else (m.group(4), "%")
-        n = int(_ascii_digits(raw)) if raw.isdecimal() else _cn_int(raw)
+        n = Decimal(_ascii_digits(raw)) if raw[0].isdecimal() else _cn_int(raw)   # Decimal(98) == 98, 9.5 == 9.50
         if n is not None:
             out.add((n, unit))
     return out

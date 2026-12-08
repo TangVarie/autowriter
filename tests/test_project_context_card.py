@@ -14,6 +14,7 @@ import copy
 import hashlib
 import json
 import random
+from decimal import Decimal
 
 import pytest
 
@@ -283,6 +284,28 @@ def test_number_runs_match_whole_and_chinese_quantities_count():
         (3, "倍"), (8, "折"), (2, "个百分点"), (90, "%"), (95, "%")}
 
 
+def test_decimal_and_grouped_numbers_are_compared_whole():
+    """Codex 12-08: 出处里的「9.98%」让「98%」过了闸 —— 小数点后面那截被当成了一个数, 千分位的「1,500」同理(「500」)。
+    现在一个数整个比; 中文逗号隔开的照旧是两个数; 量也不从另一个数的中间起头(「12,34%」里没有「34%」)。"""
+    c = card()
+    c["facts"][0] = {"id": "F1", "text": "提升98%", "quote": "提升9.98%", "sayable": "yes"}
+    assert "facts[0].text:number_not_in_quote" in C.validate(c)
+    c["facts"][0] = dict(c["facts"][0], text="提升98")
+    assert "facts[0].text:number_not_in_quote" in C.validate(c), "不带单位也一样: 「98」不在「9.98」里"
+    c["facts"][0] = dict(c["facts"][0], text="提升9.98%")
+    assert "facts[0].text:number_not_in_quote" not in C.validate(c)
+    c["facts"][0] = dict(c["facts"][0], text="转化率34%", quote="转化率12,34%")
+    assert "facts[0].text:number_not_in_quote" in C.validate(c)
+    q = {"id": "F4", "text": "去年服务1,500位学员", "quote": "去年服务1,500位学员", "sayable": "yes"}
+    assert C.validate(card(facts=card()["facts"] + [q])) == []
+    assert "numbers:not_in_quotes" in C.validate(card(facts=card()["facts"] + [q], background="有500位学员。"))
+    assert C.validate(card(facts=card()["facts"] + [q], background="服务过1500位学员。")) == [], "千分位逗号去掉了再比"
+    assert C._digit_runs("价格199，299元") == {"199", "299"}, "中文逗号隔开的是两个数, 不是千分位"
+    assert C._digit_runs("1,2345 和 9.98") == {"1", "2345", "9.98"}
+    assert C._quantities("提升9.98%、1.5倍、2,000%") == {(Decimal("9.98"), "%"), (Decimal("1.5"), "倍"), (2000, "%")}
+    assert C._quantities("9.50%") == C._quantities("9.5%") == {(Decimal("9.5"), "%")}
+
+
 def test_chinese_numerals_with_a_percent_sign_and_other_scripts_digits_count_the_same():
     """复审 r2 12-01: 「%」原来只认阿拉伯数字, 「九十八%」过了闸; 阿拉伯-印度数字(NFKC 不折)也一个都不查。现在都折成同一个数,
     和出处里的「98%」对得上就合格, 对不上就不合格。前面的 0 照留(整串比)。"""
@@ -514,7 +537,7 @@ def test_a_thin_card_is_category_and_gaps_only():
 
 # 三省六部仓 context_card/desk_contract/context.py 是本文件的逐字节副本(那边落 ready 前用它的 validate / _assemble 把关)。
 # 改了 deskcore/context.py: 把新文件原样拷过去、改那边的 AW_COMMIT 和 CONTEXT_SHA256, 再把这里的值换成新的 sha。
-SSLL_COPY_SHA256 = "f9d8f6d57c156017eb3c14bac418bef0cd52a0db9b34801fcb774e749dc14fa5"
+SSLL_COPY_SHA256 = "ce0c4484280ec0b4cc9d8fdd135813f16bf874b58991117b71875be6aa77acad"
 
 
 def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():
