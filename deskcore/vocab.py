@@ -73,6 +73,8 @@ TREND_DEPENDENCIES = values("trend_dependencies")
 CONTENT_FORMATS = values("content_format")
 TARGET_AUDIENCES = values("target_audience")
 INTENTS = values("intent")
+# TV 的 14 个品类(含「其他」)。项目背景卡(deskcore/context.py)的品类只认这一份, 发给馆员的那一行也只用这里的词。
+CATEGORIES = values("category")
 
 TREND_EXCLUSIVE: str = _SETS["trend_dependencies"]["exclusive_value"]
 
