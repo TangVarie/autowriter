@@ -35,10 +35,10 @@ def _ago(**kw) -> str:
 
 def _client(*, ing=22, caught=0, drew_days=30, owner=ME, stale_links=0, other_owner_links=0,
             late_copies=0, never_drew=False):
-    projects = [{"id": "p-tuge", "name": "TUGE", "brand": "TUGE", "owner_id": owner},
+    projects = [{"id": "p-tuge", "name": "TUGE主项目", "brand": "TUGE", "owner_id": owner},
                 {"id": "p-tuge-d1", "name": "TUGE D-1", "brand": "TUGE", "owner_id": owner},
                 {"id": "p-tuge-x", "name": "TUGE求职", "brand": "TUGE", "owner_id": OTHER},
-                {"id": "p-spx", "name": "SPX", "brand": "SPX", "owner_id": ME}]
+                {"id": "p-spx", "name": "SPX主项目", "brand": "SPX", "owner_id": ME}]
     tvmap = [{"tv_project_id": "TUGE", "project_id": "p-tuge-d1", "ingest_target": False, "note": ""},
              {"tv_project_id": "TUGE", "project_id": "p-tuge", "ingest_target": True, "note": ""},
              {"tv_project_id": "TUGE", "project_id": "p-tuge-x", "ingest_target": False, "note": ""},
@@ -92,8 +92,8 @@ def test_the_tuge_shape_is_reported():
     gap = _gap(_client())
     assert [p["tv_project_id"] for p in gap["projects"]] == ["TUGE"], "SPX 12 / 18 不该报"
     (p,) = gap["projects"]
-    assert (p["project"], p["published"], p["caught"]) == ("TUGE", 22, 0), "ambiguous / 排期未发的不算"
-    assert "「TUGE」最近 7 天发出去 22 篇" in gap["message"] and "打开TUGE" in gap["message"]
+    assert (p["project"], p["published"], p["caught"]) == ("TUGE主项目", 22, 0), "ambiguous / 排期未发的不算"
+    assert "「TUGE主项目」最近 7 天发出去 22 篇" in gap["message"] and "打开TUGE主项目" in gap["message"]
     # W-38(10-29, owner): 写手没有「存档」这一步 —— 提醒只叫写手在连着写作台的对话里写, 不叫打分 / 存档
     assert "连着写作台的对话里写" in gap["message"] and "写作台会自己对回来" in gap["message"]
     assert "存档" not in gap["message"] and "打分" not in gap["message"], gap["message"]
@@ -144,7 +144,7 @@ def test_only_links_on_my_own_projects_count():
 
 def test_the_project_being_opened_gets_the_write_and_score_wording():
     gap = _gap(_client(), current_project_id="p-tuge-d1")
-    assert "这次就在写作台里写" in gap["message"] and "打开TUGE" not in gap["message"]
+    assert "这次就在写作台里写" in gap["message"] and "打开TUGE主项目" not in gap["message"]
 
 
 def test_cached_per_user_and_expired_entries_are_pruned(monkeypatch):
@@ -169,7 +169,7 @@ def test_open_project_and_list_projects_no_longer_carry_it(monkeypatch):
 
     def fake_gaps(*a, **k):
         called.append(k)
-        return {"projects": [{"project": "TUGE"}], "message": "写作台提醒:\n…", "task": "x"}
+        return {"projects": [{"project": "TUGE主项目"}], "message": "写作台提醒:\n…", "task": "x"}
 
     monkeypatch.setattr(core, "desk_gaps", fake_gaps)
     out = tools.open_project("p-tuge", _user_id=ME)

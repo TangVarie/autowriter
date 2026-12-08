@@ -724,7 +724,7 @@ select count(*) from autowriter.deskcore_tv_notes('BJS_phase1', null, null, 1000
 016 之后那 14 条 unmatched 不再被读，无害。
 
 **新表那一边（BJS_phase2）** 是数据，不是迁移（本仓的 `tv_project_map` 从来不在迁移里种，一律 `tv-map add` 或 SQL Editor）：
-成人藻油的写作台项目 `5ca1ab1e-0000-4000-8000-000000000009` 当补录目标；10-21 之前的成人稿写在 `efe112d3`，所以它也挂一行、
+成人藻油的写作台项目 `5ca1ab1e-0000-4000-8000-000000000009` 当补录目标；10-21 之前的成人稿写在 `5ca1ab1e-0000-4000-8000-000000000008`，所以它也挂一行、
 **不带** `--ingest-target`，只参与对照。`465c66dd` 不挂（79 篇一篇都没对上它）。TV 先接上 BJS_phase2（映射合并、`truth_vault.projects`
 有一行、首次同步），tv-sync 下一晚才有东西对。
 
