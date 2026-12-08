@@ -59,6 +59,15 @@ FINAL_SOURCE = {
         "017_tv_link_text_fp.sql",
         "017 建: 撤回写作台自己写进 TV 的血缘(两列都还等于才清), 回清了的 note_id",
     ),
+    "deskcore_rule_edits_append_only": (
+        "025_rule_edits.sql", "025 建: rule_edits 只追加, 只放行项目删了带过来的级联删除",
+    ),
+    "deskcore_rule_set_state": (
+        "025_rule_edits.sql", "025 建: 锁规则、核项目、改档位、记一行, 一个事务",
+    ),
+    "deskcore_rule_undo": (
+        "025_rule_edits.sql", "025 建: 按编号撤一次档位改动, 之后又改过 / 值对不上 / 撤过 / 挪过都拒",
+    ),
 }
 
 
@@ -178,3 +187,34 @@ def test_every_function_the_increments_replace_is_listed_here():
         f"这些函数被增量 DROP 掉重建过, 但没登记进 FINAL_SOURCE: {missing}\n"
         f"意味着基线里那版是不是最终形态没人验 —— 补一条登记(值写最后改它的那个文件)。"
     )
+
+
+def test_baseline_carries_the_025_block_byte_for_byte():
+    """025 整段(表、索引、授权、RLS、触发器、三个函数)在基线里逐字节相同。
+
+    上面几条只比函数块。表这一半在 sql_parity_check 的完整链条上验不到: 链条先跑 000, 表已经在了,
+    025 的 ``CREATE TABLE IF NOT EXISTS`` 连 CHECK 都不解析就跳过 —— 两边的 CHECK、列序、索引写得不一样,
+    链条照样绿, 而生产库(没有这张表, 只跑 025)走的恰恰是 025 那一份。所以整段钉成字节相同,
+    两份里不管改哪一份都会在这里红。
+    """
+    start = "CREATE TABLE IF NOT EXISTS autowriter.rule_edits"
+    end = ("GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_undo"
+           "(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) TO service_role;\n")
+
+    def block(path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        assert text.count(start) == 1, f"{path.name} 里 {start} 该正好出现一次"
+        i = text.index(start)
+        j = text.index(end, i) + len(end)
+        return text[i:j]
+
+    final = block(MIGRATIONS / "025_rule_edits.sql")
+    assert block(MIGRATIONS / "000_baseline.sql") == final, (
+        "000_baseline.sql 末尾那段和 025_rule_edits.sql 漂了。修法: 把 025 里从建表到最后一句 GRANT "
+        "的整段原样复制进基线。")
+    # 025 自己只多包一层事务和锁等待上限, 别的都在这一段里
+    body = (MIGRATIONS / "025_rule_edits.sql").read_text(encoding="utf-8")
+    code = [ln for ln in body[:body.index(start)].splitlines() if ln.strip() and not ln.startswith("--")]
+    assert code == ["BEGIN;", "SET LOCAL lock_timeout = '3s';"], code
+    tail = [ln for ln in body[body.index(final) + len(final):].splitlines() if ln.strip()]
+    assert tail == ["COMMIT;"], tail

@@ -1916,3 +1916,334 @@ REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIME
 REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) FROM anon;
 REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) FROM authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) TO service_role;
+
+-- ══════════════════════════════════════════════════════════════════════
+-- 规则改动留痕 (migrations/025_rule_edits.sql, 2026-12-08)
+-- 为什么、错误码、只追加怎么做到的见 025 的文件头。下面整段与 025 去掉 BEGIN / lock_timeout / COMMIT 之后
+-- 逐字节相同(tests/test_baseline_parity.py 守着); 新库不用 lock_timeout, 没有别人在写 projects。
+-- ══════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS autowriter.rule_edits (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id  UUID REFERENCES autowriter.projects(id) ON DELETE CASCADE,   -- 全局规则为 NULL
+    memory_id   UUID,                          -- 不建外键: 规则删了, 留痕(和以后的撤回)还要在
+    target      TEXT NOT NULL DEFAULT 'rule',  -- 'rule'; 以后还有 'requirement'(项目总要求 = projects.system_prompt)
+    action      TEXT NOT NULL,                 -- 这次对规则做了什么; 撤销看 undoes, 不另起动作名
+    before      JSONB,                         -- 改前整行, 不带 embedding
+    after       JSONB,                         -- 改后整行, 不带 embedding
+    via         TEXT NOT NULL,                 -- 'page' | 'chat'
+    by_name     TEXT NOT NULL,                 -- 钥匙备注名, 1~40 字
+    by_key      TEXT,                          -- 钥匙短指纹(HMAC 截断), 页面改动必带
+    undoes      BIGINT REFERENCES autowriter.rule_edits(id),   -- 撤销的是哪一次
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),            -- 事务时间, 只给人看; 先后看 id
+    CONSTRAINT rule_edits_target_ck CHECK (
+        (target = 'rule' AND memory_id IS NOT NULL)
+        OR (target = 'requirement' AND memory_id IS NULL AND project_id IS NOT NULL AND action = 'text')),
+    CONSTRAINT rule_edits_action_ck CHECK (action IN ('create', 'merge', 'state', 'text', 'delete', 'restore')),
+    CONSTRAINT rule_edits_images_ck CHECK (
+        (before IS NULL OR (jsonb_typeof(before) = 'object' AND NOT before ? 'embedding'))
+        AND (after IS NULL OR (jsonb_typeof(after) = 'object' AND NOT after ? 'embedding'))
+        AND (action <> 'create' OR before IS NULL)
+        AND (action NOT IN ('create', 'merge', 'restore') OR after IS NOT NULL)
+        AND (action <> 'delete' OR (before IS NOT NULL AND after IS NULL))
+        AND (action NOT IN ('state', 'text') OR (before IS NOT NULL AND after IS NOT NULL))),
+    CONSTRAINT rule_edits_who_ck CHECK (
+        via IN ('page', 'chat')
+        AND char_length(by_name) BETWEEN 1 AND 40
+        AND by_name = btrim(by_name)
+        AND by_name !~ '[[:cntrl:]]'
+        AND (by_key IS NULL OR by_key ~ '^[0-9a-f]{8,16}$')
+        AND (via <> 'page' OR by_key IS NOT NULL)),
+    CONSTRAINT rule_edits_undoes_ck CHECK (undoes IS NULL OR action IN ('state', 'text', 'delete', 'restore'))
+);
+-- 页面列「这个项目最近 20 次」; 删项目时级联也走它
+CREATE INDEX IF NOT EXISTS rule_edits_project_idx
+    ON autowriter.rule_edits (project_id, id DESC) WHERE project_id IS NOT NULL;
+-- 一条规则的改动史; 撤销前判「之后又改过没有」
+CREATE INDEX IF NOT EXISTS rule_edits_memory_idx
+    ON autowriter.rule_edits (memory_id, id DESC) WHERE memory_id IS NOT NULL;
+-- 一次改动最多被撤一次(函数在行锁下先判, 这里兜直接 INSERT); 也给自引用外键用
+CREATE UNIQUE INDEX IF NOT EXISTS rule_edits_undone_once
+    ON autowriter.rule_edits (undoes) WHERE undoes IS NOT NULL;
+-- 建出来 ≠ 能访问(migrations/README): autowriter 没有默认授权。只给 service_role, 开 RLS、不建 policy。
+GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.rule_edits TO service_role;
+REVOKE ALL ON autowriter.rule_edits FROM anon, authenticated;
+ALTER TABLE autowriter.rule_edits ENABLE ROW LEVEL SECURITY;
+
+-- 只追加: 改、删、清空一律拒, 只放行项目删了带过来的级联删除。
+-- SECURITY DEFINER: 「项目还在不在」要按属主看, 不能按调用者在 RLS 下看得见什么看。
+CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_edits_append_only()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.project_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM autowriter.projects p WHERE p.id = OLD.project_id) THEN
+            RETURN OLD;
+        END IF;
+    END IF;
+    RAISE EXCEPTION 'rule_edits is append-only: % refused', TG_OP
+        USING ERRCODE = '55000', HINT = 'rows only go away with their project (ON DELETE CASCADE)';
+END;
+$$;
+CREATE OR REPLACE TRIGGER rule_edits_append_only
+    BEFORE UPDATE OR DELETE ON autowriter.rule_edits
+    FOR EACH ROW EXECUTE FUNCTION autowriter.deskcore_rule_edits_append_only();
+CREATE OR REPLACE TRIGGER rule_edits_no_truncate
+    BEFORE TRUNCATE ON autowriter.rule_edits
+    FOR EACH STATEMENT EXECUTE FUNCTION autowriter.deskcore_rule_edits_append_only();
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_edits_append_only() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_edits_append_only() TO service_role;
+
+CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_set_state(
+    _memory_id  UUID,
+    _project_id UUID,
+    _user_id    UUID,
+    _fields     JSONB,
+    _via        TEXT,
+    _by_name    TEXT,
+    _expect     JSONB DEFAULT NULL,
+    _by_key     TEXT DEFAULT NULL
+)
+RETURNS TABLE(edit_id BIGINT, before JSONB, after JSONB)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    -- 对话能改的档位字段; 页面只能停用 / 恢复
+    allowed      CONSTANT TEXT[] := ARRAY['status', 'muted_until', 'severity', 'applicability'];
+    page_allowed CONSTANT TEXT[] := ARRAY['status', 'muted_until'];
+    who     TEXT := btrim(left(btrim(regexp_replace(coalesce(_by_name, ''), '[[:cntrl:]]', ' ', 'g')), 40));
+    bad     TEXT;
+    pid     UUID;
+    cur     autowriter.memories;
+    want    autowriter.memories;
+    seen    autowriter.memories;
+    saved   autowriter.memories;
+    new_id  BIGINT;
+BEGIN
+    IF _via IS NULL OR _via NOT IN ('page', 'chat') THEN
+        RAISE EXCEPTION 'via must be page or chat' USING ERRCODE = '22023';
+    END IF;
+    IF who = '' THEN
+        RAISE EXCEPTION 'by_name must not be empty' USING ERRCODE = '22023';
+    END IF;
+    IF _by_key IS NOT NULL AND _by_key !~ '^[0-9a-f]{8,16}$' THEN
+        RAISE EXCEPTION 'by_key must be 8-16 lowercase hex characters' USING ERRCODE = '22023';
+    END IF;
+    IF _via = 'page' AND _by_key IS NULL THEN
+        RAISE EXCEPTION 'page edits need by_key' USING ERRCODE = '22023';
+    END IF;
+    IF _user_id IS NULL THEN
+        RAISE EXCEPTION 'no caller identity' USING ERRCODE = '42501';
+    END IF;
+    IF _fields IS NULL OR jsonb_typeof(_fields) <> 'object' OR _fields = '{}'::jsonb THEN
+        RAISE EXCEPTION 'fields must be a non-empty object' USING ERRCODE = '22023';
+    END IF;
+    IF _expect IS NOT NULL AND jsonb_typeof(_expect) <> 'object' THEN
+        RAISE EXCEPTION 'expect must be an object' USING ERRCODE = '22023';
+    END IF;
+    -- 报错只回显像字段名的键, 别的打成 ?: 调用方传来的键要是带着 "does not exist",
+    -- store.rpc_missing 会当成迁移没跑
+    SELECT string_agg(CASE WHEN k ~ '^[a-z_]{1,40}$' THEN k ELSE '?' END, ', ' ORDER BY k) INTO bad
+      FROM jsonb_object_keys(_fields) AS k
+     WHERE k <> ALL (CASE WHEN _via = 'page' THEN page_allowed ELSE allowed END);
+    IF bad IS NOT NULL THEN
+        RAISE EXCEPTION 'fields not editable via %: %', _via, bad USING ERRCODE = '22023';
+    END IF;
+    SELECT string_agg(CASE WHEN k ~ '^[a-z_]{1,40}$' THEN k ELSE '?' END, ', ' ORDER BY k) INTO bad
+      FROM jsonb_object_keys(coalesce(_expect, '{}'::jsonb)) AS k
+     WHERE k <> ALL (allowed);
+    IF bad IS NOT NULL THEN
+        RAISE EXCEPTION 'expect keys outside the whitelist: %', bad USING ERRCODE = '22023';
+    END IF;
+
+    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = _memory_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
+    END IF;
+    -- 先核归属再看类型: 别的项目里的条目是什么, 一个字都不回
+    IF cur.scope = 'global' THEN
+        IF _via = 'page' THEN
+            RAISE EXCEPTION 'global rule: not editable on the page' USING ERRCODE = '42501';
+        END IF;
+        IF cur.user_id IS DISTINCT FROM _user_id THEN
+            RAISE EXCEPTION 'global rule of another identity' USING ERRCODE = '42501';
+        END IF;
+    ELSIF _project_id IS NULL OR cur.project_id IS DISTINCT FROM _project_id THEN
+        RAISE EXCEPTION 'rule outside this project' USING ERRCODE = '42501';
+    END IF;
+    IF cur.memory_type IS DISTINCT FROM 'rule' THEN
+        RAISE EXCEPTION 'not a writing rule' USING ERRCODE = '22023';
+    END IF;
+    pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
+
+    IF _expect IS NOT NULL THEN
+        seen := jsonb_populate_record(cur, _expect);
+        IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
+           IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
+            RAISE EXCEPTION 'rule changed since it was read' USING ERRCODE = 'PT409';
+        END IF;
+    END IF;
+    want := jsonb_populate_record(cur, _fields);
+    -- memories 的 CHECK 放过 NULL, 而 status 为 NULL 的规则不进简报、也不报错
+    IF _fields ? 'status' AND (want.status IS NULL OR want.status NOT IN ('candidate', 'confirmed')) THEN
+        RAISE EXCEPTION 'status must be candidate or confirmed' USING ERRCODE = '22023';
+    END IF;
+    -- 读的一方(db.parse_ts)认不了 infinity 和五位数的年份, 会当成没静音、照样带上
+    IF _fields ? 'muted_until' AND want.muted_until IS NOT NULL
+       AND (NOT isfinite(want.muted_until) OR want.muted_until >= '9999-01-01 00:00:00+00'::TIMESTAMPTZ) THEN
+        RAISE EXCEPTION 'muted_until out of range' USING ERRCODE = '22023';
+    END IF;
+    IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
+       IS NOT DISTINCT FROM (want.status, want.muted_until, want.severity, want.applicability) THEN
+        RETURN QUERY SELECT NULL::BIGINT, to_jsonb(cur) - 'embedding', to_jsonb(cur) - 'embedding';
+        RETURN;
+    END IF;
+    -- memories 的 CHECK / NOT NULL 报错的 DETAIL 带整行(连规则原文), 会进 PostgREST 的报错和日志
+    BEGIN
+        UPDATE autowriter.memories m
+           SET status = want.status, muted_until = want.muted_until,
+               severity = want.severity, applicability = want.applicability
+         WHERE m.id = cur.id
+        RETURNING m.* INTO saved;
+    EXCEPTION WHEN check_violation OR not_null_violation THEN
+        RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
+    END;
+    INSERT INTO autowriter.rule_edits AS e
+           (project_id, memory_id, target, action, before, after, via, by_name, by_key)
+    VALUES (pid, cur.id, 'rule', 'state', to_jsonb(cur) - 'embedding',
+            to_jsonb(saved) - 'embedding', _via, who, _by_key)
+    RETURNING e.id INTO new_id;
+    RETURN QUERY SELECT new_id, to_jsonb(cur) - 'embedding', to_jsonb(saved) - 'embedding';
+END;
+$$;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) TO service_role;
+
+CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_undo(
+    _edit_id    BIGINT,
+    _project_id UUID,
+    _user_id    UUID,
+    _via        TEXT,
+    _by_name    TEXT,
+    _by_key     TEXT DEFAULT NULL
+)
+RETURNS TABLE(edit_id BIGINT, before JSONB, after JSONB)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    allowed      CONSTANT TEXT[] := ARRAY['status', 'muted_until', 'severity', 'applicability'];
+    page_allowed CONSTANT TEXT[] := ARRAY['status', 'muted_until'];
+    who     TEXT := btrim(left(btrim(regexp_replace(coalesce(_by_name, ''), '[[:cntrl:]]', ' ', 'g')), 40));
+    ed      autowriter.rule_edits;
+    pid     UUID;
+    back_to JSONB;
+    was     JSONB;
+    cur     autowriter.memories;
+    seen    autowriter.memories;
+    want    autowriter.memories;
+    saved   autowriter.memories;
+    new_id  BIGINT;
+BEGIN
+    IF _via IS NULL OR _via NOT IN ('page', 'chat') THEN
+        RAISE EXCEPTION 'via must be page or chat' USING ERRCODE = '22023';
+    END IF;
+    IF who = '' THEN
+        RAISE EXCEPTION 'by_name must not be empty' USING ERRCODE = '22023';
+    END IF;
+    IF _by_key IS NOT NULL AND _by_key !~ '^[0-9a-f]{8,16}$' THEN
+        RAISE EXCEPTION 'by_key must be 8-16 lowercase hex characters' USING ERRCODE = '22023';
+    END IF;
+    IF _via = 'page' AND _by_key IS NULL THEN
+        RAISE EXCEPTION 'page edits need by_key' USING ERRCODE = '22023';
+    END IF;
+    IF _user_id IS NULL THEN
+        RAISE EXCEPTION 'no caller identity' USING ERRCODE = '42501';
+    END IF;
+
+    -- 编号是连号的: 不是这个项目的改动(全局的: 不是这个身份的、或从页面来)一律当没有,
+    -- 不让人挨个试出别的项目改过什么, 也不去锁别的项目的规则
+    SELECT e.* INTO ed FROM autowriter.rule_edits e WHERE e.id = _edit_id;
+    IF NOT FOUND
+       OR (ed.project_id IS NOT NULL AND ed.project_id IS DISTINCT FROM _project_id)
+       OR (ed.project_id IS NULL
+           AND (_via = 'page' OR coalesce(ed.after, ed.before) ->> 'user_id' IS DISTINCT FROM _user_id::TEXT)) THEN
+        RAISE EXCEPTION 'edit not found' USING ERRCODE = 'PT404';
+    END IF;
+    IF ed.target <> 'rule' OR ed.action <> 'state' THEN
+        RAISE EXCEPTION 'undo of a % % edit is not supported yet', ed.target, ed.action USING ERRCODE = '0A000';
+    END IF;
+    SELECT jsonb_object_agg(k, ed.before -> k), jsonb_object_agg(k, ed.after -> k)
+      INTO back_to, was
+      FROM unnest(allowed) AS k
+     WHERE (ed.before -> k) IS DISTINCT FROM (ed.after -> k);
+    IF back_to IS NULL THEN
+        RAISE EXCEPTION 'edit changed nothing' USING ERRCODE = '22023';
+    END IF;
+    IF _via = 'page' AND EXISTS (SELECT 1 FROM jsonb_object_keys(back_to) AS k WHERE k <> ALL (page_allowed)) THEN
+        RAISE EXCEPTION 'edit changed fields the page cannot change' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = ed.memory_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
+    END IF;
+    pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
+    -- 规则换过项目或范围: 撤销那一行和被撤的那一行不在同一个项目, 那个项目以后就删不掉了(undoes 的外键)
+    IF cur.scope IS DISTINCT FROM ed.after ->> 'scope' OR pid IS DISTINCT FROM ed.project_id THEN
+        RAISE EXCEPTION 'rule moved since this edit' USING ERRCODE = 'PT409';
+    END IF;
+    IF cur.scope = 'global' THEN
+        IF _via = 'page' THEN
+            RAISE EXCEPTION 'global rule: not editable on the page' USING ERRCODE = '42501';
+        END IF;
+        IF cur.user_id IS DISTINCT FROM _user_id THEN
+            RAISE EXCEPTION 'global rule of another identity' USING ERRCODE = '42501';
+        END IF;
+    ELSIF _project_id IS NULL OR cur.project_id IS DISTINCT FROM _project_id THEN
+        RAISE EXCEPTION 'rule outside this project' USING ERRCODE = '42501';
+    END IF;
+
+    -- 下面三条都在规则的行锁下判: 同一条规则上的改动和撤销排着队来
+    IF EXISTS (SELECT 1 FROM autowriter.rule_edits u WHERE u.undoes = ed.id) THEN
+        RAISE EXCEPTION 'edit already undone' USING ERRCODE = 'PT409';
+    END IF;
+    IF EXISTS (SELECT 1 FROM autowriter.rule_edits l WHERE l.memory_id = ed.memory_id AND l.id > ed.id) THEN
+        RAISE EXCEPTION 'rule changed again after this edit' USING ERRCODE = 'PT409';
+    END IF;
+    -- 留痕之外改过(Streamlit、没留痕的合并): 现在的值和那次改完的值对不上
+    seen := jsonb_populate_record(cur, was);
+    IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
+       IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
+        RAISE EXCEPTION 'rule changed outside the log since this edit' USING ERRCODE = 'PT409';
+    END IF;
+    want := jsonb_populate_record(cur, back_to);
+    BEGIN
+        UPDATE autowriter.memories m
+           SET status = want.status, muted_until = want.muted_until,
+               severity = want.severity, applicability = want.applicability
+         WHERE m.id = cur.id
+        RETURNING m.* INTO saved;
+    EXCEPTION WHEN check_violation OR not_null_violation THEN
+        RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
+    END;
+    INSERT INTO autowriter.rule_edits AS e
+           (project_id, memory_id, target, action, before, after, via, by_name, by_key, undoes)
+    VALUES (pid, cur.id, 'rule', 'state', to_jsonb(cur) - 'embedding',
+            to_jsonb(saved) - 'embedding', _via, who, _by_key, ed.id)
+    RETURNING e.id INTO new_id;
+    RETURN QUERY SELECT new_id, to_jsonb(cur) - 'embedding', to_jsonb(saved) - 'embedding';
+END;
+$$;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) TO service_role;
