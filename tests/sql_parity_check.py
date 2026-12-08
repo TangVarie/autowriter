@@ -957,6 +957,16 @@ def _try_sql(q: str, role: str | None = None) -> tuple[bool, str]:
     return (True, r.stdout.strip()) if r.returncode == 0 else (False, r.stderr.strip()[-300:])
 
 
+def _strategy_exec_grants(db: str | None = None) -> list[str]:
+    """``deskcore_strategy_current`` 的 EXECUTE 只给 service_role; anon / authenticated / PUBLIC 都没有。回对不上的那几条。"""
+    out = []
+    for role, want in (("service_role", "t"), ("anon", "f"), ("authenticated", "f"), ("public", "f")):
+        g = sql(f"SELECT has_function_privilege('{role}', 'autowriter.deskcore_strategy_current(uuid)', 'EXECUTE');", db=db)
+        if g != want:
+            out.append(f"{role} 对 deskcore_strategy_current 的 EXECUTE 是 {g!r}(应为 {want!r})")
+    return out
+
+
 def _check_strategy_current() -> int:
     """026: ``deskcore_strategy_current`` 经 TV 的 ``strategy.v_current`` 读当前版, 只回摘要。
 
@@ -971,7 +981,10 @@ def _check_strategy_current() -> int:
          没有原文和链接;
       g. 没对上的项目回空; service_role 直接读 strategy.v_current 被拒(只有这个函数一条路);
          strategy 或 v_current 换了属主就当没有(顺序反了时别人抢先建的同名视图不读);
-      h. 有替身时重跑 026 不报错, 结果不变。
+      h. 有替身时重跑 026 不报错, 结果不变;
+      h2. 026 自己的 REVOKE / GRANT: 上面几遍里函数都是基线先建的, CREATE OR REPLACE 沿用基线那份 ACL, 026 的授权行
+         一次也没单独起过作用; 生产上却是函数还不在时只跑 026。照那条路走一遍(先模拟 autowriter 里新建函数默认就给
+         anon / authenticated EXECUTE, 裸 PG 没有这条默认授权), 再核 c 和 f。只跑基线那条路在 _check_no_stale_overloads 里核。
     """
     bad = 0
     fn = "autowriter.deskcore_strategy_current"
@@ -999,10 +1012,8 @@ def _check_strategy_current() -> int:
         fail(f"函数的属性或返回列不对: 期望 {want!r}, 得到 {got!r}")
 
     # c
-    for role, want_priv in (("service_role", "t"), ("anon", "f"), ("authenticated", "f"), ("public", "f")):
-        g = sql(f"SELECT has_function_privilege('{role}', 'autowriter.deskcore_strategy_current(uuid)', 'EXECUTE');")
-        if g != want_priv:
-            fail(f"{role} 对 deskcore_strategy_current 的 EXECUTE 是 {g!r}(应为 {want_priv!r})")
+    for m in _strategy_exec_grants():
+        fail(m)
 
     # d
     run_sql_text("""
@@ -1086,12 +1097,22 @@ def _check_strategy_current() -> int:
     run_sql_text(text, "026(有 strategy 替身)")
     expect_summary("有替身时重跑 026 之后")
 
+    # h2: 函数不在、默认授权最坏时只跑 026(生产那条路)。删掉 026 里任何一句 REVOKE, 这里的 c 就红
+    dp = "ALTER DEFAULT PRIVILEGES IN SCHEMA autowriter {} EXECUTE ON FUNCTIONS {} anon, authenticated;"
+    sql(dp.format("GRANT", "TO"))
+    sql(f"DROP FUNCTION {fn}(uuid);")
+    run_sql_text(text, "026(函数不在、只跑 026)")
+    sql(dp.format("REVOKE", "FROM"))
+    for m in _strategy_exec_grants():
+        fail(f"函数不在时只跑 026 之后: {m}")
+    expect_summary("函数不在时只跑 026 之后")
+
     # i
     sql("DROP SCHEMA strategy CASCADE;")
     sql(f"DELETE FROM autowriter.projects WHERE id IN ('{PID_S}', '{PID_S2}');")    # 级联带走 tv_project_map
     if not bad:
         print("  ✓ 026: 没有 strategy 时回空; 有时每个对上的代号一行、按 TV 的口径取当前版、本周方向过期是 NULL, "
-              "不带原文和文档链接; 只有 service_role 能调, 它直接读 strategy 被拒; 属主不对当没有; 重跑幂等")
+              "不带原文和文档链接; 只有 service_role 能调(只跑 026 时也是), 它直接读 strategy 被拒; 属主不对当没有; 重跑幂等")
     return bad
 
 
@@ -1244,6 +1265,9 @@ def _check_no_stale_overloads(baseline) -> int:
     sql(f"DROP DATABASE IF EXISTS {db};", db="postgres")
     sql(f"CREATE DATABASE {db};", db="postgres")
     run_sql_text(SHIMS, "Supabase shim(旧签名库)", db=db)
+    # 026: 基线里 deskcore_strategy_current 自己的 REVOKE 也要在这条路上起作用。先模拟最坏的默认授权
+    # (autowriter 里新建的函数默认给 anon / authenticated EXECUTE), 不然删掉基线里收它们的那两行也看不出来
+    sql("ALTER DEFAULT PRIVILEGES IN SCHEMA autowriter GRANT EXECUTE ON FUNCTIONS TO anon, authenticated;", db=db)
 
     # 造出历史签名。函数体无所谓, 这里问的只是"基线会不会把它清掉"。
     for fn, args, _why in LEGACY_SIGNATURES:
@@ -1265,6 +1289,9 @@ def _check_no_stale_overloads(baseline) -> int:
                   f"DROP FUNCTION IF EXISTS autowriter.{fn}({args});")
             bad += 1
     bad += _check_dedup_no_seqscan(db, "只跑基线的库")
+    for m in _strategy_exec_grants(db):
+        print(f"  [FAIL] 只跑基线的库(默认授权最坏): {m} —— 基线里 deskcore_strategy_current 的 REVOKE / GRANT 少了或写错了")
+        bad += 1
     if not bad:
         print("  ✓ 基线落在历史签名之上仍然只剩一个重载"
               "(CREATE OR REPLACE 换参数表不报错、只加重载, 所以必须自己 DROP)")

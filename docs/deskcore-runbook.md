@@ -334,6 +334,7 @@ select p.prosecdef, p.proconfig, p.proowner::regrole as fn_owner,
        has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role_exec,
        has_function_privilege('anon', p.oid, 'EXECUTE') as anon_exec,
        has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated_exec,
+       has_function_privilege('public', p.oid, 'EXECUTE') as public_exec,
        (select s.nspowner::regrole from pg_namespace s where s.nspname = 'strategy') as strategy_owner,
        (select c.relowner::regrole from pg_class c where c.oid = to_regclass('strategy.v_current')) as v_current_owner,
        has_schema_privilege('service_role', 'strategy', 'USAGE') as service_role_strategy_usage
@@ -341,7 +342,7 @@ from pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where n.nspname = 'autowriter' and p.proname = 'deskcore_strategy_current';
 ```
 
-该是 `t`、`{search_path=pg_catalog}`、`postgres`、`t`、`f`、`f`、`postgres`、`postgres`、`f`。三个属主（函数、`strategy`、`v_current`）不是同一个角色时函数一直返回空（守卫当 strategy 不存在）：用 `postgres` 重跑属主不对的那一份。`doctor` 里「deskcore_strategy_current」applied。
+该是 `t`、`{search_path=pg_catalog}`、`postgres`、`t`、`f`、`f`、`f`、`postgres`、`postgres`、`f`（`public_exec` 是 `f` 说明 026 自己那句 `REVOKE ... FROM PUBLIC` 起了作用：生产上函数是 026 第一次建的，不像 CI 里先由基线建）。三个属主（函数、`strategy`、`v_current`）不是同一个角色时函数一直返回空（守卫当 strategy 不存在）：用 `postgres` 重跑属主不对的那一份。`doctor` 里「deskcore_strategy_current」applied。
 
 跑完把日期和上面那一行读数记在这一节（还有 TV 那份自己的核对读数记在 TV 的台账），免得以后只有清单、没有读数。
 
