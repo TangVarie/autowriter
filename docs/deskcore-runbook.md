@@ -1,5 +1,9 @@
 # deskcore 上线手册 · 对接 · 待办
 
+> **2026-12-07「撰稿人」一格**（`docs/deskcore.md` §3.49；12-08 起表里没有这一列会自动建）：导出到飞书时，每一行顺带在「撰稿人」一列写调用者钥匙在 `DESKCORE_KEYS` 里的备注名（`name`），看得出这一行是谁导出的。表里没有这一列的，导出时写作台照缺的稿件 ID 列自动建一列**文本**列再写，回话里说一句这一列已经建好（留着不用删）。**负责人要做的**：核一遍 `DESKCORE_KEYS` 里每一行的 `name` 是团队里对这位写手的叫法。不用先在表里加这一列（六个稿件 ID 列是手工建的表，第一次导出也要建这一列：表开了高级权限的，应用要有「可管理」；12-07 能导、12-08 起说「没有这张表的编辑权限」的多半是这个原因）；已经手工加了的要是**多行文本**列（人员列、单选列写作台不写也不改），正文列不能叫这个名字。不加迁移、不加环境变量。钥匙没有备注名时不建这一列，行照建，这一格不写，导出的回话里说一句这几行的「撰稿人」没填。这一版之前导出过的行补不回去。这一列建好之后在表里的视图都可能看得到：品牌看得到的视图要检查一下把它藏起来（新建的列在已有视图里显不显示以飞书为准，第一次导出之后去看一眼）。名字也会跟着进 truth-vault：TV 夜跑把这一列当成没声明的列，值收进 `notes.raw_extra._undeclared`，行照常入库；TV 那边声明这一列之前，这些项目每次夜跑的「新增未声明列」警告里都会有「撰稿人」（原来没有这条警告的项目会多出一条），是预料之中的，不影响同步（TV 的待办，见 §3.49）。列名 12-08 定为「撰稿人」：写作台只认这一个名字，要换叫法先告诉工程改了（之后的导出会另建一列新名字的，旧的那一列留着）。
+
+> **2026-12-02 封面文案一格**（`docs/deskcore.md` §3.48）：写手说的「封面字 / 封面大字报」，每篇稿子可选的一格 `cover_text`。**负责人什么都不用配**：不加迁移、不加环境变量，不带它的稿子交付稿、页面、导出都和原来一字不差。飞书目标表里可以加一列**文本**列，列名就叫「封面文案」（可选，不能是正文列）：有就把封面文案写进去；没有就不写，行照建，导出的回话里说一句这几篇的封面文案没写进飞书。写作台不会替你建这一列；加这一列之前导出过的那几版补不回去。
+
 > **2026-11-14 审查修复**：调校笔记的写回改成按任务版本比较，完整笔记和精修销账在同一个事务里；旧笔记读不到时不发空历史的学习任务。负责人在 SQL Editor 跑一次 `migrations/021_style_distillation_cas.sql`，先于或后于部署都行（没跑时照 021 之前的写法保存，服务日志里响一次警告），写手不用做什么。同一分支里的「硬约束拿不准」改动已撤回。细节见 [审查修复说明](audit-fixes-2026-11-14.md)。11-14 写这段时 021 还没进生产库；**2026-11-23 只读核过已经在了**（函数 `deskcore_save_style_cas` 和触发器 `deskcore_user_calib_updated_at` 都在，哪天跑的没记下），见 §1.17。
 
 > **2026-10-15当前交接见 [HANDOFF.md](../HANDOFF.md)**：PR96已部署、现场隔离词已配置，评论仍关闭；借卡真实客户端截止与角度漏账仍待验。下面08-26快照及更早“未配/未迁移”字样是历史，不可替代当前核验。
@@ -15,7 +19,7 @@
 
 ## 0. 一句话现状
 
-**整条链路已经跑通并验证过**：八个迁移全部落库（08-26 当时一共八个；现在到 `023`：2026-11-04 只读核过生产库 `001`–`018` 都在，2026-11-23 只读核过 `019`–`023` 也都在，见 §1.15–§1.19；以 `doctor` 为准）、服务在 Railway 上线、指纹库
+**整条链路已经跑通并验证过**：八个迁移全部落库（08-26 当时一共八个；现在到 `026`（`024` 还没合并）：2026-11-04 只读核过生产库 `001`–`018` 都在，2026-11-23 只读核过 `019`–`023` 也都在，2026-12-08 只读核过 `025`，`026` 生产库还没跑，见 §1.15–§1.19、§1.21、§1.22；以 `doctor` 为准）、服务在 Railway 上线、指纹库
 回填完 **3,678 行 / 44 个项目**、四路查重信号全部到齐。剩下的只有一件是**你要做**
 的——把 deskcore 挂到客户端（见 §2 第 3 步），不挂上去这一整套没人用。
 
@@ -64,8 +68,8 @@ TV 每天自己干的事：飞书 → `truth_vault.notes` → LLM 标 essence �
 | 部件 | 实测结果 |
 |---|---|
 | `deskcore/` 代码 | 齐。`selftest` → **PASS**；`pytest tests/` → **全绿**（条数每次提交都在涨，以实跑为准）；`tests/sql_parity_check.py` 在真 PostgreSQL 上 → 基线 + `migrations/` 下全部迁移叠起来、重跑幂等、SQL 与 Python 逐例一致，**全绿** |
-| **schema** | ✅ 迁移 `001`–`023` **都已跑进生产**（`001`–`018` 2026-11-04 只读核对，`019`–`023` 2026-11-23 只读核对；08-26 那时是八个，见 §1.3 / §1.4）。`019_dedup_gin_first`（查重提速）负责人 11-12 跑的（W-21），两个函数体里两个记号都在，见 §1.15；`020_tv_link_gate`（回流闸的四列）负责人 11-13 跑的，四列都在，3,830 行对照行行有结论（判于 11-13～11-22），见 §1.16；`021_style_distillation_cas`（调校笔记按版本写回）函数 `deskcore_save_style_cas` 和触发器都在，哪天跑的没记下，见 §1.17；`022_lesson_exposure`（查重底稿上记这一场看到了哪几张经验卡）这一列在，11-16～11-23 有 176 条底稿带着它，见 §1.18；`023_dedup_no_seqscan`（查重的两个函数不许走全表顺序扫描，**不跑就会超时、写手交付不了**）11-23 负责人让工程直接跑了、已核，见 §1.19。以后再加的迁移照旧以 `doctor` 为准 |
-| **跑的是哪一份代码** | 打 `/health` 看 `build`：`commit`（12 位）和 `protocol_version`。**不需要 key。**<br>2026-09-20 加的，起因是同一天卡了两次：早上把「Railway 还没重新部署」当事实写进记录（其实没核实、它早就上线了），下午 Railway 一次部署真失败、服务停在 6 小时前的版本，而**从外面看不出来**（`/health` 不带版本、`/tools` 要 key）。<br>· `commit` 与 `main` 上的 SHA 不一致 → 部署没跟上，去 Railway 看那次 build 的日志。<br>· `protocol_version` 与 `skills/bywood-writing-desk/SKILL.md` 末尾那行不一致 → 运营手里那份 skill 该重新导入了。<br>· 显示 `unknown` → 只是这个诊断字段没取到值，**不代表服务不健康**（它刻意不参与 `ok`）。 |
+| **schema** | ✅ 迁移 `001`–`023` **都已跑进生产**（`001`–`018` 2026-11-04 只读核对，`019`–`023` 2026-11-23 只读核对；08-26 那时是八个，见 §1.3 / §1.4）。`019_dedup_gin_first`（查重提速）负责人 11-12 跑的（W-21），两个函数体里两个记号都在，见 §1.15；`020_tv_link_gate`（回流闸的四列）负责人 11-13 跑的，四列都在，3,830 行对照行行有结论（判于 11-13～11-22），见 §1.16；`021_style_distillation_cas`（调校笔记按版本写回）函数 `deskcore_save_style_cas` 和触发器都在，哪天跑的没记下，见 §1.17；`022_lesson_exposure`（查重底稿上记这一场看到了哪几张经验卡）这一列在，11-16～11-23 有 176 条底稿带着它，见 §1.18；`023_dedup_no_seqscan`（查重的两个函数不许走全表顺序扫描，**不跑就会超时、写手交付不了**）11-23 负责人让工程直接跑了、已核，见 §1.19。`025_rule_edits`（规则改动留痕表和改档位 / 撤销两个函数）12-08 合并后在生产跑了、当天只读核过，见 §1.21。`026_strategy_current`（写作台读 TV 的策略当前版，只回摘要）**生产库还没跑**：合并后由工程在生产跑（owner 12-08「SQL你去跑」），它前面要的 TV `strategy_v1` 12-08 已在生产跑过、核过，见 §1.22。以后再加的迁移照旧以 `doctor` 为准 |
+| **跑的是哪一份代码** | 打 `/health` 看 `build`：`commit`（12 位）和 `protocol_version`。**不需要 key。**<br>2026-09-20 加的，起因是同一天卡了两次：早上把「Railway 还没重新部署」当事实写进记录（其实没核实、它早就上线了），下午 Railway 一次部署真失败、服务停在 6 小时前的版本，而**从外面看不出来**（`/health` 不带版本、`/tools` 要 key）。<br>· `commit` 与 `main` 上的 SHA 不一致 → 部署没跟上，去 Railway 看那次 build 的日志。2026-12-02 起只动 `docs/`、`tests/` 这类路径的合并不部署（§6.6），要对的是最后一次动到别的路径的合并。<br>· `protocol_version` 与 `skills/bywood-writing-desk/SKILL.md` 末尾那行不一致 → 运营手里那份 skill 该重新导入了。<br>· 显示 `unknown` → 只是这个诊断字段没取到值，**不代表服务不健康**（它刻意不参与 `ok`）。 |
 | **写手的 skill 是不是最新版** | `curl -H "X-Deskcore-Key: <你的 key>" https://autowriter-production.up.railway.app/skill-versions`（**要 key**，不放 `/health`：那里不鉴权，按 `app.py` 的规矩不许放业务数据）。`writers_24h` 是 24 小时内报上来的版本里最新 / 旧版 / 没报各几个——按「身份 × 版本」数，一个团队共用一个身份时读作「这 24 小时里有几种版本在用」，不是人数；`outdated_versions` 是旧版各是哪一版；只有计数，没有是谁。<br>2026-10-16 加的服务端探针（`deskcore/skillcheck.py`）：`open_project` / `comments_for` 带 `skill_version`、`get_protocol` 带 `local_version`。**2026-10-30 发布收尾起，提醒只看这一次调用报上来的版本**：最新不提醒；旧版（含认不出的值）在返回值里带 `skill_update`，`message` 末尾两行是升级入口（仓库里 skill 的地址 + `更新技能/bywood-writing-desk`），模型照抄给写手；没报（或报「无」这类占位）只记一笔计数、不提醒。其它工具不再捎提醒。不拦写稿。<br>原来按身份记版本、没报就沿用 12 小时内的记录或提醒「没核到版本」、其它工具 30 分钟抽查一次——一个团队共用一个身份时，一个人的旧 skill 让所有人收到提醒，重启后每场开头又报一句「没核到」，所以撤了。计数在进程内存里，重启清零。要找还在用旧版的人：看 `outdated_versions` 有没有值，在群里让大家各自看一眼 skill 里那一行。<br>**2026-11-11 起不带 key、重启之后也查得到**：每次存档那一行指标带 `meta.skill_versions`（就是这份计数），`open_project` / `comments_for` 的调用记录带 `meta.skill`（这一次报上来的是最新 / 旧版 / 没报），只读 SQL 见 `docs/deskcore.md` §3.8 末尾。 |
 | **每个工具调了几次、多久、怎么收场** | 只读 SQL 查 `autowriter.batch_metrics` 里 `meta->>'mode' = 'tool_call'` 的行（2026-11-11 起每次工具调用一行，只有数；查询在 `docs/deskcore.md` §3.8 末尾）。评论那一路判了几条、哪一样检查打回了几条也在这里（W-51 不用再翻网关日志）。写不进去不影响任何调用，只在服务日志里留一行 `工具调用留痕: 没写进库`（5 分钟最多一行）；要停就设 `DESKCORE_TOOL_CALL_LOG=0`。 |
 | **排好版的页面发不发得出链接** | `curl -s <服务地址>/health | jq .view_page`（**不需要 key**）：`{"enabled": true}` 就是发得出；发不出时 `reason` 是固定的几个词之一 —— `switched_off`（设了 `DESKCORE_VIEW_PAGE=0`）、`no_secret`（没有 service_role，服务本来也起不来）、`secret_too_short`（`DESKCORE_VIEW_SECRET` 配了但不到 16 个字符）、`bad_public_url`（`DESKCORE_PUBLIC_URL` 不是 `https://主机`）、`no_public_url`（没配地址、平台没给公网域名、这次请求又不是 https：从内网打 `/health` 会看到它，写手走 https 的调用照样发得出）。不用配任何东西就能用，见 `docs/deskcore.md` §3.29。每次存档发没发在 `batch_metrics` 那一行的 `meta.view.issued`（只有发没发、几个 batch、batch id 前 8 位；**链接和令牌不进库、不进日志**）。写手说链接打不开：过了 14 天、链接没贴全、或者轮换过 service_role / 换过 `DESKCORE_VIEW_SECRET`。没贴全的，对话里原来那一行还在，重新复制；过期 / 作废了的，**同样的稿子再存一次拿不到新链接**（会被判成和它自己重复、不存），写作台也没有给旧稿子补发链接的工具 —— 让她在写作台里改其中任意一篇（改稿重存的回包里带新的链接，看的是那一篇所在的那一批；一天半以内的改稿还带上同一次交付的另外几组），或者等下一次存新稿。出错页上写的也是这两条。同一次交付分几组存的（一次最多 10 篇），后一组的链接带上前面几组（同一个项目、前后相隔不到 30 分钟的写作台 batch，最多 4 个）；`meta.view.batches` 是这个链接带了几个。要停：`DESKCORE_VIEW_PAGE=0`，发出去的链接也一并打不开；要让发出去的链接全部作废而功能照开：换一个 `DESKCORE_VIEW_SECRET`。⚠️ 拿到链接的人不用钥匙就能看那一批稿子；平台自己的边缘日志会记带令牌的路径，这一层管不到 |
@@ -316,6 +320,61 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `dashboard_views_v1.sql`），理由写在迁移文件头。验收：`doctor` 里「视图 v_angle_outcomes」applied；
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
+
+### 1.22 `026_strategy_current` —— 写作台读 TV 的策略当前版，只回摘要（2026-12-08，**生产库还没跑**：合并后由工程跑，owner 12-08「SQL你去跑」）
+
+策略版本存在 TV 的 `strategy` 里（`schemas/strategy_v1.sql`：只能新增的版本表 + 每个项目当前那一版的视图 `strategy.v_current`）。026 只建一个函数 `deskcore_strategy_current(_project_id)`：写作台项目 → `tv_project_map` → `v_current`，每个对上的 TV 代号一行，回版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点；不回原文、文档链接、谁改的、几号起。只授 `service_role`。今天没有调用方（规定页和简报读它是后面的 PR）。
+
+怎么跑：先 TV 的 `schemas/strategy_v1.sql`，再 `migrations/026_strategy_current.sql`，各整份跑一次，都用 `postgres`。生产库上 TV 那份 12-08 已经跑过、核过，只剩 026：和 025 一样用 MCP `apply_migration` 整份跑一次（SQL Editor 或 `execute_sql` 也行）。顺序反了也不坏（读不到就返回空），再跑一次 TV 那份就接上，026 不用重跑。
+
+跑完核（只读，一行）：
+
+```sql
+select p.prosecdef, p.proconfig, p.proowner::regrole as fn_owner, p.proacl,
+       has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role_exec,
+       has_function_privilege('anon', p.oid, 'EXECUTE') as anon_exec,
+       has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated_exec,
+       has_function_privilege('public', p.oid, 'EXECUTE') as public_exec,
+       (select s.nspowner::regrole from pg_namespace s where s.nspname = 'strategy') as strategy_owner,
+       (select c.relowner::regrole from pg_class c join pg_namespace s on s.oid = c.relnamespace
+         where s.nspname = 'strategy' and c.relname = 'v_current') as v_current_owner,
+       has_schema_privilege('service_role', 'strategy', 'USAGE') as service_role_strategy_usage
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'autowriter' and p.proname = 'deskcore_strategy_current';
+```
+
+该是 `t`、`{search_path=pg_catalog}`、`postgres`、`{postgres=X/postgres,service_role=X/postgres}`、`t`、`f`、`f`、`f`、`postgres`、`postgres`、`f`（`public_exec` 是 `f` 说明 026 自己那句 `REVOKE ... FROM PUBLIC` 起了作用：生产上函数是 026 第一次建的，不像 CI 里先由基线建）。三个属主（函数、`strategy`、`v_current`）不是同一个角色时函数一直返回空（守卫当 strategy 不存在）。重跑改不了属主：`CREATE OR REPLACE` 沿用原来的属主，`postgres` 不是属主时重跑只会报 `must be owner of ...` 或 TV 那份自检的「这些不归 postgres 所有」，什么都没改。要先把不对的那一样的属主改回 `postgres`（`ALTER FUNCTION autowriter.deskcore_strategy_current(UUID) OWNER TO postgres;`、`ALTER SCHEMA strategy OWNER TO postgres;`、`ALTER VIEW strategy.v_current OWNER TO postgres;`，只有 superuser 或继承了那个属主权限的角色改得动：`postgres` 自己跑报 `must be owner of ...` 就是改不动（PG16 以后 `postgres` 自己建的角色默认只给 ADMIN、不继承）；`strategy` 里别的表、视图、函数也要都归 `postgres`，TV 那份的自检才过），改完再跑一次上面那一行核。`postgres` 改不动时（比如属主是平台角色、或是它自己建的角色）先停下来问；别为了改属主删 `strategy`，版本都在里面。那一行查 `v_current` 的属主只走目录、不用 `to_regclass`：`postgres` 对别人建的 `strategy` 没有 USAGE 时 `to_regclass` 会报错，整行读不出来。`doctor` 里「deskcore_strategy_current」applied。
+
+跑完把日期和上面那一行读数记在这一节（TV 那份自己的核对读数记在 TV 的台账），免得以后只有清单、没有读数。
+
+读出来是空的时候：这个写作台项目没在 `tv_project_map` 里对上 TV 代号；对上的代号还没有生效的版本（生效日在北京今天以后）；TV 那份还没跑；或者上面说的属主不一致。一个写作台项目对上多个 TV 代号时每个一行，调用方逐行带代号显示。
+
+回滚：`DROP FUNCTION autowriter.deskcore_strategy_current(UUID);`（TV 那边不受影响）。
+
+### 1.21 `025_rule_edits` —— 规则改动留痕表（2026-12-08，**生产库已执行，当天只读核过**）
+
+建表 `autowriter.rule_edits`（规则的每次改动一行；只追加：改、删、清空由两个开成 `ALWAYS` 的触发器挡，只随项目级联删）和两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`（改档位、撤销一次，真改了才记一行）。都只授 `service_role`，表开 RLS、不建 policy。今天没有代码用它，写手不受影响。为什么、以后怎么用、错误码都在文件头，`docs/deskcore.md` §4.1.1 那一条是摘要。
+
+**怎么跑的。** 12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版（`postgres` 身份，整份文件一次跑完），跑完按下面「跑过没有」那四句只读核过，读数都和那里写的一样，表里 0 行，目录里的形状和本地库一致。不依赖 024，先于 024 跑也行。跑之前看的几样（长事务、谁对 schema 有 CREATE）和跑完的逐行对照写在文件头。
+
+**跑过没有**（只读。第一句 `true`；第二句是两个函数和触发器函数，三行，`service_role` 都是 `true`、`clients` 都是 `false`；第三句两行，`tgenabled` 都是 `A`、`fn_ok` 都是 `true`；第四句一行，`rls` 是 `true`、`policies` 是 0、`service_role` 是 `true`、`clients` 是 `false`）：
+
+```sql
+select to_regclass('autowriter.rule_edits') is not null as table_exists;
+select p.proname, p.proacl, has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role,
+       has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('authenticated', p.oid, 'EXECUTE') as clients
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'autowriter' and p.proname in ('deskcore_rule_set_state', 'deskcore_rule_undo', 'deskcore_rule_edits_append_only')
+order by 1;
+select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok
+from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') and not tgisinternal order by 1;
+select c.relrowsecurity as rls, (select count(*) from pg_policy p where p.polrelid = c.oid) as policies,
+       (select bool_and(has_table_privilege('service_role', c.oid, x)) from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) x) as service_role,
+       has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') or has_table_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') as clients
+from pg_class c where c.oid = to_regclass('autowriter.rule_edits');
+```
+
+`doctor` 里「表 rule_edits」和两个函数 applied。**回滚**照文件头「回滚」那一段（留痕跟着没了；等锁最多 3 秒）。
 
 ### 1.19 `023_dedup_no_seqscan` —— 查重的两个函数不许走全表顺序扫描（2026-11-23，**生产库已执行，当天只读核过**）
 
@@ -1157,7 +1216,7 @@ EOF
 
 #### 加一个写手（不轮换）
 
-1. 按第一步的脚本只生成一行（`WHO` 只写她的名字，名字只进 `name`），`user_id` 填团队身份。
+1. 按第一步的脚本只生成一行（`WHO` 只写这位写手的名字，名字只进 `name`），`user_id` 填团队身份。`name` 填团队里对这位写手的叫法：导出到飞书时它会写进表里的「撰稿人」一格（`docs/deskcore.md` §3.49）。
 2. 加进 Railway 上的 `DESKCORE_KEYS`（原有几行不动），等服务重启。
 3. `/health` 的 `auth.note` 多一条、`auth.ok` 是 true。
 4. 拿新钥匙调一次 `list_projects`，回来的应该就是团队在用的那几个项目；随便编一把钥匙应该是 401（那一句会说收到的那一串多长、最后 4 位是什么，见「连不上时按这个顺序查」）。
@@ -1946,6 +2005,23 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 **没重导之前不会坏。** 旧版 skill 对新服务端：所有工具照常，入口工具多回一个 `skill_update`（升级提醒）；开场核版本时 `get_protocol` 把新正文发下去，模型照新正文执行。这一版另外两处不靠 skill：MCP `instructions` 和入口工具回包的 `desk_first`，部署完就生效。只有 skill 的 `description`（平台据它决定加载哪个 skill）和「整场都在系统提示里」这两样要等重导。
 
 **要撤回**：revert 那个提交再部署，版本号回到 `2d357c4b6075`；已经重导的写手会收到一次升级提醒（指回旧版），再导一次。能不撤就不撤，往前修一版。
+
+### 6.6 哪些合并会重新部署写作台（2026-12-02，`deskcore/railway.json` 的 `build.watchPatterns`）
+
+写手白天一直开着写作台，每次部署都会重启服务、打断正在写的人。所以 `deskcore/railway.json` 加了路径过滤（写法和 JevforCoentent、truth-vault 一样）：第一条 `**` 先全部包含，后面只排除服务运行和构建都不读的路径：`docs/`、`tests/`、`.github/`、`scripts/`、`migrations/`，以及根目录的 `README.md`、`HANDOFF.md`。
+
+- **只动这些路径的合并不部署、不重启。** 所以 `/health` 的 `build.commit` 可以落后于 `main` 的最新提交，该对上的是最后一次动到别的路径的合并。动到别的任何文件（`deskcore/`、`skills/`、`clients/`、根目录的 `.py`、`requirements*`、`Procfile`，以及这里没列的新路径）照旧部署。空提交也不再触发部署，要原样再部署一次就在 Railway 控制台手动点。
+- **`skills/`、`clients/` 不排除**：服务运行时按路径读它们。`skills/bywood-writing-desk/SKILL.md` 的头和 `deskcore/protocol.md` 一起算协议版本号，`clients/dsh-plugin-index/index.json` 是 `GET /dsh/index.json` 每次现读的。`migrations/` 能排除：代码里只按文件名提到它们（`doctor` 的提示），不读文件；迁移照旧在 SQL Editor 手动跑。
+- **改排除项之前**：只能排除服务不 import、也不按路径读的路径。`tests/test_railway_watch_patterns.py` 钉住：第一条是全包含、后面只有排除项、目录成对写（`!/docs/` 和 `!/docs/**`，按 git 的规则只写后一条排除不掉）、排除项碰不到 `deskcore`、`requirements`、`Procfile`、`skills`、`clients` 和服务 import 到的根目录模块；从 `deskcore.app` 走得到的代码不 import 被排除的目录，也不用常见写法拼出指向它们的路径。拼出来的文件名、环境变量给的路径它抓不到，加读文件的代码时自己看一眼。排除项写错或漏写，最坏是和以前一样每次合并都部署。
+- **只管写作台这一个 service。** tv-sync 的 cron service 读的是 `deskcore/railway.cron.json`，那份没加过滤，和以前一样。
+
+**合并后怎么验证**（三步都看到才算生效）：
+
+1. 加上这份配置的那次合并改了 `deskcore/railway.json`，Railway 上写作台应当有一条新部署，部署完 `/health` 的 `build.commit` 是那次合并。
+2. 之后第一次只动被排除路径的合并（比如只改 `docs/`）：GitHub 上那个提交的状态里，写作台这个 service 显示 "No deployment needed - watched paths not modified"；合并后等 15 分钟左右，Railway 上没有新部署，`build.commit` 不变。
+3. 之后第一次动到 `deskcore/` 或别的没排除路径的合并：Railway 上必须有一条新部署，`build.commit` 变成那次合并。没有就是全包含那条没起作用：先在控制台手动部署一次，再按下面撤掉、查原因。
+
+**要撤回**：从 `deskcore/railway.json` 删掉 `watchPatterns` 那一段（`"//"` 里那句说明一起删），`tests/test_railway_watch_patterns.py` 也删掉（它钉着这一段），合并；然后在 Railway 控制台给写作台手动部署一次（照理这次合并改了 `deskcore/railway.json`，会自己部署；但要是撤回正是因为过滤没按预期起作用，这次也未必，手动补一次最稳）。
 
 ---
 

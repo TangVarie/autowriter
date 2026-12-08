@@ -19,6 +19,11 @@
      悬着的提交); 说明得了前一次的只有成了和幂等键重复。第一次就拿到明确的错误、读表头 / 取 token 那两步的照旧。
  10. 2026-12-02 复审(五): 悬着的提交还没核过、再导又没成(明确的错误、正文列不在之类)时, 不说「照旧自己贴」, 说先到表里
      看一眼; 建行不确定而重发回的是明确的错误时, 那一句说该找谁, 不说「过一两分钟再导」; code 解不出来的回包同没有 code 的。
+ 11. 2026-12-07「撰稿人」一格: 表里有这一列文本列、钥匙有备注名, 每行写那个名字, 回包一字不变; 不是文本 / 是正文列 /
+     没有名字(含单钥匙模式、本地模式的占位名)时行照建、这一格不写、照实说一句; 幂等键和台账不变, 名字不进日志和回包。
+ 12. 2026-12-08: 表里没有「撰稿人」这一列、钥匙有名字时照 lineage 列建一列文本列再写(建列失败同 lineage 列, 一行不建),
+     回包的 added_columns 里有它、「列已经建好」那一句把它和稿件 ID 列分开说; 没有名字时不建。所以第 1 节起默认的那张表
+     (只有正文列)导出后多一列「撰稿人」。
 
 全部是合成的项目、稿子、表标识和凭证; 飞书是一个假的传输层(内存里的一张表), 不联网。
 """
@@ -294,7 +299,7 @@ def test_a_batch_becomes_one_row_per_draft_with_the_note_cell_and_the_six_ids(fs
     # 六个 lineage 列: 名字是 TV 认的那六个, 值是这一版的 id
     for k, rec in enumerate(fs.records):
         f = rec["fields"]
-        assert set(f) == {CONTENT, *TV_LINEAGE_COLUMNS}, "第一版只写这七列"
+        assert set(f) == {CONTENT, *TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN}, "七列, 加上「撰稿人」(第 13 节)"
         assert f["_source_autowriter_project_id"] == PROJ and f["_source_autowriter_batch_id"] == BATCH
         assert f["_source_autowriter_item_id"] == ITEMS[k] and f["_source_autowriter_version_id"] == VERS[k]
         assert f["_ai_engine"] == "deskcore"
@@ -308,7 +313,7 @@ def test_a_batch_becomes_one_row_per_draft_with_the_note_cell_and_the_six_ids(fs
     assert ledger[VERS[0]] == {"record_id": fs.records[0]["record_id"], "at": AT, "by": "示例写手甲",
                                "target": fx._target8(TARGET)}
     assert "3 篇" in out["message"] and "稿件 ID" in out["message"]
-    assert fs.calls == ["token", "fields", *["create_field"] * 6, "batch_create"]
+    assert fs.calls == ["token", "fields", *["create_field"] * 7, "batch_create"], "六个稿件 ID 列和「撰稿人」"
     # 别的 batch 参数原样(交付用的那一份不能被台账盖掉)
     assert _batch(db)["params"][core.DELIVERY_PARTS_KEY]["order"] == VERS and _batch(db)["params"]["source"] == "deskcore"
     _no_secrets(json.dumps(out, ensure_ascii=False), caplog.text, json.dumps(_batch(db)["params"], ensure_ascii=False))
@@ -336,7 +341,7 @@ def test_dry_run_reads_the_table_and_writes_nothing(fs):
     db = _db()
     out = _export(db, batch_id=BATCH, dry_run=True)
     assert out["ok"] is True and out["status"] == "dry_run" and out["created"] == 0
-    assert out["would_create"] == 3 and out["would_add_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert out["would_create"] == 3 and out["would_add_columns"] == [*TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN]
     assert [r["outcome"] for r in out["rows"]] == ["would_create"] * 3
     assert fs.calls == ["token", "fields"] and fs.records == [] and list(fs.columns) == [CONTENT]
     assert _ledger(db) == {}, "试跑不记台账"
@@ -476,20 +481,20 @@ def test_missing_id_columns_are_added_and_existing_columns_are_left_alone(fs):
     fs.page_size = 2                                        # 表头分两页回: 翻页拉全, 不把第二页的列当成缺的
     out = _export(_db(), batch_id=BATCH)
     assert out["status"] == "exported"
-    assert out["added_columns"] == [c for c in TV_LINEAGE_COLUMNS if c != "_ai_engine"]
+    assert out["added_columns"] == [*(c for c in TV_LINEAGE_COLUMNS if c != "_ai_engine"), fx.WRITER_COLUMN]
     assert fs.columns == {"状态": 3, CONTENT: feishu.TYPE_TEXT, "_ai_engine": feishu.TYPE_TEXT,
                           "_source_autowriter_project_id": feishu.TYPE_TEXT,
                           "_source_autowriter_batch_id": feishu.TYPE_TEXT,
                           "_source_autowriter_item_id": feishu.TYPE_TEXT,
                           "_source_autowriter_version_id": feishu.TYPE_TEXT,
-                          "_exported_at": feishu.TYPE_DATE}
-    assert fs.n("create_field") == 5 and fs.n("fields") == 2
+                          "_exported_at": feishu.TYPE_DATE, fx.WRITER_COLUMN: feishu.TYPE_TEXT}
+    assert fs.n("create_field") == 6 and fs.n("fields") == 2
     assert all("状态" not in r["fields"] for r in fs.records), "不写状态这些单选列"
     assert "稿件 ID 列" in out["message"]
     # 第二次导(别的版本): 列都在了, 不再建
     db2 = _db()
     again = _export(db2, version_ids=[VERS[0]])
-    assert again["status"] == "exported" and "added_columns" not in again and fs.n("create_field") == 5
+    assert again["status"] == "exported" and "added_columns" not in again and fs.n("create_field") == 6
 
 
 def test_an_exported_at_column_someone_made_as_text_gets_the_iso_string(fs):
@@ -967,10 +972,10 @@ def test_a_definite_error_on_the_resend_does_not_turn_a_create_that_may_have_lan
     # 建列成了、建行不确定: 「不确定」的那一句后面照旧跟着「列已经建好」。复审(五): 重发回的是明确的错误, 过一两分钟再导
     # 多半还是它 —— 那一句说不确定、说该找谁, 不说「过一两分钟再说一次导出就行」; next_step 不叫重试, 也不说可以手贴
     why = fx.MSG_FEISHU_WHY[kind].format(code=reply["code"])
-    assert first["message"] == fx.MSG_FEISHU_IN_DOUBT_THEN.format(why=why) + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert first["message"] == fx.MSG_FEISHU_IN_DOUBT_THEN.format(why=why) + fx.MSG_COLUMNS_ADDED_WITH_WRITER.format(n=6)
     assert "不确定这几篇建进去没有" in first["message"] and "负责人" in first["message"]
     assert "没有导出" not in first["message"] and "过一两分钟" not in first["message"]
-    assert first["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert first["added_columns"] == [*TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN]
     assert first["next_step"] == fx.LOOK_FIRST_NEXT_STEP and "照旧" not in first["next_step"], "不叫用户先手贴"
     assert first["feishu_kind"] == kind and first["feishu_code"] == reply["code"], "重发那一次回的码照样给负责人"
     assert "in_doubt=True" in caplog.text and f"code={reply['code']}" in caplog.text
@@ -992,7 +997,7 @@ def test_a_permission_error_on_the_first_try_is_still_a_plain_no_and_leaves_noth
     fs.script["batch_create"] = [NO_PERMISSION]
     out = _export(db, version_ids=[VERS[0], VERS[1]])
     assert out["status"] == "feishu_error" and out["feishu_kind"] == feishu.KIND_PERMISSION
-    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + fx.MSG_COLUMNS_ADDED_WITH_WRITER.format(n=6)
     assert "不确定" not in out["message"] and out["next_step"] == fx.FAIL_NEXT_STEP
     assert fs.records == [] and fs.n("batch_create") == 1, "明确的错误不重发"
     assert _pending(db) == [] and _ledger(db) == {}
@@ -1191,7 +1196,7 @@ def test_a_reply_whose_code_cannot_be_read_is_treated_like_a_reply_without_one(f
     fs.script["batch_create"] = [reply]
     out = _export(db, version_ids=[VERS[0], VERS[1]])
     assert out["status"] == "feishu_error" and (out["feishu_kind"], out["feishu_code"]) == (feishu.KIND_OTHER, -1)
-    assert out["message"] == fx.MSG_FEISHU_IN_DOUBT + fx.MSG_COLUMNS_ADDED.format(n=6)
+    assert out["message"] == fx.MSG_FEISHU_IN_DOUBT + fx.MSG_COLUMNS_ADDED_WITH_WRITER.format(n=6)
     assert out["next_step"] == fx.RETRY_NEXT_STEP and fs.n("batch_create") == 1
     assert _pending(db) == [_held(VERS[:2])] and _ledger(db) == {}
     # 读表头那一步什么都不写: 照旧是「读不懂」的那一句, 不当成建行的不确定
@@ -1567,8 +1572,8 @@ def test_the_app_secret_is_on_the_log_masking_list(monkeypatch):
 def test_nothing_said_to_the_writer_carries_an_engineering_instruction():
     """同 tests/test_writer_facing_text.py 的口径: 念给写手的话里没有命令、环境变量名、「运维」。"""
     forbidden = ("python -m", "deskcore.cli", "export-target", "运维", "工程侧", "服务端日志", "堆栈", "migrations/",
-                 "DESKCORE_", "app_token", "table_id", "tenant")
-    said = [v for k, v in vars(fx).items() if k.startswith("MSG_") or k.endswith("_NEXT_STEP")]
+                 "DESKCORE_", "app_token", "table_id", "tenant", "调用者")
+    said = [v for k, v in vars(fx).items() if k.startswith("MSG_") or k.endswith(("_NEXT_STEP", "_WHY"))]
     texts = [t for v in said for t in (v.values() if isinstance(v, dict) else [v])]
     assert len(texts) > 20
     for text in texts:
@@ -1590,10 +1595,15 @@ def test_the_tool_is_registered_requires_identity_and_signs_the_ledger_with_the_
     assert "无法识别调用者身份" in str(exc.value) and "DESKCORE" not in str(exc.value) and db.calls == []
     with pytest.raises(PermissionError):
         fn(THEIRS, batch_id=THEIR_BATCH, _user_id=ME)
+    fs.columns[fx.WRITER_COLUMN] = feishu.TYPE_TEXT
     out = fn(PROJ, version_ids=[VERS[0]], _user_id=ME, _caller_name="  示例写手乙  ")
     assert out["status"] == "exported" and _ledger(db)[VERS[0]]["by"] == "示例写手乙"
+    assert fs.records[0]["fields"][fx.WRITER_COLUMN] == "示例写手乙", "「撰稿人」那一格同台账的名字"
     out = fn(PROJ, batch_id=BATCH, _user_id=ME)            # 钥匙没有备注名: 记 user 前 8 位
     assert out["created"] == 2 and _ledger(db)[VERS[1]]["by"] == f"user {ME[:8]}"
+    assert out["writer_not_written"] == 2 and all(fx.WRITER_COLUMN not in r["fields"] for r in fs.records[1:]), \
+        "user 前 8 位不写进「撰稿人」"
+    assert "writer_not_written" in T.export_to_feishu.__doc__
     import inspect
     assert "_safe(" not in inspect.getsource(fn), "写操作不包 _safe(ci.yml 的 SAFE_OK)"
 
@@ -1605,11 +1615,14 @@ def test_rest_call_exports_and_takes_the_name_from_the_key(fs, monkeypatch):
     key = "k-exporttest-0123456789abcdefFAKE"               # 测试里现编的, 不是任何真钥匙
     monkeypatch.setenv("DESKCORE_KEYS", json.dumps({key: {"user_id": ME, "name": "示例写手丙"}}, ensure_ascii=False))
     monkeypatch.setattr(core, "sb", lambda: db)
+    fs.columns[fx.WRITER_COLUMN] = feishu.TYPE_TEXT
     client = testclient.TestClient(A.app, raise_server_exceptions=False)
     r = client.post("/tool/export_to_feishu", headers={"X-Deskcore-Key": key},
                     json={"project_id": PROJ, "version_ids": [VERS[0]], "_caller_name": "冒名", "_user_id": OTHER})
     assert r.status_code == 200, r.text
     assert r.json()["result"]["status"] == "exported" and _ledger(db)[VERS[0]]["by"] == "示例写手丙"
+    assert fs.records[0]["fields"][fx.WRITER_COLUMN] == "示例写手丙", "「撰稿人」写的是钥匙的名字, 调用方传不进来"
+    assert "示例写手丙" not in r.text
     _no_secrets(r.text)
     denied = client.post("/tool/export_to_feishu", headers={"X-Deskcore-Key": key},
                          json={"project_id": THEIRS, "batch_id": THEIR_BATCH})
@@ -1751,3 +1764,271 @@ def test_adoption_counts_as_before_when_truth_vault_cannot_be_read_or_nothing_is
                              "tv_edit_diffs": []})
     assert store.desk_adoption(plain, ["v5"])["published"] == 1
     assert not [q for q in plain.calls if q["table"] == "truth_vault.notes"], "没有 tv_lineage 的对照就不多读这一次"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 13 · 「撰稿人」一格: 每行写调用者的备注名, 表里缺这一列就建(2026-12-07 / 12-08, docs/deskcore.md §3.49)
+# ══════════════════════════════════════════════════════════════════════
+
+WRITER = fx.WRITER_COLUMN
+NAME = "示例写手甲"                                         # _export 默认的 by
+# 表里已有「撰稿人」文本列时, 一张只有正文列和它的表第一次整批导出回的那一句(手抄的字面值: 写进去了的时候 message 一字
+# 不变; 「列已经建好」那一句只说稿件 ID 列, 也和这一格出现之前一字不差)
+PLAIN = ("已把 3 篇导进「示例项目」的飞书表: 一篇一行, 正文在「笔记内容」那一列, 每行都带稿件 ID。"
+         "(表里原来没有的 6 个稿件 ID 列这次已经建好, 留着不用删。)")
+# 表里连「撰稿人」也没有、钥匙有名字时(2026-12-08 起把它一起建上)回的那一句, 同样手抄
+PLAIN_WITH_WRITER = ("已把 3 篇导进「示例项目」的飞书表: 一篇一行, 正文在「笔记内容」那一列, 每行都带稿件 ID。"
+                     "(表里原来没有的 6 个稿件 ID 列和「撰稿人」列这次已经建好, 留着不用删。)")
+ALL_ID_COLUMNS = {c: feishu.TYPE_DATE if c == "_exported_at" else feishu.TYPE_TEXT for c in TV_LINEAGE_COLUMNS}
+
+
+def _writer_said(why: str, n: int = 3) -> str:
+    return f"这 {n} 行的「{WRITER}」没填（{why}）。"
+
+
+def test_a_text_writer_column_gets_the_callers_name_on_every_row_and_the_reply_is_unchanged(fs, caplog):
+    fs.columns[WRITER] = feishu.TYPE_TEXT
+    db = _db()
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, batch_id=BATCH)
+    assert out["status"] == "exported" and out["created"] == 3
+    assert [r["fields"][WRITER] for r in fs.records] == [NAME] * 3
+    assert all(set(r["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS, WRITER} for r in fs.records)
+    assert fs.n("create_field") == 6 and fs.columns[WRITER] == feishu.TYPE_TEXT, "只建缺的稿件 ID 列, 这一列不动"
+    assert out["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert out["message"] == PLAIN and "writer_not_written" not in out
+    assert _ledger(db)[VERS[0]]["by"] == NAME, "台账照旧"
+    assert NAME not in caplog.text and NAME not in json.dumps(out, ensure_ascii=False), "名字只进飞书那一格"
+    assert "writer=ok" in caplog.text
+
+
+def test_a_missing_writer_column_is_created_as_text_after_the_id_columns_and_then_filled(fs, caplog):
+    """2026-12-08: 表里没有这一列、钥匙有名字, 照缺的 lineage 列建上(文本列, 排在它们后面), 每行写名字。"""
+    db = _db()
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, batch_id=BATCH)
+    assert out["ok"] is True and out["status"] == "exported" and out["created"] == 3
+    assert fs.columns[WRITER] == feishu.TYPE_TEXT, "建成文本列"
+    assert fs.calls == ["token", "fields", *["create_field"] * 7, "batch_create"]
+    assert out["added_columns"] == [*TV_LINEAGE_COLUMNS, WRITER], "回包里列出来, 排在稿件 ID 列后面"
+    assert [r["fields"][WRITER] for r in fs.records] == [NAME] * 3
+    assert out["message"] == PLAIN_WITH_WRITER and "writer_not_written" not in out
+    assert _ledger(db)[VERS[0]]["by"] == NAME, "台账照旧"
+    assert NAME not in caplog.text and NAME not in json.dumps(out, ensure_ascii=False), "名字只进飞书那一格"
+    assert "writer=ok" in caplog.text and "added_columns=7" in caplog.text
+    # 再导别的: 这一列在了, 不再建, 照写
+    again = _export(_db(), version_ids=[VERS[0]])
+    assert again["status"] == "exported" and "added_columns" not in again and "建好" not in again["message"]
+    assert fs.n("create_field") == 7 and fs.records[-1]["fields"][WRITER] == NAME
+
+
+def test_when_only_the_writer_column_is_missing_the_replies_name_just_that_column(fs):
+    fs.columns.update(ALL_ID_COLUMNS)
+    dry = _export(_db(), batch_id=BATCH, dry_run=True)
+    assert dry["would_add_columns"] == [WRITER] and dry["would_write_writer"] is True and fs.n("create_field") == 0
+    assert dry["message"] == ("试跑, 飞书里什么都没变: 会在「示例项目」的飞书表里新建 3 行(正文写进「笔记内容」, 带稿件 ID), "
+                              "表里缺的「撰稿人」列到时会自动建。")
+    out = _export(_db(), batch_id=BATCH)
+    assert out["added_columns"] == [WRITER] and fs.n("create_field") == 1 and fs.columns[WRITER] == feishu.TYPE_TEXT
+    assert out["message"] == ("已把 3 篇导进「示例项目」的飞书表: 一篇一行, 正文在「笔记内容」那一列, 每行都带稿件 ID。"
+                              "(表里原来没有的「撰稿人」列这次已经建好, 留着不用删。)")
+
+
+def test_the_columns_added_sentence_is_unchanged_for_id_columns_and_names_the_writer_column_apart():
+    ids = list(TV_LINEAGE_COLUMNS)
+    assert fx._columns_added(ids) == "(表里原来没有的 6 个稿件 ID 列这次已经建好, 留着不用删。)", "只有稿件 ID 列: 原来那一句"
+    assert fx._columns_added(ids[:2]) == "(表里原来没有的 2 个稿件 ID 列这次已经建好, 留着不用删。)"
+    assert fx._columns_added([*ids, WRITER]) == "(表里原来没有的 6 个稿件 ID 列和「撰稿人」列这次已经建好, 留着不用删。)"
+    assert fx._columns_added([WRITER]) == "(表里原来没有的「撰稿人」列这次已经建好, 留着不用删。)"
+    assert fx._columns_added([]) == ""
+
+
+@pytest.mark.parametrize("column", [feishu.TYPE_DATE, 11, 3])
+def test_a_writer_column_that_is_not_text_is_not_written_and_not_recreated(fs, caplog, column):
+    """日期 / 人员(11)/ 单选(3)列: 一律不写(往这些列里写一个字符串, 飞书可能把整批拒掉), 行照建, 不改类型也不另建。"""
+    fs.columns[WRITER] = column
+    db = _db()
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, batch_id=BATCH)
+    assert out["ok"] is True and out["status"] == "exported" and out["created"] == 3
+    assert all(set(r["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS} for r in fs.records), "还是原来那七列"
+    assert out["writer_not_written"] == 3 and out["message"] == PLAIN + _writer_said("表里这一列不是文本列")
+    assert fs.columns[WRITER] == column and fs.n("create_field") == 6, "已有的不改类型, 也不另建"
+    assert out["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert out["next_step"] == fx.OK_NEXT_STEP and _ledger(db)[VERS[0]]["by"] == NAME
+    assert NAME not in caplog.text and NAME not in json.dumps(out, ensure_ascii=False)
+    assert "writer=not_text" in caplog.text
+    for bad in ("加一列", "建一列", "手动", "自己填"):
+        assert bad not in _writer_said("表里这一列不是文本列")
+
+
+def test_a_content_column_named_like_the_writer_column_is_never_overwritten(fs):
+    fs.columns = {WRITER: feishu.TYPE_TEXT}
+    db = _db(target={**TARGET, "content_column": WRITER})
+    dry = _export(db, batch_id=BATCH, dry_run=True)
+    assert dry["would_write_writer"] is False and dry["would_add_columns"] == list(TV_LINEAGE_COLUMNS)
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "exported"
+    assert fs.records[0]["fields"][WRITER].startswith("【标题】示例标题一"), "正文列写的还是笔记那一格"
+    assert out["writer_not_written"] == 3 and out["message"].endswith(_writer_said("表里这一列是正文列"))
+    assert out["added_columns"] == list(TV_LINEAGE_COLUMNS) and fs.n("create_field") == 6, "也不为它另建一列"
+    assert fs.columns[WRITER] == feishu.TYPE_TEXT
+
+
+@pytest.mark.parametrize("by", ["", "   ", "default", "dev"])
+def test_without_a_name_on_the_key_the_cell_stays_empty_and_the_ledger_is_as_before(fs, by):
+    """钥匙没有备注名(台账里记的是 user <前 8 位>)、单钥匙模式和本地免钥匙模式的占位名: 都不是人名, 不写。"""
+    fs.columns[WRITER] = feishu.TYPE_TEXT
+    db = _db()
+    out = _export(db, batch_id=BATCH, by=by)
+    assert out["status"] == "exported" and all(WRITER not in r["fields"] for r in fs.records)
+    assert out["writer_not_written"] == 3 and out["message"] == PLAIN + _writer_said("写作台不知道这次是谁导出的")
+    assert _ledger(db)[VERS[0]]["by"] == (by.strip() or f"user {ME[:8]}"), "台账照旧"
+
+
+def test_an_already_submitted_batch_that_creates_the_writer_column_says_so(fs):
+    """没名字的那次建了行(不建这一列)、台账没记上; 再用有名字的钥匙导: 先建这一列, 飞书认出同一批不重复建行。
+    回包列了这一列, 话里也要说一句(和建行、失败那两路一样), 不然 added_columns 和 message 对不上。"""
+    db = _db()
+    first = _export(db, batch_id=BATCH, by="")
+    assert first["status"] == "exported" and WRITER not in fs.columns
+    _batch(db)["params"].pop(fx.LEDGER_KEY)                 # 台账没了(比如那次没记上)
+    again = _export(db, batch_id=BATCH)
+    assert again["status"] == "already_submitted" and again["created"] == 0 and len(fs.records) == 3
+    assert again["added_columns"] == [WRITER] and fs.columns[WRITER] == feishu.TYPE_TEXT
+    assert again["message"].endswith("(表里原来没有的「撰稿人」列这次已经建好, 留着不用删。)")
+
+
+@pytest.mark.parametrize("by", ["", "   ", "default", "dev"])
+def test_without_a_name_on_the_key_a_missing_writer_column_is_not_created(fs, caplog, by):
+    """没有名字就没有要写的: 不为它建一列(建了也是空的), 行照建, 照实说一句原因。"""
+    db = _db()
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, batch_id=BATCH, by=by)
+    assert out["ok"] is True and out["status"] == "exported" and out["created"] == 3
+    assert WRITER not in fs.columns and fs.n("create_field") == 6 and out["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert all(set(r["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS} for r in fs.records)
+    assert out["writer_not_written"] == 3 and out["message"] == PLAIN + _writer_said("写作台不知道这次是谁导出的")
+    assert "writer=no_name" in caplog.text
+    dry = _export(_db(), batch_id=BATCH, by=by, dry_run=True)
+    assert dry["would_write_writer"] is False and WRITER not in dry["would_add_columns"]
+    assert dry["message"].endswith(f"这 3 行的「{WRITER}」不会填（写作台不知道这次是谁导出的）。")
+
+
+def test_the_placeholder_names_are_the_ones_identity_gives(monkeypatch):
+    from deskcore import identity
+    key = "k-single-0123456789abcdefFAKE"                  # 测试里现编的, 不是任何真钥匙
+    monkeypatch.delenv("DESKCORE_KEYS", raising=False)
+    monkeypatch.setenv("DESKCORE_API_KEY", key)
+    monkeypatch.setenv("DESKCORE_DEFAULT_USER_ID", ME)
+    assert identity.resolve(key).name in fx._NOT_A_NAME, "单钥匙模式"
+    monkeypatch.delenv("DESKCORE_API_KEY")
+    monkeypatch.setenv("DESKCORE_ALLOW_ANONYMOUS", "1")
+    assert identity.resolve(None).name in fx._NOT_A_NAME, "本地免钥匙模式"
+
+
+def test_dry_run_says_the_missing_writer_column_would_be_created_and_filled(fs):
+    out = _export(_db(), batch_id=BATCH, dry_run=True)
+    assert out["status"] == "dry_run" and fs.records == [] and list(fs.columns) == [CONTENT], "试跑不建列"
+    assert out["would_add_columns"] == [*TV_LINEAGE_COLUMNS, WRITER] and out["would_write_writer"] is True
+    assert "writer_not_written" not in out
+    assert out["message"] == ("试跑, 飞书里什么都没变: 会在「示例项目」的飞书表里新建 3 行(正文写进「笔记内容」, 带稿件 ID), "
+                              "表里缺的 6 个稿件 ID 列和「撰稿人」列到时会自动建。")
+
+
+@pytest.mark.parametrize("column, why", [(feishu.TYPE_TEXT, None), (3, "表里这一列不是文本列")])
+def test_dry_run_says_whether_it_would_fill_an_existing_writer_column(fs, column, why):
+    fs.columns[WRITER] = column
+    out = _export(_db(), batch_id=BATCH, dry_run=True)
+    assert out["status"] == "dry_run" and fs.records == [] and "batch_create" not in fs.calls
+    assert out["would_write_writer"] is (why is None) and ("writer_not_written" in out) is (why is not None)
+    assert out["would_add_columns"] == list(TV_LINEAGE_COLUMNS), "已有的这一列不另建"
+    assert (WRITER in out["message"]) is (why is not None)
+    if why:
+        assert out["message"].endswith(f"这 3 行的「{WRITER}」不会填（{why}）。")
+    else:
+        assert out["message"] == ("试跑, 飞书里什么都没变: 会在「示例项目」的飞书表里新建 3 行(正文写进「笔记内容」, "
+                                  "带稿件 ID), 表里缺的 6 个稿件 ID 列到时会自动建。"), "只缺稿件 ID 列: 和原来一字不差"
+
+
+def test_a_failure_creating_the_writer_column_stops_the_export_like_an_id_column_failure(fs, caplog):
+    """建「撰稿人」这一列被飞书拒了: 同建 lineage 列失败(第 9 节), 一行不建、不记台账、照那一类错误说, 回包列出已经建好的。"""
+    fs.script["create_field"] = [None] * 6 + [{"code": 91403, "msg": "Forbidden"}]
+    db = _db()
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "feishu_error" and out["created"] == 0
+    assert out["feishu_kind"] == feishu.KIND_PERMISSION and out["feishu_step"] == "create_field"
+    assert fs.n("create_field") == 7 and fs.n("batch_create") == 0 and fs.records == []
+    assert WRITER not in fs.columns and out["added_columns"] == list(TV_LINEAGE_COLUMNS)
+    assert out["message"] == fx.MSG_FEISHU[feishu.KIND_PERMISSION] + PLAIN[PLAIN.index("(表里"):], "建好的只有稿件 ID 列"
+    assert out["next_step"] == fx.FAIL_NEXT_STEP and _ledger(db) == {} and _pending(db) == [], "建列失败不是不确定"
+    assert NAME not in caplog.text and NAME not in json.dumps(out, ensure_ascii=False)
+    # 负责人处理好之后再导: 只差这一列, 建上再建行
+    again = _export(db, batch_id=BATCH)
+    assert again["status"] == "exported" and again["added_columns"] == [WRITER]
+    assert [r["fields"][WRITER] for r in fs.records] == [NAME] * 3
+
+
+def test_the_idempotency_key_and_ledger_do_not_depend_on_the_writer_cell(fs):
+    """同样这几版: 表里有这一列、缺了现建、不是文本列不写, 算出的是同一个幂等键、记的是同一份台账。"""
+    tokens, ledgers = [], []
+    for column in (feishu.TYPE_TEXT, None, 3):
+        fs.columns = {CONTENT: feishu.TYPE_TEXT, **({WRITER: column} if column is not None else {})}
+        fs.records.clear()
+        fs.seen_tokens.clear()
+        db = _db()
+        _export(db, batch_id=BATCH)
+        assert fs.columns[WRITER] == (column or feishu.TYPE_TEXT) and len(fs.records) == 3
+        tokens.append(set(fs.seen_tokens))
+        ledgers.append(_ledger(db))
+    assert tokens[0] == tokens[1] == tokens[2]
+    assert ledgers[0] == ledgers[1] == ledgers[2], "台账一样(假飞书清空后行号从头编)"
+
+
+def test_when_feishu_recognises_the_batch_the_reply_and_log_say_nothing_about_the_writer_cell(fs, caplog):
+    """飞书按幂等键认出同一批、这次没建行(台账没了再导): 表里那一格是前一次建行时的样子, 回包不提它, 日志记 writer=-。"""
+    fs.columns[WRITER] = 3                                  # 单选列: 不写, 第一次照说一句
+    db = _db()
+    assert "writer_not_written" in _export(db, batch_id=BATCH)
+    _batch(db)["params"].pop(fx.LEDGER_KEY)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        again = _export(db, batch_id=BATCH)
+    assert again["status"] == "already_submitted" and len(fs.records) == 3
+    assert "writer_not_written" not in again and WRITER not in again["message"]
+    assert "writer=-" in caplog.text and "writer=not_text" not in caplog.text
+
+
+def test_a_failed_create_keeps_the_name_out_of_the_logs_and_the_reply(fs, caplog):
+    fs.columns[WRITER] = feishu.TYPE_TEXT
+    fs.script["batch_create"] = [{"code": 1254045, "msg": "FieldNameNotFound"}]
+    with caplog.at_level(logging.DEBUG):
+        out = _export(_db(), batch_id=BATCH)
+        dry = _export(_db(), batch_id=BATCH, dry_run=True)
+    assert out["status"] == "feishu_error" and fs.records == [] and dry["would_write_writer"] is True
+    for text in (caplog.text, json.dumps(out, ensure_ascii=False), json.dumps(dry, ensure_ascii=False)):
+        assert NAME not in text
+
+
+@pytest.mark.parametrize("state", ["text", "missing", "not_text"])
+def test_with_a_cover_text_too_each_cell_follows_its_own_rule_and_the_writer_sentence_comes_first(fs, state):
+    parts = [dict(p) for p in PARTS]
+    parts[0][delivery.COVER_FIELD] = "示例封面大字"
+    db = _db(batch_params={"source": "deskcore",
+                           core.DELIVERY_PARTS_KEY: {"order": list(VERS), "parts": dict(zip(VERS, parts))}})
+    if state == "text":
+        fs.columns[WRITER] = fs.columns[delivery.COVER_LABEL] = feishu.TYPE_TEXT
+    elif state == "not_text":
+        fs.columns[WRITER] = 3
+    out = _export(db, batch_id=BATCH)
+    assert out["status"] == "exported" and out["created"] == 3
+    cover_said = f"这 1 篇的{delivery.COVER_LABEL}没写进飞书（表里没有这一列），交付稿和页面里有。"
+    if state == "text":
+        assert fs.records[0]["fields"][WRITER] == NAME and fs.records[0]["fields"][delivery.COVER_LABEL] == "示例封面大字"
+        assert out["message"] == PLAIN
+    elif state == "missing":
+        assert fs.records[0]["fields"][WRITER] == NAME and delivery.COVER_LABEL not in fs.columns, "封面文案那一列照旧不建"
+        assert out["message"] == PLAIN_WITH_WRITER + cover_said
+    else:
+        assert out["message"] == PLAIN + _writer_said("表里这一列不是文本列") + cover_said

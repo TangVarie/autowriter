@@ -568,7 +568,10 @@ def test_delivery_rows_is_what_assemble_lays_out():
     drafts[1]["tags"] = []
     rows, problems = delivery.rows(tpl, drafts, indices=[4, 7])
     assert problems == delivery.assemble(tpl, drafts, indices=[4, 7])["problems"] != []
-    assert [set(r) for r in rows] == [{"post", "comments", "direction", "title", "body", "tags", "comment_items"}] * 2
+    # 2026-12-02 多了 cover(封面文案一格, 没有是 ""): post 那一格不变
+    assert [set(r) for r in rows] == [{"post", "comments", "direction", "title", "body", "tags", "comment_items",
+                                       "cover"}] * 2
+    assert [r["cover"] for r in rows] == ["", ""]
     assert rows[0]["comments"].split("\n") == [c["label"] + c["text"] for c in rows[0]["comment_items"]]
 
 

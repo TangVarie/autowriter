@@ -741,15 +741,16 @@ def test_tags_comments_and_direction_are_not_sent_to_the_judge(monkeypatch):
 
     plain = distinct_drafts(1)
     core.commit_drafts(desk_client(maps=maps), PROJ, plain, user_id=ME)
-    rich = [{**plain[0], "tags": ["话题甲"], "direction": "方向",
+    rich = [{**plain[0], "tags": ["话题甲"], "direction": "方向", "cover_text": "示例封面大字",
              "comments": [{"role": "reader", "text": "示例评论"}]}]
     core.commit_drafts(desk_client(maps=maps, default_params=_params_with(TABLE)), PROJ, rich, user_id=ME)
 
     assert len(payloads) == 2
     a, b = ({k: v for k, v in p.items() if k != "subject_id"} for p in payloads)
-    assert a == b, "加了话题 / 评论 / 方向之后发给 judge 的东西变了"
+    assert a == b, "加了话题 / 评论 / 方向 / 封面文案之后发给 judge 的东西变了"
     assert b["body"] == plain[0]["body"]
-    assert not {"tags", "comments", "direction"} & set(b)
+    assert not {"tags", "comments", "direction", "cover_text"} & set(b)
+    assert "示例封面大字" not in json.dumps(payloads, ensure_ascii=False), "封面文案一个字都不发给 judge"
 
 
 @pytest.mark.parametrize('url', ['https://example.com/path', 'https://example.com/a(b)',
