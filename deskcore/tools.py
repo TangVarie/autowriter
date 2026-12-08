@@ -1820,11 +1820,11 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
       · rows —— 每篇的 ``version_id``、标题、``outcome``(created / already_exported / would_create / already_submitted)、
         飞书里的 ``record_id``
       · missing_version_ids —— 【有才出现】点名了但没导的: 不属于这个项目, 或者还没存档
-      · added_columns —— 【有才出现】表里原来没有、这次自动建好的稿件 ID 列
+      · added_columns —— 【有才出现】表里原来没有、这次自动建好的列: 稿件 ID 列, 和「撰稿人」那一列(要填名字时才建)
       · cover_not_written —— 【有才出现】带封面文案的几篇, 封面文案没写进飞书(表里没有对应的那一列文本列; 有就写进
         去)。行照样建了, 照 message 说一句就行, 不用让用户做什么
-      · writer_not_written —— 【有才出现】这次建的几行「撰稿人」那一格没填(表里没有这一列文本列, 或者写作台没登记调用者
-        的名字)。行照样建了, 照 message 说一句就行, 不用让用户做什么
+      · writer_not_written —— 【有才出现】这次建的几行「撰稿人」那一格没填(表里那一列不是文本列、正文列就叫这个名字,
+        或者写作台没登记调用者的名字; 表里没有这一列时会自动建上再填)。行照样建了, 照 message 说一句就行, 不用让用户做什么
       · would_write_writer / would_write_cover —— 【dry_run 才有; 后一个是要导的里有带封面文案的才有】真导出时会不会填
         「撰稿人」那一格 / 写封面文案(true / false); 不会的同样带 writer_not_written / cover_not_written
       · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
