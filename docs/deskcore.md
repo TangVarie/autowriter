@@ -3016,8 +3016,8 @@ env：
 `015_rule_compiles.sql` / `016_tv_notes_skip_vanished.sql` / `017_tv_link_text_fp.sql` /
 `018_draft_snapshots.sql` / `019_dedup_gin_first.sql` / `020_tv_link_gate.sql` /
 `021_style_distillation_cas.sql` / `022_lesson_exposure.sql` /
-`023_dedup_no_seqscan.sql` / `026_strategy_current.sql`
-**二十四个，按编号顺序跑，别跳号**（`024`、`025` 两个号已经被还没合并的改动占了，目录里没有就不算跳号；
+`023_dedup_no_seqscan.sql` / `025_rule_edits.sql` / `026_strategy_current.sql`
+**二十五个，按编号顺序跑，别跳号**（`024` 这个号已经被还没合并的改动占了，目录里没有就不算跳号；
 `026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
 Supabase branch 库跑 + `get_advisors` 核验再进 prod）。每个各自不跑会怎样，看
 `migrations/README.md` 的清单表，那份是唯一真源。
@@ -3052,8 +3052,9 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 - `011_angle_outcomes_view.sql`：视图 `v_angle_outcomes`，发牌台账用掉的坐标 → 那一版 → TV 笔记 → `tier`（§3.8 末尾）。**要用底表属主（Supabase 上就是 SQL Editor / `apply_migration` 的默认身份 `postgres`）跑**：视图以属主身份读三张 RLS-on 无 policy 的底表，换个普通角色建出来会永远 0 行且不报错，所以迁移先验当前角色、不够格当场报错。只 GRANT 给 `service_role`。库里没有 `truth_vault.notes` 时它只打 NOTICE 跳过，TV 落库后重跑。今天没有代码读它，缺了不坏任何功能；`doctor` 探得到。
 
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
+- `026_strategy_current.sql`（2026-12-08，owner：策略版本存在我们自己的库里，写作台只拿摘要）：新函数 `deskcore_strategy_current(_project_id)`，经 `tv_project_map` 读 TV 的 `strategy.v_current`（每个项目当前那一版，「当前版」怎么算只在 TV 那边写一处），每个对上的 TV 代号一行：版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点。**不回原文和文档链接**，也不回谁改的、几号起。只授 `service_role`。**先跑 TV 的 `schemas/strategy_v1.sql`**（生产库上 12-08 已跑过、核过），顺序反了也不坏（读不到就返回空）；两份都用 `postgres` 跑，`strategy`、`v_current` 和这个函数的属主不是同一个角色时它一直返回空（runbook §1.22 有核对的 SQL）。今天没有调用方，规定页和简报读它是后面的 PR；`doctor` 探这个 RPC。
+- `025_rule_edits.sql`（2026-12-08，负责人定，**生产库已执行，当天只读核过**）：新表 `rule_edits`，规则的每次改动一行（谁改的、从页面还是对话、改前改后、撤销的是哪一次）；只追加，改、删、清空由两个触发器挡，只随项目一起删。另建两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`：在一个事务里改规则的档位并记一行（值没变就不记）、撤销一次档位改动。都只授 `service_role`，表开 RLS、不建 policy。**今天没有代码读写它**，跑没跑写手都不受影响；以后规定页的停用 / 恢复 / 撤销用它。12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版文件，跑完只读核过（runbook §1.21）。不依赖 024，先于 024 跑也行。`doctor` 探这张表和两个函数；两个触发器探不到，报 `unprobeable` 并给出查的 SQL。
 - `023_dedup_no_seqscan.sql`（2026-11-23）：`deskcore_check_drafts` 和 `deskcore_commit_fingerprints` 各加一个计划器开关 `enable_seqscan = off`（§3.38）。函数体、签名、授权、数据都不动。指纹表长到约 8,000 行之后，计划器绕开 GIN 索引改走全表顺序扫描，一批 5 篇十几秒，超过 PostgREST 的 8 秒上限，`check_drafts` / `score_drafts` 报 `APIError code=57014`、写手交付不了；2026-11-23 负责人让工程直接在生产库跑了，跑完 5 篇 19.3 秒 → 0.26 秒。`doctor` 探不到函数配置，报 `unprobeable` 并给出查的 SQL。
-- `026_strategy_current.sql`（2026-12-08，owner：策略版本存在我们自己的库里，写作台只拿摘要）：新函数 `deskcore_strategy_current(_project_id)`，经 `tv_project_map` 读 TV 的 `strategy.v_current`（每个项目当前那一版，「当前版」怎么算只在 TV 那边写一处），每个对上的 TV 代号一行：版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点。**不回原文和文档链接**，也不回谁改的、几号起。只授 `service_role`。**先跑 TV 的 `schemas/strategy_v1.sql`**，顺序反了也不坏（读不到就返回空）；两份都用 `postgres` 跑，`strategy`、`v_current` 和这个函数的属主不是同一个角色时它一直返回空（runbook §1.20 有核对的 SQL）。今天没有调用方，规定页和简报读它是后面的 PR；`doctor` 探这个 RPC。
 - `022_lesson_exposure.sql`（2026-11-15，十三项第 3 项）：`draft_snapshots` 加一个可空的列 `lesson_exposure`（JSONB）——这次查重的那一场看到了哪几张经验卡、哪几条规律（§3.33）。不建表、不建函数、不发 GRANT、不碰数据。**可降级，先后都行**：没跑时记底稿那一步去掉这一列再写一次（警告一次）、tv-sync 读底稿退回原来那几列，行为和以前一样，`batches.params.lesson_exposure` 照样记；跑了之后最多十分钟自动用上，不用重新部署。`doctor` 探得到这一列。
 - `020_tv_link_gate.sql`（2026-11-12，回流闸 v1）：`tv_note_links` 加四个可空的列 `origin` / `gate` / `gate_reasons` / `gate_at`——每篇已发的帖是哪来的、能不能拿来学（`pass` / `fail` / `unsure` / `hold` / `withdrawn`）、原因名、最近一次判的时刻。取值、判的先后、哪个原因挡哪一路都在 `deskcore/postgate.py`；tv-sync 每晚最后一步（`core._tv_gate`）只 `UPDATE` 这四列，不碰对照本身的列。不建表、不建函数、不发 GRANT、不碰数据。**可降级，先于或后于部署都行**：没跑时那一步整步跳过，读结论的各处当作「没判过」，行为和以前一样。`doctor` 探这四列。
 - `019_dedup_gin_first.sql`（2026-11-11，W-21 / AU-F08）：`deskcore_check_drafts` 和 `deskcore_commit_fingerprints` 取候选先走四字串的 GIN 索引、再筛项目（§3.27）。只换函数体里这一步，签名、返回列、结论都不变，不碰数据。**不跑不坏，只是慢**（千行的项目每篇约 0.4 秒，10 篇一组三处各等 3~5 秒）；代码不依赖它，先于或后于部署都行。`doctor` 探不到函数体，报 `unprobeable` 并给出查两个记号的 SQL；跑完用文件末尾那句 `EXPLAIN` 核一次。

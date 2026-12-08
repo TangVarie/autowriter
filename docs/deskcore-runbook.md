@@ -68,7 +68,7 @@ TV 每天自己干的事：飞书 → `truth_vault.notes` → LLM 标 essence �
 | 部件 | 实测结果 |
 |---|---|
 | `deskcore/` 代码 | 齐。`selftest` → **PASS**；`pytest tests/` → **全绿**（条数每次提交都在涨，以实跑为准）；`tests/sql_parity_check.py` 在真 PostgreSQL 上 → 基线 + `migrations/` 下全部迁移叠起来、重跑幂等、SQL 与 Python 逐例一致，**全绿** |
-| **schema** | ✅ 迁移 `001`–`023` **都已跑进生产**（`001`–`018` 2026-11-04 只读核对，`019`–`023` 2026-11-23 只读核对；08-26 那时是八个，见 §1.3 / §1.4）。`019_dedup_gin_first`（查重提速）负责人 11-12 跑的（W-21），两个函数体里两个记号都在，见 §1.15；`020_tv_link_gate`（回流闸的四列）负责人 11-13 跑的，四列都在，3,830 行对照行行有结论（判于 11-13～11-22），见 §1.16；`021_style_distillation_cas`（调校笔记按版本写回）函数 `deskcore_save_style_cas` 和触发器都在，哪天跑的没记下，见 §1.17；`022_lesson_exposure`（查重底稿上记这一场看到了哪几张经验卡）这一列在，11-16～11-23 有 176 条底稿带着它，见 §1.18；`023_dedup_no_seqscan`（查重的两个函数不许走全表顺序扫描，**不跑就会超时、写手交付不了**）11-23 负责人让工程直接跑了、已核，见 §1.19。`026_strategy_current`（写作台读 TV 的策略当前版，只回摘要）**生产库还没跑**：合并后由工程在生产跑（owner 12-08「SQL你去跑」），先 TV 的 `strategy_v1`，见 §1.20。以后再加的迁移照旧以 `doctor` 为准 |
+| **schema** | ✅ 迁移 `001`–`023` **都已跑进生产**（`001`–`018` 2026-11-04 只读核对，`019`–`023` 2026-11-23 只读核对；08-26 那时是八个，见 §1.3 / §1.4）。`019_dedup_gin_first`（查重提速）负责人 11-12 跑的（W-21），两个函数体里两个记号都在，见 §1.15；`020_tv_link_gate`（回流闸的四列）负责人 11-13 跑的，四列都在，3,830 行对照行行有结论（判于 11-13～11-22），见 §1.16；`021_style_distillation_cas`（调校笔记按版本写回）函数 `deskcore_save_style_cas` 和触发器都在，哪天跑的没记下，见 §1.17；`022_lesson_exposure`（查重底稿上记这一场看到了哪几张经验卡）这一列在，11-16～11-23 有 176 条底稿带着它，见 §1.18；`023_dedup_no_seqscan`（查重的两个函数不许走全表顺序扫描，**不跑就会超时、写手交付不了**）11-23 负责人让工程直接跑了、已核，见 §1.19。`025_rule_edits`（规则改动留痕表和改档位 / 撤销两个函数）12-08 合并后在生产跑了、当天只读核过，见 §1.21。`026_strategy_current`（写作台读 TV 的策略当前版，只回摘要）**生产库还没跑**：合并后由工程在生产跑（owner 12-08「SQL你去跑」），它前面要的 TV `strategy_v1` 12-08 已在生产跑过、核过，见 §1.22。以后再加的迁移照旧以 `doctor` 为准 |
 | **跑的是哪一份代码** | 打 `/health` 看 `build`：`commit`（12 位）和 `protocol_version`。**不需要 key。**<br>2026-09-20 加的，起因是同一天卡了两次：早上把「Railway 还没重新部署」当事实写进记录（其实没核实、它早就上线了），下午 Railway 一次部署真失败、服务停在 6 小时前的版本，而**从外面看不出来**（`/health` 不带版本、`/tools` 要 key）。<br>· `commit` 与 `main` 上的 SHA 不一致 → 部署没跟上，去 Railway 看那次 build 的日志。2026-12-02 起只动 `docs/`、`tests/` 这类路径的合并不部署（§6.6），要对的是最后一次动到别的路径的合并。<br>· `protocol_version` 与 `skills/bywood-writing-desk/SKILL.md` 末尾那行不一致 → 运营手里那份 skill 该重新导入了。<br>· 显示 `unknown` → 只是这个诊断字段没取到值，**不代表服务不健康**（它刻意不参与 `ok`）。 |
 | **写手的 skill 是不是最新版** | `curl -H "X-Deskcore-Key: <你的 key>" https://autowriter-production.up.railway.app/skill-versions`（**要 key**，不放 `/health`：那里不鉴权，按 `app.py` 的规矩不许放业务数据）。`writers_24h` 是 24 小时内报上来的版本里最新 / 旧版 / 没报各几个——按「身份 × 版本」数，一个团队共用一个身份时读作「这 24 小时里有几种版本在用」，不是人数；`outdated_versions` 是旧版各是哪一版；只有计数，没有是谁。<br>2026-10-16 加的服务端探针（`deskcore/skillcheck.py`）：`open_project` / `comments_for` 带 `skill_version`、`get_protocol` 带 `local_version`。**2026-10-30 发布收尾起，提醒只看这一次调用报上来的版本**：最新不提醒；旧版（含认不出的值）在返回值里带 `skill_update`，`message` 末尾两行是升级入口（仓库里 skill 的地址 + `更新技能/bywood-writing-desk`），模型照抄给写手；没报（或报「无」这类占位）只记一笔计数、不提醒。其它工具不再捎提醒。不拦写稿。<br>原来按身份记版本、没报就沿用 12 小时内的记录或提醒「没核到版本」、其它工具 30 分钟抽查一次——一个团队共用一个身份时，一个人的旧 skill 让所有人收到提醒，重启后每场开头又报一句「没核到」，所以撤了。计数在进程内存里，重启清零。要找还在用旧版的人：看 `outdated_versions` 有没有值，在群里让大家各自看一眼 skill 里那一行。<br>**2026-11-11 起不带 key、重启之后也查得到**：每次存档那一行指标带 `meta.skill_versions`（就是这份计数），`open_project` / `comments_for` 的调用记录带 `meta.skill`（这一次报上来的是最新 / 旧版 / 没报），只读 SQL 见 `docs/deskcore.md` §3.8 末尾。 |
 | **每个工具调了几次、多久、怎么收场** | 只读 SQL 查 `autowriter.batch_metrics` 里 `meta->>'mode' = 'tool_call'` 的行（2026-11-11 起每次工具调用一行，只有数；查询在 `docs/deskcore.md` §3.8 末尾）。评论那一路判了几条、哪一样检查打回了几条也在这里（W-51 不用再翻网关日志）。写不进去不影响任何调用，只在服务日志里留一行 `工具调用留痕: 没写进库`（5 分钟最多一行）；要停就设 `DESKCORE_TOOL_CALL_LOG=0`。 |
@@ -321,11 +321,11 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
-### 1.20 `026_strategy_current` —— 写作台读 TV 的策略当前版，只回摘要（2026-12-08，**生产库还没跑**：合并后由工程跑，owner 12-08「SQL你去跑」）
+### 1.22 `026_strategy_current` —— 写作台读 TV 的策略当前版，只回摘要（2026-12-08，**生产库还没跑**：合并后由工程跑，owner 12-08「SQL你去跑」）
 
 策略版本存在 TV 的 `strategy` 里（`schemas/strategy_v1.sql`：只能新增的版本表 + 每个项目当前那一版的视图 `strategy.v_current`）。026 只建一个函数 `deskcore_strategy_current(_project_id)`：写作台项目 → `tv_project_map` → `v_current`，每个对上的 TV 代号一行，回版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点；不回原文、文档链接、谁改的、几号起。只授 `service_role`。今天没有调用方（规定页和简报读它是后面的 PR）。
 
-怎么跑：先 TV 的 `schemas/strategy_v1.sql`，再 `migrations/026_strategy_current.sql`，各整份跑一次。都在 SQL Editor（或 `execute_sql`）里用 `postgres` 跑，不用 `apply_migration`：它自己再包一层事务，还往 `supabase_migrations` 记一行，那一行不是这里的部署记录。顺序反了也不坏（读不到就返回空），再跑一次 TV 那份就接上，026 不用重跑。
+怎么跑：先 TV 的 `schemas/strategy_v1.sql`，再 `migrations/026_strategy_current.sql`，各整份跑一次。生产库上 TV 那份 12-08 已经跑过、核过，只剩 026。都在 SQL Editor（或 `execute_sql`）里用 `postgres` 跑，不用 `apply_migration`：它自己再包一层事务，还往 `supabase_migrations` 记一行，那一行不是这里的部署记录。顺序反了也不坏（读不到就返回空），再跑一次 TV 那份就接上，026 不用重跑。
 
 跑完核（只读，一行）：
 
@@ -344,11 +344,36 @@ where n.nspname = 'autowriter' and p.proname = 'deskcore_strategy_current';
 
 该是 `t`、`{search_path=pg_catalog}`、`postgres`、`t`、`f`、`f`、`f`、`postgres`、`postgres`、`f`（`public_exec` 是 `f` 说明 026 自己那句 `REVOKE ... FROM PUBLIC` 起了作用：生产上函数是 026 第一次建的，不像 CI 里先由基线建）。三个属主（函数、`strategy`、`v_current`）不是同一个角色时函数一直返回空（守卫当 strategy 不存在）：用 `postgres` 重跑属主不对的那一份。`doctor` 里「deskcore_strategy_current」applied。
 
-跑完把日期和上面那一行读数记在这一节（还有 TV 那份自己的核对读数记在 TV 的台账），免得以后只有清单、没有读数。
+跑完把日期和上面那一行读数记在这一节（TV 那份自己的核对读数记在 TV 的台账），免得以后只有清单、没有读数。
 
 读出来是空的时候：这个写作台项目没在 `tv_project_map` 里对上 TV 代号；对上的代号还没有生效的版本（生效日在北京今天以后）；TV 那份还没跑；或者上面说的属主不一致。一个写作台项目对上多个 TV 代号时每个一行，调用方逐行带代号显示。
 
 回滚：`DROP FUNCTION autowriter.deskcore_strategy_current(UUID);`（TV 那边不受影响）。
+
+### 1.21 `025_rule_edits` —— 规则改动留痕表（2026-12-08，**生产库已执行，当天只读核过**）
+
+建表 `autowriter.rule_edits`（规则的每次改动一行；只追加：改、删、清空由两个开成 `ALWAYS` 的触发器挡，只随项目级联删）和两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`（改档位、撤销一次，真改了才记一行）。都只授 `service_role`，表开 RLS、不建 policy。今天没有代码用它，写手不受影响。为什么、以后怎么用、错误码都在文件头，`docs/deskcore.md` §4.1.1 那一条是摘要。
+
+**怎么跑的。** 12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版（`postgres` 身份，整份文件一次跑完），跑完按下面只读核过：四句的读数都和那里写的一样，表里 0 行，目录里的形状和本地库一致。不依赖 024，先于 024 跑也行。跑之前看的几样（长事务、谁对 schema 有 CREATE）和跑完的逐行对照写在文件头。
+
+**跑过没有**（只读。第一句 `true`；第二句是两个函数和触发器函数，三行，`service_role` 都是 `true`、`clients` 都是 `false`；第三句两行，`tgenabled` 都是 `A`、`fn_ok` 都是 `true`；第四句一行，`rls` 是 `true`、`policies` 是 0、`service_role` 是 `true`、`clients` 是 `false`）：
+
+```sql
+select to_regclass('autowriter.rule_edits') is not null as table_exists;
+select p.proname, p.proacl, has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role,
+       has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('authenticated', p.oid, 'EXECUTE') as clients
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'autowriter' and p.proname in ('deskcore_rule_set_state', 'deskcore_rule_undo', 'deskcore_rule_edits_append_only')
+order by 1;
+select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok
+from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') and not tgisinternal order by 1;
+select c.relrowsecurity as rls, (select count(*) from pg_policy p where p.polrelid = c.oid) as policies,
+       (select bool_and(has_table_privilege('service_role', c.oid, x)) from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) x) as service_role,
+       has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') or has_table_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') as clients
+from pg_class c where c.oid = to_regclass('autowriter.rule_edits');
+```
+
+`doctor` 里「表 rule_edits」和两个函数 applied。**回滚**照文件头「回滚」那一段（留痕跟着没了；等锁最多 3 秒）。
 
 ### 1.19 `023_dedup_no_seqscan` —— 查重的两个函数不许走全表顺序扫描（2026-11-23，**生产库已执行，当天只读核过**）
 

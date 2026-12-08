@@ -52,6 +52,8 @@ _TABLES = {
     "tv_edit_digest_acks": [],
     # 015 的规则编译缓存
     "rule_compiles": [],
+    # 025 的规则改动留痕
+    "rule_edits": [],
     # 018 的查重底稿(W-38)
     "draft_snapshots": [],
     "items": [{"id": PID, "updated_at": "2026-08-26T00:00:00Z",
@@ -76,9 +78,30 @@ _ALL_RPCS = {
     "deskcore_ingest_unlock": lambda a: False,
     # 017: 撤回写作台自己写进 TV 的旧血缘(空 _links → 一行不碰)
     "deskcore_tv_clear_lineage": lambda a: [],
+    # 025: 改档位 / 撤销。照真函数的第一句: via 不是 page / chat 就报 22023(见 _rule_fn_guard)
+    "deskcore_rule_set_state": lambda a: _rule_fn_guard(a),
+    "deskcore_rule_undo": lambda a: _rule_fn_guard(a),
     # 026: 写作台读 TV 的策略当前版(全零 UUID 对不上项目 → 空)
     "deskcore_strategy_current": lambda a: [],
 }
+
+
+class _PgError(RuntimeError):
+    """形状同 postgrest 的 APIError: 带 code, str 里是那一整个报错(message 在里面)。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(str({"code": code, "message": message, "hint": None, "details": None}))
+        self.code = code
+
+
+def _rule_fn_guard(args):
+    """025 两个函数体的第一句: ``_via`` 为空或不是 page / chat → 22023, 在读、锁、写之前。
+
+    过了这一句的调用这里一律当成错: doctor 只该拿得到这一句报错, 拿到别的说明探测参数变了。
+    """
+    if args.get("_via") not in ("page", "chat"):
+        raise _PgError("22023", "via must be page or chat")
+    raise AssertionError(f"doctor 用能过第一句检查的参数调了 025 的函数: {args}")
 
 
 def _states(report: dict) -> dict[str, str]:
@@ -102,13 +125,15 @@ def test_fully_migrated_db_reports_ok():
     # 010 开的是 RLS: service_role 绕 RLS, 开没开从 PostgREST 读起来一模一样。
     # 016 同 008: 换的是 deskcore_tv_notes 的函数体, 签名没动。019 也是(查重两条函数取候选的那一步)。
     # 023 只给那两条函数加了计划器开关(proconfig), PostgREST 同样读不到。
+    # 021 / 025 是触发器那一行(表和函数探得到, 触发器看不见)。
     assert report["unprobeable"] == ["003_versions_unique_num.sql",
                                      "008_embedding_model_isolation.sql",
                                      "010_tv_links_rls.sql",
                                      "016_tv_notes_skip_vanished.sql",
                                      "019_dedup_gin_first.sql",
                                      "021_style_distillation_cas.sql",
-                                     "023_dedup_no_seqscan.sql"]
+                                     "023_dedup_no_seqscan.sql",
+                                     "025_rule_edits.sql"]
     assert all(s in ("applied", "unprobeable") for s in _states(report).values())
 
 
@@ -141,6 +166,7 @@ def test_bare_001_db_reports_every_later_migration_missing():
         "012_review_via_agent_provenance.sql",
         "017_tv_link_text_fp.sql",    # 撤回 TV 血缘的 RPC 不在 → 017 没跑
         "021_style_distillation_cas.sql",
+        "025_rule_edits.sql",         # 改档位 / 撤销的两个函数不在 → 025 没跑
         "026_strategy_current.sql",   # 读策略当前版的 RPC 不在 → 026 没跑
     ]
     st = _states(report)
@@ -276,6 +302,9 @@ def test_probes_never_write():
         if name == "update_calibration_notes_cas":
             assert args["_project_id"] == core._PROBE_NIL_UUID
             assert args["_expected_md5"] == core._PROBE_IMPOSSIBLE_MD5
+        if name in ("deskcore_rule_set_state", "deskcore_rule_undo"):
+            # 第一句就拒(via 为空), 其余也全是 NULL: 没有一个编号对得上任何一行
+            assert all(v is None for v in args.values()), f"025 的探测只许传 NULL: {args}"
 
 
 def test_the_insert_probe_really_cannot_write():
@@ -827,3 +856,144 @@ def test_019_is_reported_unprobeable_with_the_sql_that_checks_both_tokens():
     # 019 不为自己多调一次这两条函数: 各只有 004 / 005 探签名的那一次
     calls = [n for n, _ in sb.rpc_calls]
     assert calls.count("deskcore_check_drafts") == 1 and calls.count("deskcore_commit_fingerprints") == 1
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 9 · 025 的规则改动留痕(2026-12-08): 表 + 改档位 / 撤销两个函数, 只授 service_role。今天没有代码用它
+# ══════════════════════════════════════════════════════════════════════
+
+_025_PROBES = ("表 rule_edits",
+               "deskcore_rule_set_state(via 为空的探测, 不写行)",
+               "deskcore_rule_undo(via 为空的探测, 不写行)")
+_025_TRIGGERS = "rule_edits 只追加的两个触发器(ALWAYS)"
+
+
+class _RuleEditsFails(FakeClient):
+    """其余都在, 只有 rule_edits 一读就报 ``err``。"""
+
+    def __init__(self, err: str, **kw):
+        super().__init__(**kw)
+        self._err = err
+
+    def table(self, name):
+        if name == core._MIGRATION_025_TABLE:
+            raise RuntimeError(self._err)
+        return super().table(name)
+
+
+def test_025_applied_reads_only_ids_and_each_function_once():
+    sb = FakeClient(rows=_TABLES, rpc_impl=_ALL_RPCS)
+    report = core.migration_state(sb)
+    st = _states(report)
+    for probe in _025_PROBES:
+        assert st[probe] == "applied", (probe, st[probe])
+    assert st[_025_TRIGGERS] == "unprobeable"
+    assert report["ok"] is True and core.MIGRATION_RULE_EDITS not in report["missing"]
+    assert core.MIGRATION_RULE_EDITS == "025_rule_edits.sql"
+    # 表上只有一次读, 只取编号: before / after 里是规则原文, doctor 不读
+    assert [(c["op"], c["cols"]) for c in sb.calls if c["table"] == "rule_edits"] == [("select", "id")]
+    calls = [n for n, _ in sb.rpc_calls]
+    assert calls.count("deskcore_rule_set_state") == 1 and calls.count("deskcore_rule_undo") == 1
+    rows = {c["probe"]: c for c in report["checks"] if c["migration"] == core.MIGRATION_RULE_EDITS}
+    assert core.MIGRATION_025_PROBE_SQL in rows[_025_TRIGGERS]["note"]
+    impact = rows["表 rule_edits"]["impact"]
+    assert "没有代码用它" in impact and "不影响任何现有功能" in impact and "规定页" in impact
+
+
+def test_025_missing_table_or_function_is_missing_not_error():
+    """生产库今天的形状(025 还没跑): 表和两个函数都报 missing、进「还缺这些迁移」, 不是 error。"""
+    gone = ('{"code":"PGRST205","message":"Could not find the table '
+            "'autowriter.rule_edits' in the schema cache\"}")
+    bare = {k: v for k, v in _ALL_RPCS.items() if k not in core._MIGRATION_025_RPC_ARGS}
+    report = core.migration_state(_RuleEditsFails(gone, rows=_TABLES, rpc_impl=bare))
+    st = _states(report)
+    for probe in _025_PROBES:
+        assert st[probe] == "missing", (probe, st[probe])
+    assert report["missing"] == [core.MIGRATION_RULE_EDITS] and report["errors"] == []
+    assert report["ok"] is False
+
+    # 只少一个函数(删了、换了签名): 照样报 missing —— 只探表的话这里会是一片绿
+    for fn in core._MIGRATION_025_RPC_ARGS:
+        partial = {k: v for k, v in _ALL_RPCS.items() if k != fn}
+        report = core.migration_state(FakeClient(rows=_TABLES, rpc_impl=partial))
+        assert _states(report)[f"{fn}(via 为空的探测, 不写行)"] == "missing"
+        assert report["missing"] == [core.MIGRATION_RULE_EDITS]
+
+
+def test_025_table_without_grant_points_at_025_not_007():
+    """表在、GRANT 不在: 补救是重跑 025(它自己带 GRANT), 同 015 / 018。"""
+    err = '{"code":"42501","message":"permission denied for table rule_edits"}'
+    report = core.migration_state(_RuleEditsFails(err, rows=_TABLES, rpc_impl=_ALL_RPCS))
+    assert _states(report)["表 rule_edits"] == "missing"
+    assert report["missing"] == [core.MIGRATION_RULE_EDITS]
+    assert report["denied"] == [] and report["errors"] == []
+    note = next(c["note"] for c in report["checks"] if c["probe"] == "表 rule_edits")
+    assert "重跑 025" in note
+
+
+@pytest.mark.parametrize("err", [
+    _PgError("42501", "no caller identity"),               # 第一句挪走了, 先撞上身份那一句
+    _PgError("22023", "by_name must not be empty"),        # 第一句挪走了, 先撞上名字那一句: 码一样, 话不一样
+    _PgError("P0001", "via must be page or chat"),         # 话一样, 码不一样
+    _PgError("42501", "permission denied for function deskcore_rule_undo"),   # EXECUTE 被收回
+])
+def test_025_only_the_via_guard_counts_as_present(err):
+    """只认第一句那一个报错(22023 + 那句话)。别的报错既不是「在」, 也不是「没跑迁移」: 报 error。"""
+    def boom(_args):
+        raise err
+
+    report = core.migration_state(FakeClient(rows=_TABLES,
+                                             rpc_impl={**_ALL_RPCS, "deskcore_rule_undo": boom}))
+    assert _states(report)["deskcore_rule_undo(via 为空的探测, 不写行)"] == "error"
+    assert report["errors"] == [core.MIGRATION_RULE_EDITS]
+    assert core.MIGRATION_RULE_EDITS not in report["missing"]
+
+
+def _025_sql() -> str:
+    return (REPO_ROOT / "migrations" / core.MIGRATION_RULE_EDITS).read_text(encoding="utf-8")
+
+
+def _final_sql_of(fn: str) -> str:
+    """最后定义 ``fn`` 的那个增量(不算基线)。
+
+    025 的文件头说后面的迁移会 CREATE OR REPLACE deskcore_rule_undo(签名不变); 那以后生产库上是最后那一版,
+    探测要对着它核。判法同 test_baseline_parity 的 test_final_source_really_points_at_the_last_increment。
+    """
+    pat = re.compile(r"^CREATE (?:OR REPLACE )?FUNCTION (?:autowriter\.)?" + re.escape(fn) + r"\s*\(", re.M)
+    files = [f for f in sorted((REPO_ROOT / "migrations").glob("0*.sql"))
+             if f.name != "000_baseline.sql" and pat.search(f.read_text(encoding="utf-8"))]
+    assert files, f"没有任何增量定义 {fn}"
+    return files[-1].read_text(encoding="utf-8")
+
+
+def test_025_probe_matches_the_real_sql():
+    """表名、列名、参数名、「第一句就拒」都去真 SQL 里核, 不问假件(函数对着最后定义它的那个增量)。
+
+    假件不校验列名和参数名(见 test_the_001_probe_column_actually_exists_on_every_table): 列名写错, PostgREST 报
+    `column ... does not exist`; 参数名写错、或少了一个没有默认值的, PostgREST 找不到函数(PGRST202) —— 两种都被认成
+    迁移没跑, 在一个跑过 025 的库上把人打发去重跑。第一句要是换了, 探测就认不出那句报错(报 error), 「不写行」也只剩
+    后面的 NULL 撑着。
+    """
+    sql = _025_sql()
+    m = re.search(r"CREATE TABLE IF NOT EXISTS autowriter\." + core._MIGRATION_025_TABLE + r"\s*\((.*?)\n\);",
+                  sql, re.S)
+    assert m, "025 里找不到 rule_edits 的建表语句 —— 改名了就同步改 core._MIGRATION_025_TABLE"
+    cols = set(re.findall(r"^    ([a-z_]+)\s+[A-Z]", m.group(1), re.M))
+    assert core._MIGRATION_025_PROBE_COLUMN in cols, sorted(cols)
+
+    for fn, args in core._MIGRATION_025_RPC_ARGS.items():
+        fm = re.search(r"CREATE OR REPLACE FUNCTION autowriter\." + fn + r"\((.*?)\)\nRETURNS.*?\nBEGIN\n(.*?)\n\$\$;",
+                       _final_sql_of(fn), re.S)
+        assert fm, f"最后定义 {fn} 的那个增量里找不到它(写法变了就同步改这条正则)"
+        params = [ln.strip().rstrip(",") for ln in fm.group(1).splitlines() if ln.strip()]
+        names = {p.split()[0] for p in params}
+        required = {p.split()[0] for p in params if " DEFAULT " not in p}
+        assert required <= set(args) <= names, (fn, sorted(args), sorted(required), sorted(names))
+        first = [ln.strip() for ln in fm.group(2).splitlines() if ln.strip()][:2]
+        assert first == ["IF _via IS NULL OR _via NOT IN ('page', 'chat') THEN",
+                         f"RAISE EXCEPTION '{core._MIGRATION_025_GUARD}' USING ERRCODE = '22023';"], (fn, first)
+
+    for trigger in ("rule_edits_append_only", "rule_edits_no_truncate"):
+        assert f"'{trigger}'" in core.MIGRATION_025_PROBE_SQL
+        assert f"CREATE OR REPLACE TRIGGER {trigger}\n" in sql
+        assert f"\nALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER {trigger};" in sql
