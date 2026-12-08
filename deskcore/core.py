@@ -29,6 +29,7 @@ import hashlib
 import json
 import concurrent.futures as cf
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import logging
@@ -3715,6 +3716,11 @@ def _recheck_digest(results: list[dict]) -> dict:
     return out
 
 
+# check_rules 读封面文案的那一小份数(2026-12-02, §3.48): 读到几篇 / 没读成。只有后台的改稿复查放一个 dict 进来收(并进它那一行
+# batch_metrics); 写手调的那次没人收, 只有日志 —— 回包一个字不变。
+_COVER_METRICS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("deskcore_check_rules_cover", default=None)
+
+
 def _revision_rule_recheck(client, project_id: str, user_id, version_ids: list[str], tactic: str,
                            row_id: str, meta: dict) -> dict:
     """后台跑: 对改过重存的那几版 check_rules(一次 CHECK_RULES_MAX_VERSIONS 篇, 剩下的接着查), 结果并进 meta 写回那一行。
@@ -3722,6 +3728,8 @@ def _revision_rule_recheck(client, project_id: str, user_id, version_ids: list[s
     started = time.monotonic()
     results: list[dict] = []
     ids = list(version_ids)
+    cover: dict = {}                                    # 封面文案读到几篇 / 没读成(check_rules 填, 有才进这一块)
+    token = _COVER_METRICS.set(cover)
     try:
         while ids:
             res = check_rules(client, project_id, ids, user_id=user_id, tactic=tactic or "")
@@ -3731,9 +3739,12 @@ def _revision_rule_recheck(client, project_id: str, user_id, version_ids: list[s
                 break
             ids = list(rest)
         block = _recheck_digest(results)
+        block.update(cover)
     except Exception as exc:                            # noqa: BLE001 — 只给复盘的后台活, 绝不冒泡
         logger.warning("改稿规则复查没跑成(project=%s, versions=%d)", project_id, len(version_ids), exc_info=True)
         block = {"status": "error", "error": mask_secrets(f"{type(exc).__name__}: {exc}")[:_JUDGE_BLOCK_TEXT_MAX]}
+    finally:
+        _COVER_METRICS.reset(token)
     block.update(revised=len(version_ids), elapsed_ms=_ms_since(started),
                  at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     try:
@@ -4079,7 +4090,9 @@ def _cross_project_shadow(client, project_id, user_id, drafts, vectors, exclude_
     live = [p for p in projects if p is target or not project_archived(p)]
     archived_skipped = len(projects) - len(live)
     projects = live
-    flags = [{"index": i, "markers": foreign_markers((d.get("title") or "") + "\n" + (d.get("body") or ""),
+    # 封面文案(2026-12-02, §3.48)有才接在后面一起看: 别家的品牌名写在封面上一样是串了项目
+    flags = [{"index": i, "markers": foreign_markers((d.get("title") or "") + "\n" + (d.get("body") or "")
+                                                      + (("\n" + delivery.cover_of(d)) if delivery.cover_of(d) else ""),
                                                       target, projects)} for i, d in enumerate(drafts)]
     if partial is not None:
         partial["markers"] = [dict(r) for r in flags]
@@ -6017,7 +6030,8 @@ BATCH_HINTS_NEXT_STEP = ("batch_hints 是这一批整体的写法提示(比如�
 # 这之前存的 batch、补录的、底稿转正的都没有这一份: 改它们的稿子时照旧只拼改过的几篇, 回包里 delivery.scope = this_call、
 # scope_fallback 说为什么; 页面上它们按每篇建的先后排(items.created_at: 一批里的 item 是照写手传的顺序一篇一篇建的)。
 DELIVERY_PARTS_KEY = "delivery_parts"
-DELIVERY_FIELDS = ("tags", "comments", "direction")
+# 封面文案(cover_text, 2026-12-02, docs/deskcore.md §3.48)同这三样: 不进 versions、不发给 judge, 跟着这一份记、拼、导
+DELIVERY_FIELDS = ("tags", "comments", "direction", delivery.COVER_FIELD)
 DELIVERY_SCOPE_WHOLE = "whole_batch"
 DELIVERY_SCOPE_THIS_CALL = "this_call"
 
@@ -6030,7 +6044,8 @@ def _delivery_fields(d: dict) -> dict:
 
 
 def _record_revised_parts(client, project_id: str, revised: dict[int, str], drafts: list[dict],
-                          minted_ids: dict[int, str], *, inherit_from: dict[int, str] | None = None) -> dict[str, str]:
+                          minted_ids: dict[int, str], *, inherit_from: dict[int, str] | None = None,
+                          kept_covers: dict[int, str] | None = None) -> dict[str, str]:
     """改稿挂上旧 item 的那几篇: 新的那一版的话题 / 评论 / 方向并进旧 batch 记的那一份(调用方持项目写锁, 同一 batch 不会
     并发改)。旧 batch 没记过的不补: 没有当初的顺序, 补了也拼不回整批。**不抛**: 记不上只是下次改同一批时退回只拼改过的几篇。
 
@@ -6038,6 +6053,9 @@ def _record_revised_parts(client, project_id: str, revised: dict[int, str], draf
     delivery.problems 提醒模型把三样再传一遍, 改稿常常只传标题正文; 照「传了哪样记哪样」记下来的是一份空的, 页面上这一篇的
     话题、评论、小标签就全没了, 「复制笔记」也少了话题那一行。所以这次没传的那几样沿用被替换的那一版记的; 传了的(包括传
     ``tags: []`` 清空)照这次的。有模板的项目不给: 那边页面要和 delivery.text 一字不差, 少传了由 delivery.problems 报。
+
+    ``kept_covers``(2026-12-02, §3.48): 给了就把这次没传 ``cover_text``、沿用上一版记的封面文案填进去(``{第几篇: 文案}``,
+    写进了存档的才填)。存档里有了它, 页面、导出、check_rules 都读得到; 调用方拿它让这次回包里的查规则、next_step、指标也看见。
 
     回 ``{旧 item: 它所在的 batch}``(查到多少回多少; 这一步本来就要查, 排好版的页面的链接跟着用, 不再多查一次)。"""
     of_item: dict[str, str] = {}
@@ -6053,10 +6071,16 @@ def _record_revised_parts(client, project_id: str, revised: dict[int, str], draf
             if not (isinstance(rec, dict) and isinstance(rec.get("parts"), dict)):
                 continue
             parts = {}
+            kept = {}
             for i in idxs:
                 prev = rec["parts"].get((inherit_from or {}).get(i))
-                parts[minted_ids[i]] = {**(prev if isinstance(prev, dict) else {}), **_delivery_fields(drafts[i])}
+                mine = _delivery_fields(drafts[i])
+                parts[minted_ids[i]] = {**(prev if isinstance(prev, dict) else {}), **mine}
+                if delivery.COVER_FIELD not in mine and delivery.cover_of(parts[minted_ids[i]]):
+                    kept[i] = parts[minted_ids[i]][delivery.COVER_FIELD]
             store.merge_batch_params(client, bid, {DELIVERY_PARTS_KEY: {**rec, "parts": {**rec["parts"], **parts}}})
+            if kept_covers is not None:
+                kept_covers.update(kept)
     except Exception:                                   # noqa: BLE001 — 增强项, 存档已经成了
         logger.warning("commit_drafts: 改稿的话题 / 评论 / 方向没记进原来那一批(project=%s), 下次改这一批时只拼改过的几篇",
                        project_id, exc_info=True)
@@ -6209,6 +6233,13 @@ PLAIN_LAYOUT_NEXT_STEP = ("这个项目没有交付模板。项目规则或简�
                           "这篇有话题的(传在 tags 里的和写在正文末尾的都算), 话题接在正文后面单独占一行; 这篇带评论的, 评论排在"
                           "这篇的最后, 和上面空一行, 一条一行, 每条前面的标签照项目规则的叫法(规则没说的用「读者：」「作者回复：」); "
                           "篇与篇之间空一行。不用表格, 标题和正文不加别的标记。")
+# 这一批有带封面文案的才接在上面那句后面(2026-12-02): 和有模板的项目一篇一段的排法同一个位置、同一个写法
+PLAIN_LAYOUT_COVER_NEXT_STEP = (f"带了 {delivery.COVER_FIELD} 的那几篇(改稿时没传、沿用上一版的也算), "
+                                f"在【标题】那一行的上面单独一行写「{delivery.COVER_LABEL}：」接封面文案; 没带的不写这一行。")
+# 这一批有带封面文案的才说(2026-12-02, 只这一句): 参考分和 Jev 的规则题只看标题和正文
+COVER_NOT_JUDGED_NEXT_STEP = (f"参考分和 Jev 的规则题都看不到{delivery.COVER_LABEL}({delivery.COVER_FIELD}): 它们说到"
+                              f"{delivery.COVER_LABEL}的(比如说没有封面字)不算数, 也不要为了这个把{delivery.COVER_LABEL}"
+                              "挪进标题或正文。")
 PLAIN_LAYOUT_ENV = "DESKCORE_PLAIN_LAYOUT"              # 设成 0 不给那句默认排法(默认给); 和页面的总开关各管各的
 
 
@@ -6603,11 +6634,18 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
        这一批哪一篇都不管的规则不查、不报、不数; 一篇都没标就和原来一字不差。
     3. 写法检查(2026-11-10, _draft_checks): 同一批里的重复说法和正文里混进来的版式残留(``out["draft_checks"]``)、开头一样的
        提示(``out["batch_hints"]``), 都是有才带。和合规检查、参考分分开算。
+    4. 封面文案(2026-12-02, §3.48): 存进去的几篇里有带 ``cover_text`` 的(没有模板的项目改稿没传、沿用上一版的, commit_drafts
+       已经并进 ``drafts`` 的副本, 也算), 指标里记篇数, 代码查规则顺带查它, next_step 末尾多一句
+       (COVER_NOT_JUDGED_NEXT_STEP; 没有模板的项目那句默认排法后面另接一句 PLAIN_LAYOUT_COVER_NEXT_STEP)。一篇都没带时一个字不变。
 
     几样都只是参考: 入库到这里已经成功了, 这一步任何失败都不许把它变成失败(同判定那一段的纪律)。
     """
     meta: dict = {}
     picked = [drafts[i] for i in indices]
+    # 封面文案(2026-12-02, §3.48): 这次存进去的几篇里有几篇带。0 篇时回包、next_step、指标都和原来一字不差
+    covers = sum(1 for d in picked if delivery.cover_of(d))
+    if covers:
+        meta[delivery.COVER_FIELD] = covers
     tpl = None
     try:
         tpl = delivery.template_of(project)
@@ -6740,12 +6778,14 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
     tips = (([DELIVERY_NEXT_STEP] if "delivery" in out else [])
             + ([DELIVERY_PARTIAL_NEXT_STEP] if (out.get("delivery") or {}).get("scope") == DELIVERY_SCOPE_THIS_CALL else [])
             + ([PLAIN_LAYOUT_NEXT_STEP] if plain_layout else [])
+            + ([PLAIN_LAYOUT_COVER_NEXT_STEP] if plain_layout and covers else [])
             + ([VIEW_IN_DELIVERY_NEXT_STEP if "delivery" in out else VIEW_NOTE_NEXT_STEP] if "view" in out else [])
             + ([RULE_CHECKS_NEXT_STEP] if "rule_checks" in out else [])
             + ([RULE_CHECKS_MORE_NEXT_STEP] if "rule_checks_more" in out else [])
             + ([RULE_CHECKS_UNCHECKED_NEXT_STEP] if "rule_checks_unchecked" in out else [])
             + ([RULE_CHECKS_ERROR_NEXT_STEP] if out.get("rule_checks_status") == "error" else [])
-            + draft_tips)
+            + draft_tips
+            + ([COVER_NOT_JUDGED_NEXT_STEP] if covers else []))
     if tips and out.get("next_step"):
         out["next_step"] = out["next_step"] + " " + " ".join(tips)
     return meta
@@ -7047,11 +7087,13 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             # 2026-11-12: 每个项目都记(原来只在有交付模板时记), 见 DELIVERY_PARTS_KEY 上面那段。顺手拿回旧 item 各在哪个
             # batch: 排好版的页面的链接要带上它们(_view_batches)
             revised_batch_of: dict[str, str] = {}
+            kept_covers: dict[int, str] = {}            # 没有模板的改稿没传、沿用上一版的封面文案(§3.48), 下面回包要看见
             if replaced_ok:
                 revised_batch_of = _record_revised_parts(
                     client, project_id, replaced_ok, drafts, minted_ids,
                     inherit_from=(None if _has_delivery_template(project)
-                                  else {i: replace[i]["old_version_id"] for i in replaced_ok}))
+                                  else {i: replace[i]["old_version_id"] for i in replaced_ok}),
+                    kept_covers=kept_covers)
             lap = _lap(commit_parts, "replace_versions", lap)
 
             minted = {"batch_id": None, "versions": {}, "error": None}
@@ -7462,7 +7504,11 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 改稿重存、真存进去了的那几篇 → 它们挂的旧 item: 有它们就把原来那一整批拼回来(挂旧 item 半途失败的那篇也算, 写手要的是
     # 改过的这一版换在原位)
     # 排好版的页面的链接带哪几个 batch(2026-11-12): 改稿真挂上的旧 batch + 这次真建成了底稿的新 batch
-    post_meta = _delivery_and_rule_checks(client, project, project_id, user_id, drafts, sorted(inserted_idx), out,
+    # 封面文案(2026-12-02, §3.48): 没有模板的项目改稿没传、沿用上一版的那几篇, 存档、页面、导出里都有它; 查规则、next_step、
+    # 指标、跨项目检查看的是并上它的一份副本(存档和判定照旧用 drafts)。没有沿用的就是 drafts 本身
+    drafts_seen = ([{**d, delivery.COVER_FIELD: kept_covers[i]} if i in kept_covers else d
+                    for i, d in enumerate(drafts)] if kept_covers else drafts)
+    post_meta = _delivery_and_rule_checks(client, project, project_id, user_id, drafts_seen, sorted(inserted_idx), out,
                                           tactic=tactic,
                                           revised={i: replace[i]["item_id"] for i in sorted(inserted_idx) if i in replace},
                                           layers=draft_layers,
@@ -7507,7 +7553,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 不拆开的话一次等锁就把分位数带歪。
     isolation_started = time.monotonic()
     excluded = {drafts[i].get("version_id") or minted_ids.get(i) for i in inserted_idx}
-    out["project_isolation"] = _cross_project_shadow_bounded(client, project_id, user_id, drafts, vecs, excluded)
+    out["project_isolation"] = _cross_project_shadow_bounded(client, project_id, user_id, drafts_seen, vecs, excluded)
     out["elapsed_ms"] = _ms_since(started)
     out["phase_ms"] = {"lock_wait": lock_wait_ms, "commit": commit_ms, "delivery_rules": delivery_rules_ms,
                        "judge": judge_ms, "project_isolation": _ms_since(isolation_started), "total": out["elapsed_ms"]}
@@ -8278,6 +8324,27 @@ MIGRATION_023_PROBE_SQL = (
     "from pg_proc p join pg_namespace n on n.oid=p.pronamespace "
     "where n.nspname='autowriter' and p.proname in ('deskcore_check_drafts','deskcore_commit_fingerprints');"
 )
+# 025 建 rule_edits(规则改动留痕, 只追加)+ 改档位 / 撤销两个函数(只授 service_role)。表和函数探得到;
+# 挡改、删、清空的两个触发器 PostgREST 看不见 —— 同 021 的触发器, 报 unprobeable 并交出 SQL(两行、都是 A)。
+MIGRATION_RULE_EDITS = "025_rule_edits.sql"
+_MIGRATION_025_TABLE = "rule_edits"
+_MIGRATION_025_PROBE_COLUMN = "id"       # 只取编号: before / after 里是规则原文, doctor 不读
+# 两个函数的探测参数: 没有默认值的那几个, 全是 NULL(为什么写不了东西见 migration_state 里 025 那段)
+_MIGRATION_025_RPC_ARGS = {
+    "deskcore_rule_set_state": {"_memory_id": None, "_project_id": None, "_user_id": None,
+                                "_fields": None, "_via": None, "_by_name": None},
+    "deskcore_rule_undo": {"_edit_id": None, "_project_id": None, "_user_id": None,
+                           "_via": None, "_by_name": None},
+}
+_MIGRATION_025_GUARD = "via must be page or chat"
+MIGRATION_025_PROBE_SQL = (
+    "select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok "
+    "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
+    "and tgname in ('rule_edits_append_only','rule_edits_no_truncate');"
+)
+# 026 建 deskcore_strategy_current(写作台读 TV 的 strategy.v_current, 只回摘要)。RPC 探得到: 全零的 UUID 对不上
+# 任何项目, 回空, 不写东西。TV 那份没跑时它也回空 —— 那要看 TV 那边, 这条只说 026 跑没跑。
+MIGRATION_STRATEGY_CURRENT = "026_strategy_current.sql"
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
@@ -8748,6 +8815,40 @@ def migration_state(client) -> dict:
          "PostgREST 读不到函数配置; 用 SQL Editor 跑(两行、两个 true): " + MIGRATION_023_PROBE_SQL,
          "缺席→查重的结论不变, 但指纹表大了以后计划器会绕开 GIN 索引、逐行比全表(一篇约 3.5 秒), "
          "一批几篇就超过 PostgREST 的 8 秒上限: check_drafts / score_drafts 报 APIError code=57014, 写手交付不了")
+
+    # ── 025: 规则改动留痕(只追加的表)+ 改档位 / 撤销两个函数。今天没有代码用它, 以后规定页用。
+    #    表: 只取 id 一行, 同 015 / 018 —— 没授权报 missing 并指回 025(它自己带 GRANT, 不是 007)。
+    #    函数: 同 009 / 017 / 021, 有写不了东西的调法就要探(只探表的话, 函数被删了、换了签名, doctor 照样报到位,
+    #    规定页到运行时才炸)。参数全是 NULL: 两个函数体的第一句都是 `_via` 为空就报 22023「via must be page or chat」,
+    #    在读、锁、写任何东西之前; 只认这一句报错算在。就算以后这一句挪了位置, 后面 NULL 的身份(42501)、NULL 的规则 /
+    #    改动编号(一行都对不上)也写不了东西。tests 去 025 的 SQL 里核参数名和第一句。
+    #    两个触发器 PostgREST 看不见, 同 021 报 unprobeable 并交出 SQL。
+    rule_edits_impact = ("今天没有代码用它, 缺了不影响任何现有功能(写稿、查重、规则照旧), 写手不用做什么; "
+                         "以后规定页的停用 / 恢复 / 撤销要用它")
+    state, note = _probe_ok(lambda: client.table(_MIGRATION_025_TABLE)
+                            .select(_MIGRATION_025_PROBE_COLUMN).limit(1).execute(),
+                            predicate=store.schema_object_missing)
+    if state == "denied":
+        state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 025(它自己带 GRANT, 不是 007)。" + note
+    _add(MIGRATION_RULE_EDITS, f"表 {_MIGRATION_025_TABLE}", state, note, rule_edits_impact)
+    for fn_name, fn_args in _MIGRATION_025_RPC_ARGS.items():
+        def _rule_fn(fn_name=fn_name, fn_args=fn_args):
+            try:
+                client.rpc(fn_name, dict(fn_args)).execute()
+            except Exception as exc:
+                if getattr(exc, "code", None) == "22023" and _MIGRATION_025_GUARD in str(exc):
+                    return
+                raise
+        state, note = _probe_ok(_rule_fn)
+        _add(MIGRATION_RULE_EDITS, f"{fn_name}(via 为空的探测, 不写行)", state, note, rule_edits_impact)
+    _add(MIGRATION_RULE_EDITS, "rule_edits 只追加的两个触发器(ALWAYS)", "unprobeable",
+         "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A、fn_ok 都是 true): " + MIGRATION_025_PROBE_SQL,
+         "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的、能不能撤就不可信了。今天没有代码写它, 写手不受影响")
+
+    # ── 026: 写作台读 TV 的策略当前版(只回摘要) ──
+    state, note = _probe_ok(lambda: client.rpc("deskcore_strategy_current", {"_project_id": _PROBE_NIL_UUID}).execute())
+    _add(MIGRATION_STRATEGY_CURRENT, "deskcore_strategy_current", state, note,
+         "可降级: 今天没有调用方(规定页和简报读它是后面的 PR); 缺了只是写作台读不到策略版本")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
@@ -10953,6 +11054,11 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     rulecompile.one_per_rule; 代码查的另列)和 ``counts``;
     拿不准 / 没判出来的每篇只有条数, 偏向没守住的拿不准按规则汇成最外层的 ``unsure_rules``(最多
     CHECK_RULES_MAX_UNSURE_RULES 条)。_recheck_digest 读的 ``counts`` / ``summary`` / ``violations[].rule_id`` 都还在。
+
+    5. 封面文案(2026-12-02, §3.48): 走到真查的那一步时, 从每版所在 batch 记的那一份里读 ``cover_text``(_version_covers):
+       读到了, 代码检查顺带查它(同 score_drafts 的 rule_checks), next_step 末尾多一句 COVER_NOT_JUDGED_NEXT_STEP; Jev 的规则题
+       照旧只发标题和正文。读不了只记日志, 回包一个字不变。后台的改稿复查(_revision_rule_recheck)另收一份数: 读到几篇
+       (``cover_text``)或没读成(``cover_text_read_failed``), 跟着进那一行 batch_metrics(_COVER_METRICS)。
     """
     started = time.monotonic()
     # W-62(D-188; Codex on aw#187): 这一次调用落在哪一组, 调用这一刻定一次(同 comments_for / score_comments, 同一个
@@ -11185,6 +11291,17 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
             out["next_step"] += _check_rules_remaining_step(rest)
         return out
 
+    # ── 封面文案(2026-12-02, §3.48): 版本行里没有, 从每版所在 batch 记的那一份里读(parts[version_id].cover_text)。读不到当
+    #    没有: 只记日志(和 metrics), 回包、next_step 一个字不变; 读到了才让代码检查顺带查它、next_step 多一句 ──
+    covers = _version_covers(client, project_id, {vid: (found.get(vid) or {}).get("batch_id") for vid, _ in targets})
+    sink = _COVER_METRICS.get()
+    if covers is None:
+        covers = {}
+        if sink is not None:
+            sink["cover_text_read_failed"] = True
+    elif covers and sink is not None:
+        sink[delivery.COVER_FIELD] = sink.get(delivery.COVER_FIELD, 0) + len(covers)
+
     # ── 代码查: 编出来的 code, 只给没人手设过 check 的规则 ──
     by_index: dict[int, list[dict]] = {}
     code_stats = {"rules": 0, "skipped": 0}
@@ -11195,7 +11312,9 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
         applies = ((lambda row, pos: rule_applies_to_layer(by_id.get(str(row.get("id"))) or row,
                                                            _GROUP_LAYER.get(t_groups[pos]), direction))
                    if any(t_groups) else None)
-        hits, code_stats = rulecheck.check(runnable, [{"title": v["title"], "body": v["body"]} for _, v in targets],
+        hits, code_stats = rulecheck.check(runnable, [{"title": v["title"], "body": v["body"],
+                                                       **({delivery.COVER_FIELD: covers[vid]} if vid in covers else {})}
+                                                      for vid, v in targets],
                                            tags=[v["tags"] for _, v in targets],
                                            **({"applies": applies} if applies is not None else {}))
         for h in hits:
@@ -11389,10 +11508,34 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
                                               not_compilable, rules_info.get("code_refused", 0), len(partial),
                                               code_withdrawn, len(skipped_questions), len(unsure_seen),
                                               sum(1 for e in unsure_lean.values() if e["severity"] == "hard"))
+    if covers:
+        out["next_step"] += " " + COVER_NOT_JUDGED_NEXT_STEP
     if rest:
         out["next_step"] += _check_rules_remaining_step(rest)
     out["elapsed_ms"] = _ms_since(started)
     return out
+
+
+def _version_covers(client, project_id: str, batch_of: dict[str, str | None]) -> dict[str, str] | None:
+    """check_rules 用: ``{version_id: 封面文案}``, 只回有的。每版从它所在 batch 记的那一份(``DELIVERY_PARTS_KEY`` 的
+    ``parts[version_id]``)里读; 没有模板的项目改稿时没传的那几样本来就沿用上一版记的(_record_revised_parts), 读到的就是
+    交出去的那一份。一个 batch 都不知道时不查库、回 {}; 读不了回 None(调用方只记日志)。**不抛**。"""
+    try:
+        bids = sorted({str(b) for b in batch_of.values() if b})
+        if not bids:
+            return {}
+        params = store.batch_params(client, bids)
+        out: dict[str, str] = {}
+        for vid, bid in batch_of.items():
+            rec = (params.get(str(bid)) or {}).get(DELIVERY_PARTS_KEY) if bid else None
+            parts = rec.get("parts") if isinstance(rec, dict) else None
+            cover = delivery.cover_of(parts.get(vid)) if isinstance(parts, dict) else ""
+            if cover:
+                out[vid] = cover
+        return out
+    except Exception as exc:                            # noqa: BLE001 — 增强项, 读不到就照原来那样查
+        logger.warning("check_rules: 封面文案没读成(project=%s, %s), 这次不查封面文案", project_id, type(exc).__name__)
+        return None
 
 
 # 团队共用一个身份(2026-10-30 复审): 精修来自写这个项目的几个人, 笔记是这个项目大家共用的一份 —— 不再说「个人写作调校笔记」

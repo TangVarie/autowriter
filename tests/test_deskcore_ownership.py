@@ -196,6 +196,8 @@ UNGATED_WITH_REASON = {
                              "(store.ledger_layers 按 project_id 过滤), 不写",
     "_version_layers":       "贴型(2026-11-03): 私有辅助函数, 只被已过闸的 check_rules 调, 传的是 versions_in_project "
                              "核过归属的 version_id; 只读本项目台账 / 指纹行(store.version_layers 按 project_id 过滤), 不写",
+    "_version_covers":       "封面文案(2026-12-02): 私有辅助函数, 只被已过闸的 check_rules 调, 读的是 versions_in_project "
+                             "核过归属的那几版所在的 batch(本项目才查得出来); project_id 只进日志, 只读不写",
     "_judge_tool_call":      "写手侧判稿(2026-10-09)的私有主体, 只被 judge_draft / repair_plan_for 调用, "
                              "那两个公开函数开头各自直接过 assert_project_access",
     # 入库判定(2026-09-24): 这几个都只在 commit_drafts 的尾巴上被调, 那时它开头的

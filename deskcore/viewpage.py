@@ -335,6 +335,7 @@ def build_page(project_name: str, template: dict | None, batches: list[dict], *,
                 "comments": [dict(c) for c in r["comment_items"]],
                 "copy_post": r["post"],
                 "copy_comments": r["comments"],
+                **({"cover": r["cover"]} if r.get("cover") else {}),       # 封面文案(2026-12-02): 有才带
             })
     more = max(0, len(posts) - MAX_POSTS)
     stamps = sorted(str(b.get("created_at")) for b in batches if b.get("created_at"))
@@ -421,6 +422,12 @@ h2{margin:0 0 12px;font-size:19px;line-height:1.5;font-weight:700}
 .sub span{display:block}.sub span+span::before{content:none}}
 """.strip()
 
+# 封面文案那一行(2026-12-02): 字由 content:attr(data-t) 画(同 .count), 换行照显示
+_COVER_CSS = """
+.cover-line{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin:0 0 10px}
+.cover{margin:0;font-size:15px;font-weight:600;white-space:pre-line}
+.cover::before{content:attr(data-t)}""".rstrip()
+
 # 复制按钮。要复制的字在按钮的 data-copy 里(服务端拼的), 不从页面上看得见的排版里抠; 「复制全部笔记」把每篇那一份
 # 用一个空行连起来。先试 navigator.clipboard, 不行(老浏览器、没给权限)退回选中一个看不见的文本框再 execCommand。
 _JS = """
@@ -470,9 +477,15 @@ def _post_html(p: dict, two_columns: bool) -> str:
                                    str(p.get("kind") or "").strip()) if x)
     out = [f"<article class=\"row\" id=\"p{int(p.get('n') or 0)}\"><div class=\"post\">",
            f"<div class=\"meta\"><span class=\"badge\">{_e(badge)}</span>"
-           f"{_button('复制笔记', 'post', str(p.get('copy_post') or ''))}</div>",
-           f"<h2><span class=\"mk\">{_e(delivery.DEFAULT_MARKERS['title'])}</span>{_e(p.get('title'))}</h2>",
-           "<div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in p.get("paragraphs") or []) + "</div>"]
+           f"{_button('复制笔记', 'post', str(p.get('copy_post') or ''))}</div>"]
+    # 封面文案(2026-12-02): 有才多一行, 在标题上面。字由样式画(_chrome): 拖选一篇贴进飞书时带不走 —— 它不在笔记那一格里,
+    # 跟着进了格子会被 tv-sync 当成正文。要用就点旁边那个按钮单独复制。「复制全部笔记」只收 data-kind="post" 的, 不带它
+    cover = str(p.get("cover") or "").strip()
+    if cover:
+        out.append("<div class=\"cover-line\">" + _chrome("p", "cover", f"{delivery.COVER_LABEL}：{cover}")
+                   + _button(f"复制{delivery.COVER_LABEL}", "cover", cover) + "</div>")
+    out += [f"<h2><span class=\"mk\">{_e(delivery.DEFAULT_MARKERS['title'])}</span>{_e(p.get('title'))}</h2>",
+            "<div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in p.get("paragraphs") or []) + "</div>"]
     tags = [str(t) for t in p.get("tags") or [] if str(t).strip()]
     if tags:
         out.append("<p class=\"tags\">" + _e(" ".join("#" + t for t in tags)) + "</p>")
@@ -522,7 +535,9 @@ def render(page: dict, nonce: str | None = None) -> str:
     if more:
         notes.insert(0, f"这一页只排了前 {len(posts)} 篇, 还有 {more} 篇没排上。")
     body.append(f"<p class=\"foot\">{_e(''.join(notes))}</p></main>")
-    return _doc(f"{project} · {len(posts) + more} 篇", "\n".join(body), nonce, script=True)
+    # 封面文案那一行的样式只在有一篇带它时才加: 一篇都没带的页面和原来一字不差
+    css = _CSS + _COVER_CSS if any(str(p.get("cover") or "").strip() for p in posts) else _CSS
+    return _doc(f"{project} · {len(posts) + more} 篇", "\n".join(body), nonce, script=True, css=css)
 
 
 # ══════════════════════════════════════════════════════════════════════

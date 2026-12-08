@@ -24,6 +24,10 @@ payload 形状(写入时 ``normalize_check`` 校验; 读出来时 ``spec_of`` �
                                                            话题只在交付模板要求每篇都带时才算没守(check 的 expects), 不然不查
   max_len          {"max": N, "min": M, "where": "body"}   max / min 至少给一个; 字数去掉空白和 #话题 再数
 validator.py 的老形状({"target": X} / {"scope": "标题", "n": N} / {"pattern": P})读的时候也认。
+
+封面文案(2026-12-02, docs/deskcore.md §3.48): 稿子带 ``cover_text`` 时, where 含标题或正文的 forbidden_word 也查它, where
+标题和正文都含的 forbidden_regex 也查它; required_phrase、max_len 不看它。命中的 where 报 ``"cover"``。``cover`` 不进
+``PARTS``: record_rule 能写的 where、validator、Jev 编出来的检查都不认它, 这里只是顺带查。
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ CHECK_KINDS = ("forbidden_word", "forbidden_regex", "required_phrase", "max_len"
 PARTS = ("title", "body", "tags", "comments")
 DEFAULT_WHERE = ("title", "body")
 PART_CN = {"title": "标题", "body": "正文", "tags": "话题标签", "comments": "评论"}
+COVER = "cover"               # 封面文案: 命中报的 where; 不在 PARTS 里(见文件头)
 SEVERITY_LABEL = {"hard": "必须改", "soft": "建议改"}
 BELOW_MIN_HOW = "能补的是具体内容(经过、细节、数字), 不加空话凑字; 没有素材就照实告诉用户差多少"
 MAX_TERMS = 50
@@ -268,22 +273,36 @@ def _parts(d: dict, tags: list[str] | None = None) -> dict[str, list[str]]:
         tags = [t for t in raw if not (delivery.norm_tag(t) in seen or seen.add(delivery.norm_tag(t)))]
     # 评论和交付稿是同一份(delivery.comment_list): 一条字符串 / 一条 dict / 一串 JSON 都认, text 不是字符串的两边都不算
     comments = [c["text"] for c in delivery.comment_list(d.get("comments"))[0]]
+    cover = delivery.cover_of(d)        # 封面文案(2026-12-02): 交付稿、页面上的同一段; 没有是空列表
     return {"title": [str(d.get("title") or "")], "body": [body],
-            "tags": [" ".join(tags), *tags] if len(tags) > 1 else list(tags), "comments": comments}
+            "tags": [" ".join(tags), *tags] if len(tags) > 1 else list(tags), "comments": comments,
+            COVER: [cover] if cover else []}
+
+
+def _with_cover(spec: dict) -> list[str]:
+    """这条检查要查的部位, 外加顺带查的封面文案(见文件头): forbidden_word 的 where 含标题或正文、forbidden_regex 的 where
+    标题和正文都含时, 末尾多一个 ``"cover"``。别的原样。"""
+    where = list(spec["where"])
+    if spec["kind"] == "forbidden_word" and ("title" in where or "body" in where):
+        return where + [COVER]
+    if spec["kind"] == "forbidden_regex" and "title" in where and "body" in where:
+        return where + [COVER]
+    return where
 
 
 def _run(spec: dict, parts: dict[str, list[str]], *, expects=(),
          budget: validator.RegexBudget | None = None) -> list[tuple[str, str]]:
     """一条检查 × 一篇稿 → [(部位, 说明)]。``expects`` 见 check; ``budget`` 是正则规则这次 check 共用的那一份时限。"""
     kind, out = spec["kind"], []
+    name = {**PART_CN, COVER: delivery.COVER_LABEL}
     if kind == "forbidden_word":
-        for w in spec["where"]:
-            found = [t for t in spec["words"] if any(_has(x, t) for x in parts[w])]
+        for w in _with_cover(spec):
+            found = [t for t in spec["words"] if any(_has(x, t) for x in parts.get(w) or ())]
             if found:
-                out.append((w, f"{PART_CN[w]}里有禁用词「{'」「'.join(found)}」"))
+                out.append((w, f"{name[w]}里有禁用词「{'」「'.join(found)}」"))
     elif kind == "forbidden_regex":
-        for w in spec["where"]:
-            for x in parts[w]:
+        for w in _with_cover(spec):
+            for x in parts.get(w) or ():
                 try:
                     m = validator.search_user_regex(spec["pattern"], x, budget)
                 except validator.RegexTimeout:
@@ -292,7 +311,7 @@ def _run(spec: dict, parts: dict[str, list[str]], *, expects=(),
                 except re.error:
                     return []
                 if m:
-                    out.append((w, f"{PART_CN[w]}里有不该出现的写法「{m.group(0)[:30]}」"))
+                    out.append((w, f"{name[w]}里有不该出现的写法「{m.group(0)[:30]}」"))
                     break
     elif kind == "required_phrase":
         texts = [x for w in spec["where"] for x in parts[w]]

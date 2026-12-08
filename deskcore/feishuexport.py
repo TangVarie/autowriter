@@ -19,6 +19,13 @@ TV 的夜跑按 ID 把帖认回是哪一篇、哪一批(tv-sync 记 tv_lineage),
     之后有重叠又不是同一组的导出先不建行。
   · 认不出调用者、项目不归调用者照别的工具一样抛(REST 403 / 404); 过了这道闸之后的所有失败都回一个结构化的结果加一句给
     写手看的话, 不抛。日志、回包、调用留痕里不出现表标识、凭证、稿子正文。
+  · 封面文案(2026-12-02, docs/deskcore.md §3.48): 表里有一列文本列叫 ``delivery.COVER_LABEL``、又不是正文列的, 带封面文案的
+    那几篇顺带写这一格; 没有这一列(或者不是文本)行照建, 这一格不写, 回包带 ``cover_not_written`` 和一句说明。不替人建这一列,
+    台账和幂等键不变。这次要建的一篇都没带封面文案时, 写的还是原来那七列, 回包一个字不变。
+  · 撰稿人(2026-12-07, docs/deskcore.md §3.49): 每一行顺带在 ``WRITER_COLUMN`` 那一列写调用者的备注名(钥匙在
+    DESKCORE_KEYS 里的 ``name``, 同台账的 ``by``)。表里没有这一列就照 lineage 列建一列文本列(2026-12-08 负责人定的);
+    这一列不是文本、正文列就叫这个名字、钥匙没有备注名: 行照建, 这一格不写(后两种也不建列), 回包带
+    ``writer_not_written`` 和一句说明。台账和幂等键不变; 名字不进日志、不进回包。
 
 为什么是新文件、core.py 一行不改: 另一个开着的改动正在动 core / store / tools, 新逻辑放这里冲突最少。所以项目写锁用的是
 ``core._project_write_lock``(同一个包里借用, 没有为它另开一个公开的名字)。
@@ -51,6 +58,9 @@ ENV_APP_SECRET = "DESKCORE_FEISHU_APP_SECRET"
 VERSION_COLUMN = "_source_autowriter_version_id"
 DATE_COLUMNS = frozenset({"_exported_at"})          # lineage 列里飞书那边是日期型的(TV docs/11); 其余五个是文本
 INGEST_SOURCE = "ingest"            # 补录的 batch(从已发的帖抄回来的): 不导出, 导回去就是飞书 → 写作台 → 飞书转一圈
+WRITER_COLUMN = "撰稿人"            # 这一行是谁导出的(钥匙的备注名); 表里缺、钥匙有名字时建成文本列。改叫法只改这一处
+# identity 在单钥匙模式 / 本地免钥匙模式下给的占位名, 不是人名: 不写进那一格(tests 钉着和 identity 对得上)
+_NOT_A_NAME = frozenset({"default", "dev"})
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -275,8 +285,22 @@ MSG_UNSETTLED = "另外, 这几篇里有上次导出时不确定建进去没有�
 MSG_PENDING_FIRST = ("上次导出时有 {n} 篇不确定导进飞书没有, 这次要导的和它们有重叠。写作台先把那 {n} 篇核一遍, 再导这次要的, "
                      "免得同一篇在表里出现两行; 眼下这次还没有建行, 也先不要自己把这几篇贴进飞书。")
 MSG_COLUMNS_ADDED = "(表里原来没有的 {n} 个稿件 ID 列这次已经建好, 留着不用删。)"
+# 「撰稿人」那一列也是这次建的(2026-12-08): 和稿件 ID 列一起说 / 只建了它。只建了稿件 ID 列的还是上面那一句
+MSG_COLUMNS_ADDED_WITH_WRITER = "(表里原来没有的 {n} 个稿件 ID 列和「" + WRITER_COLUMN + "」列这次已经建好, 留着不用删。)"
+MSG_WRITER_COLUMN_ADDED = "(表里原来没有的「" + WRITER_COLUMN + "」列这次已经建好, 留着不用删。)"
 MSG_LEDGER_WARNING = ("这几篇已经导进飞书了, 但写作台没记上「已导出」: 请不要对这几篇再说一次导出, 否则会重复建行; "
                       "顺便告诉负责人一声。")
+# 封面文案(2026-12-02): 这次要建的里有带封面文案的、表里又没有能写它的那一列时, 接在 message 后面的一句。只说事实, 不叫谁去
+# 建列、不叫谁手贴(交付稿和页面里本来就有)。{why} 取 COVER_WHY
+MSG_COVER_NOT_WRITTEN = "这 {n} 篇的" + delivery.COVER_LABEL + "没写进飞书（{why}），交付稿和页面里有。"
+MSG_COVER_DRY_NOT = "这 {n} 篇的" + delivery.COVER_LABEL + "不会写进飞书（{why}），交付稿和页面里有。"
+MSG_COVER_DRY_YES = "带" + delivery.COVER_LABEL + "的 {n} 篇会把它写进「" + delivery.COVER_LABEL + "」那一列。"
+COVER_WHY = {"missing": "表里没有这一列", "not_text": "表里这一列不是文本列", "content": "表里这一列是正文列"}
+# 撰稿人(2026-12-07): 这次建的行里「撰稿人」那一格没填时, 接在 message 后面的一句。同封面文案, 只说事实, 不叫谁去建列、
+# 不叫谁手填; 不带名字。{why} 取 WRITER_WHY(2026-12-08 起表里缺这一列就建, 「missing」不再出现)
+MSG_WRITER_NOT_WRITTEN = "这 {n} 行的「" + WRITER_COLUMN + "」没填（{why}）。"
+MSG_WRITER_DRY_NOT = "这 {n} 行的「" + WRITER_COLUMN + "」不会填（{why}）。"
+WRITER_WHY = {**COVER_WHY, "no_name": "写作台不知道这次是谁导出的"}
 
 
 def _fail(status: str, message: str, *, next_step: str | None = None, **extra) -> dict:
@@ -294,6 +318,14 @@ def _exc_label(exc: BaseException) -> str:
     if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
         label += f" code={str(code)[:16]}"
     return label
+
+
+def _columns_added(added: list[str]) -> str:
+    """这次建好了的列, 接在 message 后面的那一句; 没建不说。只建了稿件 ID 列的是原来那一句, 一字不变。"""
+    ids = sum(1 for c in added if c != WRITER_COLUMN)
+    if WRITER_COLUMN not in added:
+        return MSG_COLUMNS_ADDED.format(n=ids) if ids else ""
+    return MSG_COLUMNS_ADDED_WITH_WRITER.format(n=ids) if ids else MSG_WRITER_COLUMN_ADDED
 
 
 def _done(status: str, message: str, created: int, base: dict, rows: list[dict], next_step: str, **extra) -> dict:
@@ -343,7 +375,8 @@ def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: 
     ``batch_id``: 导这一批里每篇现在的那一版; ``version_ids``: 只导点名的这几版(两个都给时以点名的为准, 不再按 batch_id 筛:
     score_drafts 回的 batch_id 只是那次新建的一批, version_ids 里还有挂在旧批上的改稿)。``dry_run``:
     读表、算要建几行, 什么都不写(不建列、不建行、不记台账)。``by`` / ``at``: 台账里记的调用者备注名和时刻(UTC ISO),
-    工具层传进来。归属校验不过照抛; 之后的失败都回 ``{"ok": false, "status", "message", …}``, 不抛。"""
+    工具层传进来; ``by`` 同时是「撰稿人」那一格写的名字(表里没有这一列就先建一列文本列再写; 这一列不是文本、是正文列、
+    钥匙没有备注名时不写, §3.49)。归属校验不过照抛; 之后的失败都回 ``{"ok": false, "status", "message", …}``, 不抛。"""
     project = core.assert_project_access(client, project_id, user_id=user_id)
     pid = str(project["id"])
     target = None
@@ -499,6 +532,34 @@ def _lineage_plan(fields: dict) -> tuple[list[tuple[str, int]], list[str], str]:
     return to_add, wrong, stamp
 
 
+def _cover_column(fields: dict, content_column: str) -> str | None:
+    """表里能不能写封面文案(2026-12-02): 能写回 None; 不能写回原因(``COVER_WHY`` 的键)。要有一列文本列叫
+    ``delivery.COVER_LABEL``, 而且不是正文列(负责人把正文列设成了这个名字时, 写进去就盖掉了笔记那一格)。不替人建这一列。"""
+    if content_column == delivery.COVER_LABEL:
+        return "content"
+    have = fields.get(delivery.COVER_LABEL)
+    if have is None:
+        return "missing"
+    return None if have.get("type") == feishu.TYPE_TEXT else "not_text"
+
+
+def _writer_cell(fields: dict, content_column: str, by: str) -> tuple[str | None, str | None, bool]:
+    """「撰稿人」那一格写什么(2026-12-07): 回 ``(名字, None, 要不要先建这一列)``; 不写时回 ``(None, 原因, False)``
+    (原因是 ``WRITER_WHY`` 的键)。正文列就叫 ``WRITER_COLUMN`` 的不写(写进去会盖掉笔记那一格, 同 ``_cover_column``);
+    表里这一列不是文本的不写: 人员、单选、日期这些往里写一个字符串, 飞书可能把整批拒掉(单选列还可能多出一个选项; 都没在
+    真表上试过), 为这一格丢了整次导出不值, 已有的列也不改类型。钥匙没有备注名的不写, 也不为它建列; 台账里没名字时记的
+    ``user <前 8 位>`` 不写进来。表里没有这一列、钥匙有名字: 建一列文本列再写(2026-12-08, 同缺的 lineage 列)。"""
+    if content_column == WRITER_COLUMN:
+        return None, "content", False
+    have = fields.get(WRITER_COLUMN)
+    if have is not None and have.get("type") != feishu.TYPE_TEXT:
+        return None, "not_text", False
+    who = (by or "").strip()
+    if not who or who in _NOT_A_NAME:
+        return None, "no_name", False
+    return who, None, have is None
+
+
 def _stamp_value(mode: str, at: str):
     if mode == "text":
         return at
@@ -581,7 +642,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
     drafts = [p["draft"] for p in picked]
     cells = delivery.rows(tpl, drafts)[0] if tpl is not None else delivery.plain_rows(drafts)
     for p, cell in zip(picked, cells):
-        p["post"], p["title"] = cell["post"], cell["title"]
+        p["post"], p["title"], p["cover"] = cell["post"], cell["title"], cell["cover"]
     todo = [p for p in picked if p["ledger"] is None]
     done = [p for p in picked if p["ledger"] is not None]
 
@@ -642,6 +703,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
     table = feishu.Bitable(creds[0], creds[1], target["app_token"], target["table_id"])
     col = target["content_column"]
     added: list[str] = []
+    writer_why = None
     step = "fields"
     try:
         fields = table.fields()
@@ -653,15 +715,38 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         if wrong:
             return _stop("lineage_column_not_text",
                          MSG_LINEAGE_NOT_TEXT.format(cols="、".join(f"「{c}」" for c in wrong)))
+        # 封面文案(2026-12-02): 这次要建的里有带的, 才看表里有没有能写它的那一列; 一篇都没带时什么都不多
+        covered = sum(1 for p in todo if p["cover"])
+        cover_why = _cover_column(fields, col) if covered else None
+        # 撰稿人(2026-12-07): 每次都看(每一行都有这一格, 不像封面文案只有带了的那几篇)。表里缺这一列的, 排在缺的
+        # lineage 列后面一起建(2026-12-08): 建列失败同 lineage 列, 一行都不建
+        writer, writer_why, writer_new = _writer_cell(fields, col, by)
+        new_columns = to_add + ([(WRITER_COLUMN, feishu.TYPE_TEXT)] if writer_new else [])
         if dry_run:
+            dry_extra: dict = {"would_write_writer": writer is not None}
+            dry_tail = ""
+            if writer_why:
+                dry_extra["writer_not_written"] = len(todo)
+                dry_tail += MSG_WRITER_DRY_NOT.format(n=len(todo), why=WRITER_WHY[writer_why])
+            if covered:
+                dry_extra["would_write_cover"] = cover_why is None
+                if cover_why is None:
+                    dry_tail += MSG_COVER_DRY_YES.format(n=covered)
+                else:
+                    dry_extra["cover_not_written"] = covered
+                    dry_tail += MSG_COVER_DRY_NOT.format(n=covered, why=COVER_WHY[cover_why])
+            new_cols = "和".join(([f" {len(to_add)} 个稿件 ID 列"] if to_add else [])
+                                + ([f"「{WRITER_COLUMN}」列"] if writer_new else []))
             return _done("dry_run", (f"试跑, 飞书里什么都没变: 会在「{name}」的飞书表里新建 {len(todo)} 行(正文写进「{col}」, "
                                      "带稿件 ID)"
-                                     + (f", 表里缺的 {len(to_add)} 个稿件 ID 列到时会自动建" if to_add else "") + "。" + tail),
+                                     + (f", 表里缺的{new_cols}到时会自动建" if new_cols else "") + "。" + tail
+                                     + dry_tail),
                          0, base,
                          [_row(p, "already_exported" if p["ledger"] is not None else "would_create") for p in picked],
-                         DRY_NEXT_STEP, would_create=len(todo), would_add_columns=[n for n, _t in to_add])
+                         DRY_NEXT_STEP, would_create=len(todo), would_add_columns=[n for n, _t in new_columns],
+                         **dry_extra)
         step = "create_field"
-        for field_name, type_code in to_add:
+        for field_name, type_code in new_columns:
             table.create_field(field_name, type_code)
             added.append(field_name)
         stamp_value = _stamp_value(stamp, at)
@@ -672,6 +757,10 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                 value = stamp_value if key is None else str(p["row"].get(key) or "")
                 if value not in ("", None):
                     cell[field_name] = value
+            if writer:
+                cell[WRITER_COLUMN] = writer
+            if p["cover"] and covered and cover_why is None:
+                cell[delivery.COVER_LABEL] = p["cover"]
             records.append({"fields": cell})
         step = "batch_create"
         # 幂等键: 同一张表、同样这几版 → 同一个键。台账没记上(或者上一次的回答没回来)时原样再导一次, 飞书认得出来。
@@ -706,7 +795,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             look_first = not again and (in_doubt or unsettled)
             return _fail("feishu_error",
                          msg.format(code=exc.code) + (MSG_UNSETTLED if look_first and not in_doubt else "")
-                         + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+                         + _columns_added(added),
                          next_step=RETRY_NEXT_STEP if again else LOOK_FIRST_NEXT_STEP if look_first else None,
                          feishu_kind=exc.kind, feishu_code=exc.code, feishu_step=exc.step,
                          **({"added_columns": added} if added else {}), **base)
@@ -721,7 +810,7 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         logger.warning("export_to_feishu: 飞书回的行数和送去的不一样 (project=%s sent=%d got=%d), 不记台账, 按不确定报",
                        pid[:8], len(todo), len(record_ids))
         _record_pending(client, pid, todo, t8, at)
-        return _fail("feishu_error", MSG_FEISHU_IN_DOUBT + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""),
+        return _fail("feishu_error", MSG_FEISHU_IN_DOUBT + _columns_added(added),
                      next_step=RETRY_NEXT_STEP, feishu_kind=feishu.KIND_OTHER, feishu_code=0, feishu_step="batch_create",
                      **({"added_columns": added} if added else {}), **base)
 
@@ -734,17 +823,26 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             entry["via"] = via
         entries.setdefault(p["bid"], {})[p["vid"]] = entry
     ledger_ok = _record_ledger(client, pid, entries, t8)
+    # writer=: 飞书认出同一批、这次没建行的记 -(表里那一格是前一次建行时的样子, 和这一次的原因无关; 回包同样不提)
     logger.info("export_to_feishu: 导出 (project=%s user=%s created=%d skipped=%d missing=%d added_columns=%d via=%s "
-                "ledger=%s)", pid[:8], str(user_id)[:8], len(todo), len(done), len(missing), len(added), via or "create",
-                "ok" if ledger_ok else "failed")
+                "ledger=%s writer=%s)", pid[:8], str(user_id)[:8], len(todo), len(done), len(missing), len(added),
+                via or "create", "ok" if ledger_ok else "failed", "-" if via else writer_why or "ok")
     rid_of = {p["vid"]: rid for p, rid in zip(todo, record_ids)}
     if via is None:
         message = (f"已把 {len(todo)} 篇导进「{name}」的飞书表: 一篇一行, 正文在「{col}」那一列, 每行都带稿件 ID。"
-                   + tail + (MSG_COLUMNS_ADDED.format(n=len(added)) if added else ""))
+                   + tail + _columns_added(added))
     else:
         message = (f"这 {len(todo)} 篇之前已经提交到「{name}」的飞书表过一次(飞书认出是同一批), 这次没有重复建行。"
-                   "请用户在飞书表里看一眼这几篇在不在; 不在的话告诉负责人。" + tail)
+                   "请用户在飞书表里看一眼这几篇在不在; 不在的话告诉负责人。" + tail + _columns_added(added))
     extra: dict = {"added_columns": added} if added else {}
+    if via is None and writer_why is not None:
+        # 「撰稿人」那一格没填: 行照建, 照实说一句(同封面文案; 写了的时候不多这一句: 表里原来就有这一列时 message 一字不变, 这次建的列由 _columns_added 说)
+        message += MSG_WRITER_NOT_WRITTEN.format(n=len(todo), why=WRITER_WHY[writer_why])
+        extra["writer_not_written"] = len(todo)
+    if via is None and covered and cover_why is not None:
+        # 封面文案没地方写: 行照建、这一格不写, 照实说一句(不叫人建列、不叫人手贴)
+        message += MSG_COVER_NOT_WRITTEN.format(n=covered, why=COVER_WHY[cover_why])
+        extra["cover_not_written"] = covered
     if not ledger_ok:
         message += MSG_LEDGER_WARNING
         extra["ledger_warning"] = MSG_LEDGER_WARNING
