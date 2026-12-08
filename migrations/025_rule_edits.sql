@@ -406,10 +406,11 @@ BEGIN
     IF ed.target <> 'rule' OR ed.action <> 'state' THEN
         RAISE EXCEPTION 'undo of a % % edit is not supported yet', ed.target, ed.action USING ERRCODE = '0A000';
     END IF;
-    SELECT jsonb_object_agg(k, ed.before -> k), jsonb_object_agg(k, ed.after -> k)
+    -- back_to 只取那次改了的字段(撤销只改回这几样); was 取那次改完的四个字段都在内, 后面拿它核规则现在的样子
+    SELECT jsonb_object_agg(k, ed.before -> k) FILTER (WHERE (ed.before -> k) IS DISTINCT FROM (ed.after -> k)),
+           jsonb_object_agg(k, ed.after -> k) FILTER (WHERE ed.after ? k)
       INTO back_to, was
-      FROM unnest(allowed) AS k
-     WHERE (ed.before -> k) IS DISTINCT FROM (ed.after -> k);
+      FROM unnest(allowed) AS k;
     IF back_to IS NULL THEN
         RAISE EXCEPTION 'edit changed nothing' USING ERRCODE = '22023';
     END IF;
@@ -451,9 +452,11 @@ BEGIN
     EXCEPTION WHEN data_exception THEN
         RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
     END;
-    -- 留痕之外改过(Streamlit、没留痕的合并): 现在的值和那次改完的值对不上
-    IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
-       IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
+    -- 留痕之外改过(Streamlit、没留痕的合并): 现在的值和那次改完的值对不上。四个字段都比, 不只比那次改了的:
+    -- 静音之后 status 在留痕之外被改了, 撤静音也要拒。留痕里缺哪个字段也算对不上(两个函数写的行四个都有)
+    IF (ed.after ?& allowed) IS NOT TRUE
+       OR (cur.status, cur.muted_until, cur.severity, cur.applicability)
+          IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
         RAISE EXCEPTION 'rule changed outside the log since this edit' USING ERRCODE = 'PT409', HINT = 'outside_log';
     END IF;
     BEGIN

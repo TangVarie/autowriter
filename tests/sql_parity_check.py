@@ -1326,6 +1326,70 @@ SELECT pg_temp.expect('23505', $$INSERT INTO autowriter.rule_edits
       FROM autowriter.rule_edits WHERE id = pg_temp.got('e1')$$);
 SELECT pg_temp.ok((SELECT count(*) = 7 FROM autowriter.rule_edits), 'e1 u1 r1 e2 e3, the undo of e3, the create row');
 """),
+    ("outside_log_other_field", r"""
+-- 页面静音之后, status 被不留痕的路子改了(core.set_rule_state 的 retire 走 store.update_memory_fields, 就是一句
+-- UPDATE): 那次静音没动 status, 撤它照样拒(PT409 outside_log), 什么都不改、不记
+SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"muted_until": "2030-01-01T00:00:00Z"}', 'page'));
+UPDATE autowriter.memories SET status = 'candidate' WHERE id = pg_temp.id('R');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'page')$$, _want => 'outside the log',
+                      _hint => 'outside_log');
+SELECT pg_temp.ok((SELECT status = 'candidate' AND muted_until = '2030-01-01T00:00:00Z'::timestamptz
+                     FROM autowriter.memories WHERE id = pg_temp.id('R'))
+                  AND (SELECT count(*) = 1 FROM autowriter.rule_edits), 'the refused undo changed nothing, logged nothing');
+"""),
+    ("outside_log_severity", r"""
+-- 对话只改了 status, 之后 severity / applicability 在留痕之外被改: 撤那次照样拒(比的是那次改完的四个值);
+-- 都改回去、值又和留痕对得上, 就撤得了
+SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"status": "candidate"}', 'chat'));
+UPDATE autowriter.memories SET severity = 'hard' WHERE id = pg_temp.id('R');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'chat')$$, _want => 'outside the log',
+                      _hint => 'outside_log');
+UPDATE autowriter.memories SET severity = 'soft', applicability = 'synthetic scope' WHERE id = pg_temp.id('R');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'chat')$$, _want => 'outside the log',
+                      _hint => 'outside_log');
+SELECT pg_temp.ok((SELECT status = 'candidate' AND severity = 'soft' AND applicability = 'synthetic scope'
+                     FROM autowriter.memories WHERE id = pg_temp.id('R'))
+                  AND (SELECT count(*) = 1 FROM autowriter.rule_edits), 'refused undos changed nothing, logged nothing');
+UPDATE autowriter.memories SET applicability = NULL WHERE id = pg_temp.id('R');
+SELECT pg_temp.ok(pg_temp.un(pg_temp.got('e1'), 'P1', 'chat') IS NOT NULL, 'values match the log again: undo goes through');
+SELECT pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = pg_temp.id('R')), 'status restored');
+"""),
+    ("outside_log_missing_key", r"""
+-- 直接插的 state 行少了一个档位字段(两个函数写的行四个都有): 当对不上, 不拿规则现在的值去补
+INSERT INTO autowriter.rule_edits (project_id, memory_id, action, before, after, via, by_name)
+SELECT pg_temp.id('P1'), m.id, 'state',
+       (to_jsonb(m) - 'embedding' - 'muted_until') || '{"status": "candidate"}', to_jsonb(m) - 'embedding' - 'muted_until',
+       'chat', 'tester'
+  FROM autowriter.memories m WHERE m.id = pg_temp.id('R');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un((SELECT max(id) FROM autowriter.rule_edits), 'P1', 'chat')$$,
+                      _want => 'outside the log', _hint => 'outside_log');
+SELECT pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = pg_temp.id('R'))
+                  AND (SELECT count(*) = 1 FROM autowriter.rule_edits), 'the refused undo changed nothing, logged nothing');
+"""),
+    ("undo_untouched_fields", r"""
+-- 那次没动的字段也比之后, 正常的撤销、重做照样过: 先静音(带小数秒), 再只改 status; 改的时候在 +08:00,
+-- 撤的时候换了时区, 留痕里那个没动过的 muted_until 照样对得上
+SET LOCAL TimeZone = 'Asia/Shanghai';
+SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"muted_until": "2030-01-01T08:00:00.123456+08:00"}', 'page'));
+SELECT pg_temp.keep('e2', pg_temp.st('R', 'P1', '{"status": "candidate", "applicability": "synthetic scope"}', 'chat'));
+SET LOCAL TimeZone = 'America/Los_Angeles';
+SELECT pg_temp.keep('u2', pg_temp.un(pg_temp.got('e2'), 'P1', 'chat'));
+SELECT pg_temp.ok((SELECT status = 'confirmed' AND applicability IS NULL
+                          AND muted_until = '2030-01-01T00:00:00.123456Z'::timestamptz
+                     FROM autowriter.memories WHERE id = pg_temp.id('R')), 'an undo right after the edit goes through');
+-- 撤「撤销」(重做), 再撤一次
+SET LOCAL TimeZone = 'UTC';
+SELECT pg_temp.keep('r2', pg_temp.un(pg_temp.got('u2'), 'P1', 'chat'));
+SELECT pg_temp.ok((SELECT status = 'candidate' AND applicability = 'synthetic scope'
+                     FROM autowriter.memories WHERE id = pg_temp.id('R')), 'redo puts the edit back');
+SELECT pg_temp.ok(pg_temp.un(pg_temp.got('r2'), 'P1', 'chat') IS NOT NULL, 'the redo can be undone too');
+-- 页面那一路: 静音刚改完就撤
+SELECT pg_temp.keep('e3', pg_temp.st('R', 'P1', '{"muted_until": null}', 'page'));
+SELECT pg_temp.ok(pg_temp.un(pg_temp.got('e3'), 'P1', 'page') IS NOT NULL, 'page undoes an unmute right away');
+SELECT pg_temp.ok((SELECT status = 'confirmed' AND muted_until = '2030-01-01T00:00:00.123456Z'::timestamptz
+                     FROM autowriter.memories WHERE id = pg_temp.id('R')), 'the mute is back');
+SELECT pg_temp.ok((SELECT count(*) = 7 FROM autowriter.rule_edits), 'e1 e2 u2 r2, the undo of r2, e3, the undo of e3');
+"""),
     ("moved", r"""
 -- 规则换了范围 / 项目之后, 撤它以前的改动: PT409; 那个项目照样删得掉, 全局规则的留痕还在
 SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"status": "candidate"}', 'chat'));
