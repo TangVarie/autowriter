@@ -930,6 +930,7 @@ def test_025_table_without_grant_points_at_025_not_007():
 
 @pytest.mark.parametrize("err", [
     _PgError("42501", "no caller identity"),               # 第一句挪走了, 先撞上身份那一句
+    _PgError("22023", "by_name must not be empty"),        # 第一句挪走了, 先撞上名字那一句: 码一样, 话不一样
     _PgError("P0001", "via must be page or chat"),         # 话一样, 码不一样
     _PgError("42501", "permission denied for function deskcore_rule_undo"),   # EXECUTE 被收回
 ])
@@ -949,8 +950,21 @@ def _025_sql() -> str:
     return (REPO_ROOT / "migrations" / core.MIGRATION_RULE_EDITS).read_text(encoding="utf-8")
 
 
+def _final_sql_of(fn: str) -> str:
+    """最后定义 ``fn`` 的那个增量(不算基线)。
+
+    025 的文件头说后面的迁移会 CREATE OR REPLACE deskcore_rule_undo(签名不变); 那以后生产库上是最后那一版,
+    探测要对着它核。判法同 test_baseline_parity 的 test_final_source_really_points_at_the_last_increment。
+    """
+    pat = re.compile(r"^CREATE (?:OR REPLACE )?FUNCTION (?:autowriter\.)?" + re.escape(fn) + r"\s*\(", re.M)
+    files = [f for f in sorted((REPO_ROOT / "migrations").glob("0*.sql"))
+             if f.name != "000_baseline.sql" and pat.search(f.read_text(encoding="utf-8"))]
+    assert files, f"没有任何增量定义 {fn}"
+    return files[-1].read_text(encoding="utf-8")
+
+
 def test_025_probe_matches_the_real_sql():
-    """表名、列名、参数名、「第一句就拒」都去 025 的 SQL 里核, 不问假件。
+    """表名、列名、参数名、「第一句就拒」都去真 SQL 里核, 不问假件(函数对着最后定义它的那个增量)。
 
     假件不校验列名和参数名(见 test_the_001_probe_column_actually_exists_on_every_table): 列名写错, PostgREST 报
     `column ... does not exist`; 参数名写错、或少了一个没有默认值的, PostgREST 找不到函数(PGRST202) —— 两种都被认成
@@ -966,8 +980,8 @@ def test_025_probe_matches_the_real_sql():
 
     for fn, args in core._MIGRATION_025_RPC_ARGS.items():
         fm = re.search(r"CREATE OR REPLACE FUNCTION autowriter\." + fn + r"\((.*?)\)\nRETURNS.*?\nBEGIN\n(.*?)\n\$\$;",
-                       sql, re.S)
-        assert fm, f"025 里找不到 {fn}"
+                       _final_sql_of(fn), re.S)
+        assert fm, f"最后定义 {fn} 的那个增量里找不到它(写法变了就同步改这条正则)"
         params = [ln.strip().rstrip(",") for ln in fm.group(1).splitlines() if ln.strip()]
         names = {p.split()[0] for p in params}
         required = {p.split()[0] for p in params if " DEFAULT " not in p}

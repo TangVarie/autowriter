@@ -7903,8 +7903,8 @@ _MIGRATION_025_RPC_ARGS = {
 }
 _MIGRATION_025_GUARD = "via must be page or chat"
 MIGRATION_025_PROBE_SQL = (
-    "select tgname, tgenabled from pg_trigger "
-    "where tgrelid = to_regclass('autowriter.rule_edits') "
+    "select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok "
+    "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
     "and tgname in ('rule_edits_append_only','rule_edits_no_truncate');"
 )
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
@@ -8392,7 +8392,7 @@ def migration_state(client) -> dict:
         state, note = _probe_ok(_rule_fn)
         _add(MIGRATION_RULE_EDITS, f"{fn_name}(via 为空的探测, 不写行)", state, note, rule_edits_impact)
     _add(MIGRATION_RULE_EDITS, "rule_edits 只追加的两个触发器(ALWAYS)", "unprobeable",
-         "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A): " + MIGRATION_025_PROBE_SQL,
+         "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A、fn_ok 都是 true): " + MIGRATION_025_PROBE_SQL,
          "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的、能不能撤就不可信了。今天没有代码写它, 写手不受影响")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
