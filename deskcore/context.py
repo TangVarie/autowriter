@@ -245,6 +245,8 @@ class _Checker:
         if not isinstance(value, dict):
             self.add(f"{path}:not_object")
             return {}
+        if required and not value:     # 空对象: 调用方见它是空的就不查里面的键, 不记一笔就成了合格的卡(Codex 12-08)
+            self.add(f"{path}:missing")
         return value
 
 

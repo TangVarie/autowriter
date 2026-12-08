@@ -224,6 +224,16 @@ def test_a_broken_card_is_rejected_and_never_rendered(path, value, problem):
 def test_shapes_that_are_not_a_card_are_rejected():
     assert C.validate(None) == C.validate([]) == C.validate("卡") == ["card:not_object"]
     assert "category:missing" in C.validate({"schema": "ctx_card_v1"})
+    assert "category:missing" in C.validate({"schema": "ctx_card_v1", "category": {}}), "空对象和没给一样(Codex 12-08)"
+    for over, problem in ((dict(category={}), "category:missing"),
+                          (dict(facts=[{}] + card()["facts"]), "facts[0]:missing"),
+                          (dict(red_lines=[{}]), "red_lines[0]:missing"),
+                          (dict(directions=[{}]), "directions[0]:missing"),
+                          (dict(tone=dict(card()["tone"], avoid=[{}])), "tone.avoid[0]:missing")):
+        c = card(**over)
+        assert problem in C.validate(c), (problem, C.validate(c))
+        assert all(C.render(c, level) is None for level in C.LEVELS), "fail closed: 一个字都不渲染"
+    assert C.validate(card(audience={}, tone={}, meta={}, review={})) == [], "选填的对象空着照样合格"
     c = card()
     c["notes"] = "整理那一头多出来的一段"
     assert "unknown_key:notes" in C.validate(c), "v1 的卡就是这几个键, 多出来的不认"
@@ -504,7 +514,7 @@ def test_a_thin_card_is_category_and_gaps_only():
 
 # 三省六部仓 context_card/desk_contract/context.py 是本文件的逐字节副本(那边落 ready 前用它的 validate / _assemble 把关)。
 # 改了 deskcore/context.py: 把新文件原样拷过去、改那边的 AW_COMMIT 和 CONTEXT_SHA256, 再把这里的值换成新的 sha。
-SSLL_COPY_SHA256 = "0c2904a931a47732fbbf367ca766f7a09d575fb32bca374092ea3a04014d120a"
+SSLL_COPY_SHA256 = "f9d8f6d57c156017eb3c14bac418bef0cd52a0db9b34801fcb774e749dc14fa5"
 
 
 def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():
