@@ -7889,6 +7889,24 @@ MIGRATION_023_PROBE_SQL = (
     "from pg_proc p join pg_namespace n on n.oid=p.pronamespace "
     "where n.nspname='autowriter' and p.proname in ('deskcore_check_drafts','deskcore_commit_fingerprints');"
 )
+# 025 建 rule_edits(规则改动留痕, 只追加)+ 改档位 / 撤销两个函数(只授 service_role)。表和函数探得到;
+# 挡改、删、清空的两个触发器 PostgREST 看不见 —— 同 021 的触发器, 报 unprobeable 并交出 SQL(两行、都是 A)。
+MIGRATION_RULE_EDITS = "025_rule_edits.sql"
+_MIGRATION_025_TABLE = "rule_edits"
+_MIGRATION_025_PROBE_COLUMN = "id"       # 只取编号: before / after 里是规则原文, doctor 不读
+# 两个函数的探测参数: 没有默认值的那几个, 全是 NULL(为什么写不了东西见 migration_state 里 025 那段)
+_MIGRATION_025_RPC_ARGS = {
+    "deskcore_rule_set_state": {"_memory_id": None, "_project_id": None, "_user_id": None,
+                                "_fields": None, "_via": None, "_by_name": None},
+    "deskcore_rule_undo": {"_edit_id": None, "_project_id": None, "_user_id": None,
+                           "_via": None, "_by_name": None},
+}
+_MIGRATION_025_GUARD = "via must be page or chat"
+MIGRATION_025_PROBE_SQL = (
+    "select tgname, tgenabled from pg_trigger "
+    "where tgrelid = to_regclass('autowriter.rule_edits') "
+    "and tgname in ('rule_edits_append_only','rule_edits_no_truncate');"
+)
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
@@ -8347,6 +8365,35 @@ def migration_state(client) -> dict:
          "PostgREST 读不到函数配置; 用 SQL Editor 跑(两行、两个 true): " + MIGRATION_023_PROBE_SQL,
          "缺席→查重的结论不变, 但指纹表大了以后计划器会绕开 GIN 索引、逐行比全表(一篇约 3.5 秒), "
          "一批几篇就超过 PostgREST 的 8 秒上限: check_drafts / score_drafts 报 APIError code=57014, 写手交付不了")
+
+    # ── 025: 规则改动留痕(只追加的表)+ 改档位 / 撤销两个函数。今天没有代码用它, 以后规定页用。
+    #    表: 只取 id 一行, 同 015 / 018 —— 没授权报 missing 并指回 025(它自己带 GRANT, 不是 007)。
+    #    函数: 同 009 / 017 / 021, 有写不了东西的调法就要探(只探表的话, 函数被删了、换了签名, doctor 照样报到位,
+    #    规定页到运行时才炸)。参数全是 NULL: 两个函数体的第一句都是 `_via` 为空就报 22023「via must be page or chat」,
+    #    在读、锁、写任何东西之前; 只认这一句报错算在。就算以后这一句挪了位置, 后面 NULL 的身份(42501)、NULL 的规则 /
+    #    改动编号(一行都对不上)也写不了东西。tests 去 025 的 SQL 里核参数名和第一句。
+    #    两个触发器 PostgREST 看不见, 同 021 报 unprobeable 并交出 SQL。
+    rule_edits_impact = ("今天没有代码用它, 缺了不影响任何现有功能(写稿、查重、规则照旧), 写手不用做什么; "
+                         "以后规定页的停用 / 恢复 / 撤销要用它")
+    state, note = _probe_ok(lambda: client.table(_MIGRATION_025_TABLE)
+                            .select(_MIGRATION_025_PROBE_COLUMN).limit(1).execute(),
+                            predicate=store.schema_object_missing)
+    if state == "denied":
+        state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 025(它自己带 GRANT, 不是 007)。" + note
+    _add(MIGRATION_RULE_EDITS, f"表 {_MIGRATION_025_TABLE}", state, note, rule_edits_impact)
+    for fn_name, fn_args in _MIGRATION_025_RPC_ARGS.items():
+        def _rule_fn(fn_name=fn_name, fn_args=fn_args):
+            try:
+                client.rpc(fn_name, dict(fn_args)).execute()
+            except Exception as exc:
+                if getattr(exc, "code", None) == "22023" and _MIGRATION_025_GUARD in str(exc):
+                    return
+                raise
+        state, note = _probe_ok(_rule_fn)
+        _add(MIGRATION_RULE_EDITS, f"{fn_name}(via 为空的探测, 不写行)", state, note, rule_edits_impact)
+    _add(MIGRATION_RULE_EDITS, "rule_edits 只追加的两个触发器(ALWAYS)", "unprobeable",
+         "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A): " + MIGRATION_025_PROBE_SQL,
+         "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的、能不能撤就不可信了。今天没有代码写它, 写手不受影响")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
