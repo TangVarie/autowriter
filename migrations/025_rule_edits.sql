@@ -36,27 +36,41 @@
 -- 函数也做不成原子的(db.upsert_memory 和后面两次写本来就是几次请求), 行的形状由 CHECK 钉着。约定:
 --   · 在 upsert_memory 返回之后、后面的写之前插这一行, 用它返回的那一行做 after(去掉 embedding),
 --     project_id 取那一行的, 不取请求里的; 合并拿不到改前的整行, before 填 NULL;
---   · 不写 id 和 created_at(都用默认值; 只有默认值给的编号才和提交顺序一致, 撤销靠它判「之后又改过」);
+--   · 不写 id 和 created_at(都用默认值);
 --   · 插入失败的报错要过现有的脱敏(CHECK 失败的 DETAIL 带整行)。
--- 真到要在数据库里核这一行和规则对得上时, 再加一个函数, 不用动表。
+-- 编号的先后只对两个函数写的行可靠: 它们在规则的行锁下取号, 撤销靠它判「之后又改过」。应用自己插的这一行
+-- 是另一个请求、不拿行锁, 中间要是插进一次页面改动, 那次改动的编号反而更小: 列表里合并排在它后面, 合并那行的
+-- after 和规则现在的样子对不上, 撤那次改动会被误拒成 changed_again。窗口只有一个请求来回。代码 PR 二选一:
+-- 合并的留痕改走一个小函数(锁住规则、拿规则现在的整行做 after, 不用动表), 或者接受并写明这种误拒。
 --
 -- 只追加怎么做到的
 -- ────────────────
 -- 照样授 service_role 四个权限(tests/sql_parity_check.py「每张表 service_role 都有增删改查」不开例外),
 -- 改、删、清空由触发器挡, 属主(postgres, SQL Editor 和修数脚本的身份)也挡; 表级授权挡不住属主,
 -- 而且生产库上靠收回权限做的只追加已经漂过(calibration_note_audit)。
--- 只有一种删法放行: 项目已经不在了(projects 的 ON DELETE CASCADE 带过来的)。触发器函数用 SECURITY DEFINER
--- 查 projects, 看的是「项目真的没了」, 不是「当前角色看不见这个项目」。全局规则的留痕(project_id 为 NULL)
--- 永远删不掉。service_role 没有 TRUNCATE 权限(42501), 属主清空报 55000。
+-- 只有一种删法放行: 删项目时 ON DELETE CASCADE 带过来的。认法是两条都成立: 当前身份是这张表的属主(PG 执行
+-- 外键的级联动作时把身份切成引用表的属主), 并且项目已经不在了。只看项目在不在不够: service_role 能在一条语句里
+-- 先把项目改到别的 id、再删它的留痕(触发器那一刻项目「不在」), 下一条语句再改回来。所以触发器函数是
+-- SECURITY INVOKER(DEFINER 下当前身份永远是属主), 属主查 projects 也不受 RLS 影响; 查属主写全 pg_catalog.pg_class
+-- (临时表在 search_path 之前, 能冒名)。全局规则的留痕(project_id 为 NULL)永远删不掉。
+-- service_role 没有 TRUNCATE 权限(42501), 属主清空报 55000。两个触发器开成 ALWAYS: 设
+-- session_replication_role = replica(恢复和修数常用)也关不掉; 只有属主 ALTER TABLE ... DISABLE TRIGGER 关得掉。
+-- 挡不住的: 拿着 service_role 的人删掉整个项目(规则、稿子跟着级联没了), 再把项目和留痕按原编号插回去
+-- (OVERRIDING SYSTEM VALUE, 编号、时间、谁改的都能造)。这要靠收紧 service_role 本身, 不在这张表上。
 --
 -- 错误码(给用它的代码 PR)
 -- ────────────────────────
 --   22023  入参或取值不对(400)              PT404  规则 / 改动不存在, 或不是这个项目的(PostgREST 回 404)
 --   42501  身份缺失、全局规则上页面、全局规则不是这个身份、规则不在这个项目(消息不以 permission denied 开头)
---   PT409  之后又改过 / 值对不上 / 已经撤过 / 规则挪过(PostgREST 回 409; 不用 40001, 免得被自动重试)
+--   PT409  之后又改过 / 值对不上 / 已经撤过 / 规则挪过(PostgREST 回 409; 不用 40001, 免得被自动重试)。
+--          五种拒法的 HINT 各是一个固定的词, 代码按它挑给写手的话, 不要比对英文消息:
+--          stale_read(看到的已经不是现在的样子)/ changed_again(之后又改过)/ outside_log(留痕之外改过)/
+--          already_undone(已经撤过)/ moved(规则换了项目或范围)
 --   0A000  这种改动还不支持撤销             55000  碰了只追加的表(代码 bug)
---   55P03 / 57014 / 40P01  锁等待超时 / 语句超时 / 死锁, 过一会再试
--- 没有一条消息带 "does not exist" 或 "could not find the function"(store.rpc_missing 会当成迁移没跑)。
+--   55P03 / 57014 / 40P01  锁等待超时 / 语句超时 / 死锁, 过一会再试; 40001 只在 REPEATABLE READ 以上出现
+--   (PostgREST 用 READ COMMITTED), 也是过一会再试
+-- 没有一条消息带 "does not exist" 或 "could not find the function"(store.rpc_missing 会当成迁移没跑):
+-- 取值解析失败(时间写错之类)PG 原本会把传进来的值回显在消息里, 这里一律换成固定的一句(22023)。
 -- 函数的 search_path 只有 pg_catalog, 用到的表和类型都写全 autowriter.: 有人在 autowriter 里建一个同名的
 -- to_jsonb / jsonb_populate_record 重载, 精确类型会压过 pg_catalog 的多态版本, 在 service_role 身份下执行。
 --
@@ -65,7 +79,9 @@
 -- 只建新东西, 不动 memories 和别的表, 不碰一行数据。第一次跑时建到 projects 的外键要短暂拿 projects 的
 -- SHARE ROW EXCLUSIVE 锁(挡写 projects 几毫秒), 所以开头 SET LOCAL lock_timeout = '3s': 拿不到就整段回滚、
 -- 什么都没变, 过一会再跑, 而不是排在长事务后面把写 projects 的请求都堵住。重跑时不碰 projects,
--- 但会短暂锁 rule_edits(建索引的检查、开 RLS), 同样最多等 3 秒。
+-- 但会短暂锁 rule_edits(建索引的检查、开 RLS、重建触发器), 同样最多等 3 秒。
+-- 两个人同时第一次跑: 后到的那个会报 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+-- (或者锁等待超时), 也是整段回滚、什么都没变, 说明别人已经跑完了; 再跑一遍应当只有 4 条「已存在, 跳过」的 NOTICE。
 --
 -- 可降级, 先后
 -- ────────────
@@ -78,21 +94,36 @@
 -- 跑之前: autowriter.rule_edits 和 deskcore_rule_* 都还不在; pg_stat_activity 里没有 xact_start 超过 30 秒的
 -- 写事务(只看 pid / state / backend_type / xact_start, 不看 query); anon / authenticated / service_role /
 -- authenticator 对 schema autowriter 都没有 CREATE(has_schema_privilege)。
+-- 生产库只跑合进 main 的那一版文件(不跑没合并的分支): 之后函数体再改, 生产库和 main 就悄悄不一样了,
+-- doctor 探不到函数体。所以跑之后 025 的函数体要是又改了, 照下面重新核一遍 md5。
 -- 跑完核(只读): tests/sql_parity_check.py 里 RULE_EDITS_FINGERPRINT_SQL 那一句在生产库的输出, 与本地 harness
--- 跑完本文件后的输出逐字相同(列、约束、索引、触发器、属主、授权、三个函数的 md5(prosrc)); 0 个 policy、
+-- 用 main 上的文件跑完后的输出比(列、约束、索引、触发器、属主、授权、三个函数的 md5(prosrc)); 0 个 policy、
 -- 0 行; memories 不变(18 列、8 个约束、没有用户触发器); projects 多两个指向 rule_edits 的 RI 触发器;
 -- get_advisors(security) 只多一条和别的只授 service_role 的表一样的「开了 RLS、没有 policy」。
+-- harness 是 PG16, 先只读看一眼生产库的 SHOW server_version_num。col / rel / policies / ri / fn(含 md5)几行和
+-- 大版本无关(rel 的授权按权限名列出, 不含 PG17 才有的 MAINTAIN), 必须逐字相同; con / idx / trg 几行是 PG
+-- 反解析出来的, 大版本不同时写法可能有出入, 逐条对着看意思, 不要因为写法不同就回滚。
 --
--- 回滚(留痕跟着没了):
+-- 回滚(留痕跟着没了)。DROP TABLE 要拿 projects 的 ACCESS EXCLUSIVE 锁(拆它上面那两个 RI 触发器), 等锁的时候
+-- 所有读写 projects 的请求都排在它后面, 所以一样限 3 秒: 超时就整段回滚、什么都没变, 过一会再跑。
+--   BEGIN;
+--   SET LOCAL lock_timeout = '3s';
 --   DROP FUNCTION IF EXISTS autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT);
 --   DROP FUNCTION IF EXISTS autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT);
 --   DROP TABLE IF EXISTS autowriter.rule_edits;
 --   DROP FUNCTION IF EXISTS autowriter.deskcore_rule_edits_append_only();
--- 真要删掉某一行(比如有人把密钥贴进了规则原文): 只有属主能做, 一个事务里关触发器、删、再开, 并记进台账:
+--   COMMIT;
+-- 真要删掉某几行(比如有人把密钥贴进了规则原文): 只有属主能做, 一个事务里关触发器、删、再开, 并记进台账。
+-- 撤销链要整条删(撤销它的、撤销「撤销」的……, 只删一半会被 undoes 的外键挡住, 整段回滚)。再开要开成 ALWAYS
+-- (普通的 ENABLE 会改回 ORIGIN, replica 模式就又关得掉了)。删掉的是撤销那一行, 被撤的那次就又能撤;
+-- 删掉的是后来的改动, 更早的改动也可能又能撤(值对不上的照样拒):
 --   BEGIN;
+--   SET LOCAL lock_timeout = '3s';
 --   ALTER TABLE autowriter.rule_edits DISABLE TRIGGER rule_edits_append_only;
---   DELETE FROM autowriter.rule_edits WHERE id IN (...);   -- 撤销它的那一行(undoes 指着它)要一起删
---   ALTER TABLE autowriter.rule_edits ENABLE TRIGGER rule_edits_append_only;
+--   WITH RECURSIVE c AS (SELECT id FROM autowriter.rule_edits WHERE id IN (...)
+--                        UNION SELECT e.id FROM autowriter.rule_edits e JOIN c ON e.undoes = c.id)
+--   DELETE FROM autowriter.rule_edits WHERE id IN (SELECT id FROM c);
+--   ALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER rule_edits_append_only;
 --   COMMIT;
 -- ══════════════════════════════════════════════════════════════════════
 
@@ -146,19 +177,24 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.rule_edits TO service_role;
 REVOKE ALL ON autowriter.rule_edits FROM anon, authenticated;
 ALTER TABLE autowriter.rule_edits ENABLE ROW LEVEL SECURITY;
 
--- 只追加: 改、删、清空一律拒, 只放行项目删了带过来的级联删除。
--- SECURITY DEFINER: 「项目还在不在」要按属主看, 不能按调用者在 RLS 下看得见什么看。
+-- 只追加: 改、删、清空一律拒, 只放行删项目时级联带过来的删除。
+-- 级联的认法: 当前身份是这张表的属主(PG 做外键级联时切成引用表的属主), 并且项目已经不在了; 两条缺一不可,
+-- 光看项目在不在, 先把项目挪到别的 id 再删就混过去了。所以是 SECURITY INVOKER: DEFINER 下当前身份永远是属主。
+-- pg_class 写全 pg_catalog.: 临时表排在 search_path 前面, 调用方建一张冒名的 pg_class 就能把属主说成自己。
 CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_edits_append_only()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = pg_catalog
 AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         IF OLD.project_id IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM autowriter.projects p WHERE p.id = OLD.project_id) THEN
-            RETURN OLD;
+           AND current_user = (SELECT pg_catalog.pg_get_userbyid(c.relowner)
+                                 FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID) THEN
+            IF NOT EXISTS (SELECT 1 FROM autowriter.projects p WHERE p.id = OLD.project_id) THEN
+                RETURN OLD;
+            END IF;
         END IF;
     END IF;
     RAISE EXCEPTION 'rule_edits is append-only: % refused', TG_OP
@@ -171,6 +207,11 @@ CREATE OR REPLACE TRIGGER rule_edits_append_only
 CREATE OR REPLACE TRIGGER rule_edits_no_truncate
     BEFORE TRUNCATE ON autowriter.rule_edits
     FOR EACH STATEMENT EXECUTE FUNCTION autowriter.deskcore_rule_edits_append_only();
+-- 开成 ALWAYS: session_replication_role = replica 也照样触发。CREATE OR REPLACE TRIGGER 每次都会改回 ORIGIN,
+-- 所以这两句要跟在它后面、每次都跑
+ALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER rule_edits_append_only;
+ALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER rule_edits_no_truncate;
+-- 授法同 021 的触发器函数。触发时不查 EXECUTE; 是 INVOKER, 挂到自己的表上也只是以自己的身份跑
 REVOKE ALL ON FUNCTION autowriter.deskcore_rule_edits_append_only() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_edits_append_only() TO service_role;
 
@@ -238,7 +279,8 @@ BEGIN
         RAISE EXCEPTION 'expect keys outside the whitelist: %', bad USING ERRCODE = '22023';
     END IF;
 
-    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = _memory_id FOR UPDATE;
+    -- 只改非键列, 用 NO KEY UPDATE: 改动和撤销照样互相排队, 但不挡别的表插指向这条规则的外键(rule_compiles)
+    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = _memory_id FOR NO KEY UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
     END IF;
@@ -258,14 +300,20 @@ BEGIN
     END IF;
     pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
 
-    IF _expect IS NOT NULL THEN
-        seen := jsonb_populate_record(cur, _expect);
-        IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
-           IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
-            RAISE EXCEPTION 'rule changed since it was read' USING ERRCODE = 'PT409';
+    -- 取值解析失败的报错会回显传进来的值(值里要是带着 "does not exist", 同上), 换成固定的一句
+    BEGIN
+        IF _expect IS NOT NULL THEN
+            seen := jsonb_populate_record(cur, _expect);
         END IF;
+        want := jsonb_populate_record(cur, _fields);
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
+    END;
+    IF _expect IS NOT NULL
+       AND (cur.status, cur.muted_until, cur.severity, cur.applicability)
+           IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
+        RAISE EXCEPTION 'rule changed since it was read' USING ERRCODE = 'PT409', HINT = 'stale_read';
     END IF;
-    want := jsonb_populate_record(cur, _fields);
     -- memories 的 CHECK 放过 NULL, 而 status 为 NULL 的规则不进简报、也不报错
     IF _fields ? 'status' AND (want.status IS NULL OR want.status NOT IN ('candidate', 'confirmed')) THEN
         RAISE EXCEPTION 'status must be candidate or confirmed' USING ERRCODE = '22023';
@@ -369,14 +417,14 @@ BEGIN
         RAISE EXCEPTION 'edit changed fields the page cannot change' USING ERRCODE = '22023';
     END IF;
 
-    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = ed.memory_id FOR UPDATE;
+    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = ed.memory_id FOR NO KEY UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
     END IF;
     pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
     -- 规则换过项目或范围: 撤销那一行和被撤的那一行不在同一个项目, 那个项目以后就删不掉了(undoes 的外键)
     IF cur.scope IS DISTINCT FROM ed.after ->> 'scope' OR pid IS DISTINCT FROM ed.project_id THEN
-        RAISE EXCEPTION 'rule moved since this edit' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'rule moved since this edit' USING ERRCODE = 'PT409', HINT = 'moved';
     END IF;
     IF cur.scope = 'global' THEN
         IF _via = 'page' THEN
@@ -391,18 +439,23 @@ BEGIN
 
     -- 下面三条都在规则的行锁下判: 同一条规则上的改动和撤销排着队来
     IF EXISTS (SELECT 1 FROM autowriter.rule_edits u WHERE u.undoes = ed.id) THEN
-        RAISE EXCEPTION 'edit already undone' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'edit already undone' USING ERRCODE = 'PT409', HINT = 'already_undone';
     END IF;
     IF EXISTS (SELECT 1 FROM autowriter.rule_edits l WHERE l.memory_id = ed.memory_id AND l.id > ed.id) THEN
-        RAISE EXCEPTION 'rule changed again after this edit' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'rule changed again after this edit' USING ERRCODE = 'PT409', HINT = 'changed_again';
     END IF;
+    -- 值取自留痕; 应用直接插的行里可能有解析不了的值, 报错同样不回显
+    BEGIN
+        seen := jsonb_populate_record(cur, was);
+        want := jsonb_populate_record(cur, back_to);
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
+    END;
     -- 留痕之外改过(Streamlit、没留痕的合并): 现在的值和那次改完的值对不上
-    seen := jsonb_populate_record(cur, was);
     IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
        IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
-        RAISE EXCEPTION 'rule changed outside the log since this edit' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'rule changed outside the log since this edit' USING ERRCODE = 'PT409', HINT = 'outside_log';
     END IF;
-    want := jsonb_populate_record(cur, back_to);
     BEGIN
         UPDATE autowriter.memories m
            SET status = want.status, muted_until = want.muted_until,

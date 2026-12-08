@@ -1014,6 +1014,7 @@ def _check_style_distillation_cas() -> int:
 RE_IDS = {
     "P1": "00000000-0000-0000-0000-0000000025a1",   # 规则 R 和条目 N 所在的项目
     "P2": "00000000-0000-0000-0000-0000000025a2",   # 同一个身份的另一个项目
+    "PK": "00000000-0000-0000-0000-0000000025ae",   # 把 P1 临时挪过去的 id(混删留痕的那一招)
     "U": "00000000-0000-0000-0000-0000000025b1",    # 两个项目的主人, 全局规则 G 的主人
     "U2": "00000000-0000-0000-0000-0000000025b2",   # 别的身份
     "R": "00000000-0000-0000-0000-0000000025c1",    # P1 的项目规则
@@ -1049,7 +1050,12 @@ SELECT 'ri-on-projects ' || count(*) FROM pg_trigger
  WHERE tgrelid = 'autowriter.projects'::regclass AND tgconstrrelid = 'autowriter.rule_edits'::regclass
 UNION ALL
 SELECT 'rel ' || c.relname || ' kind=' || c.relkind::text || ' owner=' || pg_get_userbyid(c.relowner)
-       || ' acl=' || coalesce(c.relacl::text, '-') || ' rls=' || c.relrowsecurity || ' force=' || c.relforcerowsecurity
+       -- 不印 relacl 原文: PG17 给属主多了一个 MAINTAIN(m), 同样的授权在 17 上印出来不一样。按权限名列出、滤掉它
+       || ' acl=' || coalesce((SELECT string_agg(e, ',' ORDER BY e) FROM (
+                                   SELECT CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END
+                                          || ':' || x.privilege_type || '/' || pg_get_userbyid(x.grantor) AS e
+                                     FROM aclexplode(c.relacl) x WHERE x.privilege_type <> 'MAINTAIN') s), '-')
+       || ' rls=' || c.relrowsecurity || ' force=' || c.relforcerowsecurity
   FROM pg_class c
  WHERE c.oid IN ('autowriter.rule_edits'::regclass,
                  pg_get_serial_sequence('autowriter.rule_edits', 'id')::regclass)
@@ -1086,18 +1092,21 @@ BEGIN
         RAISE EXCEPTION 'check failed: %', _what;
     END IF;
 END $f$;
-CREATE FUNCTION pg_temp.expect(_state TEXT, _sql TEXT, _forbid TEXT DEFAULT NULL, _want TEXT DEFAULT NULL)
+CREATE FUNCTION pg_temp.expect(_state TEXT, _sql TEXT, _forbid TEXT DEFAULT NULL, _want TEXT DEFAULT NULL,
+                               _hint TEXT DEFAULT NULL)
     RETURNS VOID
 LANGUAGE plpgsql AS $f$
 DECLARE
     got TEXT;
     msg TEXT;
     detail TEXT;
+    hint TEXT;
 BEGIN
     BEGIN
         EXECUTE _sql;
     EXCEPTION WHEN OTHERS THEN
-        GET STACKED DIAGNOSTICS got = RETURNED_SQLSTATE, msg = MESSAGE_TEXT, detail = PG_EXCEPTION_DETAIL;
+        GET STACKED DIAGNOSTICS got = RETURNED_SQLSTATE, msg = MESSAGE_TEXT, detail = PG_EXCEPTION_DETAIL,
+                                hint = PG_EXCEPTION_HINT;
     END;
     IF got IS DISTINCT FROM _state THEN
         RAISE EXCEPTION 'expected SQLSTATE %, got % (%) from: %', _state, coalesce(got, 'success'),
@@ -1111,6 +1120,10 @@ BEGIN
     -- 第四个参数: 报错里必须有的字。同一个 SQLSTATE 有几道关(几种 PT409)时, 靠它分清拦下的是哪一道
     IF _want IS NOT NULL AND strpos(coalesce(msg, ''), _want) = 0 THEN
         RAISE EXCEPTION 'expected the error to say "%", got: % (from: %)', _want, msg, _sql;
+    END IF;
+    -- 第五个参数: HINT 必须正好是这个词(PT409 的几种拒法给代码 PR 分措辞用的就是它)
+    IF _hint IS NOT NULL AND hint IS DISTINCT FROM _hint THEN
+        RAISE EXCEPTION 'expected HINT "%", got "%" (from: %)', _hint, hint, _sql;
     END IF;
 END $f$;
 CREATE FUNCTION pg_temp.keep(_k TEXT, _v BIGINT) RETURNS BIGINT LANGUAGE plpgsql AS $f$
@@ -1162,6 +1175,9 @@ SELECT pg_temp.ok((SELECT NOT before ? 'embedding' AND NOT after ? 'embedding'
                           AND before - 'muted_until' = after - 'muted_until'
                      FROM autowriter.rule_edits WHERE id = pg_temp.got('e1')),
                   'full images without embedding; only muted_until differs');
+-- 「我看到的是这样」只有 muted_until 对不上, 也拒
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.st('R', 'P1', '{"status": "candidate"}', 'chat',
+                      _expect => '{"muted_until": "2031-01-01T00:00:00Z"}')$$, _hint => 'stale_read');
 -- 回来的两张快照就是存下的那两张; 备注名截到 40 字
 DO $c$
 DECLARE
@@ -1207,14 +1223,21 @@ SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"severity": "fat
 SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"severity": null}', 'chat')$$, 'synthetic project rule');
 SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"muted_until": "infinity"}', 'page')$$);
 SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"muted_until": "12000-01-01T00:00:00Z"}', 'page')$$);
-SELECT pg_temp.expect('22007', $$SELECT pg_temp.st('R', 'P1', '{"muted_until": "soon"}', 'page')$$);
+-- 解析不了的值: 22023, 报错不回显传进来的值(值里带 "does not exist" 时 store.rpc_missing 会当成迁移没跑)
+SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"muted_until": "soon"}', 'page')$$);
+SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"muted_until": "relation x does not exist"}', 'page')$$,
+                      'relation x');
+SELECT pg_temp.expect('22023', $$SELECT pg_temp.st('R', 'P1', '{"status": "candidate"}', 'chat',
+                      _expect => '{"muted_until": "function x does not exist"}')$$, 'function x');
 -- 「我看到的是这样」: 对不上 PT409 什么都不改; 对得上就改(换个时区、换个偏移写同一时刻也算对得上)
 SELECT pg_temp.expect('PT409', $$SELECT pg_temp.st('R', 'P1', '{"muted_until": null}', 'page', _expect => '{"status": "candidate"}')$$,
-                      _want => 'changed since it was read');
+                      _want => 'changed since it was read', _hint => 'stale_read');
 SET LOCAL TimeZone = 'Asia/Shanghai';
 SELECT pg_temp.ok(pg_temp.st('R', 'P1', '{"muted_until": null}', 'page',
                   _expect => '{"status": "confirmed", "muted_until": "2030-01-01T08:00:00+08:00"}') IS NOT NULL,
                   'a matching expect passes in another time zone');
+-- 只传 muted_until、而它本来就是这个值: 不记
+SELECT pg_temp.ok(pg_temp.st('R', 'P1', '{"muted_until": null}', 'page') IS NULL, 'unmuting an unmuted rule is a no-op');
 SELECT pg_temp.ok((SELECT count(*) = 4 FROM autowriter.rule_edits), 'four real edits, four rows; refusals write none');
 SELECT pg_temp.ok((SELECT status = 'confirmed' AND muted_until IS NULL AND severity = 'soft' AND applicability IS NULL
                      FROM autowriter.memories WHERE id = pg_temp.id('R')), 'refused calls changed nothing');
@@ -1243,32 +1266,50 @@ SELECT pg_temp.expect('PT404', $$SELECT pg_temp.un(pg_temp.got('g1'), NULL, 'cha
 SELECT pg_temp.expect('PT404', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P2', 'chat')$$);
 SELECT pg_temp.expect('PT404', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P2', 'page')$$);
 SELECT pg_temp.expect('PT404', $$SELECT pg_temp.un(pg_temp.got('e1'), NULL, 'chat')$$);
-SELECT pg_temp.ok(pg_temp.un(pg_temp.got('g1'), NULL, 'chat') IS NOT NULL, 'the owner undoes a global edit in chat');
+-- 对话里总带着当前项目: 从 P2 的对话撤全局规则的改动照样行, 记下的这一行也不挂项目
+SELECT pg_temp.keep('ug', pg_temp.un(pg_temp.got('g1'), 'P2', 'chat'));
+SELECT pg_temp.ok(pg_temp.got('ug') IS NOT NULL, 'the owner undoes a global edit in chat');
+SELECT pg_temp.ok((SELECT project_id IS NULL AND undoes = pg_temp.got('g1') FROM autowriter.rule_edits
+                    WHERE id = pg_temp.got('ug')), 'a global undo is logged without a project');
 SELECT pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = pg_temp.id('G')),
                   'the global undo restored the status');
 """),
     ("undo", r"""
 -- 撤销: 值回去了; 新的一行指着被撤的那次, 前后两张快照对调
 SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"muted_until": "2030-01-01T00:00:00Z"}', 'page'));
-SELECT pg_temp.keep('u1', pg_temp.un(pg_temp.got('e1'), 'P1', 'page'));
+-- 回来的两张快照就是存下的那两张
+DO $c$
+DECLARE
+    r RECORD;
+BEGIN
+    SELECT * INTO r FROM autowriter.deskcore_rule_undo(pg_temp.got('e1'), pg_temp.id('P1'), pg_temp.id('U'),
+        'page', 'tester', '@KEY@');
+    PERFORM pg_temp.keep('u1', r.edit_id);
+    PERFORM pg_temp.ok((SELECT e.before = r.before AND e.after = r.after
+                          FROM autowriter.rule_edits e WHERE e.id = r.edit_id),
+                       'undo returns the stored images');
+END $c$;
 SELECT pg_temp.ok((SELECT muted_until IS NULL FROM autowriter.memories WHERE id = pg_temp.id('R')), 'undo restores');
 SELECT pg_temp.ok((SELECT u.undoes = e.id AND u.action = 'state' AND u.via = 'page'
                           AND u.before = e.after AND u.after = e.before
                      FROM autowriter.rule_edits u JOIN autowriter.rule_edits e ON e.id = pg_temp.got('e1')
                     WHERE u.id = pg_temp.got('u1')), 'the undo row points at the edit, images swapped');
 -- 撤过了的不能再撤; 撤「撤销」(重做)可以
-SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'page')$$, _want => 'already undone');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'page')$$, _want => 'already undone',
+                      _hint => 'already_undone');
 SELECT pg_temp.keep('r1', pg_temp.un(pg_temp.got('u1'), 'P1', 'page'));
 SELECT pg_temp.ok((SELECT muted_until = '2030-01-01T00:00:00Z'::timestamptz FROM autowriter.memories
                     WHERE id = pg_temp.id('R')), 'undoing the undo puts the mute back');
 -- 之后又改过: 拒
 SELECT pg_temp.keep('e2', pg_temp.st('R', 'P1', '{"status": "candidate"}', 'chat'));
-SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('r1'), 'P1', 'page')$$, _want => 'changed again');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('r1'), 'P1', 'page')$$, _want => 'changed again',
+                      _hint => 'changed_again');
 -- 留痕之外改过(属主直接 UPDATE): 值对不上, 拒
 RESET ROLE;
 UPDATE autowriter.memories SET status = 'confirmed' WHERE id = pg_temp.id('R');
 SET LOCAL ROLE service_role;
-SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e2'), 'P1', 'chat')$$, _want => 'outside the log');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e2'), 'P1', 'chat')$$, _want => 'outside the log',
+                      _hint => 'outside_log');
 -- 对话改的 severity: 页面撤不了(页面只管停用 / 恢复), 对话撤得了
 SELECT pg_temp.keep('e3', pg_temp.st('R', 'P1', '{"severity": "hard"}', 'chat'));
 SELECT pg_temp.expect('22023', $$SELECT pg_temp.un(pg_temp.got('e3'), 'P1', 'page')$$, _want => 'page cannot change');
@@ -1292,11 +1333,11 @@ SELECT pg_temp.keep('g1', pg_temp.st('G', NULL, '{"status": "candidate"}', 'chat
 RESET ROLE;
 UPDATE autowriter.memories SET scope = 'global', project_id = NULL WHERE id = pg_temp.id('R');
 SET LOCAL ROLE service_role;
-SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'chat')$$, _want => 'moved');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'chat')$$, _want => 'moved', _hint => 'moved');
 RESET ROLE;
 UPDATE autowriter.memories SET scope = 'project', project_id = pg_temp.id('P2') WHERE id = pg_temp.id('R');
 SET LOCAL ROLE service_role;
-SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'chat')$$, _want => 'moved');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'chat')$$, _want => 'moved', _hint => 'moved');
 SELECT pg_temp.expect('PT404', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P2', 'chat')$$);
 -- 全局规则在留痕之外换了主人: 原主人撤不了自己以前那次(按规则现在的主人核, 不按快照)
 RESET ROLE;
@@ -1310,6 +1351,17 @@ SELECT pg_temp.ok((SELECT count(*) = 0 FROM autowriter.rule_edits WHERE memory_i
 SELECT pg_temp.ok((SELECT count(*) = 1 FROM autowriter.rule_edits WHERE id = pg_temp.got('g1')),
                   'the global row stays');
 """),
+    ("impersonate", r"""
+-- 建一张冒名的临时表 pg_class 把属主说成自己, 再用「先挪走项目再删」那一招: 触发器查的是 pg_catalog.pg_class, 照样 55000。
+-- 单独一例、在这个会话头一次触发删除之前建表: PL/pgSQL 的计划按会话缓存, 先触发过一次, 名字就已经解析好了
+SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"status": "candidate"}', 'chat'));
+CREATE TEMP TABLE pg_class (oid OID, relowner OID);
+INSERT INTO pg_temp.pg_class
+SELECT 'autowriter.rule_edits'::regclass, r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user;
+SELECT pg_temp.expect('55000', $$@PARK_AND_DELETE@$$, _want => 'append-only');
+DROP TABLE pg_temp.pg_class;
+SELECT pg_temp.ok((SELECT count(*) = 1 FROM autowriter.rule_edits WHERE id = pg_temp.got('e1')), 'the log row stays');
+"""),
     ("append_only", r"""
 SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"muted_until": "2030-01-01T00:00:00Z"}', 'page'));
 SELECT pg_temp.keep('u1', pg_temp.un(pg_temp.got('e1'), 'P1', 'page'));
@@ -1319,6 +1371,11 @@ SELECT pg_temp.expect('55000', $$UPDATE autowriter.rule_edits SET by_name = 'som
 SELECT pg_temp.expect('55000', $$DELETE FROM autowriter.rule_edits WHERE id = pg_temp.got('u1')$$);
 SELECT pg_temp.expect('55000', $$DELETE FROM autowriter.rule_edits WHERE id = pg_temp.got('g1')$$);
 SELECT pg_temp.expect('42501', $$TRUNCATE autowriter.rule_edits$$);
+-- 一条语句里先把项目和规则挪到别的 id、再删留痕(触发器那一刻项目「不在」), 下一条再挪回来: 不是级联, 照样 55000
+SELECT pg_temp.expect('55000', $$@PARK_AND_DELETE@$$, _want => 'append-only');
+SELECT pg_temp.ok((SELECT count(*) = 3 FROM autowriter.rule_edits)
+                  AND (SELECT count(*) = 1 FROM autowriter.projects WHERE id = pg_temp.id('P1')),
+                  'the refused park-and-delete left the log and the project as they were');
 -- 应用直接 INSERT 时 CHECK 钉着行的形状
 SELECT pg_temp.expect('23514', $$INSERT INTO autowriter.rule_edits (memory_id, action, after, via, by_name)
     VALUES (pg_temp.id('R'), 'create', '{"embedding": "[0.1]"}', 'chat', 't')$$);
@@ -1337,7 +1394,13 @@ RESET ROLE;
 SELECT pg_temp.expect('55000', $$UPDATE autowriter.rule_edits SET by_name = 'x' WHERE id = pg_temp.got('e1')$$);
 SELECT pg_temp.expect('55000', $$DELETE FROM autowriter.rule_edits WHERE id = pg_temp.got('u1')$$);
 SELECT pg_temp.expect('55000', $$TRUNCATE autowriter.rule_edits$$);
--- 一个不绕 RLS、看不见这个项目、却有 DELETE 和放行 policy 的角色: 照样 55000(查项目在不在按属主看)
+-- 触发器开成 ALWAYS: session_replication_role = replica(恢复和修数常用)关不掉它们
+SET LOCAL session_replication_role = replica;
+SELECT pg_temp.expect('55000', $$UPDATE autowriter.rule_edits SET by_name = 'x' WHERE id = pg_temp.got('e1')$$);
+SELECT pg_temp.expect('55000', $$DELETE FROM autowriter.rule_edits WHERE id = pg_temp.got('u1')$$);
+SELECT pg_temp.expect('55000', $$TRUNCATE autowriter.rule_edits$$);
+SET LOCAL session_replication_role = origin;
+-- 一个不绕 RLS、看不见这个项目、却有 DELETE 和放行 policy 的角色: 照样 55000(不是属主, 也就不是级联)
 CREATE ROLE aw025_rule_edits_probe NOLOGIN;
 GRANT USAGE ON SCHEMA autowriter TO aw025_rule_edits_probe;
 GRANT SELECT, DELETE ON autowriter.rule_edits TO aw025_rule_edits_probe;
@@ -1358,6 +1421,14 @@ SELECT pg_temp.ok((SELECT count(*) = 1 AND min(id) = pg_temp.got('g1') FROM auto
 ]
 
 
+# service_role 混删留痕的那一招: 同一条语句里把项目和规则挪到别的 id、删项目的留痕; 触发器那一刻项目「不在」
+_PARK_AND_DELETE = """
+WITH u AS (UPDATE autowriter.projects SET id = pg_temp.id('PK') WHERE id = pg_temp.id('P1') RETURNING id),
+     m AS (UPDATE autowriter.memories SET project_id = pg_temp.id('PK') WHERE project_id = pg_temp.id('P1') RETURNING id)
+DELETE FROM autowriter.rule_edits
+ WHERE project_id = pg_temp.id('P1') AND (SELECT count(*) FROM u) = 1 AND (SELECT count(*) FROM m) >= 0"""
+
+
 def _run_rule_edits_case(db, label: str, name: str, steps: str, *, bypass: bool = True) -> int:
     marker = f"rule-edits-ok:{name}"
     script = "\n".join([
@@ -1370,7 +1441,7 @@ def _run_rule_edits_case(db, label: str, name: str, steps: str, *, bypass: bool 
         _rule_edits_helpers(),
         _RULE_EDITS_FIXTURE,
         "SET LOCAL ROLE service_role;",
-        steps.replace("@KEY@", RE_KEY),
+        steps.replace("@KEY@", RE_KEY).replace("@PARK_AND_DELETE@", _PARK_AND_DELETE),
         f"SELECT '{marker}';",
         "ROLLBACK;",
     ])
@@ -1409,13 +1480,13 @@ SELECT pg_temp.expect('PT404', $$SELECT pg_temp.st('R', 'P1', '{"status": "candi
             want(f"SELECT has_function_privilege('{role}', {sig}, 'EXECUTE');", exp, f"{role} 对 {fn} 的 EXECUTE")
         want(f"SELECT count(*) FROM aclexplode((SELECT proacl FROM pg_proc WHERE oid = {sig}::regprocedure)) "
              "WHERE grantee = 0;", "0", f"{fn} 没有给 PUBLIC 的 EXECUTE")
+        # 触发器函数也是 INVOKER: 它要看当前身份是不是表的属主(级联), DEFINER 下永远是
         want(f"SELECT array_to_string(proconfig, ',') || ' ' || prosecdef FROM pg_proc "
              f"WHERE oid = {sig}::regprocedure;",
-             "search_path=pg_catalog " + ("true" if fn.endswith("append_only") else "false"),
-             f"{fn} 的 search_path 只有 pg_catalog、SECURITY DEFINER 只给触发器函数")
+             "search_path=pg_catalog false", f"{fn} 的 search_path 只有 pg_catalog、SECURITY INVOKER")
     want("SELECT string_agg(tgname || ':' || tgenabled::text, ',' ORDER BY tgname) FROM pg_trigger "
          "WHERE tgrelid = 'autowriter.rule_edits'::regclass AND NOT tgisinternal;",
-         "rule_edits_append_only:O,rule_edits_no_truncate:O", "正好两个触发器, 都开着")
+         "rule_edits_append_only:A,rule_edits_no_truncate:A", "正好两个触发器, 都开成 ALWAYS")
     want("SELECT string_agg(indexrelid::regclass::text, ',' ORDER BY indexrelid::regclass::text) FROM pg_index "
          "WHERE indrelid = 'autowriter.rule_edits'::regclass;",
          "autowriter.rule_edits_memory_idx,autowriter.rule_edits_pkey,autowriter.rule_edits_project_idx,"
@@ -1436,13 +1507,19 @@ SELECT pg_temp.expect('PT404', $$SELECT pg_temp.st('R', 'P1', '{"status": "candi
     if not bad:
         print(f"  ✓ 025 · {label}: 改档位记一行(整行快照不带向量)、白名单和取值拒成 22023、"
               "别的项目 / 全局规则上页面 42501、撤销只撤这个项目的(别的当没有)、之后又改过 / 值对不上 / 撤过 / "
-              "挪过都 PT409; 改删清空都挡(属主、看不见项目的角色也挡), 只随项目级联删; 只授 service_role"
-              + ("; 并发撤销排在行锁后面再拒" if lock_case else ""))
+              "挪过都 PT409(HINT 各一个词); 改删清空都挡(属主、看不见项目的角色、先挪走项目再删、replica 模式也挡), "
+              "只随项目级联删; 只授 service_role"
+              + ("; 并发撤销排在行锁后面再拒, 两次并发改动排队、后一次的改前就是前一次的改后" if lock_case else ""))
     return bad
 
 
 def _check_rule_edits_lock_wait(db, label: str) -> int:
-    """两个会话抢同一条规则: 改动的事务还开着时, 撤销排在规则的行锁后面; 那边提交后它看到「之后又改过」, PT409。
+    """两个会话抢同一条规则, A 的事务开着(改完、记完, 睡 2 秒再提交)时 B 进来:
+
+    1. B 撤 A 之前的一次改动: 排在规则的行锁后面; A 提交后它看到「之后又改过」, PT409 changed_again。
+    2. B 也改同一条规则(A 停用、B 改 severity): 排在行锁后面, 读到 A 提交后的样子, 两次都生效,
+       B 那一行的改前就是 A 那一行的改后。没有行锁时 B 读到旧行, 把 A 的停用悄悄改回去, 留痕的改前也是旧的;
+       而 B 的 UPDATE 本来就会等 A 的锁, 光看「等过锁」分不出来, 要看结果。
 
     要提交过的夹具(两个会话都得看得见), 所以用一个一次性的项目和角色, 结束时删项目(级联带走留痕)、删角色。
     这个角色是 service_role 的成员、带 BYPASSRLS: 不去改 service_role 本身, 免得半路退出时留在实例上。
@@ -1451,38 +1528,30 @@ def _check_rule_edits_lock_wait(db, label: str) -> int:
     import time
     bad = 0
     role, uid = "aw025_rule_edits_tester", RE_IDS["U"]
-    pid, mid = "00000000-0000-0000-0000-0000000025a9", "00000000-0000-0000-0000-0000000025c9"
-    call = (f"SELECT edit_id FROM autowriter.deskcore_rule_set_state('{mid}', '{pid}', '{uid}', "
-            "'{\"%s\": \"%s\"}', 'chat', '%s');")
-    try:
-        sql(f"DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN "
-            f"CREATE ROLE {role} NOLOGIN BYPASSRLS IN ROLE service_role; END IF; END $r$;", db=db)
-        sql(f"GRANT USAGE ON SCHEMA autowriter TO {role};", db=db)
-        sql(f"INSERT INTO autowriter.projects (id, owner_id, name) VALUES ('{pid}', '{uid}', 'rule-edits-lock'); "
-            "INSERT INTO autowriter.memories (id, scope, project_id, content, user_id, status) "
-            f"VALUES ('{mid}', 'project', '{pid}', 'synthetic lock rule', '{uid}', 'confirmed');", db=db)
-        e0 = sql(f"SET ROLE {role}; " + call % ("muted_until", "2030-01-01T00:00:00Z", "lock setup"),
-                 db=db).splitlines()[-1]
+    pid = "00000000-0000-0000-0000-0000000025a9"
+    mid, mid2 = "00000000-0000-0000-0000-0000000025c9", "00000000-0000-0000-0000-0000000025ca"
+    call = ("SELECT edit_id FROM autowriter.deskcore_rule_set_state('%s', "
+            f"'{pid}', '{uid}', " "'{\"%s\": \"%s\"}', 'chat', '%s');")
 
-        def session(app: str, script: str) -> subprocess.Popen:
-            p = subprocess.Popen(_psql(db), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, env={**os.environ, "PGAPPNAME": app})
-            p.stdin.write(script)
-            p.stdin.close()
-            return p
+    def session(app: str, script: str) -> subprocess.Popen:
+        p = subprocess.Popen(_psql(db), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env={**os.environ, "PGAPPNAME": app})
+        p.stdin.write(script)
+        p.stdin.close()
+        return p
 
-        def seen(app: str, cond: str) -> bool:
-            return sql(f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{app}' AND {cond};",
-                       db=db) == "1"
+    def seen(app: str, cond: str) -> bool:
+        return sql(f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{app}' AND {cond};",
+                   db=db) == "1"
 
-        a = session("aw025_lock_a", f"SET ROLE {role};\nBEGIN;\n" + call % ("status", "candidate", "lock a")
-                    + "\nSELECT pg_sleep(2);\nCOMMIT;\n")
+    def race(a_sql: str, b_sql: str):
+        """A 开事务做 a_sql、睡 2 秒再提交; A 睡着时 B 做 b_sql。回 (A rc, B rc, B stderr, B 等过锁没有, B 用时)。"""
+        a = session("aw025_lock_a", f"SET ROLE {role};\nBEGIN;\n{a_sql}\nSELECT pg_sleep(2);\nCOMMIT;\n")
         deadline = time.time() + 20
         while not seen("aw025_lock_a", "wait_event = 'PgSleep'") and time.time() < deadline:
             time.sleep(0.05)
         started = time.time()
-        b = session("aw025_lock_b", f"\\set VERBOSITY verbose\nSET ROLE {role};\nSELECT * FROM "
-                    f"autowriter.deskcore_rule_undo({e0}, '{pid}', '{uid}', 'chat', 'lock b');\n")
+        b = session("aw025_lock_b", f"\\set VERBOSITY verbose\nSET ROLE {role};\n{b_sql}\n")
         waited = False
         while b.poll() is None and time.time() < deadline:
             waited = waited or seen("aw025_lock_b", "wait_event_type = 'Lock'")
@@ -1490,14 +1559,44 @@ def _check_rule_edits_lock_wait(db, label: str) -> int:
         b.wait(timeout=30)
         a.wait(timeout=30)
         b_err = b.stderr.read()     # 输出只有几行, 管道塞不满, 等完再读即可
-        elapsed = time.time() - started
+        return a.returncode, b.returncode, b_err, waited, time.time() - started
+
+    try:
+        sql(f"DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN "
+            f"CREATE ROLE {role} NOLOGIN BYPASSRLS IN ROLE service_role; END IF; END $r$;", db=db)
+        sql(f"GRANT USAGE ON SCHEMA autowriter TO {role};", db=db)
+        sql(f"INSERT INTO autowriter.projects (id, owner_id, name) VALUES ('{pid}', '{uid}', 'rule-edits-lock'); "
+            "INSERT INTO autowriter.memories (id, scope, project_id, content, user_id, status, severity) "
+            f"VALUES ('{mid}', 'project', '{pid}', 'synthetic lock rule', '{uid}', 'confirmed', 'soft'), "
+            f"('{mid2}', 'project', '{pid}', 'synthetic lock rule two', '{uid}', 'confirmed', 'soft');", db=db)
+        e0 = sql(f"SET ROLE {role}; " + call % (mid, "muted_until", "2030-01-01T00:00:00Z", "lock setup"),
+                 db=db).splitlines()[-1]
+
+        # 1. 改动开着时撤销
+        a_rc, b_rc, b_err, waited, elapsed = race(
+            call % (mid, "status", "candidate", "lock a"),
+            f"SELECT * FROM autowriter.deskcore_rule_undo({e0}, '{pid}', '{uid}', 'chat', 'lock b');")
         state = sql(f"SELECT status || ' ' || (muted_until IS NOT NULL) || ' ' || "
                     f"(SELECT count(*) FROM autowriter.rule_edits WHERE memory_id = '{mid}') "
                     f"FROM autowriter.memories WHERE id = '{mid}';", db=db)
-        if (a.returncode != 0 or b.returncode == 0 or "PT409" not in b_err or not waited or elapsed < 0.5
-                or state != "candidate true 2"):
-            print(f"  [FAIL] 025 · {label} · 并发: A rc={a.returncode}; B rc={b.returncode} 等过锁={waited} "
+        if (a_rc != 0 or b_rc == 0 or "PT409" not in b_err or "changed_again" not in b_err or not waited
+                or elapsed < 0.5 or state != "candidate true 2"):
+            print(f"  [FAIL] 025 · {label} · 并发撤销: A rc={a_rc}; B rc={b_rc} 等过锁={waited} "
                   f"用时 {elapsed:.1f}s; 规则 {state!r}; B stderr={b_err[-300:]!r}")
+            bad += 1
+
+        # 2. 两次改动同时来
+        a_rc, b_rc, b_err, waited, elapsed = race(call % (mid2, "status", "candidate", "lock a"),
+                                                  call % (mid2, "severity", "hard", "lock b"))
+        log = f"FROM autowriter.rule_edits WHERE memory_id = '{mid2}'"
+        state = sql(f"SELECT status || ' ' || severity || ' ' || (SELECT count(*) {log}) || ' ' || "
+                    f"((SELECT before {log} ORDER BY id DESC LIMIT 1) = (SELECT after {log} ORDER BY id LIMIT 1)) "
+                    f"|| ' ' || (SELECT before ->> 'status' {log} ORDER BY id DESC LIMIT 1) "
+                    f"FROM autowriter.memories WHERE id = '{mid2}';", db=db)
+        if a_rc != 0 or b_rc != 0 or not waited or elapsed < 0.5 or state != "candidate hard 2 true candidate":
+            print(f"  [FAIL] 025 · {label} · 并发改动: A rc={a_rc}; B rc={b_rc} 等过锁={waited} "
+                  f"用时 {elapsed:.1f}s; 规则 / 留痕 {state!r}(应为 'candidate hard 2 true candidate'); "
+                  f"B stderr={b_err[-300:]!r}")
             bad += 1
     finally:
         sql(f"DELETE FROM autowriter.projects WHERE id = '{pid}';", db=db)

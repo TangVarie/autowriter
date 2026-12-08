@@ -1969,19 +1969,24 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.rule_edits TO service_role;
 REVOKE ALL ON autowriter.rule_edits FROM anon, authenticated;
 ALTER TABLE autowriter.rule_edits ENABLE ROW LEVEL SECURITY;
 
--- 只追加: 改、删、清空一律拒, 只放行项目删了带过来的级联删除。
--- SECURITY DEFINER: 「项目还在不在」要按属主看, 不能按调用者在 RLS 下看得见什么看。
+-- 只追加: 改、删、清空一律拒, 只放行删项目时级联带过来的删除。
+-- 级联的认法: 当前身份是这张表的属主(PG 做外键级联时切成引用表的属主), 并且项目已经不在了; 两条缺一不可,
+-- 光看项目在不在, 先把项目挪到别的 id 再删就混过去了。所以是 SECURITY INVOKER: DEFINER 下当前身份永远是属主。
+-- pg_class 写全 pg_catalog.: 临时表排在 search_path 前面, 调用方建一张冒名的 pg_class 就能把属主说成自己。
 CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_edits_append_only()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = pg_catalog
 AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         IF OLD.project_id IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM autowriter.projects p WHERE p.id = OLD.project_id) THEN
-            RETURN OLD;
+           AND current_user = (SELECT pg_catalog.pg_get_userbyid(c.relowner)
+                                 FROM pg_catalog.pg_class c WHERE c.oid = TG_RELID) THEN
+            IF NOT EXISTS (SELECT 1 FROM autowriter.projects p WHERE p.id = OLD.project_id) THEN
+                RETURN OLD;
+            END IF;
         END IF;
     END IF;
     RAISE EXCEPTION 'rule_edits is append-only: % refused', TG_OP
@@ -1994,6 +1999,11 @@ CREATE OR REPLACE TRIGGER rule_edits_append_only
 CREATE OR REPLACE TRIGGER rule_edits_no_truncate
     BEFORE TRUNCATE ON autowriter.rule_edits
     FOR EACH STATEMENT EXECUTE FUNCTION autowriter.deskcore_rule_edits_append_only();
+-- 开成 ALWAYS: session_replication_role = replica 也照样触发。CREATE OR REPLACE TRIGGER 每次都会改回 ORIGIN,
+-- 所以这两句要跟在它后面、每次都跑
+ALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER rule_edits_append_only;
+ALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER rule_edits_no_truncate;
+-- 授法同 021 的触发器函数。触发时不查 EXECUTE; 是 INVOKER, 挂到自己的表上也只是以自己的身份跑
 REVOKE ALL ON FUNCTION autowriter.deskcore_rule_edits_append_only() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_edits_append_only() TO service_role;
 
@@ -2061,7 +2071,8 @@ BEGIN
         RAISE EXCEPTION 'expect keys outside the whitelist: %', bad USING ERRCODE = '22023';
     END IF;
 
-    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = _memory_id FOR UPDATE;
+    -- 只改非键列, 用 NO KEY UPDATE: 改动和撤销照样互相排队, 但不挡别的表插指向这条规则的外键(rule_compiles)
+    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = _memory_id FOR NO KEY UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
     END IF;
@@ -2081,14 +2092,20 @@ BEGIN
     END IF;
     pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
 
-    IF _expect IS NOT NULL THEN
-        seen := jsonb_populate_record(cur, _expect);
-        IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
-           IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
-            RAISE EXCEPTION 'rule changed since it was read' USING ERRCODE = 'PT409';
+    -- 取值解析失败的报错会回显传进来的值(值里要是带着 "does not exist", 同上), 换成固定的一句
+    BEGIN
+        IF _expect IS NOT NULL THEN
+            seen := jsonb_populate_record(cur, _expect);
         END IF;
+        want := jsonb_populate_record(cur, _fields);
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
+    END;
+    IF _expect IS NOT NULL
+       AND (cur.status, cur.muted_until, cur.severity, cur.applicability)
+           IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
+        RAISE EXCEPTION 'rule changed since it was read' USING ERRCODE = 'PT409', HINT = 'stale_read';
     END IF;
-    want := jsonb_populate_record(cur, _fields);
     -- memories 的 CHECK 放过 NULL, 而 status 为 NULL 的规则不进简报、也不报错
     IF _fields ? 'status' AND (want.status IS NULL OR want.status NOT IN ('candidate', 'confirmed')) THEN
         RAISE EXCEPTION 'status must be candidate or confirmed' USING ERRCODE = '22023';
@@ -2192,14 +2209,14 @@ BEGIN
         RAISE EXCEPTION 'edit changed fields the page cannot change' USING ERRCODE = '22023';
     END IF;
 
-    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = ed.memory_id FOR UPDATE;
+    SELECT m.* INTO cur FROM autowriter.memories m WHERE m.id = ed.memory_id FOR NO KEY UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
     END IF;
     pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
     -- 规则换过项目或范围: 撤销那一行和被撤的那一行不在同一个项目, 那个项目以后就删不掉了(undoes 的外键)
     IF cur.scope IS DISTINCT FROM ed.after ->> 'scope' OR pid IS DISTINCT FROM ed.project_id THEN
-        RAISE EXCEPTION 'rule moved since this edit' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'rule moved since this edit' USING ERRCODE = 'PT409', HINT = 'moved';
     END IF;
     IF cur.scope = 'global' THEN
         IF _via = 'page' THEN
@@ -2214,18 +2231,23 @@ BEGIN
 
     -- 下面三条都在规则的行锁下判: 同一条规则上的改动和撤销排着队来
     IF EXISTS (SELECT 1 FROM autowriter.rule_edits u WHERE u.undoes = ed.id) THEN
-        RAISE EXCEPTION 'edit already undone' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'edit already undone' USING ERRCODE = 'PT409', HINT = 'already_undone';
     END IF;
     IF EXISTS (SELECT 1 FROM autowriter.rule_edits l WHERE l.memory_id = ed.memory_id AND l.id > ed.id) THEN
-        RAISE EXCEPTION 'rule changed again after this edit' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'rule changed again after this edit' USING ERRCODE = 'PT409', HINT = 'changed_again';
     END IF;
+    -- 值取自留痕; 应用直接插的行里可能有解析不了的值, 报错同样不回显
+    BEGIN
+        seen := jsonb_populate_record(cur, was);
+        want := jsonb_populate_record(cur, back_to);
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'value not allowed for this rule field' USING ERRCODE = '22023';
+    END;
     -- 留痕之外改过(Streamlit、没留痕的合并): 现在的值和那次改完的值对不上
-    seen := jsonb_populate_record(cur, was);
     IF (cur.status, cur.muted_until, cur.severity, cur.applicability)
        IS DISTINCT FROM (seen.status, seen.muted_until, seen.severity, seen.applicability) THEN
-        RAISE EXCEPTION 'rule changed outside the log since this edit' USING ERRCODE = 'PT409';
+        RAISE EXCEPTION 'rule changed outside the log since this edit' USING ERRCODE = 'PT409', HINT = 'outside_log';
     END IF;
-    want := jsonb_populate_record(cur, back_to);
     BEGIN
         UPDATE autowriter.memories m
            SET status = want.status, muted_until = want.muted_until,
