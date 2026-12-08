@@ -76,6 +76,8 @@ _ALL_RPCS = {
     "deskcore_ingest_unlock": lambda a: False,
     # 017: 撤回写作台自己写进 TV 的旧血缘(空 _links → 一行不碰)
     "deskcore_tv_clear_lineage": lambda a: [],
+    # 026: 写作台读 TV 的策略当前版(全零 UUID 对不上项目 → 空)
+    "deskcore_strategy_current": lambda a: [],
 }
 
 
@@ -139,6 +141,7 @@ def test_bare_001_db_reports_every_later_migration_missing():
         "012_review_via_agent_provenance.sql",
         "017_tv_link_text_fp.sql",    # 撤回 TV 血缘的 RPC 不在 → 017 没跑
         "021_style_distillation_cas.sql",
+        "026_strategy_current.sql",   # 读策略当前版的 RPC 不在 → 026 没跑
     ]
     st = _states(report)
     assert st["表 draft_fingerprints"] == "applied"      # 001 在

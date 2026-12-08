@@ -7889,6 +7889,9 @@ MIGRATION_023_PROBE_SQL = (
     "from pg_proc p join pg_namespace n on n.oid=p.pronamespace "
     "where n.nspname='autowriter' and p.proname in ('deskcore_check_drafts','deskcore_commit_fingerprints');"
 )
+# 026 建 deskcore_strategy_current(写作台读 TV 的 strategy.v_current, 只回摘要)。RPC 探得到: 全零的 UUID 对不上
+# 任何项目, 回空, 不写东西。TV 那份没跑时它也回空 —— 那要看 TV 那边, 这条只说 026 跑没跑。
+MIGRATION_STRATEGY_CURRENT = "026_strategy_current.sql"
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
@@ -8347,6 +8350,11 @@ def migration_state(client) -> dict:
          "PostgREST 读不到函数配置; 用 SQL Editor 跑(两行、两个 true): " + MIGRATION_023_PROBE_SQL,
          "缺席→查重的结论不变, 但指纹表大了以后计划器会绕开 GIN 索引、逐行比全表(一篇约 3.5 秒), "
          "一批几篇就超过 PostgREST 的 8 秒上限: check_drafts / score_drafts 报 APIError code=57014, 写手交付不了")
+
+    # ── 026: 写作台读 TV 的策略当前版(只回摘要) ──
+    state, note = _probe_ok(lambda: client.rpc("deskcore_strategy_current", {"_project_id": _PROBE_NIL_UUID}).execute())
+    _add(MIGRATION_STRATEGY_CURRENT, "deskcore_strategy_current", state, note,
+         "可降级: 今天没有调用方(规定页和简报读它是后面的 PR); 缺了只是写作台读不到策略版本")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑

@@ -59,6 +59,10 @@ FINAL_SOURCE = {
         "017_tv_link_text_fp.sql",
         "017 建: 撤回写作台自己写进 TV 的血缘(两列都还等于才清), 回清了的 note_id",
     ),
+    "deskcore_strategy_current": (
+        "026_strategy_current.sql",
+        "026 建: 写作台读 TV strategy.v_current 的当前版, 只回摘要(不回原文和文档链接)",
+    ),
 }
 
 
