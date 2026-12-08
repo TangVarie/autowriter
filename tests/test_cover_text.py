@@ -490,9 +490,10 @@ def test_a_text_cover_column_gets_the_cover_and_drafts_without_it_keep_seven_col
     assert out["status"] == "exported" and out["created"] == 3 and "cover_not_written" not in out
     assert fs.records[0]["fields"][LABEL] == COVER
     assert fs.records[0]["fields"][CONTENT] == _post(db, 0), "正文那一格不变"
-    assert set(fs.records[0]["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS, LABEL}
-    assert set(fs.records[1]["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS}, "没带的那篇还是七列"
-    assert fs.n("create_field") == 6, "只建缺的稿件 ID 列"
+    # 「撰稿人」那一格每行都有(表里缺就建, docs/deskcore.md §3.49), 和封面文案无关
+    assert set(fs.records[0]["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN, LABEL}
+    assert set(fs.records[1]["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN}, "没带的那篇还是原来那几列"
+    assert fs.n("create_field") == 7 and fs.columns[LABEL] == feishu.TYPE_TEXT, "只建缺的稿件 ID 列和「撰稿人」"
     assert LABEL not in out["message"]
 
 
@@ -505,7 +506,8 @@ def _post(db, k: int) -> str:
 def test_without_any_cover_the_rows_are_exactly_the_seven_columns_even_if_the_table_has_the_column(fs):
     fs.columns[LABEL] = feishu.TYPE_TEXT
     out = _export(_db(), batch_id=BATCH)
-    assert all(set(r["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS} for r in fs.records)
+    assert all(set(r["fields"]) == {CONTENT, *TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN} for r in fs.records), \
+        "七列加「撰稿人」(§3.49), 没有封面文案那一格"
     assert not {"cover_not_written", "would_write_cover"} & set(out)
 
 
