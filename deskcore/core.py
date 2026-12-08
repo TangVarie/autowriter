@@ -13449,12 +13449,26 @@ def _gate_overlap_stale(row: dict, note) -> bool:
     return not tvlink.body_unchanged(fp_then, tvlink.text_fp(note))
 
 
+def _gate_origin_stale(row: dict) -> bool:
+    """判过的这一行, 存着的来源和对照现在的样子对不上: 对照在上一次判之后挪过(改指重对 AU-F02b、W-34 重对), 挪的那晚回流闸
+    这一步出错或到了上限, 没重判成。不另记标记 —— 对上了的(和分不出的)来源只看对照那几列(postgate.origin_of), 直接比;
+    对不上的两种还要看重合, 只查存着的是不是对上了才会有的那三种。重判成了两边就一致, 不会每晚都进范围。
+    12-08 生产库判过的 4,035 行里这样的 0 行(codex review on aw#197)。"""
+    if row.get("gate") not in postgate.GATES:
+        return False                                    # 没判过的本来就在范围里
+    o = row.get("origin")
+    if row.get("match_kind") in postgate.MISS_KINDS:
+        return o not in (postgate.ORIGIN_ELSEWHERE, postgate.ORIGIN_UNCLEAR)
+    return o != postgate.origin_of(row)
+
+
 def _tv_gate(client, tv_project_id: str, rows: dict[str, dict], notes_by_id: dict, index: tvlink.VersionIndex,
              snaps: list, snap_index, *, gate_all: bool = False, now: datetime | None = None, stop=None,
              measure: bool = True, extra_scope: frozenset = frozenset()) -> dict:
     """判这个 TV 项目范围里的每一行对照, 写回流闸那四列(上面那段是纪律)。``rows`` = store.tv_links_gate 读回来的。
     回这一晚的计数(只有数): 范围、判了几行、改了几行、只刷新时间的几行、按来源 × 结论的分布。读不到要用的东西就抛,
-    由 _tv_gate_step 兜住。``extra_scope``: 这晚一定要重判的 note_id(改指重对挪了的, AU-F02b), 发布早于 60 天也判。"""
+    由 _tv_gate_step 兜住。``extra_scope``: 这晚一定要重判的 note_id(改指重对挪了的, AU-F02b), 发布早于 60 天也判;
+    这晚没判成的, 之后每晚靠 _gate_origin_stale 接着进范围。"""
     now = now or _gate_now()
     stop = stop or (lambda: False)
     out: dict = {"applied": True, "scope": 0, "judged": 0, "changed": 0, "touched": 0, "kept_in_grace": 0,
@@ -13478,6 +13492,7 @@ def _tv_gate(client, tv_project_id: str, rows: dict[str, dict], notes_by_id: dic
                 or postgate.REASON_UNSURE in postgate.reasons_of(row.get("gate_reasons"))
                 or postgate.overlap_pending(row.get("gate_reasons"))
                 or _gate_overlap_stale(row, notes_by_id.get(nid))
+                or _gate_origin_stale(row)
                 or (g == postgate.GATE_WITHDRAWN and nid in notes_by_id)
                 or (g != postgate.GATE_WITHDRAWN and nid not in notes_by_id)):
             scope.append(nid)

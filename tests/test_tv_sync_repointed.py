@@ -359,6 +359,50 @@ def test_a_moved_link_is_rejudged_by_the_gate_even_when_older_than_the_window(_g
     assert out["gate"]["judged"] == 1 and G._gate(c)["n2"][0] == "desk", "来源变了, 这晚就重判"
 
 
+def test_a_moved_link_whose_gate_step_failed_is_rejudged_on_later_nights(_gate_night, monkeypatch):
+    """挪的那晚回流闸这一步出错: 对照已经挪了, 结论还是挪之前的。之后几晚改指重对不再挑它(对照写在改指之后), 发布也早于
+    60 天 —— 靠存着的来源和对照对不上(_gate_origin_stale)接着进范围, 判成了就不再进(codex review on aw#197)。"""
+    from tests import test_tv_sync_gate as G
+    notes = [T._note("n2", "上周发的那篇", T.BODY_NEW)]
+    c = G._tv(notes)
+    core.tv_sync(c, TV)
+    assert G._gate(c)["n2"][:2] == ("elsewhere", "pass")
+    _gate_night[0] = T.T0 + timedelta(days=200)
+    D._add_version(c, "v3", "i3", "上周发的那篇", T.BODY_NEW)
+    D._link(c, "n2")["updated_at"] = OLD_UPD
+    c.rows["truth_vault.audit_log"] = [_audit("n2")]
+    real = core._tv_gate
+
+    def boom(*a, **k):
+        raise RuntimeError("这晚读不到答案")
+    monkeypatch.setattr(core, "_tv_gate", boom)
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert D._link(c, "n2")["version_id"] == "v3" and out["gate"]["error"]
+    assert G._gate(c)["n2"][:2] == ("elsewhere", "pass"), "回流闸这晚没跑成: 结论还是挪之前的"
+    monkeypatch.setattr(core, "_tv_gate", real)
+    D._link(c, "n2")["updated_at"] = "2099-01-01T00:00:00+00:00"   # 库里挪的那次写在改指之后: 改指重对不再挑它
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert out["drift"]["repoint_selected"] == 0
+    assert out["gate"]["judged"] == 1 and G._gate(c)["n2"][0] == "desk", "下一晚接着重判"
+    assert core.tv_sync(c, TV)["gate"]["judged"] == 0, "判成了, 不再每晚进范围"
+
+
+def test_gate_origin_stale_only_flags_a_source_the_link_can_no_longer_have():
+    P = core.postgate
+    desk = {"match_kind": "body_exact", "version_id": "v1", "score": 0.9, "lag_days": 1, "gate": "pass"}
+    assert not core._gate_origin_stale({**desk, "origin": "desk"})
+    assert core._gate_origin_stale({**desk, "origin": "elsewhere"})
+    assert core._gate_origin_stale({**desk, "lag_days": -2, "origin": "desk"}), "lag 补成负的: copied_back"
+    assert not core._gate_origin_stale({**desk, "origin": "elsewhere", "gate": None}), "没判过的本来就在范围里"
+    miss = {"match_kind": "unmatched", "version_id": None, "score": 0.05, "gate": "fail"}
+    for o in (P.ORIGIN_ELSEWHERE, P.ORIGIN_UNCLEAR):
+        assert not core._gate_origin_stale({**miss, "origin": o}), "对不上的来源还看重合: 不凭 score 单独判"
+    for o in (P.ORIGIN_DESK, P.ORIGIN_DESK_EDITED, P.ORIGIN_COPIED_BACK):
+        assert core._gate_origin_stale({**miss, "origin": o})
+    assert core._gate_origin_stale({"match_kind": "ambiguous", "origin": "desk", "gate": "pass"})
+    assert not core._gate_origin_stale({"match_kind": "ambiguous", "origin": "unclear", "gate": "pass"})
+
+
 def test_off_reads_no_audit_log_and_the_cli_defaults_to_dry(monkeypatch, capsys):
     c, _ = _ingested_fixture()
     mark = len(c.calls)
