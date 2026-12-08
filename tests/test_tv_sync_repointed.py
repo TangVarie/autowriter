@@ -460,6 +460,59 @@ def test_a_lag_fill_after_the_repoint_does_not_hide_a_content_link():
         assert core.tv_sync(c, TV, recheck_repointed="dry")["drift"]["repoint_selected"] == 0
 
 
+def test_a_dry_night_does_not_fill_lag_on_a_selected_link_so_apply_still_finds_it():
+    """回填标记是空的(没回填过)、lag 也是空的按内容对照: dry 那晚要是补了 lag, updated_at 就推到改指之后, apply 那晚再也挑不出它
+    (codex review on aw#197)。挑出来、这晚没定下来的不补 lag; 挪了的照常补。"""
+    c, notes = _content_fixture()
+    l = D._link(c, "n1")
+    l.update(lag_days=None, synced_to_tv_at=None)
+    notes[0].update(source_autowriter_version_id=None, source_autowriter_item_id=None)   # TV 里没有我们写的血缘
+    out = core.tv_sync(c, TV, recheck_repointed="dry")
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_would_move"]) == (1, 1)
+    assert D._link(c, "n1")["lag_days"] is None and D._link(c, "n1")["updated_at"] == OLD_UPD, "没定下来: 这晚不补 lag"
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_moved"]) == (1, 1)
+    assert D._link(c, "n1")["version_id"] == "v1"
+    # 不开的晚上照旧补(和以前一样)
+    c2, notes2 = _content_fixture()
+    D._link(c2, "n1").update(lag_days=None, synced_to_tv_at=None)
+    core.tv_sync(c2, TV)
+    assert D._link(c2, "n1")["lag_days"] is not None
+
+
+def test_an_apply_night_fills_lag_on_a_link_it_rechecked_and_kept():
+    """apply 重对过、还对回原来那版(定了不挪)的: 照常补 lag, 补了以后就不再挑它。"""
+    notes = [T._note("n1", "秋招投了六十份简历没回音", T.BODY_A)]
+    link = {"note_id": "n1", "tv_project_id": TV, "project_id": P1, "version_id": "v1", "item_id": "i1",
+            "match_kind": "body_exact", "score": 1.0, "lag_days": None, "candidates": None, "updated_at": OLD_UPD,
+            "tv_text_fp": tvlink.text_fp(tvlink.Note.from_row(notes[0])), "synced_to_tv_at": None}
+    c = D._tv(notes, links=[link])
+    c.rows["truth_vault.audit_log"] = [_audit("n1")]
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_kept"], out["drift"]["repoint_moved"]) == (1, 1, 0)
+    assert D._link(c, "n1")["lag_days"] is not None and D._link(c, "n1")["version_id"] == "v1"
+    assert core.tv_sync(c, TV, recheck_repointed="apply")["drift"]["repoint_selected"] == 0
+
+
+def test_dry_never_lets_the_recheck_text_reach_the_normal_relink_paths(monkeypatch):
+    """改指重对多取的旧版正文只给重对自己用: 选上的 title_exact、那一版不在索引里、存着的分数够、字没变 —— 不开的晚上不取那一版、
+    不重对; dry 取了它算「会挪」, 但平时那几步(F04「只有标题对上」)看不到它, 一行不写(codex review on aw#197)。"""
+    monkeypatch.setattr(store, "versions_in_project",
+                        lambda sb, pid, ids: {"v-old": {"title": "秋招投了六十份简历没回音", "body": D.BODY_TENNIS}})
+    for mode in (None, "dry"):
+        c = _outside_index_fixture()
+        D._link(c, "n1").update(match_kind="title_exact", score=0.7)
+        mark = len(c.calls)
+        out = core.tv_sync(c, TV, recheck_repointed=mode)
+        assert D._link(c, "n1")["version_id"] == "v-old" and not _upserted(c, "n1", mark), mode
+        assert out["drift"]["relinked"] == 0, mode
+    assert (out["drift"]["repoint_selected"], out["drift"]["repoint_would_move"]) == (1, 1)
+    c = _outside_index_fixture()
+    D._link(c, "n1").update(match_kind="title_exact", score=0.7)
+    out = core.tv_sync(c, TV, recheck_repointed="apply")
+    assert out["drift"]["repoint_moved"] == 1 and D._link(c, "n1")["version_id"] == "v1", "apply 照常挪"
+
+
 def _outside_index_fixture():
     """n1 的正文是 v1 的(BODY_A, v1 在对照索引里); 对照连着 v-old(fuzzy), 那一版不是哪个 item 的 best、不在索引里。
     字没变(指纹是现在的), 没有我们写回 TV 的血缘。"""

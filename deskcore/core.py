@@ -12734,7 +12734,8 @@ def _diffable(link: dict) -> bool:
 
 def _tv_edit_diffs(client, tv_project_id: str, links: list[dict], existing: dict[str, dict],
                    notes_by_id: dict, known: dict, *, dry_run: bool,
-                   text_changed: frozenset | set = frozenset(), blocked: frozenset | set = frozenset()) -> dict:
+                   text_changed: frozenset | set = frozenset(), blocked: frozenset | set = frozenset(),
+                   hold_lag: frozenset = frozenset()) -> dict:
     """对上的每一对算一条"人在发布前改了什么"(tvlink.edit_diff), 写 tv_edit_diffs(D-120 / W-23)。
 
     本次新对上的全算; 以前对上、还没有差异行或口径过时(diff_rev < tvlink.DIFF_REV)的补算(每晚最多
@@ -12762,6 +12763,8 @@ def _tv_edit_diffs(client, tv_project_id: str, links: list[dict], existing: dict
     # 别的(差一天但同号的)不动, 判据只看正负。
     lag_fill: dict[str, int] = {}
     for nid, l in current.items():
+        if nid in hold_lag:
+            continue                                # 改指重对还没定下来的(见 tv_sync): 这晚不补
         stored = l.get("lag_days")
         if (stored is None or stored < 0) and l.get("version_id") and l.get("match_kind") in _TV_BACKFILL_KINDS:
             n, v = notes_by_id.get(nid), known.get(str(l["version_id"]))
@@ -13765,7 +13768,12 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
     rp = _repoint_selection(client, existing, notes_by_id) if recheck_repointed else None
     rp_sel: frozenset = rp["selected"] if rp else frozenset()
     rp_moves: set[str] = set()           # apply: 这晚排进 moved 的(补录的挪的时候不走底稿那一步, 见 _apply 的 hold_older)
-    linked_text = _linked_versions_outside_index(client, existing, notes, fp_now, known, rematch=rematch, also=rp_sel)
+    rp_decided: set[str] = set()         # apply: 重对过、定了不挪的(这晚照常补 lag; 没定下来的不补, 见 _tv_edit_diffs 的 hold_lag)
+    linked_text = _linked_versions_outside_index(client, existing, notes, fp_now, known, rematch=rematch)
+    # 改指重对要的旧版正文另取一份, 只给 _repoint_recheck 用: 混进 linked_text 的话, 后面平时那几步(F04「只有标题对上」那条路)
+    # 会拿这份多出来的正文去判, dry 的晚上也挪了对照(codex review on aw#197)
+    rp_text = (_linked_versions_outside_index(client, existing, [n for n in notes if n.note_id in rp_sel], fp_now, known,
+                                              also=rp_sel) if rp_sel else {})
     ingested_text = _ingested_versions_to_check(client, existing, notes, fp_now)
     relink_max = _relink_max()
 
@@ -13894,7 +13902,7 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
         if not move and len(drift["samples"]) >= 20:
             return
         old_v = (known.get(str(prev["version_id"])) or linked_text.get(str(prev["version_id"]))
-                 or ingested_text.get(str(prev["version_id"])))
+                 or ingested_text.get(str(prev["version_id"])) or rp_text.get(str(prev["version_id"])))
         drift["samples"].append({
             "note_id": n.note_id, "old_kind": prev.get("match_kind"), "old_version": str(prev["version_id"]),
             "overlap": round(tvlink.overlap(n, old_v), 3) if old_v is not None else None,
@@ -13940,9 +13948,11 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
             go = m.kind in _CONTENT_KINDS and m.version is not None and str(m.version.version_id) != old
         else:
             own = str(n.tv_version_id or "") == old
-            old_v = known.get(old) or linked_text.get(old)
+            old_v = known.get(old) or linked_text.get(old) or rp_text.get(old)
             if old not in known and (old_v is None or tvlink.still_same(n, old_v)):
                 drift["repoint_kept"] += 1
+                if old_v is not None and recheck_repointed == "apply":
+                    rp_decided.add(n.note_id)       # 还是那一篇: 定了; 旧版读不到的没定, 明晚再核
                 return False
             m = _decide(n, trust_tv=not own)
             mv = (str(m.version.version_id) if m.version is not None else
@@ -13951,6 +13961,8 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
                 str(c.get("version_id")) for c in (m.candidates or []) if not c.get(tvlink.WEAK_TITLE_KEY)}))
         if not go:
             drift["repoint_kept"] += 1
+            if recheck_repointed == "apply":
+                rp_decided.add(n.note_id)
             return False
         if recheck_repointed == "dry":
             drift["repoint_would_move"] += 1
@@ -14569,8 +14581,12 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
     # 连着 item 另一版的对照(第二遍对上的、TV 自己指着另一版的)也算差异(2026-11-26): 差异只认手里有那一版的文字的, 另一版这晚
     # 已经读到了。在底稿那一步之后合: 今晚转正的底稿(known[vid] = …)也要在里面
     known_all = {**older.known, **known}
+    # 改指重对挑出来、这晚没定下来的(dry、超上限没挪成、没正文、旧版读不到): 不补 lag —— 补 lag 推 updated_at, 回填标记又是空的
+    # 那几条明晚就挑不出来了(codex review on aw#197)。挪了的、定了不挪的照常补
+    rp_moved = frozenset(nid for nid in rp_moves if nid not in blocked)
     edit_diffs = _tv_edit_diffs(client, tv_project_id, links, existing, notes_by_id, known_all, dry_run=dry_run,
-                                text_changed=text_changed, blocked=blocked)
+                                text_changed=text_changed, blocked=blocked,
+                                hold_lag=frozenset(rp_sel - rp_moved - rp_decided))
     fp_ok: set = set(fp_set) if dry_run else set()   # 正文指纹记上了的(W-40 只认这些改过字的)
     if fp_set and not dry_run:
         # 指纹最后记, 而且只给差异已经按现在的正文算好了的(review on aw#128): 指纹一记, 明晚就不再当"改过字"; 差异这晚没算成
@@ -14627,7 +14643,6 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
     # 回流闸 v1: 放在最后, 前面的对照 / 补录 / 指纹都已经落库。不抛(见 _tv_gate_step)
     # 量「发布前写作台里的文字」时 item 存过的另一版也算(2026-11-26): 发布前存过的就是发布前写作台里的文字
     # 改指重对挪了的(AU-F02b)来源变了: 发布早于 60 天的也重判(extra_scope)
-    rp_moved = frozenset(nid for nid in rp_moves if nid not in blocked)
     gate = _tv_gate_step(client, tv_project_id, notes_by_id, older.merged, groups, dry_run=dry_run, gate_all=gate_all,
                          snapshots_ok=snap_read_ok, extra_scope=rp_moved)
     return {
