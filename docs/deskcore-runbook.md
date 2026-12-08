@@ -321,6 +321,31 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.21 `025_rule_edits` —— 规则改动留痕表（2026-12-08，**生产库还没跑**）
+
+建表 `autowriter.rule_edits`（规则的每次改动一行；只追加：改、删、清空由两个开成 `ALWAYS` 的触发器挡，只随项目级联删）和两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`（改档位、撤销一次，真改了才记一行）。都只授 `service_role`，表开 RLS、不建 policy。今天没有代码用它，写手不受影响。为什么、以后怎么用、错误码都在文件头，`docs/deskcore.md` §4.1.1 那一条是摘要。
+
+**怎么跑。** 负责人 12-08 让工程去跑：合并之后用 MCP `apply_migration` 在生产库跑一次，`postgres` 身份，整份文件一次跑完，跑合进 main 的那一版（不跑分支上的）。不依赖 024，先于 024 跑也行。跑之前看的几样（长事务、谁对 schema 有 CREATE）和跑完的逐行对照写在文件头。
+
+**跑过没有**（只读。第一句 `true`；第二句是两个函数和触发器函数，三行，`service_role` 都是 `true`、`clients` 都是 `false`；第三句两行，`tgenabled` 都是 `A`、`fn_ok` 都是 `true`；第四句一行，`rls` 是 `true`、`policies` 是 0、`service_role` 是 `true`、`clients` 是 `false`）：
+
+```sql
+select to_regclass('autowriter.rule_edits') is not null as table_exists;
+select p.proname, p.proacl, has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role,
+       has_function_privilege('anon', p.oid, 'EXECUTE') or has_function_privilege('authenticated', p.oid, 'EXECUTE') as clients
+from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+where n.nspname = 'autowriter' and p.proname in ('deskcore_rule_set_state', 'deskcore_rule_undo', 'deskcore_rule_edits_append_only')
+order by 1;
+select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok
+from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') and not tgisinternal order by 1;
+select c.relrowsecurity as rls, (select count(*) from pg_policy p where p.polrelid = c.oid) as policies,
+       (select bool_and(has_table_privilege('service_role', c.oid, x)) from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) x) as service_role,
+       has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') or has_table_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') as clients
+from pg_class c where c.oid = to_regclass('autowriter.rule_edits');
+```
+
+`doctor` 里「表 rule_edits」和两个函数 applied。**回滚**照文件头「回滚」那一段（留痕跟着没了；等锁最多 3 秒）。
+
 ### 1.19 `023_dedup_no_seqscan` —— 查重的两个函数不许走全表顺序扫描（2026-11-23，**生产库已执行，当天只读核过**）
 
 写手报「查重 `check_drafts` 连续报错（`APIError`）、交付不了」时先看这一条。服务日志搜 `code=57014`（语句超时，约 8.6 秒一次）：PostgREST 每条请求上限 8 秒，查重函数超时。原因和做法见 `docs/deskcore.md` §3.38。
