@@ -1337,6 +1337,17 @@ SELECT pg_temp.ok((SELECT status = 'candidate' AND muted_until = '2030-01-01T00:
                      FROM autowriter.memories WHERE id = pg_temp.id('R'))
                   AND (SELECT count(*) = 1 FROM autowriter.rule_edits), 'the refused undo changed nothing, logged nothing');
 """),
+    ("outside_log_muted", r"""
+-- 页面只改了 status, 之后 muted_until 被不留痕的路子改了(Streamlit 的静音、core.set_rule_state 的 mute 都是一句
+-- UPDATE): 那次没动 muted_until, 撤它照样拒(PT409 outside_log), 什么都不改、不记
+SELECT pg_temp.keep('e1', pg_temp.st('R', 'P1', '{"status": "candidate"}', 'page'));
+UPDATE autowriter.memories SET muted_until = '2031-01-01T00:00:00Z' WHERE id = pg_temp.id('R');
+SELECT pg_temp.expect('PT409', $$SELECT pg_temp.un(pg_temp.got('e1'), 'P1', 'page')$$, _want => 'outside the log',
+                      _hint => 'outside_log');
+SELECT pg_temp.ok((SELECT status = 'candidate' AND muted_until = '2031-01-01T00:00:00Z'::timestamptz
+                     FROM autowriter.memories WHERE id = pg_temp.id('R'))
+                  AND (SELECT count(*) = 1 FROM autowriter.rule_edits), 'the refused undo changed nothing, logged nothing');
+"""),
     ("outside_log_severity", r"""
 -- 对话只改了 status, 之后 severity / applicability 在留痕之外被改: 撤那次照样拒(比的是那次改完的四个值);
 -- 都改回去、值又和留痕对得上, 就撤得了
