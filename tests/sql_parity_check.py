@@ -958,9 +958,11 @@ PID_S2 = "5a000000-0000-0000-0000-000000000002"    # 什么都没对上
 
 def _try_sql(q: str, role: str | None = None) -> tuple[bool, str]:
     """跑一句, 报错不让整个 harness 退出(strategy 替身还在, 要走到清理那一步), 回 (False, 报错末尾)。
-    给了 role 就用 PGOPTIONS 在连上的时候切角色: 输出里没有 SET 那一行(TV ci.yml 同一招), 多行结果可以原样比。"""
-    env = {**os.environ, "PGOPTIONS": f"-c role={role}"} if role else None
-    r = subprocess.run(_psql() + ["-tAc", q], capture_output=True, text=True, env=env)
+    给了 role 就先 SET SESSION AUTHORIZATION 成它(-q 不出 SET 那一行, 多行结果可以原样比): session_user 也跟着换, 不再是
+    函数属主 postgres。生产上 PostgREST 以 authenticator 连进来, session_user 也不是属主; 只用 -c role= 切的话
+    session_user 还是 postgres, 守卫里把 current_user 错写成 session_user 也照样绿。"""
+    pre = ["-q", "-c", f"SET SESSION AUTHORIZATION {role}"] if role else []
+    r = subprocess.run(_psql() + pre + ["-tAc", q], capture_output=True, text=True)
     return (True, r.stdout.strip()) if r.returncode == 0 else (False, r.stderr.strip()[-300:])
 
 
