@@ -574,7 +574,7 @@ def test_the_night_link_still_wins():
 # ── 挪表之后同一条链接两行: 已删的那行让位给活的那行(2026-10-26, I-22) ─────────────────────────────
 # 运营把成人藻油从 BJS_phase1 的飞书表挪去新表(TV 记为 BJS_phase2): 旧行进 truth_vault.v_notes_vanished, 新行同链接、
 # 同发布时间(两张表同一套列)。排序只剩 note_id, BJS_phase1_… 排在前面 —— 不让位的话写手给成人项目也会 403。
-ADULT_LINK = "https://www.xiaohongshu.com/explore/6900aaaa0000000007030eb7"
+ADULT_LINK = "https://www.xiaohongshu.com/explore/6a5b4c3d2e1f0a9b8c7d6e5f"
 CHILD_TV, ADULT_TV = "BJS_phase1", "BJS_phase2"
 
 
@@ -686,7 +686,7 @@ def test_style_issues_are_found(text, expect):
     "V计划和TUGE哪个好", "步伐太快了", "砍伐", "我也是...", "涨了3.5个点", "问下 HC 多不多", "vlog做得好",
     "阿拉伯语专业能投吗", "真滴有用吗", "简历第一行写的什么呀", "",
     "还需要额外添加微量元素吗", "这个会不会影响老师的威信", "增加微调的空间",   # codex review on aw#143: 常用词不算
-    "迪卡侬那款也行", "吴侬软语", "阿拉巴马", "阿拉比卡豆", "Liquid I.V.好喝吗",   # 复审 aw#143: 品牌 / 地名 / 缩写不算
+    "卡侬那款也行", "吴侬软语", "阿拉巴马", "阿拉比卡豆", "Liquid I.V.好喝吗",   # 复审 aw#143: 品牌 / 地名 / 缩写不算
 ])
 def test_style_leaves_ordinary_text_alone(text):
     assert core.comment_style_issues(text) == []

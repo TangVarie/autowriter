@@ -273,7 +273,7 @@ TV 那边 RPC 只填 NULL、不覆盖 TV 自己的值；TV 的夜跑 upsert 不�
 验收：`select count(*) from truth_vault.notes where source_autowriter_version_id is not null`
 从 0 变成非 0；`doctor` 里 `009` 三条探测 applied；`tv-sync` 报表里 `ambiguous` 的
 那几条要人看一眼（它列出候选，不硬猜）。看完是「对不上」就 `tv-resolve --note <note_id> --ingest`：
-TV 的正文补进指纹库，对照改成 `ingested`（2026-09-18 TUGE `TUGE_phase1_recvsfuucYAZZr` 就是这样处理的：
+TV 的正文补进指纹库，对照改成 `ingested`（2026-09-18 TUGE `TUGE_phase1_recZZZZZZZZZZZ` 就是这样处理的：
 两版同标题的稿子都是评论稿，真正的正文写作台里没有）。
 
 > ⚠️ 第 3.5 步（飞书建六列）**作废**。`export_drafts` 仍然带那六列，粘了不坏，但对照不再依赖它。
@@ -1078,7 +1078,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 
 ```json
 {"k-owner-xxxx": {"user_id": "<团队身份的 user_id>", "name": "owner"},
- "k-xiaoyu-yyy": {"user_id": "<团队身份的 user_id>", "name": "小鱼"}}
+ "k-writer-yyy": {"user_id": "<团队身份的 user_id>", "name": "示例写手"}}
 ```
 
 > **钥匙按人发，身份只有一个。**
@@ -1090,8 +1090,8 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 >   D-136 就是这么定的，不再按人分身份（08-22 定的「个人风格私有」从这天起不按人分）。
 > - **加一个写手 = 在 `DESKCORE_KEYS` 里加一行**（`user_id` 填团队身份），不建项目、不改 `owner_id`。步骤见下面「加一个写手」。
 > - ❌ 给新人一个全新 UUID：他**一个项目都打不开**，`list_projects` 回空列表、**不报错**，写手只会觉得写作台是空的。
-> - 团队身份的 UUID **不写进本仓**（公开仓）：从 Railway 上现有那几行抄，认前 8 位 `85f5f888…`。要从库里查，带上项目名：
->   `select owner_id, string_agg(name, '、') from autowriter.projects where name in ('TUGE', 'SPX', 'BJS成人藻油') group by 1 having count(*) = 3;`（三个名字都在的那一个；别的 owner 名下也有叫「TUGE」的旧项目）
+> - 团队身份的 UUID **不写进本仓**（公开仓）：从 Railway 上现有那几行抄，认前 8 位 `85f5f888…`。要从库里查，按这前 8 位：
+>   `select owner_id, count(*), string_agg(name, '、') from autowriter.projects where owner_id::text like '85f5f888%' group by 1;`（应只回一行；名下是现在在写的那几个项目）
 >   ⚠️ 别按「项目最多」认：另一个 owner 名下有 30 个旧项目，填成它 `list_projects` 不是空的、而是一堆旧项目，下面「回空列表 = 填错了」那条就不灵了。
 >
 > 口径与"改成团队共享要改哪儿"见 `docs/deskcore.md` §2.2.1。

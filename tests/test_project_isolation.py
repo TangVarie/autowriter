@@ -10,7 +10,8 @@ from tests.fakes import FakeClient
 
 ME = "11111111-1111-1111-1111-111111111111"
 TARGET = {"id": "west", "name": "XIWU型号B", "brand": "XIWU", "owner_id": ME}
-OTHER = {"id": "patch", "name": "HATHERINE痘痘贴", "brand": "HATHERINE", "owner_id": ME,
+# 品牌大小写混写、规则里写全大写: 守的是 isolation.normalize 里的 casefold
+OTHER = {"id": "patch", "name": "DemoBrand痘痘贴", "brand": "DemoBrand", "owner_id": ME,
          "default_params": '{"isolation_terms":["祛痘","76片"]}'}
 
 
@@ -21,7 +22,7 @@ def client():
 def test_rule_contamination_is_refused_before_any_write(monkeypatch):
     c = client()
     monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
-    for text in ["禁止说祛痘", "只能说HATHERINE", "痘痘贴有76片"]:
+    for text in ["禁止说祛痘", "只能说DEMOBRAND", "痘痘贴有76片"]:
         with pytest.raises(ValueError, match="未写入"):
             core.record_rule(c, "west", text, user_id=ME)
     assert c.rows["memories"] == []
