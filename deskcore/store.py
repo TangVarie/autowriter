@@ -3371,36 +3371,213 @@ def report_title_answers(sb, version_ids) -> dict[str, str] | None:
 
 
 # ── lesson-exposure(2026-11-15, 运维 CLI, 只读): 哪张经验卡被几批稿子看到过、那几批发出去的帖里有几篇起量 ──────────
-REPORT_EXPOSURE_BATCH_CAP = 5000
+# 批次这一读也翻页翻到窗口读完(W-62 复核 on aw#187, 同下面 report_tool_calls): 原来到 5000 个就静默停下、回最早的那一段,
+# 曝光表和 W-62 两组都当成读全了 —— 后面几天看着一批都没有。REPORT_EXPOSURE_BATCH_CEILING 只是防跑飞的安全上限: 窗口里的
+# 批次比它多时回 truncated=True, 靠批次算的那几层标「不全」。碰到了就把窗口改小(--since / --until / --days)或者加 --project。
+REPORT_EXPOSURE_BATCH_CEILING = 100_000
 
 
 def report_exposure_batches(sb, days: int, project_id: str | None = None,
-                            cap: int = REPORT_EXPOSURE_BATCH_CAP) -> list[dict] | None:
-    """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): ``[{"id", "project_id", "created_at",
-    "exposure"}]``, 旧的在前。``exposure`` 是 ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 /
-    没借过卡); 没有这个键的(这个功能之前的批次)记 ``"absent"``。读挂了回 None。"""
-    since = iso_ago(max(int(days), 1))
+                            ceiling: int = REPORT_EXPOSURE_BATCH_CEILING, *, since: str | None = None,
+                            until: str | None = None) -> tuple[list[dict], bool] | None:
+    """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): 回 ``(rows, truncated)``,
+    rows 是 ``[{"id", "project_id", "created_at", "exposure", "flywheel_arm"}]``, 旧的在前。``exposure`` 是
+    ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 / 没借过卡); 没有这个键的(这个功能之前的批次)记
+    ``"absent"``。``flywheel_arm``(W-62 周报数探索臂的项目天用): 那一批记的臂, 不是字就是 None。读挂了回 None。
+
+    ``since`` / ``until``(UTC 的 ISO 时刻, W-62 周报按北京日给的窗口): 给了 ``since`` 就不看 ``days``; ``until`` 不含。
+
+    翻页翻到窗口读完(同 ``report_tool_calls``): 库里筛出来的行超过 ``ceiling``(安全上限)时只回最早的那一段、``truncated``
+    是 True —— 调用方必须把靠这些批次算的那几层标成不全, 不能当读全了(W-62 复核 on aw#187)。多要一行(``ceiling + 1``)来
+    判断后面还有没有, 不靠「正好拿满」猜。逐页摘, 原样的 params 不攒着。"""
+    since = since or iso_ago(max(int(days), 1))
+    limit = max(int(ceiling), 0)
+    out: list[dict] = []
+    taken = 0
     try:
-        rows = _paged(lambda off, lim: _maybe_eq(
-            sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
-            .eq("params->>source", "deskcore")          # 在库里就筛(同 desk_batches_since): 补录、界面生成的批次不占上限(Codex on #161)
-            .gte("created_at", since).order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
+        def _q(off, lim):
+            q = (_maybe_eq(sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
+                 .eq("params->>source", "deskcore")     # 在库里就筛(同 desk_batches_since): 补录、界面生成的批次不占上限(Codex on #161)
+                 .gte("created_at", since))
+            if until:
+                q = q.lt("created_at", until)
+            return q.order("created_at").order("id").range(off, off + lim - 1)
+        for page in _paged_iter(_q, hard_cap=limit + 1):
+            for r in page:
+                taken += 1
+                if taken > limit:                       # 第 ceiling + 1 行: 只用来知道后面还有, 不收
+                    break
+                params = _as_params(r.get("params"))
+                if not r.get("id") or params.get("source") != "deskcore":
+                    continue
+                if params.get("via") == "record_edit":
+                    # 只由 record_edit 记下的写手手改版转正的(2026-11-26): 是人写的字, 故意不记 lesson_exposure —— 不跳过的话
+                    # 没有这个键, 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
+                    continue
+                exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
+                arm = params.get("flywheel_arm")
+                out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""),
+                            "created_at": r.get("created_at"),
+                            "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None,
+                            "flywheel_arm": arm if isinstance(arm, str) else None})
     except Exception as exc:                            # noqa: BLE001
-        logger.warning("lesson exposure report: batches unreadable: %s", f"{type(exc).__name__}: {exc}"[:200])
+        # 只记异常类型(W-62 周报的窗口也走这一读): PostgREST 的报错原文里可能带着行的内容
+        logger.warning("lesson exposure report: batches unreadable (%s)", type(exc).__name__)
         return None
-    out = []
-    for r in rows:
-        params = _as_params(r.get("params"))
-        if not r.get("id") or params.get("source") != "deskcore":
-            continue
-        if params.get("via") == "record_edit":
-            # 只由 record_edit 记下的写手手改版转正的(2026-11-26): 是人写的字, 故意不记 lesson_exposure —— 不跳过的话没有这个键,
-            # 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
-            continue
-        exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
-        out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""), "created_at": r.get("created_at"),
-                    "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None})
+    truncated = taken > limit
+    if truncated:
+        logger.warning("lesson exposure report: batches hit the safety ceiling (%d); the readout marks them incomplete",
+                       limit)
+    return out, truncated
+
+
+# ── W-62 两组的周报(docs/deskcore.md §3.44, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────
+# 两样新读的都只回整数、布尔和 ASCII 的词: 改稿差异只取几个计数列(不取标题、原句), 调用留痕只取 meta 里那几块、再过一遍
+# calllog._clean。读挂了回 None(周报里那一层写「读不到」), 日志只记异常类型 —— PostgREST 的报错原文里可能带着行的内容。
+# 调用留痕那两读翻页翻到窗口读完为止(Codex on aw#187: 原来到 2 万行就静默停下、回最早的那一段, 周报当成读全了 —— 后面
+# 几天看着一次调用都没有, 漏了也看不出来)。REPORT_TOOL_CALL_CEILING 只是防跑飞的安全上限: 窗口里的行比它多时不截一段
+# 冒充读全, 而是明说没读全(report_tool_calls 回 truncated=True; report_scored_posts_before 认不全就回 None), 周报那几层
+# 标「不全」。碰到了就把窗口改小(--since / --until)或者加 --project。
+REPORT_TOOL_CALL_CEILING = 100_000
+_REPORT_CALL_KEYS = ("tool", "outcome", "w62", "comments", "rules")
+# 调用留痕按调用的那一刻归(Codex on aw#187): 一行的 created_at 是 calllog 的后台线程把它写进库的那一刻, 在回包之后 —— 北京
+# 23:59:59 的一次 check_rules 记了 w62.g = give, 0 点之后才写进库, 按 created_at 就落进第二天(双号那天)那一组。calllog 从
+# 2026-12-01 起在 meta 里记 called_at(调用开始那一刻, UTC 的 epoch 秒): 窗口和按天归都按它, 没有它的旧行照旧按 created_at。
+# 记了 W-62 组的那几行另有 w62_at(那一组是哪一刻定的, 复审 on aw#187): comments_for 的组在调用最后一步才定, 23:59:58 开始、
+# 0 点之后才定组的一次记的是第二天的组 —— 按 called_at 归就把双号那天的「没给」记到单号那天。有 w62_at 就先按它。
+# 库里先按 created_at 筛, 上头多读 REPORT_CALL_INSERT_SLACK(调用之后这么久还没写进库的那几行, 和原来一样不在窗口里), 读回来
+# 再按调用的那一刻筛一遍。写进库不会早于调用, 下头不用多读。
+REPORT_CALL_INSERT_SLACK = timedelta(hours=1)
+
+
+def _call_at(created_at, called_at, w62_at=None) -> tuple[datetime | None, bool]:
+    """一行调用留痕算哪一刻: ``(时刻, 是不是调用里记下的那一刻)``。先认 ``meta.w62_at``(这一次的组定下来的那一刻), 再认
+    ``meta.called_at``(调用开始的那一刻), 都是 epoch 秒; 都没有(旧行)用 ``created_at``; 都认不出是 ``(None, False)``。"""
+    for v in (w62_at, called_at):
+        if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 10 ** 11:
+            return datetime.fromtimestamp(v, timezone.utc), True
+    return _ts(created_at) if created_at else None, False
+
+
+def _int0(v) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else 0
+
+
+def report_edit_diffs(sb, version_ids) -> dict[str, dict] | None:
+    """这几版稿子发出去以后人改了多少(``tv_edit_diffs``, 013 / 014): ``{版本 id: {"rev", "changed", "title_changed",
+    "removed", "added", "edited"}}``, 值只有整数和布尔。一版对上两条笔记(重复发)只取一条(按 note_id 排的第一条,
+    同 desk_adoption)。还没算出差异的版本不在里面。只取这几列, 标题、原句一样不取。读挂了回 None。"""
+    vids = sorted({str(v) for v in (version_ids or ()) if v})
+    out: dict[str, dict] = {}
+    try:
+        for chunk in db._in_chunks(vids, NOTE_ANSWERS_CHUNK):
+            for r in _paged(lambda off, lim, _c=chunk: (
+                    sb.table("tv_edit_diffs")
+                    .select("version_id, diff_rev, changed, title_changed, removed_count, added_count, edited_count")
+                    .in_("version_id", _c).order("note_id").range(off, off + lim - 1))):
+                vid = str(r.get("version_id") or "")
+                if vid in out or not vid:
+                    continue
+                out[vid] = {"rev": _int0(r.get("diff_rev")), "changed": r.get("changed") is True,
+                            "title_changed": r.get("title_changed") is True, "removed": _int0(r.get("removed_count")),
+                            "added": _int0(r.get("added_count")), "edited": _int0(r.get("edited_count"))}
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: tv_edit_diffs unreadable (%s)", type(exc).__name__)
+        return None
     return out
+
+
+def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None = None,
+                      ceiling: int = REPORT_TOOL_CALL_CEILING) -> tuple[list[dict], bool] | None:
+    """``[since, until)`` 里这几个工具的调用留痕(``batch_metrics``, ``meta.mode = 'tool_call'``, calllog): 回
+    ``(rows, truncated)``, rows 是 ``[{"at", "tool", "meta"}]``, 按写进库的先后。``at`` 是这一次的 W-62 组定下来的那一刻
+    (``meta.w62_at``; 复审 on aw#187), 没有就是调用开始的那一刻(``meta.called_at``, 2026-12-01 起有; Codex on aw#187), 旧行
+    都没有就是写进库的那一刻(``created_at``, 原样的串); 窗口也按它算(见 REPORT_CALL_INSERT_SLACK)。``meta`` 只留 tool / outcome / w62 / comments / rules 这几块, 再过一遍 ``calllog._clean`` ——
+    只剩整数、布尔和 ASCII 的词。``project_id`` 给了只看这个项目(那一列只在调用成了的时候有)。读挂了回 None。
+
+    翻页翻到窗口读完(同 ``fingerprints`` 回 ``(rows, truncated)``): 窗口里的行超过 ``ceiling``(安全上限)时只回最早的
+    ``ceiling`` 行、``truncated`` 是 True —— 调用方必须把靠这些行算的那几层标成不全, 不能当读全了(Codex on aw#187)。
+    多要一行(``ceiling + 1``)来判断后面还有没有, 不靠「正好拿满」猜。逐页摘, 原样的 meta 不攒着。"""
+    from . import calllog
+    names = sorted({str(t) for t in (tools or ()) if t})
+    if not names:
+        return [], False
+    limit = max(int(ceiling), 0)
+    out: list[dict] = []
+    taken = 0
+    lo, hi = _ts(since), _ts(until)
+    read_until = (hi + REPORT_CALL_INSERT_SLACK).isoformat() if hi is not None else until
+    try:
+        for page in _paged_iter(lambda off, lim: _maybe_eq(
+                sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                .eq("meta->>mode", TOOL_CALL_MODE).in_("meta->>tool", names)
+                .gte("created_at", since).lt("created_at", read_until)
+                .order("created_at").order("id").range(off, off + lim - 1), hard_cap=limit + 1):
+            for r in page:
+                taken += 1
+                if taken > limit:                       # 第 ceiling + 1 行: 只用来知道后面还有, 不收
+                    break
+                meta = _as_params(r.get("meta"))
+                tool = meta.get("tool")
+                if meta.get("mode") != TOOL_CALL_MODE or tool not in names:
+                    continue
+                at, called = _call_at(r.get("created_at"), meta.get("called_at"), meta.get("w62_at"))
+                if at is None or (lo is not None and at < lo) or (hi is not None and at >= hi):
+                    continue                            # 调用的那一刻不在窗口里(多读的那一段、或者调用在窗口开头之前)
+                clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})
+                out.append({"at": at.isoformat() if called else str(r.get("created_at") or ""), "tool": tool,
+                            "meta": clean if isinstance(clean, dict) else {}})
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: tool-call rows unreadable (%s)", type(exc).__name__)
+        return None
+    truncated = taken > limit
+    if truncated:
+        logger.warning("w62 report: tool-call rows hit the safety ceiling (%d); the readout marks them incomplete", limit)
+    return out, truncated
+
+
+def report_scored_posts_before(sb, post8s, before: str, project_id: str | None = None,
+                               ceiling: int = REPORT_TOOL_CALL_CEILING) -> set[str] | None:
+    """这几篇帖(``post8``)在 ``before`` 之前有没有判过评论(``score_comments`` 的调用留痕, 不管是不是 W-62 之后): 回判过的
+    那几个 post8。W-62 周报每篇帖只取【第一次】score_comments; 窗口(连往前多读的 12 小时)里看到的那一次不一定是那篇的
+    第一次 —— 更早判过的, 整篇不进(不然后来那次重判会被当成第一次, 同一篇也会在两周的周报里各算一回)。
+
+    只在库里按 mode / tool / post8 / created_at 筛, 读回来只认 ``meta.comments.post8`` 这一个词。``project_id`` 同
+    ``report_tool_calls``。读挂了回 None(周报里「每篇帖第一次」那一列写读不到), 日志只记异常类型。
+    每一段 post8 翻页翻到都找到了或者读完为止; 一段里读了 ``ceiling`` 行还有、又还有没找到的, 认不全 —— 回 None(同读不到),
+    不把没找到的当成「之前没判过」(Codex on aw#187, 同 report_tool_calls)。"""
+    from . import calllog
+    wanted = sorted({p for p in (post8s or ()) if isinstance(p, str) and calllog._WORD.fullmatch(p)})
+    if not wanted:
+        return set()
+    limit = max(int(ceiling), 0)
+    found: set[str] = set()
+    try:
+        for chunk in db._in_chunks(wanted, NOTE_ANSWERS_CHUNK):
+            todo, taken = set(chunk), 0
+            for page in _paged_iter(lambda off, lim, _c=chunk: _maybe_eq(
+                    sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                    .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
+                    .in_("meta->comments->>post8", _c).lt("created_at", before)
+                    .order("created_at").order("id").range(off, off + lim - 1), hard_cap=limit + 1):
+                for r in page[:max(limit - taken, 0)]:
+                    meta = _as_params(r.get("meta"))
+                    com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
+                    if (meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments"
+                            and com.get("post8") in todo):
+                        found.add(com["post8"])
+                        todo.discard(com["post8"])
+                taken += len(page)
+                if not todo:                            # 这一段的都找到了, 后面的行不用再读
+                    break
+            if todo and taken > limit:
+                logger.warning("w62 report: earlier score_comments rows hit the safety ceiling (%d); "
+                               "first scores marked incomplete", limit)
+                return None
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: earlier score_comments rows unreadable (%s)", type(exc).__name__)
+        return None
+    return found
 
 
 def report_batch_versions(sb, batch_ids) -> dict[str, list[str]] | None:
@@ -4196,6 +4373,64 @@ def tv_note_comments(sb, note_id: str, limit: int = TV_COMMENTS_MAX) -> list[dic
                 raise
             _TV_COMMENT_SOURCE_MISSING_AT = time.monotonic()
     return list(_q(False).execute().data or [])
+
+
+# comments_for 末尾那一句读者数(W-62 ③, deskcore/readernums.py)读的评论。和上面的 tv_note_comments(已有评论、查重, W-59)
+# 完全分开: 这里读回来的字只给 readernums 算形状, 不进 existing_comments、不进查重。
+TV_READER_SOURCE = "linkcheck_records"      # 读者那一侧只认巡检的明细行(D-155)
+TV_COMMENT_TEXT_CHUNK = 100
+
+
+def tv_project_note_ids(sb, tv_project_id: str) -> list[str]:
+    """这个 TV 项目的笔记 id(按项目翻页读, 去重、保持顺序)。给 tv_comment_texts 用; **不吞异常**。"""
+    tv = str(tv_project_id or "")
+    if not tv:
+        return []
+    return list(dict.fromkeys(str(r["note_id"]) for r in _paged(lambda off, lim: (
+        sb.schema("truth_vault").table("notes").select("note_id")
+          .eq("project_id", tv).order("note_id").range(off, off + lim - 1))) if r.get("note_id")))
+
+
+def tv_comment_texts(sb, tv_project_id: str, *, reader: bool, cap: int, note_ids: list[str] | None = None) -> list[str]:
+    """这个 TV 项目帖子下的评论原文, 只给 readernums 算形状: ``reader=True`` 读者写的(``source = 'linkcheck_records'``、
+    ``is_scripted`` 不是真、``is_truncated`` 不是真、不是贴主), ``reader=False`` 我们铺的(``source`` 为空、不是贴主)。
+
+    先按项目翻页读笔记 id(``tv_project_note_ids``; 调用方已经读过就从 ``note_ids`` 传进来, 读者和我们铺的两种共用一份,
+    不重读), 再按 100 个一批 ``in_("note_id", …)`` 翻页读评论(同本文件别处读 truth_vault 的办法, 不用嵌入查询)。服务端
+    只按 ``source`` 筛; 只取 content / is_scripted / comment_role / is_truncated 四列, 其余在这里筛。
+    ``cap``: 读回来的评论行最多这么多(两种各算各的)。
+
+    **不吞异常**: 没有 ``source`` 这一列(TV v1.27 没跑)时照样报错, 不退回不筛 source 的读法 —— 那样读者和我们铺的就
+    混在一起了。调用方(readernums.build)自己兜住、只记异常类型。"""
+    tv = str(tv_project_id or "")
+    cap = max(int(cap), 0)
+    if not tv or not cap:
+        return []
+    if note_ids is None:
+        note_ids = tv_project_note_ids(sb, tv)
+    out: list[str] = []
+    taken = 0
+    for chunk in db._in_chunks(list(dict.fromkeys(note_ids)), TV_COMMENT_TEXT_CHUNK):
+        if taken >= cap:
+            break
+
+        def _q(off, lim, chunk=chunk):
+            q = (sb.schema("truth_vault").table("comments")
+                 .select("content, is_scripted, comment_role, is_truncated")
+                 .in_("note_id", chunk))
+            q = q.eq("source", TV_READER_SOURCE) if reader else q.is_("source", "null")
+            return q.order("comment_id").range(off, off + lim - 1)
+
+        rows = _paged(_q, hard_cap=cap - taken)
+        taken += len(rows)
+        for r in rows:
+            text = r.get("content")
+            if not isinstance(text, str) or not text.strip() or r.get("comment_role") == "贴主":
+                continue
+            if reader and (r.get("is_scripted") is True or r.get("is_truncated") is True):
+                continue
+            out.append(text)
+    return out
 
 
 def tv_note_extra_text(sb, note_id: str, key: str) -> str:

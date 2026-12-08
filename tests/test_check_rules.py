@@ -1505,3 +1505,165 @@ def test_tool_doc_and_note_describe_the_slimmer_reply():
     assert "``unsure``:" not in doc and "``unjudged`` 列着" not in doc and "最多列 5 条" not in doc
     assert "unsure_rules" in core.CHECK_RULES_NOTE and "counts.unjudged" in core.CHECK_RULES_NOTE
     assert f"最多 {core.CHECK_RULES_MAX_UNSURE_RULES} 条" in core.CHECK_RULES_NOTE
+
+
+# ══════════════════════════════════════════════════════════════════════
+# W-62(D-188; Codex on aw#187): check_rules 记调用那一刻的组, 周报拿它认那一天
+# ══════════════════════════════════════════════════════════════════════
+
+def test_check_rules_records_its_group_and_the_readout_puts_its_must_fix_under_that_day(wired, monkeypatch):
+    """一个项目 12-08(北京, 双号)只查了规则: 留痕里有调用那一刻的组, 周报那天认得出是不给的那组, 必须改记在那一栏 ——
+    原来 check_rules 不记组, 那天没有别的凭据, 必须改全算到「没有记录」。从真的 check_rules 回包、calllog 真写出来的那一行、
+    store 真读回来的那一行一路走到周报。"""
+    from datetime import datetime, timezone
+
+    from deskcore import calllog, exposurereport, store
+    from tests.fakes import FakeClient
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)          # 生产的默认(开); conftest 默认关
+    when = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)              # 北京 12-08 10:00
+    monkeypatch.setattr(core, "_utcnow", lambda: when)
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, full_client(), PROJ, [V1, V2], user_id=ME)
+    assert out["summary"]["must_fix"] == 2
+    assert sink["w62"] == {"g": "withhold"}
+    assert "w62" not in json.dumps(out, ensure_ascii=False), "组只进留痕, 不进回包"
+    row = calllog.build({"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 5, "result": out, "outcome": "ok"})
+    assert row["meta"]["w62"] == {"g": "withhold"} and row["meta"]["rules"]["must_fix"] == 2
+    assert calllog.VERSION == 1
+    sb = FakeClient(rows={"batch_metrics": [{"id": "m-1", "project_id": PROJ, "created_at": when.isoformat(),
+                                             "meta": {**row["meta"], "mode": "tool_call"}}]})
+    calls, truncated = store.report_tool_calls(sb, "2026-12-07T16:00:00+00:00", "2026-12-08T16:00:00+00:00",
+                                               exposurereport.W62_TOOLS)
+    assert truncated is False and len(calls) == 1
+    rep = exposurereport.w62([], {}, {}, calls, "2026-12-08", "2026-12-08")
+    (day,) = rep["days"]
+    assert day["group"] == "withhold" and day["check_rules"] == {"calls": 1, "must_fix": 2}
+    assert rep["totals"]["check_rules"]["withhold"] == {"calls": 1, "must_fix": 2}
+    assert rep["totals"]["check_rules"]["none"] == {"calls": 0, "must_fix": 0}
+
+
+def _unmapped_full_client():
+    c = full_client()
+    c.rows["tv_project_map"] = []                                    # 没接 TV(D-188 补, 12-01)
+    return c
+
+
+def test_an_unmapped_project_records_unmapped_and_the_readout_lists_its_must_fix_apart(wired, monkeypatch):
+    """没接 TV 的项目 12-08(双号)查规则: 留痕记 unmapped(过了归属闸问一句接没接), 周报把它的必须改单列在
+    check_rules_unmapped, 不归到不给那一栏; 那天照样认得出是双号(开关开着)。一路从真的回包、calllog 真写出来的那一行、
+    store 真读回来的那一行走到周报。"""
+    from datetime import datetime, timezone
+
+    from deskcore import calllog, exposurereport, store
+    from tests.fakes import FakeClient
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    when = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)              # 北京 12-08 10:00
+    monkeypatch.setattr(core, "_utcnow", lambda: when)
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, _unmapped_full_client(), PROJ, [V1, V2], user_id=ME)
+    assert sink["w62"] == {"g": "unmapped"}
+    assert "unmapped" not in json.dumps(out, ensure_ascii=False), "组只进留痕, 不进回包"
+    must_fix = out["summary"]["must_fix"]
+    row = calllog.build({"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 5, "result": out, "outcome": "ok"})
+    assert row["meta"]["w62"] == {"g": "unmapped"}
+    sb = FakeClient(rows={"batch_metrics": [{"id": "m-1", "project_id": PROJ, "created_at": when.isoformat(),
+                                             "meta": {**row["meta"], "mode": "tool_call"}}]})
+    calls, _ = store.report_tool_calls(sb, "2026-12-07T16:00:00+00:00", "2026-12-08T16:00:00+00:00",
+                                       exposurereport.W62_TOOLS)
+    rep = exposurereport.w62([], {}, {}, calls, "2026-12-08", "2026-12-08")
+    (day,) = rep["days"]
+    assert day["group"] == "withhold" and day["check_rules"] == {"calls": 0, "must_fix": 0}
+    assert day["check_rules_unmapped"] == {"calls": 1, "must_fix": must_fix}
+    assert rep["totals"]["check_rules"]["withhold"] == rep["totals"]["check_rules"]["none"] == {"calls": 0, "must_fix": 0}
+
+
+def test_check_rules_also_notes_unmapped_when_the_judge_read_finds_no_map(wired, monkeypatch):
+    """进程里记着「接了」(10 分钟里刚撤掉映射), 发题之前那一读说没接: 这一次也记 unmapped。接了的项目照旧记单双号。"""
+    from datetime import datetime, timezone
+
+    from deskcore import calllog
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 7, 2, tzinfo=timezone.utc))   # 北京单号那天
+    monkeypatch.setattr(core, "_project_tv_ids", lambda client, pid, **_kw: ("FXTV_stale",))
+    sink: dict = {}
+    calllog.collecting(sink, core.check_rules, _unmapped_full_client(), PROJ, [V1], user_id=ME)
+    assert sink["w62"] == {"g": "unmapped"}
+    mapped: dict = {}
+    calllog.collecting(mapped, core.check_rules, full_client(), PROJ, [V1], user_id=ME)
+    assert mapped["w62"] == {"g": "give"}
+
+
+@pytest.mark.parametrize("how", ["judge_error", "judge_timeout", "read_fails"])
+def test_check_rules_keeps_the_parity_group_when_the_judge_read_fails_on_a_mapped_project(wired, monkeypatch, how):
+    """发题之前那一读只有说「没映射」(not_configured)才改记 unmapped。接了 TV 的项目那一读出错、超时(project 也是 None)
+    照记单双号: 不然它那天的必须改会挪进 check_rules_unmapped。读 tv_project_map 整个挂了(归属闸后那一问也认不出)也一样。"""
+    from datetime import datetime, timezone
+
+    import judge_client
+    from deskcore import calllog, store
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 8, 2, tzinfo=timezone.utc))   # 北京 12-08 双号
+    if how == "read_fails":
+        def boom(*_a, **_k):
+            raise RuntimeError("示例读挂了")
+        monkeypatch.setattr(store, "tv_projects_of", boom)
+        want = judge_client.JUDGE_ERROR
+    else:
+        want = judge_client.JUDGE_ERROR if how == "judge_error" else judge_client.JUDGE_TIMEOUT
+        monkeypatch.setattr(core, "_judge_project_context", lambda client, pid: {
+            "project": None, "category": None, "status": want, "detail": "示例"})
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, full_client(), PROJ, [V1], user_id=ME)
+    assert out["versions"][0]["judge_status"] == want, "走到了发题之前那一读"
+    assert sink["w62"] == {"g": "withhold"}
+
+
+def test_check_rules_with_the_switch_off_stays_off_on_the_judge_path(wired, monkeypatch):
+    """开关关着: 发题之前那一读说没映射也不改记(照记 off), 同归属闸后那一问(关着不问)。"""
+    from datetime import datetime, timezone
+
+    import judge_client
+    from deskcore import calllog
+    monkeypatch.setenv(core.W62_HOLDOUT_ENV, "off")
+    monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 8, 2, tzinfo=timezone.utc))
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, _unmapped_full_client(), PROJ, [V1], user_id=ME)
+    assert out["versions"][0]["judge_status"] == judge_client.JUDGE_NOT_CONFIGURED, "走到了发题之前那一读, 它说没映射"
+    assert sink["w62"] == {"g": "off"}
+
+
+def test_check_rules_is_counted_on_the_day_core_fixed_its_group(wired, monkeypatch):
+    """复审 on aw#187: app 的计时比 core 定组早一次线程池的转手。北京 12-07(单号)23:59:59.999 进来、core 在 12-08(双号)
+    00:00:00.002 定组: 记 withhold, called_at 倒推出来是 12-07 23:59:59。core 同时记下组定下来那一刻(w62_at), 周报按它归:
+    必须改记在 12-08 不给的那一栏, 12-07 什么都没有。从真的 check_rules、calllog 真写出来的那一行、store 读回来一路到周报。"""
+    from datetime import datetime, timedelta, timezone
+
+    from deskcore import calllog, exposurereport, store
+    from tests.fakes import FakeClient
+    monkeypatch.delenv(core.W62_HOLDOUT_ENV, raising=False)
+    cn = timezone(timedelta(hours=8))
+    fixed = datetime(2026, 12, 8, 0, 0, 0, 2000, tzinfo=cn)
+    monkeypatch.setattr(core, "_utcnow", lambda: fixed.astimezone(timezone.utc))
+    sink: dict = {}
+    out = calllog.collecting(sink, core.check_rules, full_client(), PROJ, [V1, V2], user_id=ME)
+    assert out["summary"]["must_fix"] == 2 and sink["w62"] == {"g": "withhold"}
+    midnight = int(datetime(2026, 12, 8, tzinfo=cn).timestamp())
+    assert sink["w62_at"] == midnight
+    assert "w62_at" not in json.dumps(out), "那一刻只进留痕, 不进回包"
+    monkeypatch.setattr(calllog, "_wall", lambda: midnight + 0.5)
+    called_at = calllog._called_at(501)                                 # 12-07 23:59:59.999 进来的
+    assert called_at == midnight - 1
+    row = calllog.build({"tool": "check_rules", "channel": "rest", "user_id": None, "args": {}, "sink": sink,
+                         "elapsed_ms": 501, "result": out, "outcome": "ok", "called_at": called_at})
+    assert row["meta"]["w62_at"] == midnight and row["meta"]["called_at"] == midnight - 1
+    sb = FakeClient(rows={"batch_metrics": [{"id": "m-1", "project_id": PROJ, "created_at": "2026-12-07T16:00:01+00:00",
+                                             "meta": {**row["meta"], "mode": "tool_call"}}]})
+    calls, truncated = store.report_tool_calls(sb, "2026-12-06T16:00:00+00:00", "2026-12-08T16:00:00+00:00",
+                                               exposurereport.W62_TOOLS)
+    assert truncated is False and [c["at"] for c in calls] == ["2026-12-07T16:00:00+00:00"]
+    rep = exposurereport.w62([], {}, {}, calls, "2026-12-07", "2026-12-08")
+    d7, d8 = rep["days"]
+    assert d7["check_rules"] == {"calls": 0, "must_fix": 0} and d7["group"] == "none"
+    assert d8["group"] == "withhold" and d8["check_rules"] == {"calls": 1, "must_fix": 2}
