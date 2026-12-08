@@ -19,7 +19,7 @@
 
 ## 0. 一句话现状
 
-**整条链路已经跑通并验证过**：八个迁移全部落库（08-26 当时一共八个；现在到 `023`：2026-11-04 只读核过生产库 `001`–`018` 都在，2026-11-23 只读核过 `019`–`023` 也都在，见 §1.15–§1.19；以 `doctor` 为准）、服务在 Railway 上线、指纹库
+**整条链路已经跑通并验证过**：八个迁移全部落库（08-26 当时一共八个；现在到 `026`（`024` 还没合并）：2026-11-04 只读核过生产库 `001`–`018` 都在，2026-11-23 只读核过 `019`–`023` 也都在，2026-12-08 只读核过 `025`，`026` 生产库还没跑，见 §1.15–§1.19、§1.21、§1.22；以 `doctor` 为准）、服务在 Railway 上线、指纹库
 回填完 **3,678 行 / 44 个项目**、四路查重信号全部到齐。剩下的只有一件是**你要做**
 的——把 deskcore 挂到客户端（见 §2 第 3 步），不挂上去这一整套没人用。
 
@@ -325,7 +325,7 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 
 策略版本存在 TV 的 `strategy` 里（`schemas/strategy_v1.sql`：只能新增的版本表 + 每个项目当前那一版的视图 `strategy.v_current`）。026 只建一个函数 `deskcore_strategy_current(_project_id)`：写作台项目 → `tv_project_map` → `v_current`，每个对上的 TV 代号一行，回版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点；不回原文、文档链接、谁改的、几号起。只授 `service_role`。今天没有调用方（规定页和简报读它是后面的 PR）。
 
-怎么跑：先 TV 的 `schemas/strategy_v1.sql`，再 `migrations/026_strategy_current.sql`，各整份跑一次。生产库上 TV 那份 12-08 已经跑过、核过，只剩 026。都在 SQL Editor（或 `execute_sql`）里用 `postgres` 跑，不用 `apply_migration`：它自己再包一层事务，还往 `supabase_migrations` 记一行，那一行不是这里的部署记录。顺序反了也不坏（读不到就返回空），再跑一次 TV 那份就接上，026 不用重跑。
+怎么跑：先 TV 的 `schemas/strategy_v1.sql`，再 `migrations/026_strategy_current.sql`，各整份跑一次，都用 `postgres`。生产库上 TV 那份 12-08 已经跑过、核过，只剩 026：和 025 一样用 MCP `apply_migration` 整份跑一次（SQL Editor 或 `execute_sql` 也行）。顺序反了也不坏（读不到就返回空），再跑一次 TV 那份就接上，026 不用重跑。
 
 跑完核（只读，一行）：
 

@@ -26,7 +26,7 @@
 -- 这次不改 deskcore 的读法: 规定页和简报什么时候读它是后面的 PR(2b / 2c), 今天没有调用方。doctor 探这个 RPC
 -- (全零的 UUID 对不上任何项目, 回空, 不写东西)。
 --
--- ⚠️ 用 strategy.v_current 的属主跑: SQL Editor(或 execute_sql)里的 postgres, TV 那份也是 postgres 跑的。
+-- ⚠️ 用 strategy.v_current 的属主跑: postgres(SQL Editor、execute_sql 或 MCP apply_migration 的默认身份), TV 那份也是 postgres 跑的。
 --   三个属主(strategy 这个 schema、v_current、本函数)不是同一个角色时, 本函数一直返回空。
 -- 顺序: 生产上先跑 TV 的 schemas/strategy_v1.sql, 再跑这份。反过来也不坏(读不到就返回空), 只是写作台一直读不到。
 -- 幂等: CREATE OR REPLACE / REVOKE / GRANT, 重复执行干净 no-op。基线里有逐字节相同的函数块(tests/test_baseline_parity.py),
