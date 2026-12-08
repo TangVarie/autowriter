@@ -68,6 +68,10 @@ FINAL_SOURCE = {
     "deskcore_rule_undo": (
         "025_rule_edits.sql", "025 建: 按编号撤一次档位改动, 之后又改过 / 值对不上 / 撤过 / 挪过都拒",
     ),
+    "deskcore_strategy_current": (
+        "026_strategy_current.sql",
+        "026 建: 写作台读 TV strategy.v_current 的当前版, 只回摘要(不回原文和文档链接)",
+    ),
 }
 
 

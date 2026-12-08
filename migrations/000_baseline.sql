@@ -2272,3 +2272,67 @@ REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, T
 REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM anon;
 REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) TO service_role;
+
+-- ══════════════════════════════════════════════════════════════════════
+-- 写作台读 TV 策略当前版 (migrations/026_strategy_current.sql, 2026-12-08): 只回摘要, 不回原文和文档链接。
+-- 为什么、属主为什么要一致见 026 的文件头。下面这一块与 026 字节级相同(tests/test_baseline_parity.py 守着)。
+-- 新库多半还没有 TV 的 strategy —— 那时它返回空, TV 那份跑了以后不用重跑这里。
+-- ══════════════════════════════════════════════════════════════════════
+CREATE OR REPLACE FUNCTION autowriter.deskcore_strategy_current(_project_id UUID)
+RETURNS TABLE(
+    tv_project_id     TEXT,
+    version_no        INT,
+    weekly_until      DATE,
+    content_direction TEXT,
+    weekly_direction  TEXT,
+    writer_notes      TEXT
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+-- 函数体里别加未限定的类型名 / 表名(DECLARE、::date 之类): 没写 pg_temp 时它排在最前面(只管表名和类型名),
+-- 调用方在 pg_temp 里建的同名类型会被以属主身份用上。要加就改成 SET search_path = pg_catalog, pg_temp
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    -- 先只查目录看 strategy 是不是本函数的属主建的(current_user 在这里就是属主), 不是就当没有。得在 to_regclass
+    -- 前面: 属主不是 superuser、对别人建的 strategy 没有 USAGE 时, to_regclass 不回 NULL, 直接报 42501
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_namespace n
+          JOIN pg_catalog.pg_roles r ON r.rolname = current_user
+         WHERE n.nspname = 'strategy'
+           AND n.nspowner = r.oid
+    ) THEN
+        RETURN;
+    END IF;
+    IF to_regclass('strategy.v_current') IS NULL THEN
+        RETURN;
+    END IF;
+    -- strategy 和 v_current 都得是本函数的属主建的(current_user 在这里就是属主), 不是就当没有
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_catalog.pg_roles r ON r.rolname = current_user
+         WHERE c.oid = to_regclass('strategy.v_current')
+           AND c.relowner = r.oid
+           AND n.nspowner = r.oid
+    ) THEN
+        RETURN;
+    END IF;
+    -- 列一个一个点名: 原文、文档链接不在 v_current 里, 这里也不写 *, TV 以后给视图加列也带不过来
+    RETURN QUERY EXECUTE
+        'SELECT c.project_code, c.version_no, c.weekly_until, '
+        '       c.content_direction, c.weekly_direction, c.writer_notes '
+        '  FROM autowriter.tv_project_map m '
+        '  JOIN strategy.v_current c ON c.project_code = m.tv_project_id '
+        ' WHERE m.project_id = $1 '
+        ' ORDER BY c.project_code'
+        USING _project_id;
+END;
+$$;
+REVOKE ALL ON FUNCTION autowriter.deskcore_strategy_current(UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_strategy_current(UUID) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_strategy_current(UUID) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_strategy_current(UUID) TO service_role;

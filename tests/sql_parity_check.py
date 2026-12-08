@@ -29,7 +29,9 @@
 
 from __future__ import annotations
 
+import datetime
 import json
+import os
 import random
 import re
 import subprocess
@@ -122,6 +124,8 @@ DROP SCHEMA IF EXISTS auth CASCADE;
 -- 上一次本地运行半路退出时会把 truth_vault 替身留下; 不清的话「没有 truth_vault
 -- 时 RPC 返回空」那条会被上一次的残留判红。CI 每次是新库, 这行只对本地重跑有用。
 DROP SCHEMA IF EXISTS truth_vault CASCADE;
+-- 026 的 strategy 替身同理(TV 的 schema, 不归本仓建); 也只对本地重跑有用。
+DROP SCHEMA IF EXISTS strategy CASCADE;
 CREATE SCHEMA autowriter;
 CREATE SCHEMA extensions;
 CREATE SCHEMA auth;
@@ -193,7 +197,8 @@ def main() -> int:
                "update_calibration_notes_cas", "deskcore_fingerprint_counts",
                "deskcore_tv_notes", "deskcore_tv_backfill_lineage",
                "deskcore_ingest_lock", "deskcore_ingest_unlock",     # 009
-               "deskcore_tv_clear_lineage"):                         # 017
+               "deskcore_tv_clear_lineage",                          # 017
+               "deskcore_strategy_current"):                         # 026
         n = sql("SELECT count(*) FROM pg_proc p JOIN pg_namespace ns "
                 "ON ns.oid = p.pronamespace "
                 f"WHERE ns.nspname='autowriter' AND p.proname='{fn}';")
@@ -238,7 +243,7 @@ def main() -> int:
             bad += 1
     sql(f"DELETE FROM autowriter.items WHERE user_id='{UID}';")
     if not bad:
-        print("  ✓ 抽查的 11 张表 + 11 个函数 + 决策出处三列都在, "
+        print("  ✓ 抽查的 12 张表 + 12 个函数 + 决策出处三列都在, "
               "且 CHECK 与 db.DecisionSource 一致")
 
     # ── ①'' 009 的跨 schema RPC 在【没有 truth_vault】的库上要能调、且干净返回空 ──
@@ -326,6 +331,9 @@ def main() -> int:
     bad += _check_tv_clear_lineage()
 
     run_sql_text("DROP SCHEMA truth_vault CASCADE;", "truth_vault 替身清理")
+
+    # ── ①⁵ 026: 写作台读 TV 的策略当前版(strategy.v_current), 只回摘要 ──
+    bad += _check_strategy_current()
 
     # ── ①‴ 补录锁的语义: 拿到/拿不到/自己可重入/放锁只放自己的/到期可接管 ──
     sql(f"INSERT INTO autowriter.projects (id, owner_id, name) VALUES ('{PID}', '{UID}', '锁') "
@@ -917,6 +925,214 @@ def _check_tv_clear_lineage() -> int:
     if not bad:
         print("  ✓ 017: 两列都对上才清(item 按 IS NOT DISTINCT FROM 比), 回清了的 note_id, 重跑不清; 清完回填写得进新的一对; "
               "service_role 调得通、anon/authenticated 调不了")
+    return bad
+
+
+# TV schemas/strategy_v1.sql 原文; TV 改了当前版的口径要跟着改这里(同 _TV_VANISHED_VIEW 的规矩: 不然这里验的是
+# 一个生产库上已经不存在的口径)。照抄自 truth-vault 仓 main 上的 schemas/strategy_v1.sql, 这个文件最后一次改是
+# 063c3c4(2026-12-08)。核有没有漂: 在 truth-vault 里 git diff 063c3c4 main -- schemas/strategy_v1.sql, 没输出就是没变。
+_TV_STRATEGY_CURRENT_VIEW = """
+CREATE OR REPLACE VIEW strategy.v_current AS
+SELECT DISTINCT ON (v.project_code)
+       v.project_code,
+       v.version_no,
+       v.effective_on,
+       v.weekly_until,
+       v.content_direction,
+       CASE WHEN v.weekly_until >= (now() AT TIME ZONE 'Asia/Shanghai')::date THEN v.weekly_direction END AS weekly_direction,
+       (v.weekly_until < (now() AT TIME ZONE 'Asia/Shanghai')::date) IS TRUE AS weekly_expired,
+       v.writer_notes,
+       v.author_name,
+       v.change_note,
+       v.reverts_to,
+       v.created_at
+FROM strategy.versions v
+WHERE v.effective_on <= (now() AT TIME ZONE 'Asia/Shanghai')::date
+ORDER BY v.project_code, v.effective_on DESC, v.version_no DESC;
+"""
+
+# 026 的两个写作台项目。前缀别和上面几条撞(44444444 / 55555555 在 011 那条里是版本 id)。
+PID_S = "5a000000-0000-0000-0000-000000000001"     # 对上 FAKE_phase1 和 FAKE_phase2
+PID_S2 = "5a000000-0000-0000-0000-000000000002"    # 什么都没对上
+
+
+def _try_sql(q: str, role: str | None = None) -> tuple[bool, str]:
+    """跑一句, 报错不让整个 harness 退出(strategy 替身还在, 要走到清理那一步), 回 (False, 报错末尾)。
+    给了 role 就先 SET SESSION AUTHORIZATION 成它(-q 不出 SET 那一行, 多行结果可以原样比): session_user 也跟着换, 不再是
+    函数属主 postgres。生产上 PostgREST 以 authenticator 连进来, session_user 也不是属主; 只用 -c role= 切的话
+    session_user 还是 postgres, 守卫里把 current_user 错写成 session_user 也照样绿。"""
+    pre = ["-q", "-c", f"SET SESSION AUTHORIZATION {role}"] if role else []
+    r = subprocess.run(_psql() + pre + ["-tAc", q], capture_output=True, text=True)
+    return (True, r.stdout.strip()) if r.returncode == 0 else (False, r.stderr.strip()[-300:])
+
+
+def _strategy_exec_grants(db: str | None = None) -> list[str]:
+    """``deskcore_strategy_current`` 的 EXECUTE 只给 service_role; anon / authenticated / PUBLIC 都没有。回对不上的那几条。"""
+    out = []
+    for role, want in (("service_role", "t"), ("anon", "f"), ("authenticated", "f"), ("public", "f")):
+        g = sql(f"SELECT has_function_privilege('{role}', 'autowriter.deskcore_strategy_current(uuid)', 'EXECUTE');", db=db)
+        if g != want:
+            out.append(f"{role} 对 deskcore_strategy_current 的 EXECUTE 是 {g!r}(应为 {want!r})")
+    return out
+
+
+def _check_strategy_current() -> int:
+    """026: ``deskcore_strategy_current`` 经 TV 的 ``strategy.v_current`` 读当前版, 只回摘要。
+
+    为什么要它(2026-12-08, owner: 策略版本存在我们自己的库里, 写作台只拿摘要): 动态 SQL 在 CREATE 时不解析, 视图
+    列名拼错只会在调用时炸; 「不回原文和文档链接」「service_role 只能经这个函数读」也只有真库上看得见。验:
+
+      a. 没有 strategy 时干净地返回空;
+      b. SECURITY DEFINER、STABLE、search_path 钉在 pg_catalog; 返回列正好是那六列(没有原文、链接、谁改的、几号起);
+      c. 只有 service_role 能调, anon / authenticated / PUBLIC 不能;
+      d. 照 TV 的样子搭 strategy 替身(13 列、开 RLS、视图用 TV 原文), service_role 对 strategy 没有 USAGE;
+      e/f. 以 service_role 调: 每个对上的代号一行, 当前版按 TV 的口径(还没生效的不算、本周方向过期是 NULL),
+         没有原文和链接;
+      g. 没对上的项目回空; service_role 直接读 strategy.v_current 被拒(只有这个函数一条路);
+         strategy 或 v_current 换了属主就当没有(顺序反了时别人抢先建的同名视图不读); 函数属主不是 superuser、
+         对别人建的 strategy 没有 USAGE 时也是回空, 不报错;
+      h. 有替身时重跑 026 不报错, 结果不变;
+      h2. 026 自己的 REVOKE / GRANT: 上面几遍里函数都是基线先建的, CREATE OR REPLACE 沿用基线那份 ACL, 026 的授权行
+         一次也没单独起过作用; 生产上却是函数还不在时只跑 026。照那条路走一遍(先模拟 autowriter 里新建函数默认就给
+         anon / authenticated EXECUTE, 裸 PG 没有这条默认授权), 再核 c 和 f。只跑基线那条路在 _check_no_stale_overloads 里核。
+    """
+    bad = 0
+    fn = "autowriter.deskcore_strategy_current"
+
+    def fail(msg: str) -> None:
+        nonlocal bad
+        print(f"  [FAIL] 026 · {msg}")
+        bad += 1
+
+    sql(f"INSERT INTO autowriter.projects (id, owner_id, name) VALUES "
+        f"('{PID_S}', '{UID}', '策略'), ('{PID_S2}', '{UID}', '策略·没对上');")
+
+    # a
+    n = sql(f"SELECT count(*) FROM {fn}('{PID_S}');")
+    if n != "0":
+        fail(f"没有 strategy 时该返回空, 得到 {n!r} 行")
+
+    # b
+    got = sql("SELECT p.prosecdef::text || '|' || p.provolatile::text || '|' || array_to_string(p.proconfig, ',') "
+              "|| '|' || array_to_string(p.proargnames, ',') FROM pg_proc p JOIN pg_namespace n "
+              "ON n.oid = p.pronamespace WHERE n.nspname = 'autowriter' AND p.proname = 'deskcore_strategy_current';")
+    want = ("true|s|search_path=pg_catalog|_project_id,tv_project_id,version_no,weekly_until,"
+            "content_direction,weekly_direction,writer_notes")
+    if got != want:
+        fail(f"函数的属性或返回列不对: 期望 {want!r}, 得到 {got!r}")
+
+    # c
+    for m in _strategy_exec_grants():
+        fail(m)
+
+    # d
+    run_sql_text("""
+        CREATE SCHEMA strategy;
+        CREATE TABLE strategy.versions (
+            project_code      TEXT        NOT NULL,
+            version_no        INT         NOT NULL,
+            effective_on      DATE        NOT NULL,
+            weekly_until      DATE,
+            content_direction TEXT        NOT NULL,
+            weekly_direction  TEXT,
+            writer_notes      TEXT,
+            original_text     TEXT,
+            doc_link          TEXT,
+            author_name       TEXT        NOT NULL,
+            change_note       TEXT        NOT NULL,
+            reverts_to        INT,
+            created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (project_code, version_no));
+        ALTER TABLE strategy.versions ENABLE ROW LEVEL SECURITY;
+        REVOKE ALL ON SCHEMA strategy FROM PUBLIC;
+    """ + _TV_STRATEGY_CURRENT_VIEW, "strategy 替身(TV strategy_v1 的表形 + v_current 原文)")
+    if sql("SELECT has_schema_privilege('service_role', 'strategy', 'USAGE');") != "f":
+        fail("strategy 替身上 service_role 有 USAGE —— 下面「只能经函数读」那条就验不到了")
+
+    # e: 日期取库里的北京今天, 一次取定写成字面量; 离今天最近的边界也差一天, 跑到一半过了零点也不会误判
+    d = datetime.date.fromisoformat(sql("SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date;"))
+
+    def day(k: int) -> str:
+        return (d + datetime.timedelta(days=k)).isoformat()
+
+    sql("INSERT INTO strategy.versions (project_code, version_no, effective_on, weekly_until, content_direction, "
+        "weekly_direction, writer_notes, original_text, doc_link, author_name, change_note) VALUES "
+        f"('FAKE_phase1', 1, '{day(-10)}', '{day(-4)}', '旧方向', '上上周', '要点一', 'ORIG_MARK_1', "
+        "'https://example.invalid/1', '甲', '第一版'), "
+        f"('FAKE_phase1', 2, '{day(-3)}', '{day(3)}', '现方向', '这周', '要点二', 'ORIG_MARK_2', "
+        "'https://example.invalid/2', '乙', '换方向'), "
+        f"('FAKE_phase1', 3, '{day(2)}', NULL, '后天的方向', NULL, '要点三', 'ORIG_MARK_3', NULL, '丙', '排到后天'), "
+        f"('FAKE_phase2', 1, '{day(-2)}', '{day(-1)}', '二号', '过期的这周', NULL, NULL, "
+        "'https://example.invalid/4', '丁', '第一版'), "
+        f"('FAKE_other', 1, '{day(-1)}', NULL, '别的项目', NULL, '要点五', 'ORIG_MARK_5', "
+        "'https://example.invalid/5', '戊', '第一版');")
+    sql("INSERT INTO autowriter.tv_project_map (tv_project_id, project_id) VALUES "
+        f"('FAKE_phase1', '{PID_S}'), ('FAKE_phase2', '{PID_S}');")
+
+    # f
+    sql("GRANT USAGE ON SCHEMA autowriter TO service_role;")
+    want_rows = f"FAKE_phase1|2|{day(3)}|现方向|这周|要点二\nFAKE_phase2|1|{day(-1)}|二号||"
+
+    def expect_summary(when: str) -> None:
+        ok, out = _try_sql(f"SELECT * FROM {fn}('{PID_S}');", "service_role")
+        if not ok or out != want_rows:
+            fail(f"{when}: service_role 调该得到两行 {want_rows!r}(当前版、本周方向过期是 NULL), 得到 {out!r}")
+        if "ORIG_MARK" in out or "example.invalid" in out:
+            fail(f"{when}: 回包里带出了原文或文档链接: {out!r}")
+
+    expect_summary("第一遍")
+
+    # g
+    ok, out = _try_sql(f"SELECT count(*) FROM {fn}('{PID_S2}');", "service_role")
+    if (ok, out) != (True, "0"):
+        fail(f"没对上 TV 代号的项目该回空, 得到 {(ok, out)!r}")
+    ok, out = _try_sql("SELECT count(*) FROM strategy.v_current;", "service_role")
+    if ok or "permission denied for schema strategy" not in out:
+        fail(f"service_role 直接读 strategy.v_current 该被拒(permission denied for schema strategy), 得到 {(ok, out)!r}")
+    # 别的角色建的: 给它读得到底表的权限和一条 policy(不然视图自己就报错或读出 0 行, 验不到守卫), 换属主以后函数该当没有
+    sql("DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aw_strategy_other') "
+        "THEN CREATE ROLE aw_strategy_other NOLOGIN; END IF; END $r$;")
+    sql("GRANT USAGE ON SCHEMA strategy TO aw_strategy_other; GRANT SELECT ON strategy.versions TO aw_strategy_other; "
+        "CREATE POLICY other_reads ON strategy.versions FOR SELECT TO aw_strategy_other USING (true);")
+    for obj in ("VIEW strategy.v_current", "SCHEMA strategy"):
+        sql(f"ALTER {obj} OWNER TO aw_strategy_other;")
+        got = _try_sql(f"SELECT count(*) FROM {fn}('{PID_S}');")
+        sql(f"ALTER {obj} OWNER TO CURRENT_USER;")
+        if got != (True, "0"):
+            fail(f"{obj} 换了属主以后该当没有、回空, 得到 {got!r}")
+    # 生产上的函数属主 postgres 不是 superuser: strategy 是别的角色建的、又没给它 USAGE 时, to_regclass 不回 NULL、
+    # 报 42501。本 harness 是 superuser 跑的, 看不到这一条, 借一个非 superuser 角色当一会儿函数属主
+    sql("DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aw_strategy_fn_owner') "
+        "THEN CREATE ROLE aw_strategy_fn_owner NOLOGIN; END IF; END $r$;")
+    sql(f"ALTER FUNCTION {fn}(uuid) OWNER TO aw_strategy_fn_owner; ALTER SCHEMA strategy OWNER TO aw_strategy_other;")
+    got = _try_sql(f"SELECT count(*) FROM {fn}('{PID_S}');")
+    sql(f"ALTER SCHEMA strategy OWNER TO CURRENT_USER; ALTER FUNCTION {fn}(uuid) OWNER TO CURRENT_USER; "
+        "DROP ROLE aw_strategy_fn_owner;")
+    if got != (True, "0"):
+        fail(f"函数属主不是 superuser、对别人建的 strategy 没有 USAGE 时该当没有、回空, 得到 {got!r}")
+    sql("DROP POLICY other_reads ON strategy.versions; DROP OWNED BY aw_strategy_other; DROP ROLE aw_strategy_other;")
+
+    # h
+    text = _shim((REPO / "migrations" / "026_strategy_current.sql").read_text(encoding="utf-8"))
+    run_sql_text(text, "026(有 strategy 替身)")
+    expect_summary("有替身时重跑 026 之后")
+
+    # h2: 函数不在、默认授权最坏时只跑 026(生产那条路)。删掉 026 里任何一句 REVOKE, 这里的 c 就红
+    dp = "ALTER DEFAULT PRIVILEGES IN SCHEMA autowriter {} EXECUTE ON FUNCTIONS {} anon, authenticated;"
+    sql(dp.format("GRANT", "TO"))
+    sql(f"DROP FUNCTION {fn}(uuid);")
+    run_sql_text(text, "026(函数不在、只跑 026)")
+    sql(dp.format("REVOKE", "FROM"))
+    for m in _strategy_exec_grants():
+        fail(f"函数不在时只跑 026 之后: {m}")
+    expect_summary("函数不在时只跑 026 之后")
+
+    # i
+    sql("DROP SCHEMA strategy CASCADE;")
+    sql(f"DELETE FROM autowriter.projects WHERE id IN ('{PID_S}', '{PID_S2}');")    # 级联带走 tv_project_map
+    if not bad:
+        print("  ✓ 026: 没有 strategy 时回空; 有时每个对上的代号一行、按 TV 的口径取当前版、本周方向过期是 NULL, "
+              "不带原文和文档链接; 只有 service_role 能调(只跑 026 时也是), 它直接读 strategy 被拒; 属主不对当没有; 重跑幂等")
     return bad
 
 
@@ -1778,6 +1994,9 @@ def _check_no_stale_overloads(baseline) -> int:
     sql(f"DROP DATABASE IF EXISTS {db};", db="postgres")
     sql(f"CREATE DATABASE {db};", db="postgres")
     run_sql_text(SHIMS, "Supabase shim(旧签名库)", db=db)
+    # 026: 基线里 deskcore_strategy_current 自己的 REVOKE 也要在这条路上起作用。先模拟最坏的默认授权
+    # (autowriter 里新建的函数默认给 anon / authenticated EXECUTE), 不然删掉基线里收它们的那两行也看不出来
+    sql("ALTER DEFAULT PRIVILEGES IN SCHEMA autowriter GRANT EXECUTE ON FUNCTIONS TO anon, authenticated;", db=db)
 
     # 造出历史签名。函数体无所谓, 这里问的只是"基线会不会把它清掉"。
     for fn, args, _why in LEGACY_SIGNATURES:
@@ -1799,6 +2018,9 @@ def _check_no_stale_overloads(baseline) -> int:
                   f"DROP FUNCTION IF EXISTS autowriter.{fn}({args});")
             bad += 1
     bad += _check_dedup_no_seqscan(db, "只跑基线的库")
+    for m in _strategy_exec_grants(db):
+        print(f"  [FAIL] 只跑基线的库(默认授权最坏): {m} —— 基线里 deskcore_strategy_current 的 REVOKE / GRANT 少了或写错了")
+        bad += 1
     if not bad:
         print("  ✓ 基线落在历史签名之上仍然只剩一个重载"
               "(CREATE OR REPLACE 换参数表不报错、只加重载, 所以必须自己 DROP)")

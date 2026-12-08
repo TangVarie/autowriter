@@ -81,6 +81,8 @@ _ALL_RPCS = {
     # 025: 改档位 / 撤销。照真函数的第一句: via 不是 page / chat 就报 22023(见 _rule_fn_guard)
     "deskcore_rule_set_state": lambda a: _rule_fn_guard(a),
     "deskcore_rule_undo": lambda a: _rule_fn_guard(a),
+    # 026: 写作台读 TV 的策略当前版(全零 UUID 对不上项目 → 空)
+    "deskcore_strategy_current": lambda a: [],
 }
 
 
@@ -165,6 +167,7 @@ def test_bare_001_db_reports_every_later_migration_missing():
         "017_tv_link_text_fp.sql",    # 撤回 TV 血缘的 RPC 不在 → 017 没跑
         "021_style_distillation_cas.sql",
         "025_rule_edits.sql",         # 改档位 / 撤销的两个函数不在 → 025 没跑
+        "026_strategy_current.sql",   # 读策略当前版的 RPC 不在 → 026 没跑
     ]
     st = _states(report)
     assert st["表 draft_fingerprints"] == "applied"      # 001 在
@@ -898,7 +901,7 @@ def test_025_applied_reads_only_ids_and_each_function_once():
 
 
 def test_025_missing_table_or_function_is_missing_not_error():
-    """生产库今天的形状(025 还没跑): 表和两个函数都报 missing、进「还缺这些迁移」, 不是 error。"""
+    """没跑 025 的库(12-08 之前的生产库)的形状: 表和两个函数都报 missing、进「还缺这些迁移」, 不是 error。"""
     gone = ('{"code":"PGRST205","message":"Could not find the table '
             "'autowriter.rule_edits' in the schema cache\"}")
     bare = {k: v for k, v in _ALL_RPCS.items() if k not in core._MIGRATION_025_RPC_ARGS}

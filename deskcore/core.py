@@ -7907,6 +7907,9 @@ MIGRATION_025_PROBE_SQL = (
     "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
     "and tgname in ('rule_edits_append_only','rule_edits_no_truncate');"
 )
+# 026 建 deskcore_strategy_current(写作台读 TV 的 strategy.v_current, 只回摘要)。RPC 探得到: 全零的 UUID 对不上
+# 任何项目, 回空, 不写东西。TV 那份没跑时它也回空 —— 那要看 TV 那边, 这条只说 026 跑没跑。
+MIGRATION_STRATEGY_CURRENT = "026_strategy_current.sql"
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
@@ -8394,6 +8397,11 @@ def migration_state(client) -> dict:
     _add(MIGRATION_RULE_EDITS, "rule_edits 只追加的两个触发器(ALWAYS)", "unprobeable",
          "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A、fn_ok 都是 true): " + MIGRATION_025_PROBE_SQL,
          "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的、能不能撤就不可信了。今天没有代码写它, 写手不受影响")
+
+    # ── 026: 写作台读 TV 的策略当前版(只回摘要) ──
+    state, note = _probe_ok(lambda: client.rpc("deskcore_strategy_current", {"_project_id": _PROBE_NIL_UUID}).execute())
+    _add(MIGRATION_STRATEGY_CURRENT, "deskcore_strategy_current", state, note,
+         "可降级: 今天没有调用方(规定页和简报读它是后面的 PR); 缺了只是写作台读不到策略版本")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
