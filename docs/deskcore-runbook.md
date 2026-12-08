@@ -330,7 +330,7 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 跑完核（只读，一行）：
 
 ```sql
-select p.prosecdef, p.proconfig, p.proowner::regrole as fn_owner,
+select p.prosecdef, p.proconfig, p.proowner::regrole as fn_owner, p.proacl,
        has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role_exec,
        has_function_privilege('anon', p.oid, 'EXECUTE') as anon_exec,
        has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated_exec,
@@ -342,7 +342,7 @@ from pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where n.nspname = 'autowriter' and p.proname = 'deskcore_strategy_current';
 ```
 
-该是 `t`、`{search_path=pg_catalog}`、`postgres`、`t`、`f`、`f`、`f`、`postgres`、`postgres`、`f`（`public_exec` 是 `f` 说明 026 自己那句 `REVOKE ... FROM PUBLIC` 起了作用：生产上函数是 026 第一次建的，不像 CI 里先由基线建）。三个属主（函数、`strategy`、`v_current`）不是同一个角色时函数一直返回空（守卫当 strategy 不存在）：用 `postgres` 重跑属主不对的那一份。`doctor` 里「deskcore_strategy_current」applied。
+该是 `t`、`{search_path=pg_catalog}`、`postgres`、`{postgres=X/postgres,service_role=X/postgres}`、`t`、`f`、`f`、`f`、`postgres`、`postgres`、`f`（`public_exec` 是 `f` 说明 026 自己那句 `REVOKE ... FROM PUBLIC` 起了作用：生产上函数是 026 第一次建的，不像 CI 里先由基线建）。三个属主（函数、`strategy`、`v_current`）不是同一个角色时函数一直返回空（守卫当 strategy 不存在）：用 `postgres` 重跑属主不对的那一份。`doctor` 里「deskcore_strategy_current」applied。
 
 跑完把日期和上面那一行读数记在这一节（TV 那份自己的核对读数记在 TV 的台账），免得以后只有清单、没有读数。
 
@@ -354,7 +354,7 @@ where n.nspname = 'autowriter' and p.proname = 'deskcore_strategy_current';
 
 建表 `autowriter.rule_edits`（规则的每次改动一行；只追加：改、删、清空由两个开成 `ALWAYS` 的触发器挡，只随项目级联删）和两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`（改档位、撤销一次，真改了才记一行）。都只授 `service_role`，表开 RLS、不建 policy。今天没有代码用它，写手不受影响。为什么、以后怎么用、错误码都在文件头，`docs/deskcore.md` §4.1.1 那一条是摘要。
 
-**怎么跑的。** 12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版（`postgres` 身份，整份文件一次跑完），跑完按下面只读核过：四句的读数都和那里写的一样，表里 0 行，目录里的形状和本地库一致。不依赖 024，先于 024 跑也行。跑之前看的几样（长事务、谁对 schema 有 CREATE）和跑完的逐行对照写在文件头。
+**怎么跑的。** 12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版（`postgres` 身份，整份文件一次跑完），跑完按下面「跑过没有」那四句只读核过，读数都和那里写的一样，表里 0 行，目录里的形状和本地库一致。不依赖 024，先于 024 跑也行。跑之前看的几样（长事务、谁对 schema 有 CREATE）和跑完的逐行对照写在文件头。
 
 **跑过没有**（只读。第一句 `true`；第二句是两个函数和触发器函数，三行，`service_role` 都是 `true`、`clients` 都是 `false`；第三句两行，`tgenabled` 都是 `A`、`fn_ok` 都是 `true`；第四句一行，`rls` 是 `true`、`policies` 是 0、`service_role` 是 `true`、`clients` 是 `false`）：
 

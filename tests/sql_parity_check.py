@@ -929,7 +929,8 @@ def _check_tv_clear_lineage() -> int:
 
 
 # TV schemas/strategy_v1.sql 原文; TV 改了当前版的口径要跟着改这里(同 _TV_VANISHED_VIEW 的规矩: 不然这里验的是
-# 一个生产库上已经不存在的口径)。
+# 一个生产库上已经不存在的口径)。照抄自 truth-vault 仓 main 上的 schemas/strategy_v1.sql, 这个文件最后一次改是
+# 063c3c4(2026-12-08)。核有没有漂: 在 truth-vault 里 git diff 063c3c4 main -- schemas/strategy_v1.sql, 没输出就是没变。
 _TV_STRATEGY_CURRENT_VIEW = """
 CREATE OR REPLACE VIEW strategy.v_current AS
 SELECT DISTINCT ON (v.project_code)
@@ -986,7 +987,8 @@ def _check_strategy_current() -> int:
       e/f. 以 service_role 调: 每个对上的代号一行, 当前版按 TV 的口径(还没生效的不算、本周方向过期是 NULL),
          没有原文和链接;
       g. 没对上的项目回空; service_role 直接读 strategy.v_current 被拒(只有这个函数一条路);
-         strategy 或 v_current 换了属主就当没有(顺序反了时别人抢先建的同名视图不读);
+         strategy 或 v_current 换了属主就当没有(顺序反了时别人抢先建的同名视图不读); 函数属主不是 superuser、
+         对别人建的 strategy 没有 USAGE 时也是回空, 不报错;
       h. 有替身时重跑 026 不报错, 结果不变;
       h2. 026 自己的 REVOKE / GRANT: 上面几遍里函数都是基线先建的, CREATE OR REPLACE 沿用基线那份 ACL, 026 的授权行
          一次也没单独起过作用; 生产上却是函数还不在时只跑 026。照那条路走一遍(先模拟 autowriter 里新建函数默认就给
@@ -1096,6 +1098,16 @@ def _check_strategy_current() -> int:
         sql(f"ALTER {obj} OWNER TO CURRENT_USER;")
         if got != (True, "0"):
             fail(f"{obj} 换了属主以后该当没有、回空, 得到 {got!r}")
+    # 生产上的函数属主 postgres 不是 superuser: strategy 是别的角色建的、又没给它 USAGE 时, to_regclass 不回 NULL、
+    # 报 42501。本 harness 是 superuser 跑的, 看不到这一条, 借一个非 superuser 角色当一会儿函数属主
+    sql("DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aw_strategy_fn_owner') "
+        "THEN CREATE ROLE aw_strategy_fn_owner NOLOGIN; END IF; END $r$;")
+    sql(f"ALTER FUNCTION {fn}(uuid) OWNER TO aw_strategy_fn_owner; ALTER SCHEMA strategy OWNER TO aw_strategy_other;")
+    got = _try_sql(f"SELECT count(*) FROM {fn}('{PID_S}');")
+    sql(f"ALTER SCHEMA strategy OWNER TO CURRENT_USER; ALTER FUNCTION {fn}(uuid) OWNER TO CURRENT_USER; "
+        "DROP ROLE aw_strategy_fn_owner;")
+    if got != (True, "0"):
+        fail(f"函数属主不是 superuser、对别人建的 strategy 没有 USAGE 时该当没有、回空, 得到 {got!r}")
     sql("DROP POLICY other_reads ON strategy.versions; DROP OWNED BY aw_strategy_other; DROP ROLE aw_strategy_other;")
 
     # h

@@ -901,7 +901,7 @@ def test_025_applied_reads_only_ids_and_each_function_once():
 
 
 def test_025_missing_table_or_function_is_missing_not_error():
-    """生产库今天的形状(025 还没跑): 表和两个函数都报 missing、进「还缺这些迁移」, 不是 error。"""
+    """没跑 025 的库(12-08 之前的生产库)的形状: 表和两个函数都报 missing、进「还缺这些迁移」, 不是 error。"""
     gone = ('{"code":"PGRST205","message":"Could not find the table '
             "'autowriter.rule_edits' in the schema cache\"}")
     bare = {k: v for k, v in _ALL_RPCS.items() if k not in core._MIGRATION_025_RPC_ARGS}

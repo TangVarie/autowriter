@@ -55,6 +55,17 @@ SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
 BEGIN
+    -- 先只查目录看 strategy 是不是本函数的属主建的(current_user 在这里就是属主), 不是就当没有。得在 to_regclass
+    -- 前面: 属主不是 superuser、对别人建的 strategy 没有 USAGE 时, to_regclass 不回 NULL, 直接报 42501
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_namespace n
+          JOIN pg_catalog.pg_roles r ON r.rolname = current_user
+         WHERE n.nspname = 'strategy'
+           AND n.nspowner = r.oid
+    ) THEN
+        RETURN;
+    END IF;
     IF to_regclass('strategy.v_current') IS NULL THEN
         RETURN;
     END IF;
