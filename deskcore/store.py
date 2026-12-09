@@ -662,6 +662,53 @@ def versions_with_answers(sb, version_ids: list[str], *, run_tag: str) -> set[st
     return have
 
 
+# ── 「本项目的规定」那一页的「近 30 天查了几篇、守住几篇」(2026-12-09, core.rules_page_data) ──────────────────────────────
+# check_rules 每篇稿子问的规则题, 答案由 Jev 落在 TV 账本(judge_client.build_rules_request: subject_type = aw_version,
+# subject_id = versions.id, run_tag = shadow-rules, question_id = 编译出来的题号)。每条规则一题一行, 只这一处有逐条的结果:
+# 代码查的(score_drafts 的人设 check、check_rules 跑的编译出来的 code)只在 batch_metrics 里留条数, 没有哪条规则。
+# 两次读, 都按 id 分块 + 翻页, 不按规则一条一条问: 账本按题号(有索引 idx_tv_nfa_question)读近 30 天的行, 再把这些行的版本
+# 拿回写作台核一次是不是这个项目的(global 规则在别的项目上也查)。
+RULE_USAGE_QID_CHUNK = 100
+
+
+def rule_answers_since(sb, question_ids, since: str, *, run_tag: str, subject_type: str,
+                       max_rows: int) -> list[dict] | None:
+    """这几道规则题 ``since``(含)以来在 TV 账本里的答案行: ``subject_id, question_id, answer, prob, invalid_reason,
+    extracted_at``。不取 evidence(稿子原文片段)。行数过了 ``max_rows`` 回 None —— 读不全就当没读到, 不拿截了一半的数充数。
+    **读挂了上抛**(调用方自己兜)。"""
+    out: list[dict] = []
+    qids = sorted({str(q) for q in (question_ids or ()) if q})
+    for chunk in db._in_chunks(qids, RULE_USAGE_QID_CHUNK):
+        for page in _paged_iter(lambda off, lim, _c=chunk: (
+                sb.schema("truth_vault").table("note_feature_answers")
+                .select("subject_id, question_id, answer, prob, invalid_reason, extracted_at")
+                .eq("subject_type", subject_type).eq("run_tag", run_tag)
+                .in_("question_id", _c).gte("extracted_at", since)
+                # subject_type / run_tag 钉死了, 剩下这四列就是主键: 排序唯一, 翻页不漏不重
+                .order("subject_id").order("question_id").order("question_version").order("extractor")
+                .range(off, off + lim - 1))):
+            out += page
+            if len(out) > max_rows:
+                return None
+    return out
+
+
+def version_items_in_project(sb, project_id: str, version_ids) -> dict[str, dict]:
+    """这几版里属于这个项目的: ``{版本 id: {"item_id", "created_at"}}``(归属同 versions_in_project: items!inner →
+    batches!inner 再 .eq 上 project_id)。只取 id 和时间, 不取标题正文。调用方先把不是 UUID 的挑掉。**读挂了上抛**。"""
+    out: dict[str, dict] = {}
+    for chunk in db._in_chunks(list(dict.fromkeys(str(v) for v in version_ids if v)), 100):
+        res = (sb.table("versions")
+                 .select("id, item_id, created_at, items!inner(id, batches!inner(project_id))")
+                 .in_("id", chunk)
+                 .eq("items.batches.project_id", project_id)
+                 .execute())
+        for v in (res.data or []):
+            if (v.get("items") or {}).get("id") and v.get("item_id"):
+                out[str(v["id"])] = {"item_id": str(v["item_id"]), "created_at": v.get("created_at")}
+    return out
+
+
 def update_memory_fields(sb, memory_id: str, fields: dict) -> dict | None:
     """就地改一条规则的状态字段。返回改完之后**库里的**那一行。
 

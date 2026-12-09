@@ -3,8 +3,9 @@
 钉住:
   1. 令牌: 项目级的和按批的是两种, 互相冒充不了(哪怕一样长); 过期、被改、钥匙不对都是 None; 有效期不长于按批的那种;
      回包里那一句万一跟着稿子存回来, 认页面链接的那段正则同样把它拿掉;
-  2. 页面: 四块都在(硬约束 / 软规则、交付稿的话题连最近的改动、评论、项目基线); 库里来的每一个字都转义; 没有脚本、表单、
-     按钮、链接, 不向外发请求; 每条规则带一句整句可选中的话; 没记过原话的写「当时没有记」;
+  2. 页面: 四块都在(硬约束 / 软规则、交付稿的话题连最近的改动、评论、项目总要求 —— 12-09 前叫「项目基线」); 库里来的每一个字
+     都转义; 没有脚本、表单、按钮、链接, 不向外发请求; 每条本项目的规则带一句整句可选中的话(所有项目通用的不带, 写要改找
+     负责人); 没记过原话的写「当时没有记」(每条下面「用没用上」那一行另在 tests/test_rules_page_use.py);
   3. 读库那一步: 只有这一个项目的东西(别的项目的规则、话题、基线, 别人名下的 global 规则都不在); 状态和 my_rules 一个判法;
      基线先打码再截; 模板坏了页面照样出; 只读不写;
   4. 路由: 还是只有 ``GET /v/<一段>`` 不带钥匙; 拿项目的 id 签成按批的令牌(或者反过来)打不开; 过期、关了总开关是同一张
@@ -194,9 +195,10 @@ def _full_db() -> FakeClient:
 def test_the_page_has_all_four_blocks():
     out = _html(_full_db())
     words = _words(out)
-    for must in ("本项目的规定", "硬约束(2 条)", "软规则(4 条)", "交付稿的话题", "评论", "项目基线", "示例项目甲-产品向",
+    for must in ("本项目的规定", "硬约束(2 条)", "软规则(4 条)", "交付稿的话题", "评论", "项目总要求", "示例项目甲-产品向",
                  "只能看, 不能在这里改"):
         assert must in words, must
+    assert "项目基线" not in words, "12-09 改名: 那是建项目时写的总要求, 不是一条规则"
     # 规则: 原文、状态、方向、范围、录入日期、原话
     for must in ("合成硬约束：不写医疗功效", "生效中", "方向不符", "试用", "已停用(到 1 月 5 日)", "方向: 流量向", "方向: 通用",
                  "只管本项目", "所有项目通用", "2026 年 11 月 1 日录入", "以后都别写功效"):
@@ -212,7 +214,7 @@ def test_the_page_has_all_four_blocks():
     for must in ("提到品牌的最多 60%", "至少 20% 是中性评论", "至少 30% 是 12 字以内的一句话短评",
                  "每篇笔记配 1~3 条评论, 每条都要提到「示例牌」里的一个"):
         assert must in words, must
-    # 基线: 多少字、开头一段, 后面的不露
+    # 总要求: 多少字、开头一段, 后面的不露(全文要等后面那一步)
     assert "示例项目甲的整体要求第一段, 写给新来的同事看。…" in words and "第二段不该出现在页面上" not in out
     assert f"共 {len(''.join(BASELINE.split()))} 字" in words
 
@@ -229,10 +231,13 @@ def test_each_rule_carries_one_sentence_to_paste_back_and_it_is_selectable_whole
     db = _full_db()
     doc = _Doc(_html(db))
     says = [text for tag, text in doc.text if tag == "p" and text.startswith(("停用这条规则", "恢复这条规则", "让这条规则生效"))]
-    assert len([a for _t, a in doc.tags if a.get("class") == "say"]) == len(says) == 6
-    assert says == ["停用这条规则(编号 00000006): 「所有项目通用的硬约束」", "停用这条规则(编号 00000001): 「合成硬约束：不写医疗功效」",
+    assert len([a for _t, a in doc.tags if a.get("class") == "say"]) == len(says) == 5
+    # 所有项目通用的那条(编号 00000006)不带: 贴回去停的是所有项目的(12-09), 写要改找负责人
+    assert says == ["停用这条规则(编号 00000001): 「合成硬约束：不写医疗功效」",
                     "停用这条规则(编号 00000002): 「合成软规则甲」", "停用这条规则(编号 00000003): 「另一个方向的规则」",
                     "让这条规则生效(编号 00000004): 「试用档的规则」", "恢复这条规则(编号 00000005): 「停着的规则」"]
+    asks = [text for tag, text in doc.text if tag == "p" and text == viewpage.GLOBAL_RULE_NOTE]
+    assert asks == ["所有项目通用, 要改找负责人。"]
     css = _html(db).split("<style", 1)[1].split("</style>", 1)[0]
     say_rule = next(r for r in css.split("}") if r.strip().startswith(".say{"))
     assert "user-select:all" in say_rule and "-webkit-user-select:all" in say_rule
@@ -336,7 +341,8 @@ def test_only_this_project_is_on_the_page():
     assert "乙项目的规则不该在这" in plain and "甲项目自己的规则" not in plain and "甲固定" not in plain
     assert "示例项目甲的整体要求" not in plain
     touched = {(c["table"], c["op"]) for c in db.calls}
-    assert touched == {("projects", "select"), ("memories", "select")}, "只读, 只碰这两张表"
+    # 只读。12-09 起多读两样(「用没用上」): 规则编译结果、规则池(还是 memories); 这几条规则一条都没编出题, 账本不用读
+    assert touched == {("projects", "select"), ("memories", "select"), ("rule_compiles", "select")}
     asked = [f for c in db.calls if c["table"] == "projects" for f in c["filters"]]
     assert all(f == ("eq", "id", PROJ) or f == ("eq", "id", PROJ_PLAIN) for f in asked), "项目只按这一个 id 读"
 
@@ -569,7 +575,7 @@ def test_the_link_from_my_rules_opens_the_page_end_to_end(http, db):
     path = out["page"]["url"][len(BASE):]
     r = http.get(path)
     assert r.status_code == 200 and "合成硬约束：不写医疗功效" in r.text
-    first = out["rules"][0]
+    first = next(e for e in out["rules"] if e["scope"] != "global")       # 所有项目通用的不带那一句(12-09)
     assert f"(编号 {first['memory_id'][:8]})" in r.text, "页面上那一句的编号在台账里找得到"
 
 

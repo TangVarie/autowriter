@@ -545,11 +545,15 @@ def render(page: dict, nonce: str | None = None) -> str:
 # ══════════════════════════════════════════════════════════════════════
 # 写手 12-02: 「最初那版写作台有一个入口, 我可以看到我这个项目的硬性规定是哪些。现在这些规定它自己知道, 但是它什么时候录
 # 进去的、通过什么内容录进去的, 我不是特别知道 …… 最好是我问一句话, 它给我一个网页。」
-# 写手眼里的「硬性规定」分在四处, 一页上都列: 规则(memories)、交付模板的话题、评论配比、项目基线。只列规则会误导 ——
-# 11-27 有个项目就是规则停了、模板里的固定话题照出。数据由 core.rules_page_data 读库拼好, 这里只管排版和转义。
+# 写手眼里的「硬性规定」分在四处, 一页上都列: 规则(memories)、交付模板的话题、评论配比、项目总要求(12-09 前叫「项目基线」:
+# 那是负责人建项目时写的整体要求, 不是一条规则)。只列规则会误导 —— 11-27 有个项目就是规则停了、模板里的固定话题照出。
+# 数据由 core.rules_page_data 读库拼好, 这里只管排版和转义。
+#   · 每条规则下面一行「用没用上」(2026-12-09, _use_bits): 下一批会不会带上、近 30 天查了几篇守住几篇、一共被记过几次。
+#     这几样怎么算、哪几种照实写「这条查不到」、读不到写「这次没读到」见 core._rules_page_use 上面那段; 这里只把代号换成字。
 #   · 只读: 没有表单、没有按钮、没有脚本。每条规则下面那一句(「停用这条规则(编号 …): …」)是给写手复制回对话里的, 由写手
 #     那边的模型用现有的工具照做; 那一句整句一点就选中(user-select:all), 不靠脚本。
-#   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、基线开头)都过 _e。
+#   · 所有项目通用的规则(global)不带那一句(复制回去停的是所有项目的), 写「所有项目通用, 要改找负责人」。
+#   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、总要求开头)都过 _e。
 _RULES_CSS = _CSS + """
 .rules .blk{margin-top:18px;padding:20px 24px 8px}
 .rules h2{margin:0 0 4px}
@@ -566,16 +570,32 @@ _RULES_CSS = _CSS + """
 .said b,.kv b{margin-right:8px;font-weight:600}
 .ask{margin:10px 0 4px;color:var(--faint);font-size:13px}
 .say{margin:0;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:6px;font-size:14px;-webkit-user-select:all;user-select:all}
+.use{margin:8px 0 0;color:var(--sub);font-size:14px}
+.use b{margin-right:8px;font-weight:600;color:var(--text)}
 .kv,.log{margin:0 0 12px;padding:0;list-style:none}
 .kv li{padding:5px 0}
 .log li{padding:3px 0;color:var(--sub);font-size:14px}
 @media (max-width:820px){.rules .blk{padding:16px 16px 4px}}
 """.rstrip()
 
-_RULE_STATE_HINT = ("生效中: 每次写稿都带着。方向不符: 是另一个方向(产品向 / 流量向)的规则, 这个项目不用。"
+_RULE_STATE_HINT = ("生效中: 每次写稿都带着。方向不符: 标的是另一个方向(产品向 / 流量向), 管的是卡上标了那种贴的稿, 不算没用。"
                     "试用: 还没生效。已停用: 现在停着, 到期自动恢复。")
 _RULE_SCOPES = {"global": "所有项目通用", "project": "只管本项目"}
 SAID_MISSING = "当时没有记"
+GLOBAL_RULE_NOTE = "所有项目通用, 要改找负责人。"
+
+# 「用没用上」那一行(core._rules_page_use 的代号 → 字)
+USE_NEXT = {"carried": "下一批会带上", "squeezed": "现在挤不进去", "other": "只管另一种贴",
+            "other_squeezed": "只管另一种贴, 现在挤不进去", "off": "现在不生效, 下一批不带"}
+USE_UNREAD = "这次没读到"
+USE_NONE = "这条查不到"
+USE_NONE_WHY = {"code": "代码查的, 不留每条的结果", "comments": "只看评论或话题, 不送去查",
+                "not_checkable": "稿子本身查不了, 比如流程、交付", "uncompiled": "还没编成查稿的题",
+                "not_connected": "这个项目没接查稿"}
+USE_HINT = ("每条规则下面那一行「用没用上」: 下一批会不会带上, 照写作台挑规则的同一套算(硬约束每批都带; 软规则通用的、本项目的"
+            "各最多 {cap} 条, 排不进的写「现在挤不进去」; 「只管另一种贴」的只管卡上标了另一种贴的稿, 不算没用)。"
+            "按这批写什么还会再筛一道, 这里没算。查了几篇只数这个项目近 {days} 天(北京时间)的稿子: 一篇改过几版的按最后查的那一版算, "
+            "规则改过字的从改完那次算起; 代码查的、只看评论或话题的、项目没接查稿的, 写「这条查不到」。")
 
 
 def _day(value) -> str:
@@ -588,7 +608,7 @@ def _hashtags(tags) -> str:
     return " ".join("#" + t for t in shown) if shown else "没有"
 
 
-def _rule_html(r: dict) -> str:
+def _rule_html(r: dict, days: int = 30) -> str:
     state = str(r.get("state") or "").strip()
     until = _beijing(r.get("muted_until")) if state == "已停用" else None
     day = _day(r.get("created_at"))
@@ -602,17 +622,39 @@ def _rule_html(r: dict) -> str:
            "".join(f"<span class=\"chip{' on' if on else ''}\">{_e(text)}</span>" for text, on in marks if text.strip()),
            "</div><div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in lines) + "</div>",
            f"<p class=\"said\"><b>录入时的原话</b>{_e(said or SAID_MISSING)}</p>"]
+    use = r.get("use")
+    if isinstance(use, dict):
+        out.append(f"<p class=\"use\"><b>用没用上</b>{_e('; '.join(_use_bits(use, days)))}</p>")
     copy = str(r.get("copy") or "").strip()
-    if copy:
+    if str(r.get("scope") or "") == "global":
+        out.append(f"<p class=\"ask\">{_e(GLOBAL_RULE_NOTE)}</p>")
+    elif copy:
         out.append("<p class=\"ask\">要改它, 把下面这一句复制回写作台的对话里:</p>"
                    f"<p class=\"say\">{_e(copy)}</p>")
     out.append("</article>")
     return "".join(out)
 
 
-def _rules_block(title: str, hint: str, rules: list[dict]) -> str:
+def _use_bits(use: dict, days: int) -> list[str]:
+    """「用没用上」那一行的几段: 下一批带不带、近 N 天查了几篇守住几篇、一共被记过几次。读不到的那一段写「这次没读到」。"""
+    bits = [USE_NEXT.get(str(use.get("next") or "")) or f"下一批带不带: {USE_UNREAD}"]
+    check = use.get("check") if isinstance(use.get("check"), dict) else {}
+    if isinstance(check.get("checked"), int) and isinstance(check.get("held"), int):
+        bits.append(f"近 {days} 天查了 {check['checked']} 篇、守住 {check['held']} 篇")
+    elif check.get("none"):
+        why = USE_NONE_WHY.get(str(check["none"]))
+        bits.append(USE_NONE + (f"({why})" if why else ""))
+    else:
+        bits.append(f"近 {days} 天查了几篇: {USE_UNREAD}")
+    times = use.get("times")
+    if isinstance(times, int) and not isinstance(times, bool) and times > 0:
+        bits.append(f"一共被记过 {times} 次")
+    return bits
+
+
+def _rules_block(title: str, hint: str, rules: list[dict], days: int = 30) -> str:
     return (f"<section class=\"sheet blk\"><h2>{_e(title)}({len(rules)} 条)</h2><p class=\"hint\">{_e(hint)}</p>"
-            + ("".join(_rule_html(r) for r in rules) if rules else "<p class=\"empty\">现在没有。</p>") + "</section>")
+            + ("".join(_rule_html(r, days) for r in rules) if rules else "<p class=\"empty\">现在没有。</p>") + "</section>")
 
 
 def _tags_block(tags) -> str:
@@ -663,18 +705,23 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     comments = [str(x) for x in page.get("comments") or [] if str(x).strip()]
     base = page.get("baseline") if isinstance(page.get("baseline"), dict) else {}
     chars = int(base.get("chars") or 0)
+    use = page.get("use") if isinstance(page.get("use"), dict) else {}
+    days = int(use.get("days") or 30)
+    # 「用没用上」怎么算, 整页说一次(只在有规则带着这一行时说)
+    use_hint = (f"<p class=\"hint\">{_e(USE_HINT.format(cap=int(use.get('cap') or 0), days=days))}</p>"
+                if use and any(isinstance(r.get("use"), dict) for r in rules) else "")
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
-            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>",
-            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard),
-            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft),
+            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>" + use_hint,
+            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days),
+            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days),
             _tags_block(page.get("tags")),
             "<section class=\"sheet blk\"><h2>评论</h2>"
             + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
                else "<p class=\"empty\">这个项目没有另外定评论的条数和配比。</p>")
             + "<p class=\"hint\">要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。</p></section>",
-            "<section class=\"sheet blk\"><h2>项目基线</h2>"
-            "<p class=\"hint\">负责人建项目时写下的整体要求, 每次写稿都带着; 要改找负责人。</p>"
+            "<section class=\"sheet blk\"><h2>项目总要求</h2>"
+            "<p class=\"hint\">负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着; 要改找负责人。</p>"
             + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
                f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
                else "<p class=\"empty\">没有内容。</p>") + "</section>",
