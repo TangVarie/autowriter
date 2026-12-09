@@ -250,7 +250,8 @@ def projects_with_brand(sb, *, owner_id: str, brand: str) -> list[dict]:
 def shared_memories(sb, project_id: str,
                     user_id: str | None = None, *,
                     rule_kinds: tuple[str, ...] | None = None,
-                    vectors: bool = True) -> tuple[list[dict], list[dict]]:
+                    vectors: bool = True,
+                    stop=None) -> tuple[list[dict], list[dict]]:
     """项目的 confirmed 规则。
 
     返回 (hard, soft)。muted_until 未到期的过滤掉(用户临时静音一条规则而不删)。
@@ -263,6 +264,9 @@ def shared_memories(sb, project_id: str,
     取**同一个池子**(retire / mute 之后代码检查跟着停; 方向闸由调用方再过一遍, 同简报), 但不要向量 —— 那是每次存档
     都多拉几百 KB(一条 768 维)。
     给了就在服务端按 rule_kind 收窄、不取 embedding; 生产库目前一条带 check 的都没有, 这次查询几乎是空的。
+
+    ``stop``(「本项目的规定」那一页用, 2026-12-09): 每翻一页之前问一句, 到点了抛 TimeoutError(见 _halt), 不再发下一页、
+    也不再去读 global 那一份。简报、编译、查稿都不传, 照旧读全。
 
     ⚠️ 【故意不吞异常】。这里读的是项目的强制合规规则(禁词/必含话术/绝对不能
     提的内容)。查询失败若降级成空列表, build_writing_brief 会返回一个 p0 为空、
@@ -294,7 +298,7 @@ def shared_memories(sb, project_id: str,
                    .or_("memory_type.is.null,memory_type.eq.rule")
                    .order("created_at").order("id")
                    .range(off, off + lim - 1)
-        ))
+        ), stop=stop)
         return [r for r in rows if db._is_rule_memory(r)]
 
     # embedding: 给 memory.filter_soft_by_relevance 用。
@@ -1467,7 +1471,7 @@ def version_layers(sb, project_id: str, version_ids) -> dict[str, str] | None:
 PAGE = 1000        # PostgREST 默认 max-rows, 见下方说明
 
 
-def _paged(build, *, page: int = PAGE, hard_cap: int | None = None) -> list[dict]:
+def _paged(build, *, page: int = PAGE, hard_cap: int | None = None, stop=None) -> list[dict]:
     """按 offset 翻页拉全一个查询的结果(审计 COR-005 / COR-006)。
 
     ``build(offset, limit)`` 必须**每次从 sb.table(...) 重新构造** query ——
@@ -1484,11 +1488,12 @@ def _paged(build, *, page: int = PAGE, hard_cap: int | None = None) -> list[dict
     漏掉中间那一段。
 
     ``hard_cap`` 非空时最多取这么多行(调用方的上界), 到顶即停。
+    ``stop`` 非空时每发一页之前问一句, 回真就抛 TimeoutError(见 _halt), 不发这一页。
     """
-    return [r for pg in _paged_iter(build, page=page, hard_cap=hard_cap) for r in pg]
+    return [r for pg in _paged_iter(build, page=page, hard_cap=hard_cap, stop=stop) for r in pg]
 
 
-def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None):
+def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None, stop=None):
     """``_paged`` 的生成器形态: 逐页 yield, 调用方处理完一页就能让它被回收。
 
     审计 ROB-011: 回填原来先把【全部】历史成稿(全文 + 768 维向量)攒成一个列表
@@ -1502,6 +1507,7 @@ def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None):
         want = page if hard_cap is None else min(page, hard_cap - taken)
         if want <= 0:
             return
+        _halt(stop)
         rows = build(offset, want).execute().data or []
         if not rows:
             return

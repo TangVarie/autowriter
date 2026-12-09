@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -626,6 +627,43 @@ def test_a_slow_read_never_holds_the_page_past_its_deadline_and_nothing_after_it
     later = _READ_ORDER[_READ_ORDER.index(slow) + 1:]
     assert not [c for c in db.calls if c["table"] in later], f"{slow} 卡住之后还接着读了"
     assert sum(1 for c in db.calls if c["table"] == slow) == 1, "卡住的那次回来之后不再翻下一页"
+
+
+class _SlowPool(FakeClient):
+    """「用没用上」的工作线程第一次读规则池(memories)时卡 ``delay`` 秒; 台账那一次(主线程)照常。请求一发出就记下。"""
+
+    def __init__(self, *, delay: float, **kw):
+        super().__init__(**kw)
+        self.delay, self.stalled, self.pool_reads = delay, False, 0
+
+    def _execute(self, q):
+        res = super()._execute(q)
+        if q.table_name == "memories" and threading.current_thread().name.startswith("rules-page-use"):
+            self.pool_reads += 1
+            if not self.stalled:
+                self.stalled = True
+                time.sleep(self.delay)
+        return res
+
+
+def test_a_slow_rule_pool_read_sends_nothing_after_the_deadline(monkeypatch):
+    """规则池那一次读卡住(Codex on aw#201): 页面到截止就出, 下一批带不带写「这次没读到」; 卡住的那次回来之后池子不再翻
+    下一页、也不再去读 global 那一份, 后面的读一次都不发 —— 不在路由的并发额度之外攒后台读。"""
+    monkeypatch.setattr(core, "RULES_PAGE_USE_BUDGET_SEC", 0.4)
+    db = checks_client(make=_SlowPool, delay=1.0, max_rows=2)    # 每页最多 2 行: 不停的话池子要翻好几页
+    t0 = time.monotonic()
+    got = uses(db)
+    assert time.monotonic() - t0 < 0.9, "到截止就出页"
+    assert got[R_A["content"]]["next"] == "unread"
+    time.sleep(1.3)                                     # 放下的那个线程手上那一次读回来
+    assert db.pool_reads == 1, "卡住的那次回来之后不再翻下一页"
+    assert not [c for c in db.calls if c["table"] in _READ_ORDER], "池子卡住之后还接着读了"
+
+
+def test_the_rule_pool_still_reads_every_page_when_there_is_time():
+    """有时间的时候 stop 不碍事: 每页 2 行照样翻完, 结果和不钳位一样。"""
+    assert ({c: u["next"] for c, u in uses(checks_client(max_rows=2)).items()}
+            == {c: u["next"] for c, u in uses(checks_client()).items()})
 
 
 def test_the_deadline_the_route_gives_cuts_the_usage_reads_short():

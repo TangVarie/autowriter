@@ -10029,12 +10029,12 @@ RULES_PAGE_USE_MAX_ROWS = 20000                     # 账本行数过了这个�
 RULES_PAGE_USE_MAX_VERSIONS = 5000                  # 这个项目那段时间建的版本(见上)过了这个也当没读到
 
 
-def _rules_page_next(client, project: dict, owner: str) -> dict[str, str]:
+def _rules_page_next(client, project: dict, owner: str, *, stop=None) -> dict[str, str]:
     """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed}``。池子里没有的(试用、停用着的)不在里面,
     _rules_page_use 另记 off / muted。
     池子和挑法都同简报: store.shared_memories(这个项目 + owner 名下的 global) → select_soft_rules(不带 tactic、不带要写的内容,
-    方向按项目名判)。读挂了上抛。"""
-    hard, soft = store.shared_memories(client, str(project["id"]), str(owner), vectors=False)
+    方向按项目名判)。读挂了上抛; ``stop`` 传给池子的每一次翻页(到点了不再发下一页, 抛 TimeoutError)。"""
+    hard, soft = store.shared_memories(client, str(project["id"]), str(owner), vectors=False, stop=stop)
     picked, other, dropped = select_soft_rules(soft, direction=detect_direction(project.get("name") or ""))
     out: dict[str, str] = {}
     # 后面的盖前面的: 池子里的软规则先都算挤不进去, 再按挑出来的改。硬约束每批都带(标了另一个方向的也带, 简报 P0 里注明只管
@@ -10237,7 +10237,7 @@ def _rules_page_use(client, project: dict, owner: str, rows: list[dict], deadlin
         if stop():
             return
         try:
-            box["next"] = _rules_page_next(client, project, owner)
+            box["next"] = _rules_page_next(client, project, owner, stop=stop)
         except Exception as exc:                        # noqa: BLE001 — 页面照出, 这一项写「这次没读到」
             logger.warning("rules_page_data: 读规则池失败(%s, project=%s)", type(exc).__name__, pid8)
         box["checks"] = _rules_page_checks(client, project, rows, since=_rules_page_use_since(), stop=stop,
