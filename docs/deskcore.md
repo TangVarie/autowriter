@@ -1075,6 +1075,9 @@ python -m deskcore.cli compile-rules --project <uuid> --force   # 全部重编�
    `rulecompile.withdrawn`）编出来的 `code` 也不跑，规则题照判；AW 录规则界面写的 `free_text` 不带标记，不算撤掉。
    Jev 只编成了 `code`、没有规则题的那条撤掉之后就没有东西查它了：数进 `rules.code_withdrawn`，`next_step` 说这几条这次没查、
    不能说守住了（独立复审 on aw E：撤掉不改 sha，不会重编；原来这条哪个桶都不进，照说「都守住了」）。
+   有规则题、又编出了 `code` 的那条撤掉之后题照判、`code` 不跑：编进 `code` 的那部分这次没查，数进 `rules.partial`
+   （`partial_rules[].uncovered` 写「写手撤了代码检查，编成代码查的那部分没查」），题全守住也不说整条守住了；「本项目的规定」页也只说
+   守住几篇是题那部分（codex review on aw#201：原来两边都照说整条守住了）。
    人设了能跑的 check 的规则编出来的 `code` 不跑，独立于 Jev 有没有编出 `code`，均数进 `rules.by_score_drafts`（`score_drafts` 存档时已经按人设的查过）。
    `nothing_to_check` 的「流程、交付、写作方向」那句只在每条编译结果都是 `not_checkable` 时说（独立复审 on aw E：原来池子不空就这么说，
    人设了 check 的、撤掉了代码检查的也被说成流程规则，还说「不用做什么」）：有人设的就说 `score_drafts` 已经按它查过、那边的「必须改」照改，

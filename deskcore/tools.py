@@ -1243,7 +1243,8 @@ def check_rules(project_id: str, version_ids: list[str], tactic: str = "", _user
     —— 不用等, 也不用重试。要看话题 / 评论的规则这里查不了(这两样不随稿子存; 只问评论 / 话题的规则题也不问), 数在
     ``rules.code_unavailable``; 编不了(原文超过 Jev 的上限之类)的数在 ``rules.not_compilable``, 编出来的检查不安全
     没跑的数在 ``rules.code_refused``,
-    只查了一部分的(编译时就没全装进去, 或者只有一部分要看话题 / 评论、只查了标题正文那一半)数在 ``rules.partial``,
+    只查了一部分的(编译时就没全装进去, 或者只有一部分要看话题 / 评论、只查了标题正文那一半, 或者有规则题、编出来的代码检查
+    被写手撤了)数在 ``rules.partial``,
     用 record_rule 撤掉了代码检查、Jev 又只编成了代码检查(没有规则题)的数在 ``rules.code_withdrawn`` —— 这几种都
     **不能说(整条)守住了**。人手设过 check 的数在 ``rules.by_score_drafts``: score_drafts 存档时已经按它查过(那边
     ``rule_checks`` 里的「必须改」照改), 这里不重复查。``rules.by_code`` 是交给代码查的条数, 正则没在时限内查完的

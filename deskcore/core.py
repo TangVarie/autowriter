@@ -10060,7 +10060,8 @@ def _rule_check_plan(row: dict, res) -> dict:
     页面也不能说。``code``: 另一部分是代码查的(人手设的 check 由 score_drafts 查, 编出来的 code 由 check_rules 跑), 代码查的
     结果不逐条留; ``unchecked``: 另一部分没查(Jev 编译时标了 coverage=partial、有几道只问评论 / 话题的题不发、有几道题形状不对
     或题号重复、编出来的 code 拿掉了话题 / 评论那一处、编出来的 code 只看话题 / 评论整段没跑(check_rules 数进 code_unavailable)、
-    编出来的 code 不安全或形状不对没跑(check_rules 数进 code_refused)); 两样都有是 ``both``。"""
+    编出来的 code 不安全或形状不对没跑(check_rules 数进 code_refused)、写手撤了代码检查、编出来的 code 不跑(check_rules 数进
+    rules.partial)); 两样都有是 ``both``。"""
     usable = rulecompile.usable(res)
     qids = rulecompile.sent_questions(res)
     code, unavailable = rulecompile.code_rules([(row, res)]) if usable else ([], [])
@@ -10070,7 +10071,8 @@ def _rule_check_plan(row: dict, res) -> dict:
         raw = res.get("questions") if isinstance(res.get("questions"), list) else []
         unseen = rulecompile.unseen_questions(res)
         unchecked = (res.get("coverage") == "partial" or bool(unseen) or len(qids) < len(raw) - len(unseen)
-                     or any(c.get("stripped") for c in runnable) or bool(unavailable) or len(runnable) < len(code))
+                     or any(c.get("stripped") for c in runnable) or bool(unavailable) or len(runnable) < len(code)
+                     or (isinstance(res.get("code"), dict) and rulecompile.withdrawn(row)))
         partial = ("both" if by_code and unchecked else "code" if by_code else "unchecked" if unchecked else None)
         return {"qids": qids, "partial": partial}
     if not _rule_active(row):
@@ -11507,14 +11509,19 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     # 拿掉了只问评论 / 话题的题、这次还是查了一部分的(剩下的题发了, 或者题全拿掉了但编出来的 code 照跑了标题 / 正文): 只查了
     # 一部分。题全拿掉、别的也没查它的: 查不了, 和 code 只看话题 / 评论的并成一个集合(两边都沾的那条只数一次)
     q_dropped = (lost_some | lost_all) & used
+    # 有规则题、Jev 还编出了 code、写手又撤了代码检查的: 题照判, code 不跑(code_rules 跳过), 编进 code 的那部分这次没查 ——
+    # 题全守住也不说整条守住了(codex review on aw#201; 只有 code 没有题的那条在上面数进 code_withdrawn)
+    code_off = {str(r.get("id")) for r, res in pairs if isinstance(res.get("code"), dict) and rulecompile.withdrawn(r)} & used
     code_unavailable = set(code_unavailable) | (lost_all - used)
     partial = [(str(r.get("id")), res) for r, res in pairs
                if str(r.get("id")) in used and (res.get("coverage") == "partial" or str(r.get("id")) in stripped
-                                                or str(r.get("id")) in q_dropped)]
+                                                or str(r.get("id")) in q_dropped or str(r.get("id")) in code_off)]
     if partial:
         def _uncovered(rid: str, res: dict) -> str:
             # 没问的题放最前: uncovered 是 Jev 写的一段话, 长了会把后面的挤出 _CHECK_RULES_UNCOVERED_CHARS
             bits = ["只问评论 / 话题的规则题没问(不随稿子存)"] if rid in q_dropped else []
+            if rid in code_off:
+                bits.append("写手撤了代码检查, 编成代码查的那部分没查")
             if res.get("coverage") == "partial":
                 bits.append(str(res.get("uncovered") or "").strip())
             if rid in stripped:
