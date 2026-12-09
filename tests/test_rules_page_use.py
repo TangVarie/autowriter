@@ -4,7 +4,8 @@
   1. 下一批会不会带上: 和写稿时真带的是同一份 —— 一类(通用 / 本项目)超过上限(默认 18)时, 页面上「下一批会带上」的那几条
      正好是简报 P1 里的那几条, 「现在挤不进去」的简报里一条都没有; 7 天内新记的照样排在前面(不是页面自己另排一份);
      另一个方向的软规则标「只管另一种贴」(简报 P1 末尾那一截里有), 超了那一截上限的标「只管另一种贴, 现在挤不进去」;
-     硬约束每批都带; 试用、停着的「现在不生效」; 页面顶上说一次「按这批写什么还会再筛一道, 这里没算」;
+     硬约束每批都带; 试用的「现在不生效」, 停着的只说到期之前的批次不带; 页面顶上说一次「按这批写什么还会再筛一道, 这里没算」
+     (还说清筛了会怎样: 不相干的拿掉、挤不进去的可能补上、打法定了方向的分到另一截); 「生效中」那句说明不再说每次都带着;
   2. 近 30 天(北京日)查了几篇、守住几篇: 读 TV 账本里 check_rules 写下的规则题答案; 一篇改过几版的按判出了结果的最新一版算
      (一道题都没判出来的那一版不算查过, 同 check_rules 的「没判完」); 拿不准的算查了、不算守住; 查了但一篇都没守住的写 0;
      30 天以前的、别的项目的、原文改过之前那些题的答案不算; 同一题有几行时最后判的那一行算, 不看抽取器的名字怎么排;
@@ -128,7 +129,7 @@ def test_next_batch_is_exactly_what_the_brief_carries_when_a_category_is_over_th
         elif nxt == "other":
             assert content in other and content not in main, content
         else:
-            assert nxt in ("squeezed", "other_squeezed", "off") and content not in p0 + p1, content
+            assert nxt in ("squeezed", "other_squeezed", "off", "muted") and content not in p0 + p1, content
     # 每一类真的超了: 本项目的、通用的各带满 18 条, 剩下的挤不进去; 另一个方向那一截也满 18 条
     by = lambda prefix, code: sorted(c for c, n in got.items() if c.startswith(prefix) and n == code)   # noqa: E731
     assert len(by("本项目软规则", "carried")) + len(by("刚记下的软规则", "carried")) == CAP
@@ -136,7 +137,7 @@ def test_next_batch_is_exactly_what_the_brief_carries_when_a_category_is_over_th
     assert len(by("通用软规则", "carried")) == CAP and len(by("通用软规则", "squeezed")) == 2
     assert len(by("流量向软规则", "other")) == CAP and len(by("流量向软规则", "other_squeezed")) == 2
     assert by("刚记下的软规则", "carried") == ["刚记下的软规则000号", "刚记下的软规则001号"], "7 天内新记的不被老的挤掉"
-    assert got["试用档的软规则"] == got["停着的软规则"] == "off"
+    assert got["试用档的软规则"] == "off" and got["停着的软规则"] == "muted"
     assert got["规则乙：只管流量贴的硬约束"] == "carried", "硬约束每批都带, 标了另一个方向的也带"
     # 简报自己的计数也对得上
     assert brief["counts"]["soft_rules"] == sum(1 for n in got.values() if n == "carried") - len(hard)
@@ -147,7 +148,8 @@ def test_next_batch_is_exactly_what_the_brief_carries_when_a_category_is_over_th
 def test_the_page_says_it_in_words_and_says_once_what_is_not_counted():
     db = client(_crowded())
     w = words(db)
-    assert w.count("按这批写什么还会再筛一道, 这里没算") == 1
+    assert w.count("还会再筛一道, 这里没算") == 1 and "按这批写什么(打法、题目)还会再筛一道" in w
+    assert "挤不进去的可能因此补上" in w and "另一个方向的会分到「只管另一种贴」" in w, "说清再筛一道会怎样"
     assert f"各最多 {CAP} 条" in w
     assert use_line(db, "规则甲：标题不超过 20 字").startswith("下一批会带上; ")
     assert use_line(db, "试用档的软规则").startswith("现在不生效, 下一批不带; ")
@@ -158,7 +160,21 @@ def test_the_page_says_it_in_words_and_says_once_what_is_not_counted():
     assert use_line(db, squeezed).startswith("现在挤不进去; ")
     assert use_line(db, other).startswith("只管另一种贴; "), "另一个方向的不算没用"
     assert use_line(db, other_out).startswith("只管另一种贴, 现在挤不进去; ")
+    assert use_line(db, "停着的软规则").startswith("现在停着, 到期之前的批次不带; ")
     assert "这个项目不用" not in w, "方向不符的那句说明不再说成不用"
+    # 「生效中」那句说明和「现在挤不进去」不打架; 方向不符的硬约束照守没标贴型的稿
+    assert "生效中: 每次" not in w and "排不进上限的那几条下一批不带" in w
+    assert "是硬约束的, 卡上没写是哪种贴的稿也照守" in w
+    assert use_line(db, "规则乙：只管流量贴的硬约束").startswith("下一批会带上; ")
+
+
+def test_a_mute_that_ends_soon_is_not_promised_away_from_the_next_batch():
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+    db = client([rule(1, "规则甲：标题不超过 20 字", muted_until=soon),
+                 rule(2, "规则乙：试用又停着", status="candidate", muted_until=soon)])
+    assert use_line(db, "规则甲：标题不超过 20 字").startswith("现在停着, 到期之前的批次不带; ")
+    assert use_line(db, "规则乙：试用又停着").startswith("现在不生效, 下一批不带; "), "试用的没升档之前哪一批都不带"
+    assert "下一批不带" not in use_line(db, "规则甲：标题不超过 20 字")
 
 
 def test_the_brief_and_the_page_call_the_same_selector(monkeypatch):
@@ -295,11 +311,13 @@ def test_the_counts_in_words():
         assert "查了 0 篇" not in use_line(db, r["content"]), "查不到的不写 0"
 
 
-@pytest.mark.parametrize("how", ["unmapped", "judge_off"])
+@pytest.mark.parametrize("how", ["unmapped", "judge_off", "map_without_code"])
 def test_a_project_not_connected_to_draft_checking_says_so(how, monkeypatch):
     if how == "judge_off":
         monkeypatch.setattr(config, "JUDGE_URL", "")
     db = checks_client(maps=(how != "unmapped"))
+    if how == "map_without_code":                       # 对照行在, TV 代号是空的: 和没接一样
+        db.rows["tv_project_map"] = [{"tv_project_id": None, "project_id": PROJ, "ingest_target": True}]
     got = {c: u["check"] for c, u in uses(db).items()}
     for r in (R_A, R_B, R_GLOBAL, R_QUIET, R_NEW, R_EDITED):
         assert got[r["content"]] == {"none": "not_connected"}, r["content"]
@@ -644,6 +662,9 @@ def test_rules_for_every_project_say_ask_the_owner_and_carry_no_sentence():
     block = lines[at:end]
     assert viewpage.GLOBAL_RULE_NOTE in block and "所有项目通用, 要改找负责人。" in block
     assert not any(t.startswith("停用这条规则") for t in block)
+    got = {r["content"]: r["copy"] for r in page(db)["rules"]}
+    assert got[R_GLOBAL["content"]] == "" and got[R_A["content"]].startswith("停用这条规则"), "数据里就不带那一句"
+    assert "所有项目通用的规则页面上没有这一句" in core.RULES_PAGE_NEXT_STEP, "给模型的那句也不说每条都有"
     assert not doc.named("button") and not doc.named("form")
     assert "项目总要求" in lines and "项目基线" not in out and "示例总要求第一句。…" in lines
 
@@ -652,6 +673,7 @@ def test_answer_verdict_is_the_one_the_checker_uses():
     v = rulecompile.answer_verdict
     assert v("否", 0.9, None, "否") == "held" and v("是", 0.9, None, "否") == "violated"
     assert v("否", 0.69, None, "否") == "unsure" and v("否", None, None, "否") == "unsure"
+    assert v("否", rulecompile.SURE_P, None, "否") == "held" and v("是", rulecompile.SURE_P, None, "否") == "violated"
     assert v("否", 0.9, None, "否", ambiguous=True) == "unsure"
     assert v(None, None, "evidence_not_found", "是") == "unjudged" and v("否", 0.9, "missing", "否") == "unjudged"
     assert v("也许", 0.9, None, "否") == "unjudged"
@@ -661,6 +683,8 @@ def test_answer_verdict_is_the_one_the_checker_uses():
                                    {"q1": {"answer": "否", "p": 0.9}, "q2": {"answer": "否", "p": 0.6},
                                     "q3": {"answer": "是", "p": 0.95}})
     assert len(got["violations"]) == 1 and len(got["unsure"]) == 1 and not got["unjudged"]
+    got = rulecompile.read_answers({"q1": q}, {"q1": {"answer": "是", "p": 0.95, "ambiguous": True}})
+    assert not got["violations"] and len(got["unsure"]) == 1, "Jev 标了歧义的, 把握再高也是拿不准"
 
 
 def test_sent_questions_drop_the_comment_only_ones_like_check_rules_does():

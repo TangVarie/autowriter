@@ -408,7 +408,7 @@ def _annotate_direction_rules(rules: list[dict]) -> tuple[list[dict], int]:
 #   · deskcore 的规则是【团队共享】的 —— 池子比 autowriter 单人视角大得多, 这一层不做, 二十条互相打架的旧偏好会一起进 P1,
 #     模型只能写出四不像;
 #   · 排序用 db._rank_memories_for_injection: 7 天内的新规则永远不被老的高频规则挤掉("我刚说过 → 立刻生效"), 这是
-#     工作台"规则不忘"的一部分。(codex review round-5 P2)
+#     工作台"规则不忘"的一部分。
 # 方向档闸(产品向 / 流量向)排在相关性过滤【前面】。相关性靠 embedding, 而库里绝大多数规则还没有向量 ——
 # filter_soft_by_relevance 对无向量的一律放行。也就是说今天相关性这一层几乎拦不住东西, 方向闸是真正在起作用的那道。
 # ⚠️ 顺序是 方向闸 → 相关性 → 排序封顶, 三者都在 cap 之前。别把相关性挪到 cap 后面: 那样 cap 先按"新 + 高频"挑满,
@@ -9921,9 +9921,9 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
 #     那一句里的编号是 memory_id 的前 8 位。
 RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目总要求都在上面, "
                         "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
-                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条规则下面有一句给用户"
+                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条本项目的规则下面有一句给用户"
                         "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
-                        "在 rules 里找到那一条, 用 set_rule_state 照做。")
+                        "在 rules 里找到那一条, 用 set_rule_state 照做。所有项目通用的规则页面上没有这一句, 写的是要改找负责人。")
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
 RULES_PAGE_BASELINE_CHARS = 120                     # 项目总要求只露开头这么多字
 RULES_PAGE_COPY_HEAD_CHARS = 30                     # 复制回对话的那一句里带规则开头这么多字
@@ -10030,7 +10030,8 @@ RULES_PAGE_USE_MAX_VERSIONS = 5000                  # 这个项目那段时间�
 
 
 def _rules_page_next(client, project: dict, owner: str) -> dict[str, str]:
-    """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed}``。池子里没有的(试用、停用着的)不在里面。
+    """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed}``。池子里没有的(试用、停用着的)不在里面,
+    _rules_page_use 另记 off / muted。
     池子和挑法都同简报: store.shared_memories(这个项目 + owner 名下的 global) → select_soft_rules(不带 tactic、不带要写的内容,
     方向按项目名判)。读挂了上抛。"""
     hard, soft = store.shared_memories(client, str(project["id"]), str(owner), vectors=False)
@@ -10255,8 +10256,14 @@ def _rules_page_use(client, project: dict, owner: str, rows: list[dict], deadlin
     out = {}
     for r in rows:
         rid = str(r.get("id"))
-        out[rid] = {"next": "unread" if nxt is None else nxt.get(rid, "off"),
-                    "check": checks.get(rid) or {"unread": True}, "times": int(r.get("frequency") or 1)}
+        if nxt is None:
+            code = "unread"
+        elif rid in nxt:
+            code = nxt[rid]
+        else:                                           # 不在池子里: 试用的(off), 或者停着的(muted, 到期之后的批次照带)
+            muted = (str(r.get("status") or "").lower() == "confirmed" and db.is_memory_muted_now(r.get("muted_until")))
+            code = "muted" if muted else "off"
+        out[rid] = {"next": code, "check": checks.get(rid) or {"unread": True}, "times": int(r.get("frequency") or 1)}
     return out
 
 
