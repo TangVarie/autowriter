@@ -591,11 +591,18 @@ USE_UNREAD = "这次没读到"
 USE_NONE = "这条查不到"
 USE_NONE_WHY = {"code": "代码查的, 不留每条的结果", "comments": "只看评论或话题, 不送去查",
                 "not_checkable": "稿子本身查不了, 比如流程、交付", "uncompiled": "还没编成查稿的题",
-                "not_connected": "这个项目没接查稿"}
+                "not_connected": "这个项目没接查稿", "inactive": "现在不生效, 不送去查",
+                "not_compilable": "编不了查稿的题, 比如原文太长", "withdrawn": "代码检查撤了, 现在没查",
+                "broken": "编出来的检查用不了, 现在没查"}
+# 规则题只是这条的一部分时(core._rule_check_plan 的 partial), 「守住几篇」后面跟的那句
+USE_PARTIAL_WHY = {"code": "只算送去查的那部分, 代码查的那部分不留每条的结果",
+                   "unchecked": "这条只查了一部分, 没查的不在数里",
+                   "both": "只算送去查的那部分, 别的部分代码查的或没查, 不在数里"}
 USE_HINT = ("每条规则下面那一行「用没用上」: 下一批会不会带上, 照写作台挑规则的同一套算(硬约束每批都带; 软规则通用的、本项目的"
             "各最多 {cap} 条, 排不进的写「现在挤不进去」; 「只管另一种贴」的只管卡上标了另一种贴的稿, 不算没用)。"
-            "按这批写什么还会再筛一道, 这里没算。查了几篇只数这个项目近 {days} 天(北京时间)的稿子: 一篇改过几版的按最后查的那一版算, "
-            "规则改过字的从改完那次算起; 代码查的、只看评论或话题的、项目没接查稿的, 写「这条查不到」。")
+            "按这批写什么还会再筛一道, 这里没算。查了几篇只数这个项目近 {days} 天(北京时间)查过的稿子: 一篇改过几版的按判出了结果的"
+            "最新一版算; 每道题都判了守住才算守住, 拿不准的算查了、不算守住; 规则改过字的从改完那次算起; 代码查的、只看评论或话题的、"
+            "项目没接查稿的, 写「这条查不到」。")
 
 
 def _day(value) -> str:
@@ -640,7 +647,8 @@ def _use_bits(use: dict, days: int) -> list[str]:
     bits = [USE_NEXT.get(str(use.get("next") or "")) or f"下一批带不带: {USE_UNREAD}"]
     check = use.get("check") if isinstance(use.get("check"), dict) else {}
     if isinstance(check.get("checked"), int) and isinstance(check.get("held"), int):
-        bits.append(f"近 {days} 天查了 {check['checked']} 篇、守住 {check['held']} 篇")
+        part = USE_PARTIAL_WHY.get(str(check.get("partial") or "")) or (USE_PARTIAL_WHY["both"] if check.get("partial") else "")
+        bits.append(f"近 {days} 天查了 {check['checked']} 篇、守住 {check['held']} 篇" + (f"({part})" if part else ""))
     elif check.get("none"):
         why = USE_NONE_WHY.get(str(check["none"]))
         bits.append(USE_NONE + (f"({why})" if why else ""))
