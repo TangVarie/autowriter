@@ -504,8 +504,8 @@ def test_the_row_is_read_again_once_the_lock_is_held(monkeypatch):
     c = _client()
     real = core.assert_project_access
 
-    def stale(client, project_id, *, user_id):
-        row = dict(real(client, project_id, user_id=user_id))           # 校验时读到的那一份
+    def stale(client, project_id, *, user_id, team_id=None):
+        row = dict(real(client, project_id, user_id=user_id, team_id=team_id))           # 校验时读到的那一份
         c.rows["projects"][0]["default_params"] = json.dumps(            # 之后别人写了: 改了短评的下限, 加了别的键
             {"comment_set": dict(CFG, short_min=0.4), "archived": True, "delivery": {"layout": "blocks"}})
         return row
@@ -649,7 +649,7 @@ def test_the_tool_layer_turns_refusals_into_invalid_input_and_does_not_swallow(m
 def test_registered_with_identity_and_a_self_explanatory_signature():
     fn, needs_user = tools.TOOLS["set_comment_mix"]
     assert fn is tools.set_comment_mix and needs_user is True
-    assert list(inspect.signature(fn).parameters) == ["project_id", "mix", "_user_id", "_caller_name"]
+    assert list(inspect.signature(fn).parameters) == ["project_id", "mix", "_user_id", "_caller_name", "_team_id"]
     assert "column" not in inspect.signature(fn).parameters and "by" not in inspect.signature(fn).parameters
 
 

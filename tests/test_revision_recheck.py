@@ -72,7 +72,7 @@ def _metrics(c) -> list[dict]:
 def test_only_the_revised_versions_are_rechecked_and_the_result_stays_in_the_metrics_row(inline_pool, monkeypatch):
     calls: list[dict] = []
 
-    def fake_check_rules(client, project_id, version_ids, *, user_id=None, tactic=""):
+    def fake_check_rules(client, project_id, version_ids, *, user_id=None, team_id=None, tactic=""):
         calls.append({"project_id": project_id, "version_ids": list(version_ids), "user_id": user_id, "tactic": tactic})
         return dict(CANNED)
     monkeypatch.setattr(core, "check_rules", fake_check_rules)
@@ -181,7 +181,7 @@ def test_a_failing_write_back_is_only_logged(monkeypatch):
 def test_versions_left_over_are_checked_in_the_next_call(monkeypatch):
     seen: list[list[str]] = []
 
-    def paged(client, project_id, version_ids, *, user_id=None, tactic=""):
+    def paged(client, project_id, version_ids, *, user_id=None, team_id=None, tactic=""):
         seen.append(list(version_ids))
         res = {"status": "checked", "uncompiled_rules": 0,
                "summary": {"versions": 1, "must_fix": 0, "suggest": 1, "unsure": 0, "not_finished": 0, "unjudged": 0},

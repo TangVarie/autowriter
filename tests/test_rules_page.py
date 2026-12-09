@@ -670,12 +670,12 @@ def test_recording_the_same_rule_again_keeps_the_first_quote():
     again = core.record_rule(db, PROJ, "不写「绝对」「第一」", user_id=ME, severity="hard", user_said="把那条改成硬约束")
     assert len(db.rows["memories"]) == 1 and again["severity"] == "hard"
     assert again["user_said"] == "以后别写绝对、第一这种词" and again["user_said_note"] == core.RULE_SAID_EXISTING_NOTE
-    # 以前没记过原话的老规则, 再记一次也不补
+    # 以前没记过原话的老规则(默认归团队层), 再记一次也不补
     db = _db([_rule(1, content="老规则", source_feedback="deskcore")])
-    old = core.record_rule(db, PROJ, "老规则", user_id=ME, user_said="这条再强调一下")
+    old = core.record_rule(db, PROJ, "老规则", user_id=ME, user_said="这条再强调一下", layer="team")
     assert "user_said" not in old and old["user_said_note"] == core.RULE_SAID_EXISTING_NOTE
     assert db.rows["memories"][0]["source_feedback"] == "deskcore"
-    same = core.record_rule(db, PROJ, "老规则", user_id=ME)
+    same = core.record_rule(db, PROJ, "老规则", user_id=ME, layer="team")
     assert "user_said" not in same and "user_said_note" not in same
 
 

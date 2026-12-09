@@ -71,7 +71,7 @@ def checks(jev, monkeypatch):                          # noqa: F811 — jev: 判
     """check_rules 换成录音机: 每版回一行 judge_status=ok。"""
     calls: list[dict] = []
 
-    def fake(client, project_id, version_ids, *, user_id=None, tactic=""):
+    def fake(client, project_id, version_ids, *, user_id=None, team_id=None, tactic=""):
         calls.append({"client": client, "project_id": project_id, "version_ids": list(version_ids),
                       "user_id": user_id, "tactic": tactic})
         return {"status": "checked", "versions": [{"version_id": v, "judge_status": "ok"} for v in version_ids]}
@@ -200,7 +200,7 @@ def test_versions_over_the_check_rules_limit_are_passed_on(jev, monkeypatch):   
     monkeypatch.setattr(core, "RULE_SWEEP_MAX_VERSIONS", 5)
     seen: list[list[str]] = []
 
-    def paged(client, project_id, version_ids, *, user_id=None, tactic=""):
+    def paged(client, project_id, version_ids, *, user_id=None, team_id=None, tactic=""):
         seen.append(list(version_ids))
         res = {"status": "checked", "versions": [{"version_id": v, "judge_status": "timeout"} for v in version_ids[:2]]}
         if len(version_ids) > 2:

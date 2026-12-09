@@ -817,7 +817,7 @@ def test_the_tool_passes_tactic_through(monkeypatch):
     monkeypatch.setattr(core, "sb", lambda: "client")
     monkeypatch.setattr(core, "check_rules", lambda client, pid, vids, **kw: got.update(kw) or {"status": "checked"})
     tools.check_rules(PROJ, [V1], tactic="产品向", _user_id=ME)
-    assert got == {"user_id": ME, "tactic": "产品向"}
+    assert got == {"user_id": ME, "team_id": None, "tactic": "产品向"}
     tools.check_rules(PROJ, [V1], _user_id=ME)
     assert got["tactic"] == ""
 

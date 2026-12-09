@@ -31,19 +31,54 @@ import os
 import threading
 from datetime import datetime, timezone
 
+import hashlib
+import hmac
+
 logger = logging.getLogger("deskcore")
+
+_KEY_FP_LABEL = b"deskcore.identity.keyfp.v1"
+
+
+def key_fingerprint(raw_key: str | None) -> str | None:
+    """钥匙的短指纹(16 位十六进制): 带服务端秘密的 HMAC-SHA256 截断, 不可从短钥匙反推。
+    没有可用服务端秘密时退回带固定盐的 sha256(仅进程内去重用, 不外露)。"""
+    key = (raw_key or "").strip()
+    if not key:
+        return None
+    secret = ""
+    try:
+        import config
+        secret = str(getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        secret = ""
+    if not secret:
+        secret = (os.environ.get("DESKCORE_VIEW_SECRET") or "").strip()
+    mac_key = secret.encode("utf-8") if secret else _KEY_FP_LABEL
+    return hmac.new(mac_key, _KEY_FP_LABEL + b":" + key.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
 class Caller:
-    __slots__ = ("user_id", "name", "authenticated")
+    __slots__ = ("user_id", "name", "authenticated", "team_id", "team_rule_admin", "key_fp")
 
-    def __init__(self, user_id: str | None, name: str = "", authenticated: bool = False):
+    def __init__(self, user_id: str | None, name: str = "", authenticated: bool = False, *,
+                 team_id: str | None = None, team_rule_admin: bool | None = None,
+                 key_fp: str | None = None):
         self.user_id = user_id
         self.name = name
         self.authenticated = authenticated
+        tid = team_id.strip() if isinstance(team_id, str) and team_id.strip() else user_id
+        self.team_id = tid
+        # 显式传了 team_rule_admin 就按传的; 没传时: 独立个人身份(team_id != user_id)默认 False,
+        # 兼容旧的单人/共用团队身份配置(team_id == user_id)默认 True。
+        if team_rule_admin is None:
+            self.team_rule_admin = bool(user_id) and str(tid or "") == str(user_id)
+        else:
+            self.team_rule_admin = bool(team_rule_admin)
+        self.key_fp = key_fp
 
     def __repr__(self) -> str:  # pragma: no cover
-        return f"Caller(name={self.name!r}, user_id={self.user_id!r})"
+        return (f"Caller(name={self.name!r}, user_id={self.user_id!r}, "
+                f"team_id={self.team_id!r}, team_rule_admin={self.team_rule_admin!r})")
 
 
 # 被拒的鉴权请求按原因计数(2026-11-11)。**固定的一组**: /health 不带鉴权, 计数的键不能由请求里的东西决定。
@@ -156,6 +191,19 @@ def auth_health() -> tuple[bool, str]:
                 f"DESKCORE_KEYS 第 {unusable} 条的钥匙看着是截短或占位的(带「…」/「...」、"
                 "空白或非 ASCII 字符)—— 客户端发不出这样的请求头, 这几个人会一直 401。"
                 "换成完整钥匙")
+        bad_team = [i for i, v in enumerate(keys.values(), 1)
+                    if "team_id" in (v or {}) and (v or {}).get("team_id") is not None
+                    and (not isinstance((v or {}).get("team_id"), str)
+                         or not (v or {}).get("team_id").strip())]
+        if bad_team:
+            return False, f"DESKCORE_KEYS 第 {bad_team} 条的 team_id 格式不对(必须是非空字符串 UUID)"
+        bad_admin = [i for i, v in enumerate(keys.values(), 1)
+                     if "team_rule_admin" in (v or {}) and (v or {}).get("team_rule_admin") is not None
+                     and not isinstance((v or {}).get("team_rule_admin"), bool)]
+        if bad_admin:
+            return False, (
+                f"DESKCORE_KEYS 第 {bad_admin} 条的 team_rule_admin 必须是布尔值 true/false"
+                "(不要加引号)")
         return True, f"{len(keys)} key(s)"
     if os.environ.get("DESKCORE_API_KEY"):
         if not (os.environ.get("DESKCORE_DEFAULT_USER_ID") or "").strip():
@@ -362,17 +410,20 @@ def resolve(provided: str | None) -> Caller:
             "DESKCORE_ALLOW_ANONYMOUS=1 —— 匿名放行已开启, 仅限本地开发; "
             "生产环境请配 DESKCORE_KEYS 并去掉这个变量")
         return Caller(os.environ.get("DESKCORE_DEFAULT_USER_ID") or None,
-                      name="dev", authenticated=False)
+                      name="dev", authenticated=False,
+                      team_id=(os.environ.get("DESKCORE_DEFAULT_TEAM_ID") or "").strip() or None)
 
     if not provided:
         raise AuthError("missing X-Deskcore-Key", reason="missing")
 
     forms = _lookup_forms(provided)          # 原样, 再加去掉首尾空白的一份(理由见 _lookup_forms)
     if keys:
-        entry = next((keys[f] for f in forms if f in keys), None)
-        if entry is None:
+        matched = next((f for f in forms if f in keys), None)
+        if matched is None:
             raise _invalid_key(provided)
-        uid = (entry.get("user_id") or "").strip()
+        entry = keys[matched]
+        raw_uid = entry.get("user_id")
+        uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
         if not uid:
             # 配置错误不能降级成"共享一切"。user_id 为空时, 下游按 user 过滤的
             # 查询(正负例/调校笔记)条件会失效 —— open_project 会把【所有人】的
@@ -381,7 +432,25 @@ def resolve(provided: str | None) -> Caller:
                 f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has no "
                 "user_id; refusing to authenticate (a missing user_id would expose "
                 "every user's private examples). Fix the key map.", reason="misconfigured")
-        return Caller(uid, name=entry.get("name") or "", authenticated=True)
+        team_id: str | None = None
+        if "team_id" in entry and entry["team_id"] is not None:
+            raw_tid = entry["team_id"]
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                raise AuthError(
+                    f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has invalid "
+                    "team_id; refusing to authenticate. Fix the key map.", reason="misconfigured")
+            team_id = raw_tid.strip()
+        team_rule_admin: bool | None = None
+        if "team_rule_admin" in entry and entry["team_rule_admin"] is not None:
+            raw_admin = entry["team_rule_admin"]
+            if not isinstance(raw_admin, bool):
+                raise AuthError(
+                    f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has non-boolean "
+                    "team_rule_admin; refusing to authenticate. Fix the key map.", reason="misconfigured")
+            team_rule_admin = raw_admin
+        return Caller(uid, name=entry.get("name") or "", authenticated=True,
+                      team_id=team_id, team_rule_admin=team_rule_admin,
+                      key_fp=key_fingerprint(matched))
 
     if single not in forms:
         raise _invalid_key(provided)
@@ -390,4 +459,6 @@ def resolve(provided: str | None) -> Caller:
         raise AuthError(
             "DESKCORE_API_KEY is set but DESKCORE_DEFAULT_USER_ID is empty; "
             "refusing to authenticate (see above).", reason="misconfigured")
-    return Caller(default_uid, name="default", authenticated=True)
+    default_tid = (os.environ.get("DESKCORE_DEFAULT_TEAM_ID") or "").strip() or None
+    return Caller(default_uid, name="default", authenticated=True,
+                  team_id=default_tid, key_fp=key_fingerprint(single))

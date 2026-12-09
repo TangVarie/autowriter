@@ -245,17 +245,54 @@ def projects_with_brand(sb, *, owner_id: str, brand: str) -> list[dict]:
     ))
 
 
-# ── 规则(共享层) ──────────────────────────────────────────────────────────
+# ── 规则(团队共享层 + 写手个人层) ───────────────────────────────────────────
+
+RULE_LAYERS = ("team", "personal")
+
+
+def row_layer(row: dict | None) -> str:
+    """一条规则行属于哪一层: 'team'(默认/存量) 或 'personal'。缺列或为 NULL 一律按 'team'。"""
+    raw = str((row or {}).get("layer") or "team").strip().lower()
+    return raw if raw in RULE_LAYERS else "team"
+
+
+def _memory_layer_column_missing(exc: Exception) -> bool:
+    """memories.layer 列还没建(migrations/027 没跑)时的读路径识别。"""
+    msg = str(exc).lower()
+    return "layer" in msg and ("does not exist" in msg or "42703" in msg or "pgrst204" in msg)
+
+
+def _row_visible_to_writer(row: dict, *, user_id: str | None) -> bool:
+    """团队规则全员可见; 个人规则仅写手本人可见。
+    user_id=None(只读团队层, 如未带身份的后台或旧 v2 链接)时只放行 team 层。"""
+    if row_layer(row) != "personal":
+        return True
+    return bool(user_id) and str(row.get("user_id") or "") == str(user_id)
+
+
+def _dedup_rows_by_id(rows: list[dict]) -> list[dict]:
+    seen: set[str] = set()
+    out: list[dict] = []
+    for r in rows:
+        rid = str(r.get("id") or "")
+        if rid:
+            if rid in seen:
+                continue
+            seen.add(rid)
+        out.append(r)
+    return out
+
 
 def shared_memories(sb, project_id: str,
                     user_id: str | None = None, *,
+                    team_id: str | None = None,
                     rule_kinds: tuple[str, ...] | None = None,
                     vectors: bool = True,
                     stop=None) -> tuple[list[dict], list[dict]]:
-    """项目的 confirmed 规则。
+    """项目的 confirmed 规则(团队共享层 + 当前写手的个人层)。
 
     返回 (hard, soft)。muted_until 未到期的过滤掉(用户临时静音一条规则而不删)。
-    同时带上 scope='global' 的通用规则。
+    同时带上 scope='global' 的通用规则(团队全局 + 本人个人全局)。
 
     ``vectors=False``(2026-10-20): 规则编译(core.compile_rules)和 check_rules 要的是**同一个池子**的全部规则, 但用不着
     向量 —— 不取 embedding 列, 每次省下几百 KB。
@@ -274,6 +311,7 @@ def shared_memories(sb, project_id: str,
     硬约束】。那正是这个服务存在的意义所在, 也是最坏的失败模式: 不报错、
     看起来一切正常、产出的却是违规内容。宁可整个 open_project 报错。
     """
+    effective_team = team_id or user_id
     # ⚠️ 判据必须和 db._is_rule_memory 一致: memory_type IS NULL(老行) 或
     # 'rule'。原来写的是 `neq('session')` —— 那只排掉了 session, 于是
     # memory_type='note' 的行会被当成规则按 severity 塞进 P0/P1。note 不是
@@ -312,16 +350,40 @@ def shared_memories(sb, project_id: str,
     # 于是方向过滤【永远不生效】而调用方看到的一切都正常。
     # (这正是 tests/fakes.py 的 select() 从前不做列投影时验不出来的那类 bug,
     #  test_applicability_gate.py 里有一条专门盯着这个列名。)
-    cols = ("id, content, severity, scope, rule_kind, rule_payload, "
-            "muted_until, user_id, memory_type, created_at, frequency, "
-            "applicability" + ("" if (rule_kinds or not vectors) else ", embedding"))
+    base_cols = ("id, content, severity, scope, rule_kind, rule_payload, "
+                 "muted_until, user_id, memory_type, created_at, frequency, "
+                 "applicability" + ("" if (rule_kinds or not vectors) else ", embedding"))
 
-    def _base():
-        q = sb.table("memories").select(cols)
-        return q.in_("rule_kind", list(rule_kinds)) if rule_kinds else q
-    proj = _rows(lambda: _base().eq("project_id", project_id).eq("scope", "project"))
-    glob = (_rows(lambda: _base().eq("scope", "global").eq("user_id", user_id))
-            if user_id else [])
+    def _fetch(with_layer: bool) -> tuple[list[dict], list[dict]]:
+        cols = base_cols + (", layer" if with_layer else "")
+
+        def _base():
+            q = sb.table("memories").select(cols)
+            return q.in_("rule_kind", list(rule_kinds)) if rule_kinds else q
+
+        proj_raw = _rows(lambda: _base().eq("project_id", project_id).eq("scope", "project"))
+        proj = [m for m in proj_raw if _row_visible_to_writer(m, user_id=user_id)]
+
+        glob: list[dict] = []
+        if effective_team and user_id and str(effective_team) != str(user_id):
+            team_g = [m for m in _rows(lambda: _base().eq("scope", "global").eq("user_id", effective_team))
+                      if row_layer(m) == "team"]
+            own_g = [m for m in _rows(lambda: _base().eq("scope", "global").eq("user_id", user_id))
+                     if row_layer(m) == "personal"]
+            glob = _dedup_rows_by_id(team_g + own_g)
+        elif user_id:
+            glob = _rows(lambda: _base().eq("scope", "global").eq("user_id", user_id))
+        elif effective_team:
+            glob = [m for m in _rows(lambda: _base().eq("scope", "global").eq("user_id", effective_team))
+                    if row_layer(m) == "team"]
+        return glob, proj
+
+    try:
+        glob, proj = _fetch(True)
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        glob, proj = _fetch(False)
 
     # ⚠️ 静音判定必须复用 db.is_memory_muted_now, 不能在这里自己写一份
     # (审计 COR-007)。本地那版直接 datetime.fromisoformat 后与 aware now 比较,
@@ -332,11 +394,12 @@ def shared_memories(sb, project_id: str,
     # db.is_memory_muted_now(:2819-2856) 正是为这两种输入写的, 它把 naive 按
     # UTC 解释、截掉多余微秒, 并在解析失败时保守返回"未静音"。判据只留一处。
     rows = [
-        m for m in (glob + proj)
+        m for m in _dedup_rows_by_id(glob + proj)
         if not db.is_memory_muted_now(m.get("muted_until"))
         and (m.get("content") or "").strip()
     ]
     for r in rows:
+        r["layer"] = row_layer(r)
         if "embedding" in r:
             r["embedding"] = db._parse_pgvector(r.get("embedding"))   # R-034, 见上
     hard = [m for m in rows if (m.get("severity") or "soft").lower() == "hard"]
@@ -344,7 +407,7 @@ def shared_memories(sb, project_id: str,
     return hard, soft
 
 
-def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
+def rule_counts_bulk(sb, project_ids: list[str], *, user_id: str | None = None) -> dict[str, tuple[int, int]]:
     """一次查全部项目的规则条数, 返回 ``{project_id: (hard, soft)}``(审计 SUP-004)。
 
     list_projects 原来是每个项目调一次 shared_memories —— 40 个项目就是 40 次
@@ -352,8 +415,7 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
     ``len(soft)`` 两个数字, 却把每条规则的 **768 维 embedding** 一起拉了回来。
 
     判据与 shared_memories 完全一致(``db._is_rule_memory`` + ``muted_until``
-    + 非空 content), 只是不取 embedding、也不取 global scope ——
-    list_projects 传的 user_id 本来就是 None, 那一路取的是空列表。
+    + 非空 content + 层级可见性), 只是不取 embedding、也不取 global scope。
 
     两层都不能省:
       · **按 id 分块**(``db._in_chunks``) —— 一次把几百个 UUID 塞进 ``.in_()``
@@ -365,19 +427,33 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
     out: dict[str, tuple[int, int]] = {pid: (0, 0) for pid in project_ids}
     if not project_ids:
         return out
-    cols = "id, project_id, severity, muted_until, memory_type, content"
-    rows: list[dict] = []
-    for chunk in db._in_chunks(list(project_ids)):
-        rows += _paged(lambda off, lim, _c=chunk: (
-            sb.table("memories").select(cols)
-              .in_("project_id", _c)
-              .eq("scope", "project").eq("status", "confirmed")
-              .or_("memory_type.is.null,memory_type.eq.rule")
-              .order("id")
-              .range(off, off + lim - 1)
-        ))
+    cols_with_layer = "id, project_id, severity, muted_until, memory_type, content, user_id, layer"
+    cols_legacy = "id, project_id, severity, muted_until, memory_type, content, user_id"
+
+    def _query(cols: str) -> list[dict]:
+        collected: list[dict] = []
+        for chunk in db._in_chunks(list(project_ids)):
+            collected += _paged(lambda off, lim, _c=chunk: (
+                sb.table("memories").select(cols)
+                  .in_("project_id", _c)
+                  .eq("scope", "project").eq("status", "confirmed")
+                  .or_("memory_type.is.null,memory_type.eq.rule")
+                  .order("id")
+                  .range(off, off + lim - 1)
+            ))
+        return collected
+
+    try:
+        rows = _query(cols_with_layer)
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        rows = _query(cols_legacy)
+
     for r in rows:
         if not db._is_rule_memory(r):
+            continue
+        if not _row_visible_to_writer(r, user_id=user_id):
             continue
         if db.is_memory_muted_now(r.get("muted_until")):
             continue
@@ -402,34 +478,63 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
 # 看不见就只能回来找运维, 那正是这套东西要消灭的环节。
 
 # source_feedback(2026-12-02): record_rule 存用户原话的那一列(基线里就有), 台账和「本项目的规定」那一页带出来。
-_LEDGER_COLS = ("id, content, severity, scope, project_id, status, "
-                "muted_until, user_id, memory_type, created_at, frequency, "
-                "applicability, rule_kind, rule_payload, source_feedback")
+_LEDGER_COLS_LEGACY = ("id, content, severity, scope, project_id, status, "
+                       "muted_until, user_id, memory_type, created_at, frequency, "
+                       "applicability, rule_kind, rule_payload, source_feedback")
+_LEDGER_COLS = _LEDGER_COLS_LEGACY + ", layer"
 
 
-def rules_ledger(sb, *, user_id: str, project_id: str | None = None) -> list[dict]:
-    """一个人能管的全部规则: 自己的 global 规则 + (可选)某个项目的项目规则。
+def rules_ledger(sb, *, user_id: str, project_id: str | None = None,
+                 team_id: str | None = None) -> list[dict]:
+    """一个人可见的全部规则: 团队全局规则 + 本人个人全局规则 + (可选)某项目的团队规则与本人个人规则。
 
     ⚠️ **不过滤 status, 也不过滤 muted_until** —— 见上面那段。过滤了就等于
     "试用档的规则对写手不可见", 而试用档正是要他们去裁决的那一档。
 
-    ⚠️ global 一路必须 ``.eq("user_id", user_id)``。global 规则是**私人**的
-    (shared_memories 里那一路也是这么取的), 漏掉这个条件就会把别人的个人
-    技艺库端到这个人面前 —— 跨租户泄漏。
+    ⚠️ 个人层规则只返 ``user_id`` 本人的, 绝不露出同团队其他写手的个人规则;
+    global 一路也严格按 ``team_id``(仅 team 层) 与 ``user_id``(仅 personal 层) 分开查。
     """
-    def _rows(build):
-        rows = _paged(lambda off, lim: (
-            build().or_("memory_type.is.null,memory_type.eq.rule")
-                   .order("created_at").order("id")
-                   .range(off, off + lim - 1)))
-        return [r for r in rows if db._is_rule_memory(r)]
+    effective_team = team_id or user_id
 
-    out = _rows(lambda: sb.table("memories").select(_LEDGER_COLS)
-                          .eq("scope", "global").eq("user_id", user_id))
-    if project_id:
-        out += _rows(lambda: sb.table("memories").select(_LEDGER_COLS)
-                               .eq("scope", "project").eq("project_id", project_id))
-    return [r for r in out if (r.get("content") or "").strip()]
+    def _fetch(cols: str) -> list[dict]:
+        def _rows(build):
+            rows = _paged(lambda off, lim: (
+                build().or_("memory_type.is.null,memory_type.eq.rule")
+                       .order("created_at").order("id")
+                       .range(off, off + lim - 1)))
+            return [r for r in rows if db._is_rule_memory(r)]
+
+        out: list[dict] = []
+        if effective_team and str(effective_team) != str(user_id):
+            out += [r for r in _rows(lambda: sb.table("memories").select(cols)
+                                     .eq("scope", "global").eq("user_id", effective_team))
+                    if row_layer(r) == "team"]
+            out += [r for r in _rows(lambda: sb.table("memories").select(cols)
+                                     .eq("scope", "global").eq("user_id", user_id))
+                    if row_layer(r) == "personal"]
+        else:
+            out += _rows(lambda: sb.table("memories").select(cols)
+                                   .eq("scope", "global").eq("user_id", user_id))
+        if project_id:
+            proj = _rows(lambda: sb.table("memories").select(cols)
+                                   .eq("scope", "project").eq("project_id", project_id))
+            out += [r for r in proj if _row_visible_to_writer(r, user_id=user_id)]
+        return out
+
+    try:
+        out = _fetch(_LEDGER_COLS)
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        out = _fetch(_LEDGER_COLS_LEGACY)
+
+    cleaned = []
+    for r in _dedup_rows_by_id(out):
+        if not (r.get("content") or "").strip():
+            continue
+        r["layer"] = row_layer(r)
+        cleaned.append(r)
+    return cleaned
 
 
 def _count_missing_embedding(build) -> int:
@@ -449,8 +554,9 @@ def _rules_missing_q(sb):
 
 
 def count_rules_missing_embedding(sb, *, user_id: str,
-                                  project_id: str | None = None) -> int | None:
-    """**台账口径**: 我的 global 规则 + 这个项目的项目规则, 有多少缺向量。
+                                  project_id: str | None = None,
+                                  team_id: str | None = None) -> int | None:
+    """**台账口径**: 可见的全局规则(团队+个人) + 这个项目的可见规则(团队+个人), 有多少缺向量。
 
     查不出来返回 ``None``(不是 0) —— 台账少显示一个数字无所谓, 但不能让
     调用方把"查不出来"当成"补齐了"。
@@ -459,14 +565,43 @@ def count_rules_missing_embedding(sb, *, user_id: str,
     ``_LEDGER_COLS`` 顺手数 —— 那是 768 维浮点数组, 为了数个数把它们全拉
     回来是纯浪费(``rule_counts_bulk`` 的注释里记着同一个教训)。
     """
+    effective_team = team_id or user_id
+    multi = bool(effective_team and str(effective_team) != str(user_id))
     try:
-        total = _count_missing_embedding(
-            lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", user_id))
-        if project_id:
+        if not multi:
+            total = _count_missing_embedding(
+                lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", user_id))
+            if project_id:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id))
+            return total
+        try:
+            total = _count_missing_embedding(
+                lambda: _rules_missing_q(sb).eq("scope", "global")
+                                            .eq("user_id", effective_team).eq("layer", "team"))
             total += _count_missing_embedding(
-                lambda: _rules_missing_q(sb).eq("scope", "project")
-                                            .eq("project_id", project_id))
-        return total
+                lambda: _rules_missing_q(sb).eq("scope", "global")
+                                            .eq("user_id", user_id).eq("layer", "personal"))
+            if project_id:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id).eq("layer", "team"))
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id)
+                                                .eq("layer", "personal").eq("user_id", user_id))
+            return total
+        except Exception as exc:
+            if not _memory_layer_column_missing(exc):
+                raise
+            total = _count_missing_embedding(
+                lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", effective_team))
+            if project_id:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id))
+            return total
     except Exception:
         logger.warning("数缺向量规则失败(台账口径)", exc_info=True)
         return None
@@ -488,16 +623,28 @@ def count_own_rules_missing_embedding(sb, *, user_id: str) -> int:
 
 
 def memory_row(sb, memory_id: str) -> dict | None:
-    """按 id 取一条规则 —— 给改状态之前的**归属校验**用。
+    """按 id 取一条规则 —— 给改状态之前的**归属与层级校验**用。
 
     只取校验和回报需要的列, 不取 embedding(768 维, 白花流量)。
     """
-    res = (sb.table("memories")
-             .select("id, scope, project_id, user_id, content, severity, "
-                     "status, muted_until, applicability, memory_type")
-             .eq("id", memory_id).limit(1).execute())
+    cols_legacy = ("id, scope, project_id, user_id, content, severity, "
+                   "status, muted_until, applicability, memory_type")
+    try:
+        res = (sb.table("memories")
+                 .select(cols_legacy + ", layer")
+                 .eq("id", memory_id).limit(1).execute())
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        res = (sb.table("memories")
+                 .select(cols_legacy)
+                 .eq("id", memory_id).limit(1).execute())
     rows = getattr(res, "data", None) or []
-    return rows[0] if rows else None
+    if not rows:
+        return None
+    row = dict(rows[0])
+    row["layer"] = row_layer(row)
+    return row
 
 
 def set_memory_check(sb, memory_id: str, rule_kind: str, rule_payload: dict | None) -> dict | None:
@@ -2742,26 +2889,30 @@ def save_user_calibration(sb, project_id: str, user_id: str, notes: str) -> None
 
 
 def save_user_calibration_cas(sb, project_id: str, user_id: str, notes: str, *,
-                              expected_revision: str, edit_ids: list[str]) -> dict | None:
-    """021: 比较旧版本、替换完整笔记、销指定精修, 同一事务。冲突回 None。
+                              expected_revision: str, edit_ids: list[str],
+                              team_id: str | None = None) -> dict | None:
+    """021 / 027: 比较旧版本、替换完整笔记、销指定精修, 同一事务。冲突回 None。
 
-    021 的函数还没建(负责人还没跑那份 SQL)时, 退回 021 之前的写法: 整份 upsert 笔记, 再按 id 销精修, 回包里
+    021/027 的函数还没建(负责人还没跑那份 SQL)时, 退回 021 之前的写法: 整份 upsert 笔记, 再按 id 销精修, 回包里
     ``revision`` 是 None、``fallback`` 是 True, 进程里只响一次警告。别的 RPC 错误照旧上抛, 不退回。
     """
     global _style_cas_missing_warned
+    params = {
+        "_project_id": project_id, "_user_id": user_id, "_notes": notes,
+        "_expected_updated_at": None if expected_revision == "new" else expected_revision,
+        "_edit_ids": edit_ids,
+    }
+    if team_id and str(team_id) != str(user_id):
+        params["_team_id"] = team_id
     try:
-        data = sb.rpc(STYLE_CAS_RPC, {
-            "_project_id": project_id, "_user_id": user_id, "_notes": notes,
-            "_expected_updated_at": None if expected_revision == "new" else expected_revision,
-            "_edit_ids": edit_ids,
-        }).execute().data
+        data = sb.rpc(STYLE_CAS_RPC, params).execute().data
     except Exception as exc:
         if not style_cas_missing(exc):
             raise
         if not _style_cas_missing_warned:
             _style_cas_missing_warned = True
-            logger.warning("deskcore_save_style_cas 还没建(migrations/021_style_distillation_cas.sql 没跑): "
-                           "调校笔记这次按 021 之前的写法保存(不比较版本), 跑过 021 之后自动改用新写法")
+            logger.warning("migrations/021_style_distillation_cas.sql / 027_writer_layers.sql 还没跑或版本落后: "
+                           "调校笔记这次按 021 之前的写法保存(不比较版本), 跑过迁移之后自动改用新写法")
         save_user_calibration(sb, project_id, user_id, notes)
         return {"revision": None, "fallback": True,
                 "edits_absorbed": mark_edits_distilled(sb, project_id, user_id, edit_ids)}
