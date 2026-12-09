@@ -1312,6 +1312,23 @@ def test_a_mixed_rule_asks_the_body_question_and_is_reported_as_partly_checked(w
     assert "有 1 条规则只查了一部分" in out["next_step"] and "都守住了" not in out["next_step"]
 
 
+def test_a_rule_with_questions_whose_code_check_was_withdrawn_is_only_partly_checked(wired):
+    """有规则题、Jev 还把标题那一半编成了 code, 写手又撤了代码检查: 题照判, code 不跑, 标题那一半这次没查。原来两边都没算它
+    (code_rules 跳过、不进 code_withdrawn, 它又在 by_jev 里), 正文题守住了就说整条守住了(codex review on aw#201)。"""
+    r = mem(270, "示例硬规则: 标题不用示例禁词, 正文不写示例宣称", severity="hard", rule_kind="free_text",
+            rule_payload=dict(rulecheck.WITHDRAWN))
+    res = _multi(r, Q_BODY, code={"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]})
+    wired.judge = answers(**{res["questions"][0]["qid"]: {"answer": "否", "p": 0.93, "ambiguous": False}})
+    out = core.check_rules(full_client(memories=[r], compiles=[stored(r, res)],
+                                       versions=[version(V1, title="示例禁词标题")]), PROJ, [V1], user_id=ME)
+    (v1,) = out["versions"]
+    assert v1["violations"] == [], "撤了就不跑: 标题里的词不报"
+    assert out["rules"]["by_jev"] == 1 and out["rules"]["by_code"] == 0 and "code_withdrawn" not in out["rules"]
+    assert out["rules"]["partial"] == 1
+    assert out["rules"]["partial_rules"] == [{"rule_id": r["id"], "uncovered": "写手撤了代码检查, 编成代码查的那部分没查"}]
+    assert "有 1 条规则只查了一部分" in out["next_step"] and "都守住了" not in out["next_step"]
+
+
 def test_a_rule_whose_comment_questions_are_dropped_but_whose_code_ran_is_partly_checked(wired):
     """题全拿掉了, 编出来的 code 照查了标题: 这条查了一半, 进 partial, 不说成「查不了」。代码的命中照报。"""
     cmt = _multi(R_CMT, Q_COMMENT, code={"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]})

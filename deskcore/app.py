@@ -1033,9 +1033,15 @@ def _view_html(batch_ids: list[str], expires_at: int, nonce: str) -> str:
     return viewpage.render(core.view_page_data(_view_client(), batch_ids, expires_at), nonce)
 
 
-def _rules_html(project_id: str, expires_at: int, nonce: str) -> str:
-    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。"""
-    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at), nonce)
+# 「本项目的规定」那一页的「用没用上」那几次读(2026-12-09)最多等到请求开始后这么多秒: 整页 _VIEW_TIMEOUT 里留出拼页面、
+# 线程交接的余量。从请求开始算, 等线程额度(_VIEW_LIMITER)的时间也在里面, 排了队的那一页不会因为后面那几次读变成 503。
+_VIEW_RULES_USE_MARGIN = 1.5
+
+
+def _rules_html(project_id: str, expires_at: int, nonce: str, deadline: float | None = None) -> str:
+    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。``deadline``(time.monotonic 的时刻)见
+    core.rules_page_data。"""
+    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline), nonce)
 
 
 def _view_log_ids(batch_ids) -> str:
@@ -1050,6 +1056,7 @@ async def view_page(token: str):
     2026-12-02 同一条路上多一种页面: 令牌是项目级的那一种(viewpage.open_rules_token)时, 出的是「本项目的规定」(只读)。
     两种令牌互相冒充不了(签名的标签和版本号都不同), 所以先按批的验、不是再按项目的验; 两样都不是才是出错页。顺序还是死的:
     验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。"""
+    started = time.monotonic()
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
 
@@ -1069,7 +1076,7 @@ async def view_page(token: str):
         kind, what = "project", "project=" + rules[0][:8]
 
         def build() -> str:
-            return _rules_html(rules[0], rules[1], nonce)
+            return _rules_html(rules[0], rules[1], nonce, deadline=started + _VIEW_TIMEOUT - _VIEW_RULES_USE_MARGIN)
     else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
     slot = _ViewSlot.claim()

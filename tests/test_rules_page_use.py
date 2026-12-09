@@ -1,0 +1,747 @@
+"""「本项目的规定」那一页每条规则下面的「用没用上」(2026-12-09; docs/deskcore.md §3.46 末尾那段)。
+
+钉住:
+  1. 下一批会不会带上: 和写稿时真带的是同一份 —— 一类(通用 / 本项目)超过上限(默认 18)时, 页面上「下一批会带上」的那几条
+     正好是简报 P1 里的那几条, 「现在挤不进去」的简报里一条都没有; 7 天内新记的照样排在前面(不是页面自己另排一份);
+     另一个方向的软规则标「只管另一种贴」(简报 P1 末尾那一截里有), 超了那一截上限的标「只管另一种贴, 现在挤不进去」;
+     硬约束每批都带; 试用的「现在不生效」, 停着的只说到期之前的批次不带; 页面顶上说一次「按这批写什么还会再筛一道, 这里没算」
+     (还说清筛了会怎样: 不相干的拿掉、挤不进去的可能补上、打法定了方向的分到另一截); 「生效中」那句说明不再说每次都带着;
+  2. 近 30 天(北京日)查了几篇、守住几篇: 读 TV 账本里 check_rules 写下的规则题答案; 一篇改过几版的按判出了结果的最新一版算
+     (一道题都没判出来的那一版不算查过, 同 check_rules 的「没判完」); 拿不准的算查了、不算守住; 查了但一篇都没守住的写 0;
+     30 天以前的、别的项目的、原文改过之前那些题的答案不算; 同一题有几行时最后判的那一行算, 不看抽取器的名字怎么排;
+     规则题只是这条的一部分(另有代码查的、编译时没全装进题、有只问评论的题)时守住几篇后面说只算了哪部分;
+     代码查的(编出来的 code、人手设的 check)、只问评论 / 话题的、查不了的、还没编出题的、编不了的、撤了代码检查的、编出来
+     用不了的、试用 / 停着的、项目没接查稿的写「这条查不到」并说是哪种, 不写 0;
+  3. 一共被记过几次: memories.frequency;
+  4. 读挂了、慢了只有受影响的那几项写「这次没读到」, 页面照出(过路由也是 200), 不等过截止(路由从请求开始算的那个);
+     只读这个项目自己的稿子和它们的答案(owner 别的项目的稿子再多也不读、不占行数上限); 读的次数和规则条数无关; 只读;
+  5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名。
+规则原文、题目、稿子、编号全是合成的。
+"""
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+import config
+from deskcore import core, rulecompile, store, viewpage
+from tests.fakes import FakeClient
+from tests.test_rule_compile import Q_BODY, Q_COMMENT, Q_COMMENT_2, _questions_result, code_result, jev_sha, mid, stored
+from tests.test_rules_page import GOOD, _rules_token, db, http, linked  # noqa: F401 — 路由那几个夹具
+from tests.test_viewpage import _Doc
+
+ME = "33333333-3333-4333-8333-333333333333"
+PROJ = "aaaaaaaa-0000-4000-8000-0000000000e1"           # 示例项目丙(产品向)
+PROJ_ELSE = "aaaaaaaa-0000-4000-8000-0000000000e2"      # 同一个 owner 的另一个项目: global 规则在那边也查
+TV = "DEMO_phase9"
+EXP = 1_800_000_000
+NOW = datetime(2026, 12, 9, 4, 0, tzinfo=timezone.utc)  # 北京 12-09 12:00
+SINCE = datetime(2026, 11, 9, 16, 0, tzinfo=timezone.utc)   # 往前第 29 天(11-10)的北京零点
+CAP = 18
+
+
+@pytest.fixture(autouse=True)
+def _setup(monkeypatch):
+    monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
+    monkeypatch.setattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", CAP)       # 默认值; 不受跑测试的机器上的环境变量影响
+    monkeypatch.setattr(core, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(config, "JUDGE_URL", "http://judge.invalid")           # 接上了判定服务(假的地址, 这里不发请求)
+    monkeypatch.setattr(config, "JUDGE_API_KEY", "k-test-only")
+
+
+def rule(i: int, content: str, *, severity: str = "soft", scope: str = "project", applicability: str | None = None,
+         status: str = "confirmed", created_at: str | None = None, frequency: int = 1, muted_until: str | None = None,
+         rule_kind: str | None = None, rule_payload=None) -> dict:
+    return {"id": mid(i), "content": content, "severity": severity, "scope": scope,
+            "project_id": PROJ if scope == "project" else None, "user_id": ME, "status": status, "memory_type": "rule",
+            "muted_until": muted_until, "rule_kind": rule_kind, "rule_payload": rule_payload,
+            "created_at": created_at or f"2026-10-{(i % 28) + 1:02d}T00:00:00+00:00", "frequency": frequency,
+            "applicability": applicability, "source_feedback": None}
+
+
+def client(rules, *, compiles=(), answers=(), versions=(), maps=True, make=FakeClient, **kw) -> FakeClient:
+    proj = {"id": PROJ, "name": "示例项目丙-产品向", "brand": "示例牌", "owner_id": ME, "calibration_notes": "",
+            "tactics": "[]", "custom_roles": [], "system_prompt": "示例总要求第一句。\n第二句。"}
+    return make(**kw, rows={
+        "projects": [proj, {**proj, "id": PROJ_ELSE, "name": "示例项目丁"}],
+        "memories": list(rules),
+        "rule_compiles": list(compiles),
+        "tv_project_map": [{"tv_project_id": TV, "project_id": PROJ, "ingest_target": True}] if maps else [],
+        "versions": list(versions),
+        "truth_vault.note_feature_answers": list(answers),
+    })
+
+
+def page(db) -> dict:
+    return core.rules_page_data(db, PROJ, EXP)
+
+
+def uses(db) -> dict[str, dict]:
+    return {r["content"]: r["use"] for r in page(db)["rules"]}
+
+
+def words(db) -> str:
+    out = viewpage.render_rules(page(db), "n0nce")
+    return "\n".join(text for tag, text in _Doc(out).text if tag not in ("style", "script", "title"))
+
+
+def use_line(db, content: str) -> str:
+    """那条规则下面「用没用上」那一行的字。"""
+    lines = words(db).split("\n")
+    at = lines.index(content)
+    return lines[lines.index("用没用上", at) + 1]
+
+
+# ── 1. 下一批会不会带上 ─────────────────────────────────────────────────────────────────────────────
+
+def _crowded() -> list[dict]:
+    """每一类都超过上限: 本项目的软规则 24 条旧的 + 2 条 7 天内新记的, 名下通用的 20 条, 另一个方向(流量向)的 20 条。"""
+    recent = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()   # 排序看的是真的现在(db._rank_memories_for_injection)
+    rows = [rule(1, "规则甲：标题不超过 20 字", severity="hard"),
+            rule(2, "规则乙：只管流量贴的硬约束", severity="hard", applicability="流量向"),
+            rule(3, "规则丙：所有项目都不写医疗功效", severity="hard", scope="global")]
+    rows += [rule(100 + k, f"本项目软规则{k:03d}号", frequency=k % 5 + 1, created_at=f"2026-10-{k % 28 + 1:02d}T0{k % 10}:00:00+00:00")
+             for k in range(24)]
+    rows += [rule(200 + k, f"刚记下的软规则{k:03d}号", created_at=recent) for k in range(2)]
+    rows += [rule(300 + k, f"通用软规则{k:03d}号", scope="global", frequency=k % 3 + 1) for k in range(20)]
+    rows += [rule(400 + k, f"流量向软规则{k:03d}号", applicability="流量向", frequency=k % 4 + 1) for k in range(20)]
+    rows += [rule(500, "试用档的软规则", status="candidate"),
+             rule(501, "停着的软规则", muted_until="2099-01-05T00:00:00+00:00")]
+    return rows
+
+
+def test_next_batch_is_exactly_what_the_brief_carries_when_a_category_is_over_the_cap():
+    db = client(_crowded())
+    got = {c: u["next"] for c, u in uses(db).items()}
+    brief = core.build_writing_brief(db, PROJ, user_id=ME)
+    p0, p1 = brief["p0"], brief["p1"]
+    cut = p1.find("[只管卡上写着")                                          # 另一个方向那一截(OTHER_DIRECTION_BLOCK)
+    assert cut > 0
+    main, other = p1[:cut], p1[cut:]
+    hard = {r["content"] for r in _crowded() if r["severity"] == "hard"}
+    for content, nxt in got.items():
+        if content in hard:
+            assert nxt == "carried" and content in p0, content
+        elif nxt == "carried":
+            assert content in main, content
+        elif nxt == "other":
+            assert content in other and content not in main, content
+        else:
+            assert nxt in ("squeezed", "other_squeezed", "off", "muted") and content not in p0 + p1, content
+    # 每一类真的超了: 本项目的、通用的各带满 18 条, 剩下的挤不进去; 另一个方向那一截也满 18 条
+    by = lambda prefix, code: sorted(c for c, n in got.items() if c.startswith(prefix) and n == code)   # noqa: E731
+    assert len(by("本项目软规则", "carried")) + len(by("刚记下的软规则", "carried")) == CAP
+    assert len(by("本项目软规则", "squeezed")) == 24 + 2 - CAP
+    assert len(by("通用软规则", "carried")) == CAP and len(by("通用软规则", "squeezed")) == 2
+    assert len(by("流量向软规则", "other")) == CAP and len(by("流量向软规则", "other_squeezed")) == 2
+    assert by("刚记下的软规则", "carried") == ["刚记下的软规则000号", "刚记下的软规则001号"], "7 天内新记的不被老的挤掉"
+    assert got["试用档的软规则"] == "off" and got["停着的软规则"] == "muted"
+    assert got["规则乙：只管流量贴的硬约束"] == "carried", "硬约束每批都带, 标了另一个方向的也带"
+    # 简报自己的计数也对得上
+    assert brief["counts"]["soft_rules"] == sum(1 for n in got.values() if n == "carried") - len(hard)
+    assert brief["counts"]["soft_rules_for_other_layers"] == CAP
+    assert brief["counts"]["soft_rules_cap_per_scope"] == CAP == page(db)["use"]["cap"]
+
+
+def test_the_page_says_it_in_words_and_says_once_what_is_not_counted():
+    db = client(_crowded())
+    w = words(db)
+    assert w.count("还会再筛一道, 这里没算") == 1 and "按这批写什么(打法、题目)还会再筛一道" in w
+    assert "挤不进去的可能因此补上" in w and "另一个方向的会分到「只管另一种贴」" in w, "说清再筛一道会怎样"
+    assert f"各最多 {CAP} 条" in w
+    assert use_line(db, "规则甲：标题不超过 20 字").startswith("下一批会带上; ")
+    assert use_line(db, "试用档的软规则").startswith("现在不生效, 下一批不带; ")
+    codes = {c: u["next"] for c, u in uses(db).items()}
+    squeezed = next(c for c, n in codes.items() if n == "squeezed")
+    other = next(c for c, n in codes.items() if n == "other")
+    other_out = next(c for c, n in codes.items() if n == "other_squeezed")
+    assert use_line(db, squeezed).startswith("现在挤不进去; ")
+    assert use_line(db, other).startswith("只管另一种贴; "), "另一个方向的不算没用"
+    assert use_line(db, other_out).startswith("只管另一种贴, 现在挤不进去; ")
+    assert use_line(db, "停着的软规则").startswith("现在停着, 到期之前的批次不带; ")
+    assert "这个项目不用" not in w, "方向不符的那句说明不再说成不用"
+    # 「生效中」那句说明和「现在挤不进去」不打架; 方向不符的硬约束照守没标贴型的稿
+    assert "生效中: 每次" not in w and "排不进上限的那几条下一批不带" in w
+    assert "是硬约束的, 卡上没写是哪种贴的稿也照守" in w
+    assert use_line(db, "规则乙：只管流量贴的硬约束").startswith("下一批会带上; ")
+
+
+def test_a_mute_that_ends_soon_is_not_promised_away_from_the_next_batch():
+    soon = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+    db = client([rule(1, "规则甲：标题不超过 20 字", muted_until=soon),
+                 rule(2, "规则乙：试用又停着", status="candidate", muted_until=soon)])
+    assert use_line(db, "规则甲：标题不超过 20 字").startswith("现在停着, 到期之前的批次不带; ")
+    assert use_line(db, "规则乙：试用又停着").startswith("现在不生效, 下一批不带; "), "试用的没升档之前哪一批都不带"
+    assert "下一批不带" not in use_line(db, "规则甲：标题不超过 20 字")
+
+
+def test_the_brief_and_the_page_call_the_same_selector(monkeypatch):
+    """两处都走 core.select_soft_rules: 把它换掉, 两边一起变。"""
+    calls = []
+    real = core.select_soft_rules
+
+    def spy(soft, **kw):
+        calls.append(kw.get("soft_ctx", ""))
+        return real(soft, **kw)
+    monkeypatch.setattr(core, "select_soft_rules", spy)
+    db = client(_crowded())
+    page(db)
+    core.build_writing_brief(db, PROJ, user_id=ME, brief={"draft_topic": "示例题目"})
+    assert calls == ["", "示例题目"], "页面不带这批写什么(相关性那道不过), 简报带"
+
+
+# ── 2. 近 30 天查了几篇、守住几篇 ─────────────────────────────────────────────────────────────────────
+
+Q_TITLE = {"ask": "标题有没有超过二十个字？", "pass_if": "否", "scope": "title"}
+Q_LASTS = {"ask": "正文有没有写出持续了多久？", "pass_if": "是", "scope": "body"}
+
+R_A = rule(11, "规则甲：标题不超过 20 字, 正文不写虚构的示例宣称")
+R_B = rule(12, "规则乙：正文写出持续了多久", severity="hard")
+R_CODE = rule(13, "规则丙：标题不用示例禁词")
+R_HAND = rule(14, "规则丁：正文不用人设禁词", severity="hard", rule_kind="forbidden_word",
+              rule_payload={"words": ["人设禁词"], "where": ["body"]})
+R_COMMENT = rule(15, "评论区：每条评论都带上示例牌")
+R_PROCESS = rule(16, "规则戊：交付文件按日期命名")
+R_NEW = rule(17, "规则己：刚记下还没编")
+R_EDITED = rule(18, "规则庚：改过字的新原文")
+R_GLOBAL = rule(19, "规则辛：所有项目都不写疗效", scope="global", severity="hard", frequency=3)
+R_QUIET = rule(20, "规则壬：编好了题但这一个月没有稿子查过")
+
+def _sha(r):
+    return jev_sha(r["content"], r.get("applicability"))
+
+
+RES_A = _questions_result(R_A["id"], _sha(R_A), Q_BODY, Q_TITLE)
+RES_B = _questions_result(R_B["id"], _sha(R_B), Q_LASTS)
+RES_EDITED_OLD = _questions_result(R_EDITED["id"], jev_sha("规则庚：改字之前的旧原文"), Q_BODY)
+RES_GLOBAL = _questions_result(R_GLOBAL["id"], _sha(R_GLOBAL), Q_BODY)
+RES_QUIET = _questions_result(R_QUIET["id"], _sha(R_QUIET), Q_BODY)
+QA1, QA2 = (q["qid"] for q in RES_A["questions"])
+QB = RES_B["questions"][0]["qid"]
+Q_OLD = RES_EDITED_OLD["questions"][0]["qid"]
+QG = RES_GLOBAL["questions"][0]["qid"]
+
+
+def _compiles():
+    return [stored(R_A, RES_A), stored(R_B, RES_B),
+            stored(R_CODE, code_result(R_CODE["id"], _sha(R_CODE), {"kind": "forbidden_word", "words": ["示例禁词"],
+                                                                     "where": ["title"]})),
+            stored(R_COMMENT, _questions_result(R_COMMENT["id"], _sha(R_COMMENT), Q_COMMENT, Q_COMMENT_2)),
+            stored(R_PROCESS, {"id": R_PROCESS["id"], "sha": _sha(R_PROCESS), "verdict": "not_checkable", "code": None,
+                               "questions": [], "coverage": None, "uncovered": "", "why": "交付"}),
+            {**stored(R_EDITED, RES_EDITED_OLD), "sha": RES_EDITED_OLD["sha"]},     # 只有改字之前那一版的编译结果
+            stored(R_GLOBAL, RES_GLOBAL), stored(R_QUIET, RES_QUIET)]
+
+
+def vid(n: int) -> str:
+    return f"cccccccc-0000-4000-8000-{n:012x}"
+
+
+def version(n: int, item: int, created: str, project: str = PROJ, params=None) -> dict:
+    iid = f"dddddddd-0000-4000-8000-{item:012x}"
+    return {"id": vid(n), "item_id": iid, "created_at": created, "title": "合成标题", "body": "合成正文",
+            "items": {"id": iid, "batch_id": None, "batches": {"project_id": project, "params": params}}}
+
+
+VERSIONS = [version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 2, "2026-11-21T00:00:00+00:00"),
+            version(3, 2, "2026-11-22T00:00:00+00:00"),       # 第 2 篇改过一版
+            version(4, 3, "2026-11-23T00:00:00+00:00"), version(5, 4, "2026-11-01T00:00:00+00:00"),
+            version(6, 5, "2026-11-09T00:00:00+00:00"), version(7, 6, "2026-11-09T00:00:00+00:00"),
+            version(9, 9, "2026-11-25T00:00:00+00:00", PROJ_ELSE)]
+
+
+def ans(n: int, qid: str, answer, prob=0.9, *, at: str = "2026-12-01T00:00:00+00:00", reason=None,
+        extractor: str = "jev:example") -> dict:
+    return {"subject_type": "aw_version", "subject_id": vid(n), "question_id": qid, "question_version": 1,
+            "bank_version": "rules-example", "bank_sha256": "0" * 8, "extractor": extractor, "run_tag": "shadow-rules",
+            "answer": answer, "evidence": None, "prob": prob, "invalid_reason": reason, "extracted_at": at}
+
+
+EDGE = SINCE.isoformat()
+ANSWERS = [
+    # 规则甲(两道题都是 pass_if 否)
+    ans(1, QA1, "是", at="2026-11-20T01:00:00+00:00", extractor="jev:older"),   # 同一题更早那一行(换过模型), 不算
+    ans(1, QA1, "否"), ans(1, QA2, "否", 0.95),                                  # 第 1 篇: 守住
+    ans(2, QA1, "是"), ans(2, QA2, "否"),                                        # 第 2 篇第一版: 没守住
+    ans(3, QA1, "否", 0.92), ans(3, QA2, "否"),                                  # 第 2 篇改过的那一版: 守住(算这一版)
+    ans(4, QA1, "否", 0.6), ans(4, QA2, "否"),                                   # 第 3 篇: 拿不准, 不算守住
+    ans(5, QA1, "否", at="2026-11-02T00:00:00+00:00"), ans(5, QA2, "否", at="2026-11-02T00:00:00+00:00"),  # 30 天以前
+    ans(6, QA1, "否", at=EDGE), ans(6, QA2, "否", at=EDGE),                      # 正好北京 11-10 零点: 算
+    ans(7, QA1, "否", at=(SINCE - timedelta(seconds=1)).isoformat()),            # 差一秒: 不算
+    # 规则乙(pass_if 是): 第 1 篇没守住; 第 2 篇两版都只有没判出来的答案, 不算查过
+    ans(1, QB, "否"), ans(2, QB, None, None, reason="evidence_not_found"), ans(3, QB, None, None, reason="missing"),
+    # 规则庚: 改字之前那几道题的答案, 不算现在这条
+    ans(1, Q_OLD, "否"),
+    # 规则辛(通用): 这个项目一篇守住; 另一个项目那篇不数
+    ans(1, QG, "否"), ans(9, QG, "否"),
+]
+
+
+def checks_client(**kw) -> FakeClient:
+    rules = [R_A, R_B, R_CODE, R_HAND, R_COMMENT, R_PROCESS, R_NEW, R_EDITED, R_GLOBAL, R_QUIET]
+    return client(rules, compiles=kw.pop("compiles", _compiles()), answers=kw.pop("answers", ANSWERS),
+                  versions=kw.pop("versions", VERSIONS), **kw)
+
+
+def test_checked_and_held_come_from_the_rule_question_answers():
+    got = {c: u["check"] for c, u in uses(checks_client()).items()}
+    assert got[R_A["content"]] == {"checked": 4, "held": 3}, "第 1、2(改过的那版)、5 篇守住, 第 3 篇拿不准"
+    assert got[R_B["content"]] == {"checked": 1, "held": 0}, "查了、一篇都没守住: 写 0; 一道都没判出来的那篇不算查过"
+    assert got[R_GLOBAL["content"]] == {"checked": 1, "held": 1}, "通用规则只数这个项目的稿子"
+    assert got[R_QUIET["content"]] == {"checked": 0, "held": 0}, "接了查稿、这一个月真没查过: 0 是真的 0"
+    assert got[R_CODE["content"]] == got[R_HAND["content"]] == {"none": "code"}
+    assert got[R_COMMENT["content"]] == {"none": "comments"}
+    assert got[R_PROCESS["content"]] == {"none": "not_checkable"}
+    assert got[R_NEW["content"]] == got[R_EDITED["content"]] == {"none": "uncompiled"}, "改字之前那些题的答案不算现在这条"
+
+
+def test_the_counts_in_words():
+    db = checks_client()
+    assert use_line(db, R_A["content"]) == "下一批会带上; 近 30 天查了 4 篇、守住 3 篇; 一共被记过 1 次"
+    assert use_line(db, R_B["content"]) == "下一批会带上; 近 30 天查了 1 篇、守住 0 篇; 一共被记过 1 次"
+    assert use_line(db, R_GLOBAL["content"]) == "下一批会带上; 近 30 天查了 1 篇、守住 1 篇; 一共被记过 3 次"
+    assert use_line(db, R_CODE["content"]).endswith("; 这条查不到(代码查的, 不留每条的结果); 一共被记过 1 次")
+    assert "这条查不到(代码查的, 不留每条的结果)" in use_line(db, R_HAND["content"])
+    assert "这条查不到(只看评论或话题, 不送去查)" in use_line(db, R_COMMENT["content"])
+    assert "这条查不到(稿子本身查不了, 比如流程、交付)" in use_line(db, R_PROCESS["content"])
+    assert "这条查不到(还没编成查稿的题)" in use_line(db, R_NEW["content"])
+    for r in (R_CODE, R_HAND, R_COMMENT, R_PROCESS, R_NEW):
+        assert "查了 0 篇" not in use_line(db, r["content"]), "查不到的不写 0"
+
+
+@pytest.mark.parametrize("how", ["unmapped", "judge_off", "map_without_code"])
+def test_a_project_not_connected_to_draft_checking_says_so(how, monkeypatch):
+    if how == "judge_off":
+        monkeypatch.setattr(config, "JUDGE_URL", "")
+    db = checks_client(maps=(how != "unmapped"))
+    if how == "map_without_code":                       # 对照行在, TV 代号是空的: 和没接一样
+        db.rows["tv_project_map"] = [{"tv_project_id": None, "project_id": PROJ, "ingest_target": True}]
+    got = {c: u["check"] for c, u in uses(db).items()}
+    for r in (R_A, R_B, R_GLOBAL, R_QUIET, R_NEW, R_EDITED):
+        assert got[r["content"]] == {"none": "not_connected"}, r["content"]
+        assert "这条查不到(这个项目没接查稿)" in use_line(db, r["content"])
+    assert got[R_CODE["content"]] == {"none": "code"}, "代码查的照旧是代码查的"
+    assert got[R_PROCESS["content"]] == {"none": "not_checkable"} and got[R_COMMENT["content"]] == {"none": "comments"}
+    assert not any(c["table"] == "truth_vault.note_feature_answers" for c in db.calls), "没接就不读账本"
+
+
+def test_a_project_not_connected_says_so_even_when_nothing_was_ever_compiled():
+    """没接查稿的项目, compile_rules 在发给 Jev 之前就停了(_judge_project_context): 它自己的规则一条编译结果都没有。
+    这时写「没接查稿」, 不写「还没编成查稿的题」(那像是过一会儿就有)。"""
+    db = checks_client(maps=False, compiles=[])
+    got = {c: u["check"] for c, u in uses(db).items()}
+    for r in (R_A, R_B, R_COMMENT, R_PROCESS, R_NEW, R_EDITED, R_GLOBAL, R_QUIET):
+        assert got[r["content"]] == {"none": "not_connected"}, r["content"]
+    assert got[R_HAND["content"]] == {"none": "code"}, "人手设的 check 由 score_drafts 查, 和接没接无关"
+    assert "这条查不到(还没编成查稿的题)" not in words(db)
+
+
+def _one(r, res, answers, versions=None):
+    return client([r], compiles=[stored(r, res)], answers=answers,
+                  versions=versions or [version(1, 1, "2026-11-20T00:00:00+00:00")])
+
+
+def _mixed(kind: str):
+    """几种「规则题只是这条的一部分」: 一道正文的题判了守住, 另一部分代码查的或没查。"""
+    if kind == "code_too":                  # Jev 编成题 + code(标题那一半代码查, check_rules 跑)
+        r = rule(31, "规则癸：标题不用示例禁词, 正文不写虚构的示例宣称")
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY),
+               "code": {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]}}
+    elif kind == "hand_set":                # 人手设了 check(score_drafts 查), 又编出了题
+        r = rule(32, "规则子：标题不用人设禁词, 正文不写虚构的示例宣称", rule_kind="forbidden_word",
+                 rule_payload={"words": ["人设禁词"], "where": ["title"]})
+        res = _questions_result(r["id"], _sha(r), Q_BODY)
+    elif kind == "coverage_partial":        # Jev 编译时没全装进题
+        r = rule(33, "规则丑：正文不写虚构的示例宣称, 发布时间选在晚上")
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY), "coverage": "partial", "uncovered": "发布时间"}
+    elif kind == "code_comments_only":      # 题 + 只看评论的 code(不跑, check_rules 数进 code_unavailable)
+        r = rule(37, "规则亥：正文不写虚构的示例宣称, 评论里不用示例禁词")
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY),
+               "code": {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["comments"]}}
+    elif kind == "code_refused":            # 题 + 形状不对的 code(spec_of 不收, check_rules 数进 code_refused)
+        r = rule(38, "规则戌：正文不写虚构的示例宣称, 标题不用示例禁词")
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY),
+               "code": {"kind": "forbidden_word", "words": [], "where": ["title"]}}
+    elif kind == "code_withdrawn":          # 题 + code, 写手又撤了代码检查(code 不跑, check_rules 数进 rules.partial)
+        r = rule(39, "规则撤：标题不用示例禁词, 正文不写虚构的示例宣称", rule_kind="free_text",
+                 rule_payload={"code_check": "off"})
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY),
+               "code": {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]}}
+    elif kind == "comment_half":            # 一道只问评论(不发), 一道问正文
+        r = rule(34, "规则寅：正文不写虚构的示例宣称, 评论里带上示例牌")
+        res = _questions_result(r["id"], _sha(r), Q_COMMENT, Q_BODY)
+    else:                                   # 一道形状不对(check_rules 拼题库时跳过)
+        r = rule(35, "规则卯：正文不写虚构的示例宣称, 标题不超过 20 字")
+        res = _questions_result(r["id"], _sha(r), Q_BODY, Q_TITLE)
+        res["questions"][1] = {**res["questions"][1], "pass_if": "也许"}
+    qid = next(q["qid"] for q in res["questions"] if q["ask"] == Q_BODY["ask"])
+    return r, res, [ans(1, qid, "否")]
+
+
+@pytest.mark.parametrize("kind, part", [("code_too", "code"), ("hand_set", "code"), ("coverage_partial", "unchecked"),
+                                        ("comment_half", "unchecked"), ("malformed_half", "unchecked"),
+                                        ("code_comments_only", "unchecked"), ("code_refused", "unchecked"),
+                                        ("code_withdrawn", "unchecked")])
+def test_a_rule_only_partly_sent_to_the_checker_says_the_count_is_only_that_part(kind, part):
+    """check_rules 不说这种规则整条守住了(rules.partial; 代码那一半的结果不逐条留): 页面也不能光说「守住 1 篇」。"""
+    r, res, answers = _mixed(kind)
+    db = _one(r, res, answers)
+    assert uses(db)[r["content"]]["check"] == {"checked": 1, "held": 1, "partial": part}
+    assert use_line(db, r["content"]) == (f"下一批会带上; 近 30 天查了 1 篇、守住 1 篇({viewpage.USE_PARTIAL_WHY[part]}); "
+                                          "一共被记过 1 次")
+
+
+def test_a_rule_partly_checked_by_code_and_partly_not_at_all():
+    r = rule(36, "规则辰：标题不用示例禁词, 正文不写虚构的示例宣称, 评论里带上示例牌")
+    res = {**_questions_result(r["id"], _sha(r), Q_COMMENT, Q_BODY),
+           "code": {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]}}
+    db = _one(r, res, [ans(1, res["questions"][1]["qid"], "否")])
+    assert uses(db)[r["content"]]["check"] == {"checked": 1, "held": 1, "partial": "both"}
+    assert viewpage.USE_PARTIAL_WHY["both"] in use_line(db, r["content"])
+    assert "partial" not in uses(checks_client())[R_A["content"]]["check"], "题就是整条的, 不加那句"
+
+
+def test_drafts_the_checker_never_judged_are_not_counted():
+    """Jev 一道都没判出来的那一版(text_too_short 之类, 账本里只有空答案): check_rules 记「没判完」, 页面不算查过;
+    同一篇更早那一版判出来了的, 按那一版算。判出了一部分的照算查了(没判出来的那道不算守住)。"""
+    r, res = R_A, RES_A
+    versions = [version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 2, "2026-11-21T00:00:00+00:00"),
+                version(3, 2, "2026-11-22T00:00:00+00:00"), version(4, 3, "2026-11-23T00:00:00+00:00")]
+    answers = [ans(1, QA1, None, None, reason="text_too_short"), ans(1, QA2, None, None, reason="text_too_short"),
+               ans(2, QA1, "否"), ans(2, QA2, "否"),                                   # 第 2 篇第一版: 守住
+               ans(3, QA1, None, None, reason="missing"), ans(3, QA2, None, None, reason="missing"),   # 改过的那版没判出来
+               ans(4, QA1, "否"), ans(4, QA2, None, None, reason="span_truncated")]   # 第 3 篇: 判出一道, 另一道没判出来
+    db = _one(r, res, answers, versions)
+    assert uses(db)[r["content"]]["check"] == {"checked": 2, "held": 1}
+
+
+def test_an_answer_missing_from_the_ledger_is_not_held():
+    db = _one(R_A, RES_A, [ans(1, QA1, "否")])
+    assert uses(db)[R_A["content"]]["check"] == {"checked": 1, "held": 0}, "两道题只有一道有答案: 不能算守住"
+
+
+def test_the_newest_answer_wins_whatever_the_extractor_name_sorts_like():
+    """同一版同一题两行: 按判的时间取最后那一行。旧的那行抽取器名字排在前面(真实的 jev:1.13.0 / jev:1.14.0 就是旧的在前)。"""
+    answers = [ans(1, QA1, "是", at="2026-11-20T01:00:00+00:00", extractor="jev:0-older"),
+               ans(1, QA1, "否", at="2026-11-21T01:00:00+00:00", extractor="jev:1-newer"), ans(1, QA2, "否")]
+    assert uses(_one(R_A, RES_A, answers))[R_A["content"]]["check"] == {"checked": 1, "held": 1}
+    answers = [ans(1, QA1, "否", at="2026-11-20T01:00:00+00:00", extractor="jev:0-older"),
+               ans(1, QA1, "是", at="2026-11-21T01:00:00+00:00", extractor="jev:1-newer"), ans(1, QA2, "否")]
+    assert uses(_one(R_A, RES_A, answers))[R_A["content"]]["check"] == {"checked": 1, "held": 0}
+
+
+def test_each_reason_says_what_really_happened():
+    from deskcore import rulecheck
+    from tests.test_rule_compile import code_result
+    comment_code = rule(41, "评论区：评论里不出现示例禁词")
+    withdrawn = rule(42, "规则巳：标题不用示例禁词", rule_kind="free_text", rule_payload=dict(rulecheck.WITHDRAWN))
+    refused = rule(43, "规则午：标题不用空着的禁词")
+    too_long = rule(44, "规" * (rulecompile.MAX_TEXT_CHARS + 1))
+    candidate = rule(45, "规则未：试用档还没编", status="candidate")
+    muted = rule(46, "规则申：停着的还没编", muted_until="2099-01-05T00:00:00+00:00")
+    malformed = rule(47, "规则酉：编出来的题全不成形")
+    bad_q = _questions_result(malformed["id"], _sha(malformed), Q_BODY)
+    bad_q["questions"][0] = {**bad_q["questions"][0], "scope": "everywhere"}
+    compiles = [stored(comment_code, code_result(comment_code["id"], _sha(comment_code),
+                                                 {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["comments"]})),
+                stored(withdrawn, code_result(withdrawn["id"], _sha(withdrawn),
+                                              {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]})),
+                stored(refused, code_result(refused["id"], _sha(refused),
+                                            {"kind": "forbidden_word", "words": [], "where": ["title"]})),
+                stored(malformed, bad_q)]
+    db = client([comment_code, withdrawn, refused, too_long, candidate, muted, malformed], compiles=compiles)
+    got = {c: u["check"].get("none") for c, u in uses(db).items()}
+    assert got == {comment_code["content"]: "comments", withdrawn["content"]: "withdrawn", refused["content"]: "broken",
+                   too_long["content"]: "not_compilable", candidate["content"]: "inactive", muted["content"]: "inactive",
+                   malformed["content"]: "broken"}
+    for content, why in got.items():
+        assert use_line(db, content).split("; ")[1] == f"这条查不到({viewpage.USE_NONE_WHY[why]})", content
+
+
+def test_frequency_is_how_many_times_it_was_recorded():
+    db = client([rule(1, "规则甲：标题不超过 20 字", frequency=4), rule(2, "规则乙：结尾不写总结句", frequency=None)])
+    assert use_line(db, "规则甲：标题不超过 20 字").endswith("一共被记过 4 次")
+    assert use_line(db, "规则乙：结尾不写总结句").endswith("一共被记过 1 次")
+
+
+# ── 3. 读挂了、读的次数、只读 ────────────────────────────────────────────────────────────────────────
+
+def _boom(*_a, **_k):
+    raise RuntimeError("示例: 库这会儿读不出来")
+
+
+@pytest.mark.parametrize("what", ["rule_answers_for_versions", "project_versions_since", "tv_projects_of", "too_many",
+                                  "too_many_versions"])
+def test_a_failed_check_read_only_blanks_the_counts(what, monkeypatch):
+    if what == "too_many":
+        monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_ROWS", 3)
+    elif what == "too_many_versions":
+        monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_VERSIONS", 3)
+    else:
+        monkeypatch.setattr(store, what, _boom)
+    db = checks_client()
+    got = {c: u for c, u in uses(db).items()}
+    for r in (R_A, R_B, R_GLOBAL, R_QUIET):
+        assert got[r["content"]]["check"] == {"unread": True}, r["content"]
+        assert use_line(db, r["content"]) == "下一批会带上; 近 30 天查了几篇: 这次没读到; " + (
+            "一共被记过 3 次" if r is R_GLOBAL else "一共被记过 1 次")
+    assert got[R_CODE["content"]]["check"] == {"none": "code"}, "不靠这一读的照出"
+    assert got[R_A["content"]]["next"] == "carried"
+
+
+def test_a_failed_compile_read_blanks_every_count(monkeypatch):
+    monkeypatch.setattr(store, "rule_compiles_for", _boom)
+    db = checks_client()
+    assert all(u["check"] == {"unread": True} for u in uses(db).values())
+    assert all(u["next"] == "carried" for u in uses(db).values())
+
+
+def test_a_failed_pool_read_blanks_only_the_next_batch_item(monkeypatch):
+    monkeypatch.setattr(store, "shared_memories", _boom)
+    db = checks_client()
+    assert all(u["next"] == "unread" for u in uses(db).values())
+    assert use_line(db, R_A["content"]) == "下一批带不带: 这次没读到; 近 30 天查了 4 篇、守住 3 篇; 一共被记过 1 次"
+
+
+def test_out_of_time_reads_nothing_more_and_still_gives_the_page(monkeypatch):
+    monkeypatch.setattr(core, "RULES_PAGE_USE_BUDGET_SEC", -1.0)
+    db = checks_client()
+    got = uses(db)
+    assert all(u["next"] == "unread" and u["check"] == {"unread": True} for u in got.values())
+    assert {c["table"] for c in db.calls} == {"projects", "memories"}, "只读了项目行和台账"
+    assert "这次没读到" in words(db) and "项目总要求" in words(db)
+
+
+def test_the_route_still_answers_200_when_the_usage_reads_fail(http, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(store, "shared_memories", _boom)
+    monkeypatch.setattr(store, "rule_compiles_for", _boom)
+    r = http.get(f"/v/{_rules_token()}")
+    assert r.status_code == 200
+    assert "下一批带不带: 这次没读到" in r.text and "近 30 天查了几篇: 这次没读到" in r.text
+    assert "<form" not in r.text and "<button" not in r.text
+
+
+def test_reads_do_not_grow_with_the_number_of_rules():
+    def shape(n: int) -> list[tuple]:
+        rules, compiles, answers = [], [], []
+        for k in range(n):
+            r = rule(600 + k, f"规则第{k:03d}号：正文不写虚构的示例宣称")
+            res = _questions_result(r["id"], _sha(r), Q_BODY)
+            rules.append(r)
+            compiles.append(stored(r, res))
+            answers.append(ans(1, res["questions"][0]["qid"], "否"))
+        db = client(rules, compiles=compiles, answers=answers, versions=VERSIONS)
+        assert all(u["check"] == {"checked": 1, "held": 1} for u in uses(db).values())
+        return [(c["table"], c["op"]) for c in db.calls]       # range 里带着读到的行数, 不比
+    assert shape(5) == shape(60)
+
+
+def test_the_page_only_reads():
+    db = checks_client()
+    page(db)
+    assert {c["op"] for c in db.calls} == {"select"}
+    assert {c["table"] for c in db.calls} == {"projects", "memories", "rule_compiles", "tv_project_map",
+                                              "truth_vault.note_feature_answers", "versions"}
+    asked = [c for c in db.calls if c["table"] == "truth_vault.note_feature_answers"]
+    assert ("eq", "run_tag", "shadow-rules") in asked[0]["filters"] and "evidence" not in asked[0]["cols"]
+    assert ("eq", "subject_type", "aw_version") in asked[0]["filters"]
+    assert ("gte", "extracted_at", SINCE.isoformat()) in asked[0]["filters"], "北京日的 30 天"
+    assert asked[0]["orders"] == ["subject_id", "question_id", "question_version", "extractor"], "按主键排, 翻页不漏不重"
+    v = [c for c in db.calls if c["table"] == "versions"][0]
+    assert "body" not in v["cols"] and "title" not in v["cols"], "版本只取 id 和时间"
+    assert ("eq", "items.batches.project_id", PROJ) in v["filters"] and v["orders"] == ["created_at", "id"]
+    assert ("gte", "created_at", (SINCE - timedelta(days=core.RULE_SWEEP_DAYS)).isoformat()) in v["filters"]
+    assert {f[2] for f in asked[0]["filters"] if f[0] == "in"} == {tuple(sorted(
+        x["id"] for x in VERSIONS if x["items"]["batches"]["project_id"] == PROJ))}, "账本只按这个项目的稿子问"
+
+
+# ── 只读这个项目的稿子; 慢了不等过截止 ────────────────────────────────────────────────────────────────
+
+def test_the_owners_other_projects_are_never_read_and_cannot_blank_this_one(monkeypatch):
+    """owner 的 global 规则在 owner 别的项目上也查: 那些答案不读、不占行数上限, 别的项目稿子再多, 这一页读的次数也不变。"""
+    monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_ROWS", 10)
+
+    def shape(n_else: int) -> list[tuple]:
+        others = [version(100 + k, 100 + k, "2026-11-25T00:00:00+00:00", PROJ_ELSE) for k in range(n_else)]
+        answers = ([ans(1, QA1, "否"), ans(1, QA2, "否"), ans(1, QG, "否")]
+                   + [ans(100 + k, QG, "否") for k in range(n_else)])
+        db = client([R_A, R_GLOBAL], compiles=[stored(R_A, RES_A), stored(R_GLOBAL, RES_GLOBAL)], answers=answers,
+                    versions=[version(1, 1, "2026-11-20T00:00:00+00:00")] + others)
+        got = {c: u["check"] for c, u in uses(db).items()}
+        assert got[R_A["content"]] == {"checked": 1, "held": 1}, "别的项目的答案再多也不挤掉这个项目自己的规则"
+        assert got[R_GLOBAL["content"]] == {"checked": 1, "held": 1}
+        asked = {v for c in db.calls if c["table"] == "truth_vault.note_feature_answers"
+                 for f in c["filters"] if f[0] == "in" for v in f[2]}
+        assert asked == {vid(1)}
+        return [(c["table"], c["op"]) for c in db.calls]
+    assert shape(12) == shape(450)
+
+
+def test_copies_brought_in_from_the_vault_are_not_drafts():
+    """补录副本(从 TV 复制进来的笔记)不是写作台写的稿子: 同 delivered_versions_between, 不数。"""
+    versions = [version(1, 1, "2026-11-20T00:00:00+00:00"),
+                version(2, 2, "2026-11-21T00:00:00+00:00", params={"source": "ingest"}),
+                version(3, 3, "2026-11-22T00:00:00+00:00", params='{"source": "ingest"}')]
+    answers = [ans(n, q, "否") for n in (1, 2, 3) for q in (QA1, QA2)]
+    assert uses(_one(R_A, RES_A, answers, versions))[R_A["content"]]["check"] == {"checked": 1, "held": 1}
+
+
+def test_counts_are_the_same_when_the_server_clamps_every_page():
+    """PostgREST 每次最多回几行(假件 max_rows): 两次读都按主键排序翻页, 不漏不重。"""
+    assert ({c: u["check"] for c, u in uses(checks_client(max_rows=3)).items()}
+            == {c: u["check"] for c, u in uses(checks_client()).items()})
+
+
+def test_the_row_caps_are_exact():
+    db = client([], answers=[ans(1, QA1, "否"), ans(1, QA2, "否")], versions=VERSIONS)
+
+    def answers(cap):
+        return store.rule_answers_for_versions(db, [vid(1)], EDGE, run_tag="shadow-rules", subject_type="aw_version",
+                                               max_rows=cap)
+    assert len(answers(2)) == 2 and answers(1) is None
+
+    def versions(cap):
+        return store.project_versions_since(db, PROJ, "2026-10-01T00:00:00+00:00", max_rows=cap)
+    n = len(versions(100))
+    assert n == 7 and len(versions(n)) == n and versions(n - 1) is None
+
+
+class _SlowOn(FakeClient):
+    """第一次读某一张表时卡 ``delay`` 秒(真的库慢、网络慢); 请求一发出就记下(``calls``), 卡完才回。"""
+
+    def __init__(self, *, slow: str, delay: float, **kw):
+        super().__init__(**kw)
+        self.slow, self.delay, self.stalled = slow, delay, False
+
+    def _execute(self, q):
+        res = super()._execute(q)
+        if q.table_name == self.slow and not self.stalled:
+            self.stalled = True
+            time.sleep(self.delay)
+        return res
+
+
+_READ_ORDER = ["rule_compiles", "tv_project_map", "versions", "truth_vault.note_feature_answers"]
+
+
+@pytest.mark.parametrize("slow", _READ_ORDER)
+def test_a_slow_read_never_holds_the_page_past_its_deadline_and_nothing_after_it_is_sent(slow, monkeypatch):
+    """「用没用上」那几次读里有一次卡住: 页面到截止就出(不拖成「这会儿忙」那一页), 卡住之前读到的照用(下一批带不带),
+    没读完的写「这次没读到」; 卡住的那次回来之后, 后面那几次读一次都不再发(每次请求前都看截止)。"""
+    monkeypatch.setattr(core, "RULES_PAGE_USE_BUDGET_SEC", 0.4)
+    db = checks_client(make=_SlowOn, slow=slow, delay=1.0)
+    t0 = time.monotonic()
+    got = uses(db)
+    assert time.monotonic() - t0 < 0.9, "到截止就出页"
+    assert got[R_A["content"]] == {"next": "carried", "check": {"unread": True}, "times": 1}
+    assert got[R_CODE["content"]]["check"] == ({"unread": True} if slow == "rule_compiles" else {"none": "code"})
+    time.sleep(1.3)                                     # 放下的那个线程手上那一次读回来
+    later = _READ_ORDER[_READ_ORDER.index(slow) + 1:]
+    assert not [c for c in db.calls if c["table"] in later], f"{slow} 卡住之后还接着读了"
+    assert sum(1 for c in db.calls if c["table"] == slow) == 1, "卡住的那次回来之后不再翻下一页"
+
+
+class _SlowPool(FakeClient):
+    """「用没用上」的工作线程第一次读规则池(memories)时卡 ``delay`` 秒; 台账那一次(主线程)照常。请求一发出就记下。"""
+
+    def __init__(self, *, delay: float, **kw):
+        super().__init__(**kw)
+        self.delay, self.stalled, self.pool_reads = delay, False, 0
+
+    def _execute(self, q):
+        res = super()._execute(q)
+        if q.table_name == "memories" and threading.current_thread().name.startswith("rules-page-use"):
+            self.pool_reads += 1
+            if not self.stalled:
+                self.stalled = True
+                time.sleep(self.delay)
+        return res
+
+
+def test_a_slow_rule_pool_read_sends_nothing_after_the_deadline(monkeypatch):
+    """规则池那一次读卡住(Codex on aw#201): 页面到截止就出, 下一批带不带写「这次没读到」; 卡住的那次回来之后池子不再翻
+    下一页、也不再去读 global 那一份, 后面的读一次都不发 —— 不在路由的并发额度之外攒后台读。"""
+    monkeypatch.setattr(core, "RULES_PAGE_USE_BUDGET_SEC", 0.4)
+    db = checks_client(make=_SlowPool, delay=1.0, max_rows=2)    # 每页最多 2 行: 不停的话池子要翻好几页
+    t0 = time.monotonic()
+    got = uses(db)
+    assert time.monotonic() - t0 < 0.9, "到截止就出页"
+    assert got[R_A["content"]]["next"] == "unread"
+    time.sleep(1.3)                                     # 放下的那个线程手上那一次读回来
+    assert db.pool_reads == 1, "卡住的那次回来之后不再翻下一页"
+    assert not [c for c in db.calls if c["table"] in _READ_ORDER], "池子卡住之后还接着读了"
+
+
+def test_the_rule_pool_still_reads_every_page_when_there_is_time():
+    """有时间的时候 stop 不碍事: 每页 2 行照样翻完, 结果和不钳位一样。"""
+    assert ({c: u["next"] for c, u in uses(checks_client(max_rows=2)).items()}
+            == {c: u["next"] for c, u in uses(checks_client()).items()})
+
+
+def test_the_deadline_the_route_gives_cuts_the_usage_reads_short():
+    db = checks_client()
+    out = core.rules_page_data(db, PROJ, EXP, deadline=time.monotonic() - 1)
+    assert all(r["use"]["next"] == "unread" and r["use"]["check"] == {"unread": True} for r in out["rules"])
+    assert {c["table"] for c in db.calls} == {"projects", "memories"}, "只读了项目行和台账"
+
+
+def test_the_route_counts_the_deadline_from_the_request(http, monkeypatch):  # noqa: F811
+    import deskcore.app as A
+    seen: dict = {}
+    real = core.rules_page_data
+
+    def spy(*a, **k):
+        seen.update(k, at=time.monotonic())
+        return real(*a, **k)
+    monkeypatch.setattr(core, "rules_page_data", spy)
+    t0 = time.monotonic()
+    assert http.get(f"/v/{_rules_token()}").status_code == 200
+    assert t0 + A._VIEW_TIMEOUT - A._VIEW_RULES_USE_MARGIN <= seen["deadline"] <= seen["at"] + A._VIEW_TIMEOUT - 1.0
+    assert seen["deadline"] < t0 + A._VIEW_TIMEOUT
+
+
+# ── 4. 所有项目通用的、改了名的那一块 ─────────────────────────────────────────────────────────────────
+
+def test_rules_for_every_project_say_ask_the_owner_and_carry_no_sentence():
+    db = checks_client()
+    out = viewpage.render_rules(page(db), "n0nce")
+    doc = _Doc(out)
+    lines = [t for _tag, t in doc.text]
+    at = lines.index(R_GLOBAL["content"])
+    end = lines.index(R_B["content"]) if R_B["content"] in lines[at:] else len(lines)
+    block = lines[at:end]
+    assert viewpage.GLOBAL_RULE_NOTE in block and "所有项目通用, 要改找负责人。" in block
+    assert not any(t.startswith("停用这条规则") for t in block)
+    got = {r["content"]: r["copy"] for r in page(db)["rules"]}
+    assert got[R_GLOBAL["content"]] == "" and got[R_A["content"]].startswith("停用这条规则"), "数据里就不带那一句"
+    assert "所有项目通用的规则页面上没有这一句" in core.RULES_PAGE_NEXT_STEP, "给模型的那句也不说每条都有"
+    assert not doc.named("button") and not doc.named("form")
+    assert "项目总要求" in lines and "项目基线" not in out and "示例总要求第一句。…" in lines
+
+
+def test_answer_verdict_is_the_one_the_checker_uses():
+    v = rulecompile.answer_verdict
+    assert v("否", 0.9, None, "否") == "held" and v("是", 0.9, None, "否") == "violated"
+    assert v("否", 0.69, None, "否") == "unsure" and v("否", None, None, "否") == "unsure"
+    assert v("否", rulecompile.SURE_P, None, "否") == "held" and v("是", rulecompile.SURE_P, None, "否") == "violated"
+    assert v("否", 0.9, None, "否", ambiguous=True) == "unsure"
+    assert v(None, None, "evidence_not_found", "是") == "unjudged" and v("否", 0.9, "missing", "否") == "unjudged"
+    assert v("也许", 0.9, None, "否") == "unjudged"
+    # read_answers(check_rules 读 Jev 回包)和页面读账本是同一个判法
+    q = {"rule_id": "r", "severity": "soft", "ask": "示例题", "pass_if": "否", "note": ""}
+    got = rulecompile.read_answers({"q1": q, "q2": q, "q3": q},
+                                   {"q1": {"answer": "否", "p": 0.9}, "q2": {"answer": "否", "p": 0.6},
+                                    "q3": {"answer": "是", "p": 0.95}})
+    assert len(got["violations"]) == 1 and len(got["unsure"]) == 1 and not got["unjudged"]
+    got = rulecompile.read_answers({"q1": q}, {"q1": {"answer": "是", "p": 0.95, "ambiguous": True}})
+    assert not got["violations"] and len(got["unsure"]) == 1, "Jev 标了歧义的, 把握再高也是拿不准"
+
+
+def test_sent_questions_drop_the_comment_only_ones_like_check_rules_does():
+    res = _questions_result(mid(1), "0" * 12, Q_COMMENT, Q_BODY)
+    assert rulecompile.sent_questions(res) == {res["questions"][1]["qid"]: "否"}
+    assert rulecompile.sent_questions(_questions_result(mid(1), "0" * 12, Q_COMMENT, Q_COMMENT_2)) == {}
+    assert rulecompile.sent_questions(None) == {} and rulecompile.sent_questions({"verdict": "code"}) == {}

@@ -402,6 +402,53 @@ def _annotate_direction_rules(rules: list[dict]) -> tuple[list[dict], int]:
     return out, n
 
 
+# ── 一批带哪几条软规则(简报和「本项目的规定」那一页共用这一处, 2026-12-09) ───────────────────────────────────
+# hard 全量保留(合规, 不能因为"跟本次不相关"就丢)。soft 要过一遍 autowriter 生产路径同样的两道(app.py:1096/3150 +
+# db.get_confirmed_memories 的 cap_per_scope), 否则 P1 会被历史偏好堆爆:
+#   · deskcore 的规则是【团队共享】的 —— 池子比 autowriter 单人视角大得多, 这一层不做, 二十条互相打架的旧偏好会一起进 P1,
+#     模型只能写出四不像;
+#   · 排序用 db._rank_memories_for_injection: 7 天内的新规则永远不被老的高频规则挤掉("我刚说过 → 立刻生效"), 这是
+#     工作台"规则不忘"的一部分。
+# 方向档闸(产品向 / 流量向)排在相关性过滤【前面】。相关性靠 embedding, 而库里绝大多数规则还没有向量 ——
+# filter_soft_by_relevance 对无向量的一律放行。也就是说今天相关性这一层几乎拦不住东西, 方向闸是真正在起作用的那道。
+# ⚠️ 顺序是 方向闸 → 相关性 → 排序封顶, 三者都在 cap 之前。别把相关性挪到 cap 后面: 那样 cap 先按"新 + 高频"挑满,
+# 相关性再从里面删, 最后注入的会【少于上限】, 而池子里本来还有相关的排在后面没能补上。
+# 规定页(rules_page_data)算「下一批会不会带上」直接调 select_soft_rules: 两处不各写一份, 页面上说的和写稿时真带的不会对不上。
+def soft_rule_cap() -> int:
+    """软规则每类(通用 / 本项目)最多带几条: config.MAX_INJECTED_MEMORIES_PER_SCOPE(默认 18)。"""
+    return int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 12) or 12)
+
+
+def _cap_soft_rules(rules: list[dict], cap: int) -> list[dict]:
+    """分两类(scope 是 global 的一类, 其余一类)各按 db._rank_memories_for_injection 排、各留 ``cap`` 条。"""
+    by_scope: dict[str, list[dict]] = {"global": [], "project": []}
+    for m in rules:
+        by_scope["global" if m.get("scope") == "global" else "project"].append(m)
+    return (db._rank_memories_for_injection(by_scope["global"], cap)
+            + db._rank_memories_for_injection(by_scope["project"], cap))
+
+
+def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", cap: int | None = None,
+                      report_sink: dict | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+    """一批写稿带哪几条软规则: 方向闸 → 相关性(``soft_ctx`` 空着就不过) → 每类封顶。回 ``(带的, 另一个方向那一截带的,
+    方向闸挡掉的全部)``。
+
+    方向闸挡掉的那些(另一个方向的; 贴型, 复审 2026-11-03)卡上标了那一族贴型的稿照查, 简报里另起一截给模型看
+    (OTHER_DIRECTION_BLOCK): 它们过同一道相关性、同样封顶, 但和上面那一份分开数 —— 上面那一份带哪几条一条不变。"""
+    kept_soft, dropped = filter_by_applicability(soft, direction)
+    other = list(dropped)
+    if soft_ctx:
+        if other:
+            # 相关性逐条判(门槛), 合在一起调一次只为少算一次上下文向量; 上面那一份留下哪几条和单独调一模一样
+            kept = {id(m) for m in memory.filter_soft_by_relevance(kept_soft + other, soft_ctx, report_sink=report_sink)}
+            kept_soft = [m for m in kept_soft if id(m) in kept]
+            other = [m for m in other if id(m) in kept]
+        else:
+            kept_soft = memory.filter_soft_by_relevance(kept_soft, soft_ctx, report_sink=report_sink)
+    cap = soft_rule_cap() if cap is None else cap
+    return _cap_soft_rules(kept_soft, cap), (_cap_soft_rules(other, cap) if other else []), dropped
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 写作简报
 # ══════════════════════════════════════════════════════════════════════
@@ -971,15 +1018,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # (get_tactic_prompt_suffix 内部就是它), 口径保持一处。(codex review)
     tactics = proj_module._parse_json_field(project.get("tactics"), []) or []
 
-    # ── soft 规则: 相关性过滤 + 封顶 ────────────────────────────────
-    # hard 全量保留(合规, 不能因为"跟本次不相关"就丢)。soft 要过一遍
-    # autowriter 生产路径同样的两道(app.py:1096/3150 + db.get_confirmed_memories
-    # 的 cap_per_scope), 否则 P1 会被历史偏好堆爆:
-    #   · deskcore 的规则是【团队共享】的 —— 池子比 autowriter 单人视角大得多,
-    #     这一层不做, 二十条互相打架的旧偏好会一起进 P1, 模型只能写出四不像;
-    #   · 排序用 db._rank_memories_for_injection: 7 天内的新规则永远不被老的
-    #     高频规则挤掉("我刚说过 → 立刻生效"), 这是工作台"规则不忘"的一部分。
-    # (codex review round-5 P2)
+    # ── soft 规则: 方向闸 + 相关性过滤 + 封顶(为什么、什么顺序见 select_soft_rules 上面那段); hard 全量保留 ──
     soft_ctx = " ".join(filter(None, [
         brief.get("tactic", ""), brief.get("draft_topic", ""),
         brief.get("key_messages", ""), brief.get("target_audience", ""),
@@ -987,38 +1026,12 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     ])).strip()
     soft_report: dict = {}
     soft_all = len(soft)
-    # ── 方向档闸(产品向 / 流量向) ──────────────────────────────────
-    # 排在相关性过滤【前面】。相关性靠 embedding, 而库里绝大多数规则还没有
-    # 向量 —— filter_soft_by_relevance 对无向量的一律放行。也就是说今天相关性
-    # 这一层几乎拦不住东西, 方向闸是真正在起作用的那道。
-    #
-    # ⚠️ 顺序是 方向闸 → 相关性 → 排序封顶, 三者都在 cap 之前。别把相关性挪到
-    # cap 后面: 那样 cap 先按"新 + 高频"挑满 12 条, 相关性再从里面删, 最后注入
-    # 的会【少于 12 条】, 而池子里本来还有相关的排在第 13 位没能补上。
+    # 方向闸 → 相关性 → 排序封顶: 写在 select_soft_rules 里, 「本项目的规定」那一页算「下一批会不会带上」用的也是它
     direction = detect_direction(project.get("name") or "",
                                  brief.get("tactic") or "")
-    soft, dropped_by_direction = filter_by_applicability(soft, direction)
-    # 贴型(复审 2026-11-03): 挡掉的那些(另一个方向的)卡上标了那一族贴型的稿照查, 简报里另起一截给模型看(OTHER_DIRECTION_BLOCK)。
-    # 它们过同一道相关性、同样封顶, 但和上面那一份分开数 —— 上面那一份注入哪几条一条不变
-    other_dir = list(dropped_by_direction)
-    if soft_ctx:
-        if other_dir:
-            # 相关性逐条判(门槛), 合在一起调一次只为少算一次上下文向量; 上面那一份留下哪几条和单独调一模一样
-            kept = {id(m) for m in memory.filter_soft_by_relevance(soft + other_dir, soft_ctx, report_sink=soft_report)}
-            soft = [m for m in soft if id(m) in kept]
-            other_dir = [m for m in other_dir if id(m) in kept]
-        else:
-            soft = memory.filter_soft_by_relevance(soft, soft_ctx, report_sink=soft_report)
-    soft_cap = int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 12) or 12)
-
-    def _capped(rules: list[dict]) -> list[dict]:
-        by_scope = {"global": [], "project": []}
-        for m in rules:
-            by_scope["global" if m.get("scope") == "global" else "project"].append(m)
-        return (db._rank_memories_for_injection(by_scope["global"], soft_cap)
-                + db._rank_memories_for_injection(by_scope["project"], soft_cap))
-    soft = _capped(soft)
-    other_dir = _capped(other_dir) if other_dir else []
+    soft_cap = soft_rule_cap()
+    soft, other_dir, dropped_by_direction = select_soft_rules(soft, direction=direction, soft_ctx=soft_ctx,
+                                                              cap=soft_cap, report_sink=soft_report)
 
     # 贴型(2026-11-03): 带方向的规则注明只管哪种贴的稿 —— 发牌卡上标了贴型的那几篇按卡走, 没标的照原来的口径守
     # (DIRECTION_RULE_TAIL 接在那一层末尾说清楚)。只改给模型看的这一份, 方向闸、相关性、封顶都在上面照旧
@@ -9901,18 +9914,18 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
 # 写手 12-02 要的: 问一句话, 给一个网页, 看得到这个项目的硬性规定是哪些、什么时候、通过什么内容录进去的。链接跟着 my_rules
 # 的回包发(``rules_page_link``), ``rules_page_data`` 是 ``GET /v/{令牌}`` 读库的那一步。开项目的简报一个字不动。
 #   · 一页上列四处: 规则台账(和 my_rules 同一份, 同一个状态判法)、交付模板的话题(连最近的改动留痕)、评论的条数和配比、
-#     项目基线(只说有没有、多少字、开头一小段)。
+#     项目总要求(负责人建项目时写的整体要求, system_prompt; 只说有没有、多少字、开头一小段; 12-09 前页面上叫「项目基线」)。
 #   · 只读这一个项目: 项目行、这个项目的项目规则、项目 owner 名下的 global 规则(它们在这个项目上也生效, 页面上标着
 #     「所有项目通用」)。别的项目的规则、话题、配比一个字不读。
 #   · 页面本身不写库。每条规则带一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
 #     那一句里的编号是 memory_id 的前 8 位。
-RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目基线都在上面, "
+RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目总要求都在上面, "
                         "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
-                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条规则下面有一句给用户"
+                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条本项目的规则下面有一句给用户"
                         "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
-                        "在 rules 里找到那一条, 用 set_rule_state 照做。")
+                        "在 rules 里找到那一条, 用 set_rule_state 照做。所有项目通用的规则页面上没有这一句, 写的是要改找负责人。")
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
-RULES_PAGE_BASELINE_CHARS = 120                     # 项目基线只露开头这么多字
+RULES_PAGE_BASELINE_CHARS = 120                     # 项目总要求只露开头这么多字
 RULES_PAGE_COPY_HEAD_CHARS = 30                     # 复制回对话的那一句里带规则开头这么多字
 _RULE_COPY_VERBS = {"生效中": "停用这条规则", "方向不符": "停用这条规则", "已停用": "恢复这条规则", "试用": "让这条规则生效"}
 
@@ -9988,21 +10001,301 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
     return lines
 
 
-def rules_page_data(client, project_id: str, expires_at: int) -> dict:
+# ── 每条规则下面那一行「用没用上」(2026-12-09, owner 批的规则自己看自己改那份计划的第一步; viewpage._use_bits 排版) ─────────
+#   · 下一批会不会带上: 照写作台挑规则的同一处算(select_soft_rules, 简报 build_writing_brief 调的就是它; 池子也是同一个
+#     store.shared_memories)。硬约束每批都带; 软规则过方向闸(按项目名判, 同 my_rules 的「方向不符」)、每类封顶, 排不进的
+#     是「现在挤不进去」; 另一个方向的(简报 P1 末尾那一截, 只管卡上标了那种贴的稿)单独标「只管另一种贴」, 不算没用。
+#     按这批写什么还会再筛一道(这批的 tactic 定的方向、按要写的内容挑的相关性), 页面上不算, 页面顶上那句说清;
+#   · 近 30 天(北京日)查了几篇、守住几篇: 只有 check_rules 问 Jev 的规则题在 TV 账本里有逐条的答案(store.rule_answers_for_versions
+#     上面那段)。只数这个项目的稿子: 先读这个项目的版本(近 30 天的起点再往前 RULE_SWEEP_DAYS 天以来建的), 再按版本读账本
+#     (不按题号读: global 规则的题号在 owner 别的项目上也有答案, 那样读的次数和行数跟着别的项目涨)。往前多看 RULE_SWEEP_DAYS
+#     天是因为后台补查(_rule_sweep)只查建了不到这么多天的稿子, 写手存档后自己查的是刚存的那几篇: 近 30 天查过的稿子都在里面
+#     (写手特意拿更早的稿子来查的那几次不算, 照实记在 docs)。
+#     题号是这条规则现在这版原文编出来的(rulecompile.sent_questions, 同 check_rules 的筛法), 改过字的从改完那次算起; 一篇
+#     (item)改过几版的按判出了结果的最新一版算(这条的题一道都没判出来的那一版不算, 同 check_rules 的「没判完」); 守住 = 那一版
+#     这条规则的每道题都判成守住(rulecompile.answer_verdict, 同 check_rules 的判法: 拿不准、没判出来都不算守住)。题只是这条的
+#     一部分的(另有代码查的、编译时没全装进题、有只问评论的题)数照出, 带一句只算了哪部分(_rule_check_plan 的 partial):
+#     check_rules 那边也不说它整条守住了。一道题都不发的写「这条查不到」并说是哪种(_rule_check_plan), 不写 0; 项目没接查稿时
+#     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」;
+#   · 一共被记过几次: memories.frequency(同一句话再记一次 +1, db.upsert_memory), 台账里本来就读了;
+#   · 读的次数和规则条数、别的项目都无关, 跟着这个项目自己的稿子量走: 池子两路、编译结果、tv_project_map 各一次, 版本翻页,
+#     账本按 100 版一块翻页; 版本、账本行数各有上限(过了当没读到, 不拿截了一半的数充数)。这几次读在一个工作线程里跑, 最多等到
+#     截止(rules_page_data 开始拼这一页后 RULES_PAGE_USE_BUDGET_SEC 秒; 路由给了整页的截止, 从请求开始算的, 就取早的那个): 到点没读完的那几项写「这次没读到」,
+#     页面照出; 线程被放下(不占页面的名额 app._ViewSlot), 手上那一次读回来之后不再发下一次(编译结果、版本、账本那几个读每次
+#     请求前问 ``stop``)。读挂了也一样; 页面只读。
+RULES_PAGE_USE_DAYS = 30
+RULES_PAGE_USE_BUDGET_SEC = 4.0                     # 整页的墙钟上限是 8 秒(app._VIEW_TIMEOUT), 「用没用上」那几次读最多等到这
+RULES_PAGE_USE_MAX_ROWS = 20000                     # 账本行数过了这个就当没读到
+RULES_PAGE_USE_MAX_VERSIONS = 5000                  # 这个项目那段时间建的版本(见上)过了这个也当没读到
+
+
+def _rules_page_next(client, project: dict, owner: str, *, stop=None) -> dict[str, str]:
+    """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed}``。池子里没有的(试用、停用着的)不在里面,
+    _rules_page_use 另记 off / muted。
+    池子和挑法都同简报: store.shared_memories(这个项目 + owner 名下的 global) → select_soft_rules(不带 tactic、不带要写的内容,
+    方向按项目名判)。读挂了上抛; ``stop`` 传给池子的每一次翻页(到点了不再发下一页, 抛 TimeoutError)。"""
+    hard, soft = store.shared_memories(client, str(project["id"]), str(owner), vectors=False, stop=stop)
+    picked, other, dropped = select_soft_rules(soft, direction=detect_direction(project.get("name") or ""))
+    out: dict[str, str] = {}
+    # 后面的盖前面的: 池子里的软规则先都算挤不进去, 再按挑出来的改。硬约束每批都带(标了另一个方向的也带, 简报 P0 里注明只管
+    # 哪种贴的稿, 卡上没标贴型的照常守 —— 所以不标「只管另一种贴」)
+    for rows, code in ((soft, "squeezed"), (dropped, "other_squeezed"), (other, "other"), (picked, "carried"),
+                       (hard, "carried")):
+        for r in rows:
+            out[str(r.get("id"))] = code
+    return out
+
+
+def _rule_active(row: dict) -> bool:
+    """这条现在在不在写作台的池子里(同 store.shared_memories: confirmed、没在停着)。试用的、停着的 check_rules 不问。"""
+    return (str(row.get("status") or "candidate").lower() == "confirmed"
+            and not db.is_memory_muted_now(row.get("muted_until")))
+
+
+def _rule_check_plan(row: dict, res) -> dict:
+    """check_rules 会怎么查这一条(同它那几道筛), 页面能数出什么: ``{"qids": {题号: pass_if}, "partial": None | "code" |
+    "unchecked" | "both"}``(有规则题发给 Jev), 或者 ``{"none": 原因}``(一道题都不发, 页面写「这条查不到」)。
+
+    ``partial``: 规则题只是这条的一部分, 守住几篇只算题那部分 —— check_rules 那边题全守住也不说整条守住了(rules.partial),
+    页面也不能说。``code``: 另一部分是代码查的(人手设的 check 由 score_drafts 查, 编出来的 code 由 check_rules 跑), 代码查的
+    结果不逐条留; ``unchecked``: 另一部分没查(Jev 编译时标了 coverage=partial、有几道只问评论 / 话题的题不发、有几道题形状不对
+    或题号重复、编出来的 code 拿掉了话题 / 评论那一处、编出来的 code 只看话题 / 评论整段没跑(check_rules 数进 code_unavailable)、
+    编出来的 code 不安全或形状不对没跑(check_rules 数进 code_refused)、写手撤了代码检查、编出来的 code 不跑(check_rules 数进
+    rules.partial)); 两样都有是 ``both``。"""
+    usable = rulecompile.usable(res)
+    qids = rulecompile.sent_questions(res)
+    code, unavailable = rulecompile.code_rules([(row, res)]) if usable else ([], [])
+    runnable = [c for c in code if rulecheck.spec_of(c) is not None]      # 同 check_rules: spec_of 不收的不跑
+    by_code = rulecompile.hand_set(row) or bool(runnable)
+    if qids:
+        raw = res.get("questions") if isinstance(res.get("questions"), list) else []
+        unseen = rulecompile.unseen_questions(res)
+        unchecked = (res.get("coverage") == "partial" or bool(unseen) or len(qids) < len(raw) - len(unseen)
+                     or any(c.get("stripped") for c in runnable) or bool(unavailable) or len(runnable) < len(code)
+                     or (isinstance(res.get("code"), dict) and rulecompile.withdrawn(row)))
+        partial = ("both" if by_code and unchecked else "code" if by_code else "unchecked" if unchecked else None)
+        return {"qids": qids, "partial": partial}
+    if not _rule_active(row):
+        return {"none": "inactive"}                     # 试用的、停着的: check_rules 不问, 编译也要等它生效
+    if by_code:
+        return {"none": "code"}                         # 代码查的: 只在 batch_metrics 里留条数, 没有逐条的结果
+    if not usable:
+        item, _sha = rulecompile.compile_input(row)
+        return {"none": "uncompiled" if item is not None else "not_compilable"}
+    if res.get("verdict") == "not_checkable":
+        return {"none": "not_checkable"}
+    if isinstance(res.get("code"), dict) and rulecompile.withdrawn(row):
+        return {"none": "withdrawn"}                    # 写手撤了代码检查, 又没有规则题(check_rules: rules.code_withdrawn)
+    if unavailable or rulecompile.unseen_questions(res):
+        return {"none": "comments"}                     # 只看评论 / 话题(版本行里没存这两样, 题不发、code 不跑)
+    return {"none": "broken"}                           # 编出来的检查跑不了(spec_of 不收、题形状全不对)
+
+
+def _rules_page_checks(client, project: dict, rows: list[dict], *, since: datetime, stop,
+                       publish=None) -> dict[str, dict]:
+    """近 30 天查了几篇、守住几篇: ``{memory_id: {"checked", "held", "partial"?} | {"none": 原因} | {"unread": True}}``。不抛。
+
+    ``publish``: 读到编译结果、知道哪几条「这条查不到」之后先交一份(新的 dict)出去 —— 后面的读到点没回来时, 页面上这几条照样
+    说得出是哪种, 只有要等账本的那几条写「这次没读到」。"""
+    ids = [str(r.get("id")) for r in rows if r.get("id")]
+    unread = {rid: {"unread": True} for rid in ids}
+    shas = {}
+    for r in rows:
+        item, sha = rulecompile.compile_input(r)
+        shas[str(r.get("id"))] = sha if item is not None else None
+    if not ids or stop():
+        return unread
+    pid = str(project["id"])
+    try:
+        compiled = store.rule_compiles_for(client, [rid for rid, sha in shas.items() if sha], stop=stop)
+    except Exception as exc:                            # noqa: BLE001 — 页面照出, 这几项写「这次没读到」
+        logger.warning("rules_page_data: 读 rule_compiles 失败(%s, project=%s)", type(exc).__name__, pid[:8])
+        return unread
+    out: dict[str, dict] = {}
+    plans: dict[str, dict] = {}                         # memory_id → 有题发给 Jev 的那几条的 _rule_check_plan
+    pending: list[str] = []                             # 还没编出题的(项目没接查稿时编译那一步就不发, 见下面)
+    for r in rows:
+        rid = str(r.get("id"))
+        res = (compiled.get((rid, shas[rid])) or {}).get("result") if shas.get(rid) else None
+        if isinstance(res, str):
+            try:
+                res = json.loads(res)
+            except ValueError:
+                res = None
+        plan = _rule_check_plan(r, res)
+        if "qids" in plan:
+            plans[rid] = plan
+        elif plan["none"] == "uncompiled":
+            pending.append(rid)                         # 还没编 / 没接查稿, 下面问过 tv_project_map 才知道是哪种
+        else:
+            out[rid] = {"none": plan["none"]}
+    if not plans and not pending:
+        return out
+    if publish is not None:
+        publish(dict(out))
+    # 没接查稿(check_rules 发题之前那一步: 没配判定服务、项目没在 tv_project_map 里对上 TV 代号)的, 规则题一道都不发;
+    # compile_rules 也在同一处停下(_judge_project_context), 所以这种项目自己的规则本来就编不出题 —— 写「没接查稿」, 不写「还没编」
+    try:
+        connected = judge_client.configured()
+        if connected:
+            store._halt(stop)
+            connected = any(m.get("tv_project_id") for m in store.tv_projects_of(client, pid))
+    except Exception as exc:                            # noqa: BLE001 — 同上
+        logger.warning("rules_page_data: tv_project_map 没读到(%s, project=%s)", type(exc).__name__, pid[:8])
+        return {**out, **{rid: {"unread": True} for rid in [*plans, *pending]}}
+    if not connected:
+        return {**out, **{rid: {"none": "not_connected"} for rid in [*plans, *pending]}}
+    out.update({rid: {"none": "uncompiled"} for rid in pending})
+    if not plans:
+        return out
+    if publish is not None:
+        publish(dict(out))
+    try:
+        # 起点都是北京零点换成 UTC(created_at、extracted_at 存的都是 UTC)
+        drafts_since = (since - timedelta(days=RULE_SWEEP_DAYS)).astimezone(timezone.utc).isoformat()
+        mine = store.project_versions_since(client, pid, drafts_since, max_rows=RULES_PAGE_USE_MAX_VERSIONS, stop=stop)
+        if mine is None:
+            raise OverflowError(f"more than {RULES_PAGE_USE_MAX_VERSIONS} versions")
+        mine = {str(uuid.UUID(v)): meta for v, meta in mine.items() if _is_uuid(v)}
+        answers = store.rule_answers_for_versions(
+            client, sorted(mine), since.astimezone(timezone.utc).isoformat(), run_tag=judge_client.RULES_RUN_TAG,
+            subject_type=judge_client.SUBJECT_TYPE, max_rows=RULES_PAGE_USE_MAX_ROWS, stop=stop) if mine else []
+        if answers is None:
+            raise OverflowError(f"more than {RULES_PAGE_USE_MAX_ROWS} answer rows")
+    except Exception as exc:                            # noqa: BLE001 — 同上
+        logger.warning("rules_page_data: 规则题的答案没读到(%s, project=%s)", type(exc).__name__, pid[:8])
+        return {**out, **{rid: {"unread": True} for rid in plans}}
+    canon = {str(a.get("subject_id")): str(uuid.UUID(str(a.get("subject_id"))))
+             for a in answers if _is_uuid(str(a.get("subject_id")))}
+    out.update(_rules_page_tally(plans, answers, canon, mine))
+    return out
+
+
+def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[str, str],
+                      mine: dict[str, dict]) -> dict[str, dict]:
+    """账本里的答案行 → 每条规则查了几篇、守住几篇。``canon``: 账本里的 subject_id → 规范写法的版本 id; ``mine``: 这个项目的
+    版本 → {"item_id", "created_at"}(不在里面的是别的项目的稿子, 不数)。
+
+    · 同一版同一题有几行(Jev 换过模型重判、题目升过版本)时取最后判的那一行(按 extracted_at, 同 store._latest_answer;
+      不按抽取器的名字排);
+    · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 这条规则的题在那一版上一道都没判出来 ——
+      Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版不算, 同 check_rules 的「没判完」, 往前找);
+      一版都没判出来的那篇不算查过;
+    · 守住 = 那一版这条规则每道题都判成守住(rulecompile.answer_verdict, 同 check_rules: 拿不准、没判出来都不算守住; 账本里
+      缺了哪道题的答案也不算)。"""
+    qid_rule = {qid: rid for rid, plan in plans.items() for qid in plan["qids"]}
+    latest: dict[tuple[str, str], tuple] = {}
+    for a in answers:
+        vid, qid = canon.get(str(a.get("subject_id"))), str(a.get("question_id") or "")
+        if vid not in mine or qid not in qid_rule:
+            continue                                    # 不是这个项目的稿子, 或者不是这几道题(改字之前的、别的规则的)
+        cur = latest.get((vid, qid))
+        at = store._ts(a.get("extracted_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        if cur is None or at >= cur[0]:
+            latest[(vid, qid)] = (at, a)
+    verdicts: dict[str, dict[str, dict[str, str]]] = {}     # memory_id → {版本: {题号: 判法}}
+    for (vid, qid), (_at, a) in latest.items():
+        rid = qid_rule[qid]
+        verdicts.setdefault(rid, {}).setdefault(vid, {})[qid] = rulecompile.answer_verdict(
+            a.get("answer"), a.get("prob"), a.get("invalid_reason"), plans[rid]["qids"][qid])
+    out: dict[str, dict] = {}
+    for rid, plan in plans.items():
+        last: dict[str, tuple] = {}                     # 一篇(item) → 判出了结果的最新一版 (版本时间, 版本 id)
+        for vid, got in verdicts.get(rid, {}).items():
+            if all(v == "unjudged" for v in got.values()):
+                continue
+            key = (store._ts(mine[vid].get("created_at")) or datetime.min.replace(tzinfo=timezone.utc), vid)
+            item = mine[vid]["item_id"]
+            if item not in last or key > last[item]:
+                last[item] = key
+        held = sum(1 for _t, vid in last.values()
+                   if all(verdicts[rid][vid].get(qid) == "held" for qid in plan["qids"]))
+        out[rid] = {"checked": len(last), "held": held}
+        if plan["partial"]:
+            out[rid]["partial"] = plan["partial"]
+    return out
+
+
+def _rules_page_use_since(now: datetime | None = None) -> datetime:
+    """近 RULES_PAGE_USE_DAYS 天(北京日, 含今天)从哪一刻算起: 往前第 29 天的北京零点。"""
+    day = (now or _utcnow()).astimezone(_CN_TZ).date() - timedelta(days=RULES_PAGE_USE_DAYS - 1)
+    return datetime(day.year, day.month, day.day, tzinfo=_CN_TZ)
+
+
+def _rules_page_use(client, project: dict, owner: str, rows: list[dict], deadline: float) -> dict[str, dict]:
+    """每条规则的「用没用上」: ``{memory_id: {"next", "check", "times"}}``。不抛, 不等过 ``deadline``(time.monotonic 的时刻):
+    读挂了的、到点还没读完的那一项是 unread。
+
+    读在一个工作线程里跑(同 check_rules 等 Jev 的那一处): 一次慢读(视图那个客户端一次请求最多等 6 秒)不会把整页拖过
+    8 秒的墙钟、变成「这会儿忙」那一页。到点没回来的放下不等; 它手上那一次读回来之后, store 的读每次发请求前问 ``stop``,
+    不会再发下一次。"""
+    pid8 = str(project["id"])[:8]
+
+    def stop() -> bool:
+        return time.monotonic() >= deadline
+
+    box: dict = {}
+
+    def work() -> None:
+        if stop():
+            return
+        try:
+            box["next"] = _rules_page_next(client, project, owner, stop=stop)
+        except Exception as exc:                        # noqa: BLE001 — 页面照出, 这一项写「这次没读到」
+            logger.warning("rules_page_data: 读规则池失败(%s, project=%s)", type(exc).__name__, pid8)
+        box["checks"] = _rules_page_checks(client, project, rows, since=_rules_page_use_since(), stop=stop,
+                                           publish=lambda part: box.update(checks=part))
+
+    if not stop():
+        ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-use")
+        try:
+            fut = ex.submit(contextvars.copy_context().run, work)
+            done, _pending = cf.wait([fut], timeout=max(0.0, deadline - time.monotonic()))
+            if fut not in done:
+                logger.warning("rules_page_data: 「用没用上」到点没读完, 没读完的写「这次没读到」(project=%s)", pid8)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    nxt, checks = box.get("next"), box.get("checks") or {}
+    out = {}
+    for r in rows:
+        rid = str(r.get("id"))
+        if nxt is None:
+            code = "unread"
+        elif rid in nxt:
+            code = nxt[rid]
+        else:                                           # 不在池子里: 试用的(off), 或者停着的(muted, 到期之后的批次照带)
+            muted = (str(r.get("status") or "").lower() == "confirmed" and db.is_memory_muted_now(r.get("muted_until")))
+            code = "muted" if muted else "off"
+        out[rid] = {"next": code, "check": checks.get(rid) or {"unread": True}, "times": int(r.get("frequency") or 1)}
+    return out
+
+
+def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None) -> dict:
     """``GET /v/{令牌}`` 读库的那一步(项目级的令牌): 这个项目 → ``viewpage.render_rules`` 吃的那份数据。调用方已经验过令牌。
 
     项目不在了(或者没有 owner: 那样的项目哪个工具也打不开, 发不出过链接)抛 ``ViewNotFound``; 查库出错原样上抛(页面回 503)。
     规则那一块和 my_rules 是同一份台账(``_ledger_entries``): 这个项目的项目规则加项目 owner 名下的 global 规则。交付模板
-    或 default_params 坏了页面照样出, 话题那一块照实说读不出来。项目基线先打码再截(同别处: 反过来的话跨在截断点上的
-    钥匙只剩半截, 认不出来)。"""
+    或 default_params 坏了页面照样出, 话题那一块照实说读不出来。项目总要求(``system_prompt``)先打码再截(同别处: 反过来的话
+    跨在截断点上的钥匙只剩半截, 认不出来)。
+
+    2026-12-09 每条规则多一项 ``use``(「用没用上」, 见 _rules_page_use 上面那段): 那几次读挂了不上抛, 只有受影响的那几项
+    写「这次没读到」; 最多等到这一步开始后 RULES_PAGE_USE_BUDGET_SEC 秒, 路由给了 ``deadline``(time.monotonic 的时刻, 从请求
+    开始算, 等线程额度的时间也在里面)时取早的那个。global 规则不带复制回对话的那一句(``copy`` 空着): 它在所有项目上都生效,
+    页面上写要改找负责人。"""
+    use_deadline = time.monotonic() + RULES_PAGE_USE_BUDGET_SEC
+    if deadline is not None:
+        use_deadline = min(use_deadline, deadline)
     project = store.project_row(client, str(project_id))
     owner = (project or {}).get("owner_id")
     if project is None or not owner:
         raise ViewNotFound("project missing")
-    entries = _ledger_entries(project, store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"])))
+    rows = store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"]))
+    entries = _ledger_entries(project, rows)
+    use = _rules_page_use(client, project, str(owner), rows, use_deadline)
     rules = [{"content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
               "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
-              "said": e.get("user_said"), "copy": _rule_copy_line(e)} for e in entries]
+              "said": e.get("user_said"), "copy": "" if e["scope"] == "global" else _rule_copy_line(e),
+              "use": use.get(str(e["memory_id"]))} for e in entries]
     try:
         params = delivery.parse_params(project.get("default_params"))
         tpl = delivery.template_of({"default_params": params})
@@ -10015,7 +10308,8 @@ def rules_page_data(client, project_id: str, expires_at: int) -> dict:
     head = str(mask_secrets(first))[:RULES_PAGE_BASELINE_CHARS]
     return {"project": project.get("name") or "", "expires_at": int(expires_at), "rules": rules, "tags": tags,
             "comments": _rules_page_comments(project, tpl),
-            "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text}}
+            "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text},
+            "use": {"cap": soft_rule_cap(), "days": RULES_PAGE_USE_DAYS}}
 
 
 def reembed_my_rules(client, *, user_id: str, batch: int = 50) -> dict:
@@ -11215,14 +11509,19 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     # 拿掉了只问评论 / 话题的题、这次还是查了一部分的(剩下的题发了, 或者题全拿掉了但编出来的 code 照跑了标题 / 正文): 只查了
     # 一部分。题全拿掉、别的也没查它的: 查不了, 和 code 只看话题 / 评论的并成一个集合(两边都沾的那条只数一次)
     q_dropped = (lost_some | lost_all) & used
+    # 有规则题、Jev 还编出了 code、写手又撤了代码检查的: 题照判, code 不跑(code_rules 跳过), 编进 code 的那部分这次没查 ——
+    # 题全守住也不说整条守住了(codex review on aw#201; 只有 code 没有题的那条在上面数进 code_withdrawn)
+    code_off = {str(r.get("id")) for r, res in pairs if isinstance(res.get("code"), dict) and rulecompile.withdrawn(r)} & used
     code_unavailable = set(code_unavailable) | (lost_all - used)
     partial = [(str(r.get("id")), res) for r, res in pairs
                if str(r.get("id")) in used and (res.get("coverage") == "partial" or str(r.get("id")) in stripped
-                                                or str(r.get("id")) in q_dropped)]
+                                                or str(r.get("id")) in q_dropped or str(r.get("id")) in code_off)]
     if partial:
         def _uncovered(rid: str, res: dict) -> str:
             # 没问的题放最前: uncovered 是 Jev 写的一段话, 长了会把后面的挤出 _CHECK_RULES_UNCOVERED_CHARS
             bits = ["只问评论 / 话题的规则题没问(不随稿子存)"] if rid in q_dropped else []
+            if rid in code_off:
+                bits.append("写手撤了代码检查, 编成代码查的那部分没查")
             if res.get("coverage") == "partial":
                 bits.append(str(res.get("uncovered") or "").strip())
             if rid in stripped:

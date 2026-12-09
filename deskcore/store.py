@@ -250,7 +250,8 @@ def projects_with_brand(sb, *, owner_id: str, brand: str) -> list[dict]:
 def shared_memories(sb, project_id: str,
                     user_id: str | None = None, *,
                     rule_kinds: tuple[str, ...] | None = None,
-                    vectors: bool = True) -> tuple[list[dict], list[dict]]:
+                    vectors: bool = True,
+                    stop=None) -> tuple[list[dict], list[dict]]:
     """项目的 confirmed 规则。
 
     返回 (hard, soft)。muted_until 未到期的过滤掉(用户临时静音一条规则而不删)。
@@ -263,6 +264,9 @@ def shared_memories(sb, project_id: str,
     取**同一个池子**(retire / mute 之后代码检查跟着停; 方向闸由调用方再过一遍, 同简报), 但不要向量 —— 那是每次存档
     都多拉几百 KB(一条 768 维)。
     给了就在服务端按 rule_kind 收窄、不取 embedding; 生产库目前一条带 check 的都没有, 这次查询几乎是空的。
+
+    ``stop``(「本项目的规定」那一页用, 2026-12-09): 每翻一页之前问一句, 到点了抛 TimeoutError(见 _halt), 不再发下一页、
+    也不再去读 global 那一份。简报、编译、查稿都不传, 照旧读全。
 
     ⚠️ 【故意不吞异常】。这里读的是项目的强制合规规则(禁词/必含话术/绝对不能
     提的内容)。查询失败若降级成空列表, build_writing_brief 会返回一个 p0 为空、
@@ -294,7 +298,7 @@ def shared_memories(sb, project_id: str,
                    .or_("memory_type.is.null,memory_type.eq.rule")
                    .order("created_at").order("id")
                    .range(off, off + lim - 1)
-        ))
+        ), stop=stop)
         return [r for r in rows if db._is_rule_memory(r)]
 
     # embedding: 给 memory.filter_soft_by_relevance 用。
@@ -521,19 +525,22 @@ def set_memory_check(sb, memory_id: str, rule_kind: str, rule_payload: dict | No
 RULE_COMPILE_COLS = "memory_id, sha, result, model, compiled_at"
 
 
-def rule_compiles_for(sb, memory_ids: list[str]) -> dict[tuple[str, str], dict]:
+def rule_compiles_for(sb, memory_ids: list[str], *, stop=None) -> dict[tuple[str, str], dict]:
     """这些规则已经存下的编译结果: ``{(memory_id, sha): 行}``。分块 + 翻页(同 rule_counts_bulk)。
 
     ⚠️ 出错上抛, 不回空: 回空等于"一条都没编过", 后台会把整个池子重编一遍、白花一轮钱;
-    check_rules 那边会把它当成"都还在编", 一条都不查却不报错。"""
+    check_rules 那边会把它当成"都还在编", 一条都不查却不报错。
+    ``stop``(「本项目的规定」那一页用, 2026-12-09): 每发一次请求前问一句, 到点了抛 TimeoutError(见 _halt)。"""
     out: dict[tuple[str, str], dict] = {}
     ids = [str(i) for i in dict.fromkeys(memory_ids) if i]
     for chunk in db._in_chunks(ids, 100):
-        for r in _paged(lambda off, lim, _c=chunk: (
-                sb.table("rule_compiles").select(RULE_COMPILE_COLS)
-                  .in_("memory_id", _c)
-                  .order("memory_id").order("sha")
-                  .range(off, off + lim - 1))):
+        def build(off: int, lim: int, _c=chunk):
+            _halt(stop)
+            return (sb.table("rule_compiles").select(RULE_COMPILE_COLS)
+                      .in_("memory_id", _c)
+                      .order("memory_id").order("sha")
+                      .range(off, off + lim - 1))
+        for r in _paged(build):
             out[(str(r.get("memory_id")), str(r.get("sha")))] = r
     return out
 
@@ -660,6 +667,71 @@ def versions_with_answers(sb, version_ids: list[str], *, run_tag: str) -> set[st
             .range(off, off + lim - 1)))
         have.update(str(r.get("subject_id")) for r in rows if r.get("subject_id"))
     return have
+
+
+# ── 「本项目的规定」那一页的「近 30 天查了几篇、守住几篇」(2026-12-09, core.rules_page_data) ──────────────────────────────
+# check_rules 每篇稿子问的规则题, 答案由 Jev 落在 TV 账本(judge_client.build_rules_request: subject_type = aw_version,
+# subject_id = versions.id, run_tag = shadow-rules, question_id = 编译出来的题号)。每条规则一题一行, 只这一处有逐条的结果:
+# 代码查的(score_drafts 的人设 check、check_rules 跑的编译出来的 code)只在 batch_metrics 里留条数, 没有哪条规则。
+# 两次读, 都先从**这个项目自己的稿子**出发, 不按规则、也不按题号去问: 账本里没有项目这一列, 按题号问的话 owner 的 global
+# 规则会把 owner 别的项目的答案一起拉回来(复审: 读的次数、行数跟着别的项目涨, 过了行数上限连这个项目自己的规则也读不全)。
+#   1. 这个项目某个时刻以来建的版本(归属同 versions_in_project: items!inner → batches!inner 再 .eq 上 project_id; 补录副本
+#      不算, 同 delivered_versions_between): 只取 id、item_id、时间, 不取标题正文;
+#   2. 这些版本在账本里某个时刻以来的规则题答案: 按版本 id 分块(主键就是 subject_type, subject_id 打头), 块里翻页。
+# 两样都有行数上限(过了回 None: 读不全就当没读到, 不拿截了一半的数充数), 都收一个 ``stop``: 每发一次请求之前问一句, 到点了
+# 抛 TimeoutError —— 页面那边的工作线程过了截止就被放下, 手上最多还有一次读没回来, 读完就停, 不会接着翻页。**读挂了上抛**。
+RULE_USAGE_VERSION_CHUNK = 100
+
+
+def _halt(stop) -> None:
+    if stop is not None and stop():
+        raise TimeoutError("read stopped: out of time")
+
+
+def project_versions_since(sb, project_id: str, since: str, *, max_rows: int, stop=None) -> dict[str, dict] | None:
+    """这个项目 ``since``(含)以来建的版本: ``{版本 id: {"item_id", "created_at"}}``。补录副本(``batches.params.source ==
+    'ingest'``)不算。过了 ``max_rows`` 版回 None。"""
+    out: dict[str, dict] = {}
+
+    def build(off: int, lim: int):
+        _halt(stop)
+        return (sb.table("versions")
+                .select("id, item_id, created_at, items!inner(batches!inner(project_id, params))")
+                .eq("items.batches.project_id", project_id).gte("created_at", since)
+                .or_("params->>source.is.null,params->>source.neq.ingest", reference_table="items.batches")
+                .order("created_at").order("id").range(off, off + lim - 1))
+    for page in _paged_iter(build):
+        for v in page:
+            if is_ingest_batch((v.get("items") or {}).get("batches")):     # 老行的 params 还可能是 JSON 字符串
+                continue
+            if v.get("id") and v.get("item_id"):
+                out[str(v["id"])] = {"item_id": str(v["item_id"]), "created_at": v.get("created_at")}
+        if len(out) > max_rows:
+            return None
+    return out
+
+
+def rule_answers_for_versions(sb, version_ids, since: str, *, run_tag: str, subject_type: str, max_rows: int,
+                              stop=None) -> list[dict] | None:
+    """这几版 ``since``(含)以来在 TV 账本里的答案行(``run_tag`` 下, 每道题都在): ``subject_id, question_id, answer, prob,
+    invalid_reason, extracted_at``。不取 evidence(稿子原文片段)。过了 ``max_rows`` 行回 None。"""
+    out: list[dict] = []
+    ids = list(dict.fromkeys(str(v) for v in (version_ids or ()) if v))
+    for chunk in db._in_chunks(ids, RULE_USAGE_VERSION_CHUNK):
+        def build(off: int, lim: int, _c=chunk):
+            _halt(stop)
+            return (sb.schema("truth_vault").table("note_feature_answers")
+                    .select("subject_id, question_id, answer, prob, invalid_reason, extracted_at")
+                    .eq("subject_type", subject_type).eq("run_tag", run_tag)
+                    .in_("subject_id", _c).gte("extracted_at", since)
+                    # subject_type / run_tag 钉死了, 剩下这四列就是主键: 排序唯一, 翻页不漏不重
+                    .order("subject_id").order("question_id").order("question_version").order("extractor")
+                    .range(off, off + lim - 1))
+        for page in _paged_iter(build):
+            out += page
+            if len(out) > max_rows:
+                return None
+    return out
 
 
 def update_memory_fields(sb, memory_id: str, fields: dict) -> dict | None:
@@ -1399,7 +1471,7 @@ def version_layers(sb, project_id: str, version_ids) -> dict[str, str] | None:
 PAGE = 1000        # PostgREST 默认 max-rows, 见下方说明
 
 
-def _paged(build, *, page: int = PAGE, hard_cap: int | None = None) -> list[dict]:
+def _paged(build, *, page: int = PAGE, hard_cap: int | None = None, stop=None) -> list[dict]:
     """按 offset 翻页拉全一个查询的结果(审计 COR-005 / COR-006)。
 
     ``build(offset, limit)`` 必须**每次从 sb.table(...) 重新构造** query ——
@@ -1416,11 +1488,12 @@ def _paged(build, *, page: int = PAGE, hard_cap: int | None = None) -> list[dict
     漏掉中间那一段。
 
     ``hard_cap`` 非空时最多取这么多行(调用方的上界), 到顶即停。
+    ``stop`` 非空时每发一页之前问一句, 回真就抛 TimeoutError(见 _halt), 不发这一页。
     """
-    return [r for pg in _paged_iter(build, page=page, hard_cap=hard_cap) for r in pg]
+    return [r for pg in _paged_iter(build, page=page, hard_cap=hard_cap, stop=stop) for r in pg]
 
 
-def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None):
+def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None, stop=None):
     """``_paged`` 的生成器形态: 逐页 yield, 调用方处理完一页就能让它被回收。
 
     审计 ROB-011: 回填原来先把【全部】历史成稿(全文 + 768 维向量)攒成一个列表
@@ -1434,6 +1507,7 @@ def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None):
         want = page if hard_cap is None else min(page, hard_cap - taken)
         if want <= 0:
             return
+        _halt(stop)
         rows = build(offset, want).execute().data or []
         if not rows:
             return
