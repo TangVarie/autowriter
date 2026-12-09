@@ -4,7 +4,7 @@
 
 ## 移交下一位 · 2026-10-22（历史快照）
 
-用户本轮要求移交同事；先读 [aw接手卡](docs/handoff-2026-10-22-next-owner.md) 与 [三仓执行书PR TV#215](https://github.com/TangVarie/truth-vault/pull/215)。#121已合并7042cebc，生产仍旧build；#117已改base且最终head fdeaa9f过审/CI，未合并，015/运行配置先行。已有上线授权有效；本轮只交接，没有继续部署或生产写入。以下10-21及更早各段保留为历史快照，与本节/执行书冲突时按新入口，并在操作前重新核线上。
+用户本轮要求移交同事；先读 [aw接手卡](../handoff-2026-10-22-next-owner.md) 与 [三仓执行书PR TV#215](https://github.com/TangVarie/truth-vault/pull/215)。#121已合并7042cebc，生产仍旧build；#117已改base且最终head fdeaa9f过审/CI，未合并，015/运行配置先行。已有上线授权有效；本轮只交接，没有继续部署或生产写入。以下10-21及更早各段保留为历史快照，与本节/执行书冲突时按新入口，并在操作前重新核线上。
 
 ---
 
@@ -82,7 +82,7 @@
 
 > **2026-10-19 · D-120 写手侧改版**：`score_drafts`（存档 + Jev 参考分，不拦；`commit_drafts` 为过渡期旧名）取代"commit → review → export"；`review_drafts` / `export_drafts` 撤出 MCP，定稿由写手贴飞书、发布后 tv-sync 对回；评论改为 `comments_for(link)` → 写 → `score_comments`。下文 10-15 的快照里涉及这几个工具的描述按此读。
 
-> **评论线云端交接**：[写作台接手说明及完整材料入口](docs/comment-handoff-online-2026-10-15.md)，可直接在GitHub阅读。
+> **评论线云端交接**：[写作台接手说明及完整材料入口](../comment-handoff-online-2026-10-15.md)，可直接在GitHub阅读。
 
 本轮接管覆盖10-12～15；最后只读核对 **10-15 12:04，北京时间**。默认分支是 **`claude/xhs-content-workstation-BSEuH`**；功能基线 [PR96](https://github.com/TangVarie/autowriter/pull/96)，merge `487403b75fb06bf3001cf463a0a966171b45a2b0`。后续TV/Jev的参考评估文档没有再次改aw业务代码。
 
@@ -116,7 +116,7 @@ MCP并发修复、评论转发和跨项目防护已经合并部署；现场5个�
 - `commit_drafts.project_isolation`只作影子信号：本项目与同owner其他项目的近期同模型标题向量作比较；预算1.5秒，每项目最近40条，排除本批全部成功写入指纹，包括身份失败后未回报version_id的行。相似度>=0.72且跨项目优势>=0.08只标记，不改审核结果。
 - 无同模型本项目历史/维度不匹配时不作向量归属；正文词检查仍可用。最多2个共享线程/在途额度，超时后额度直到I/O结束才释放；不能把标题对比说成全量正文语义隔离。
 
-详见 [PR96发布说明](docs/comment-isolation-rollout-2026-10-12.md)。本轮未改变`human_via_agent/user_words`的人工审核含义，协议只是补齐既有定义与实际流程。
+详见 [PR96发布说明](../comment-isolation-rollout-2026-10-12.md)。本轮未改变`human_via_agent/user_words`的人工审核含义，协议只是补齐既有定义与实际流程。
 
 ## 10-15生产只读快照
 
