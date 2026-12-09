@@ -10020,7 +10020,7 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
 #   · 一共被记过几次: memories.frequency(同一句话再记一次 +1, db.upsert_memory), 台账里本来就读了;
 #   · 读的次数和规则条数、别的项目都无关, 跟着这个项目自己的稿子量走: 池子两路、编译结果、tv_project_map 各一次, 版本翻页,
 #     账本按 100 版一块翻页; 版本、账本行数各有上限(过了当没读到, 不拿截了一半的数充数)。这几次读在一个工作线程里跑, 最多等到
-#     截止(请求开始后 RULES_PAGE_USE_BUDGET_SEC 秒, 路由给了整页的截止就取早的那个): 到点没读完的那几项写「这次没读到」,
+#     截止(rules_page_data 开始拼这一页后 RULES_PAGE_USE_BUDGET_SEC 秒; 路由给了整页的截止, 从请求开始算的, 就取早的那个): 到点没读完的那几项写「这次没读到」,
 #     页面照出; 线程被放下(不占页面的名额 app._ViewSlot), 手上那一次读回来之后不再发下一次(编译结果、版本、账本那几个读每次
 #     请求前问 ``stop``)。读挂了也一样; 页面只读。
 RULES_PAGE_USE_DAYS = 30
