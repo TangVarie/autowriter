@@ -750,6 +750,38 @@ def _leak_cached() -> dict:
         _leak_inflight.release()
 
 
+# 项目背景卡的计数(migrations/024, §3.47): 各状态几版、几个项目有整理好的卡。只有数 —— /health 不鉴权, 不回项目、
+# 不回卡上的任何字。和漏斗同一套护栏: 成功缓存 60 秒、失败 30 秒, 同一时刻只扫一次。不进顶层 ok(表没建只是没有卡)。
+_context_health_cache: dict = {"at": 0.0, "value": None}
+_context_health_inflight = __import__("threading").Lock()
+
+
+def _context_health_cached() -> dict:
+    import time
+    from . import store
+    now = time.monotonic()
+    cached = _context_health_cache["value"]
+    if cached is not None and now - _context_health_cache["at"] < cached.get("_ttl", _LEAK_TTL_SEC):
+        return {k: v for k, v in cached.items() if k != "_ttl"}
+    if not _context_health_inflight.acquire(blocking=False):
+        return ({k: v for k, v in cached.items() if k != "_ttl"} if cached is not None
+                else {"ok": None, "note": "上一次计数还没回来, 本次不重复读"})
+    try:
+        try:
+            value = {"ok": True, **store.context_counts(_health_probe_client()), "_ttl": _LEAK_TTL_SEC}
+        except Exception as exc:  # noqa: BLE001
+            missing = store.context_table_missing(exc)
+            if not missing:
+                logger.warning("context counts probe failed: %s", type(exc).__name__)
+            value = {"ok": None, "_ttl": _LEAK_FAIL_TTL_SEC,
+                     "note": ("表还没建(migrations/024 没跑), 没有项目背景卡" if missing
+                              else f"读不到({type(exc).__name__}), {_LEAK_FAIL_TTL_SEC:g}s 内不再重试")}
+        _context_health_cache.update(at=time.monotonic(), value=value)
+        return {k: v for k, v in value.items() if k != "_ttl"}
+    finally:
+        _context_health_inflight.release()
+
+
 async def _collect_health() -> dict:
     """算出那份健康回显。``/health`` 与 ``/ready`` **共用这一份**。
 
@@ -811,6 +843,12 @@ async def _collect_health() -> dict:
             f"探不到(超时 >{_HEALTH_PROBE_TIMEOUT:g}s), 见日志"))
     else:
         pipeline = _leak_unavailable("库探测没过, 本次跳过漏斗")
+    # 项目背景卡的计数: 同一条纪律, 库探测没过就不读
+    if db_ok:
+        context_counts = await _probe(_context_health_cached, {
+            "ok": None, "note": f"读不到(超时 >{_HEALTH_PROBE_TIMEOUT:g}s), 见日志"})
+    else:
+        context_counts = {"ok": None, "note": "库探测没过, 本次跳过"}
 
     return {
         "ok": db_ok and vocab_ok and auth_ok,
@@ -867,6 +905,8 @@ async def _collect_health() -> dict:
             # 反映 ok 的, 用 ``/ready`` —— 它不 ready 时返 503。
             "auth": {"ok": auth_ok, "note": auth_note},
             "pipeline": pipeline,
+            # 项目背景卡(§3.47): 各状态几版、几个项目有整理好的卡。只有数; 不进顶层 ok
+            "project_context": context_counts,
             "anonymous_allowed": identity.anonymous_allowed(),
             # 这两条口径配错时的表现都是【客户端侧的传输层错误】, 服务端不留
             # 任何痕迹: origin 不在名单 → 浏览器报 fetch failed; host 不在名单
@@ -993,9 +1033,15 @@ def _view_html(batch_ids: list[str], expires_at: int, nonce: str) -> str:
     return viewpage.render(core.view_page_data(_view_client(), batch_ids, expires_at), nonce)
 
 
-def _rules_html(project_id: str, expires_at: int, nonce: str) -> str:
-    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。"""
-    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at), nonce)
+# 「本项目的规定」那一页的「用没用上」那几次读(2026-12-09)最多等到请求开始后这么多秒: 整页 _VIEW_TIMEOUT 里留出拼页面、
+# 线程交接的余量。从请求开始算, 等线程额度(_VIEW_LIMITER)的时间也在里面, 排了队的那一页不会因为后面那几次读变成 503。
+_VIEW_RULES_USE_MARGIN = 1.5
+
+
+def _rules_html(project_id: str, expires_at: int, nonce: str, deadline: float | None = None) -> str:
+    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。``deadline``(time.monotonic 的时刻)见
+    core.rules_page_data。"""
+    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline), nonce)
 
 
 def _view_log_ids(batch_ids) -> str:
@@ -1010,6 +1056,7 @@ async def view_page(token: str):
     2026-12-02 同一条路上多一种页面: 令牌是项目级的那一种(viewpage.open_rules_token)时, 出的是「本项目的规定」(只读)。
     两种令牌互相冒充不了(签名的标签和版本号都不同), 所以先按批的验、不是再按项目的验; 两样都不是才是出错页。顺序还是死的:
     验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。"""
+    started = time.monotonic()
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
 
@@ -1029,7 +1076,7 @@ async def view_page(token: str):
         kind, what = "project", "project=" + rules[0][:8]
 
         def build() -> str:
-            return _rules_html(rules[0], rules[1], nonce)
+            return _rules_html(rules[0], rules[1], nonce, deadline=started + _VIEW_TIMEOUT - _VIEW_RULES_USE_MARGIN)
     else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
     slot = _ViewSlot.claim()

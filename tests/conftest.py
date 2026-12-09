@@ -87,6 +87,21 @@ def _tool_call_log_off(monkeypatch):
     yield
 
 
+# ── W-62 ②③(D-188): 北京日单双号留组、comments_for 的读者数 ──────────────────────────────────────────────────────
+# 生产里两个开关默认开: 借卡那一刻按北京日期的单双号定组(双号不给经验卡和已验证规律), comments_for 在后台读 TV 的评论算读者数。
+# 用例里默认都关: 不然几千条老用例的回包跟着跑用例那天是单号还是双号变, 读者数那一路还会在后台往假件上发请求。
+# 要测它们的用例自己把开关打开(tests/test_w62_holdout.py)。
+@pytest.fixture(autouse=True)
+def _w62_off(monkeypatch):
+    monkeypatch.setenv("DESKCORE_W62_HOLDOUT", "off")
+    monkeypatch.setenv("DESKCORE_W62_READER_NUMBERS", "off")
+    # 接没接 TV 的进程记忆(core._project_tv_ids, 10 分钟; W-62 的 unmapped 组): 每条用例从空的开始, 前一条的项目映射不串进来
+    from deskcore import core
+    monkeypatch.setattr(core, "_project_tv_ids_memo", {})
+    monkeypatch.setattr(core, "_project_tv_ids_running", {})     # 正在后台读的那几次(限时那一读, Codex on aw#187)也从空的开始
+    yield
+
+
 # ── 改稿的后台规则复查(AU-F07, deskcore/core.py 的 _revision_rule_recheck) ──────────────────────────────────
 # 生产里存完档在一个后台线程里跑 check_rules。用例里默认关掉: 后台线程会在用例跑完之后还往同一个假件上发请求(数请求的
 # 断言时红时绿), 还会去碰别的用例换掉的 store / judge_client。要测它的用例自己把池子换成就地跑的(tests/test_revision_recheck.py)。

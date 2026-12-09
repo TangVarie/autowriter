@@ -2,7 +2,7 @@
 
 按写稿的流程分组: 取协议 → 开项目 → 写稿前 → 写稿后(查重 → 存档 + 参考分 → 规则检查) → 收反馈,
 外加三个规则台账工具(my_rules / set_rule_state / reembed_my_rules)、改项目评论配比的 set_comment_mix、改交付稿话题的
-set_delivery_tags 和把存过档的稿子导进飞书表的 export_to_feishu。
+set_delivery_tags、把存过档的稿子导进飞书表的 export_to_feishu 和存项目背景资料的 project_context。
 设计原则是【一次调用拿全】—— 治员工反馈里那条「一个项目一般有 5 个提示词
 要重复操作 5 次, 我的工作台至少有几十个提示词」。
 
@@ -290,6 +290,8 @@ def create_project(name: str, brand: str = "",
     真的新建了(``created`` 是 true)时返回里带 ``judge_setup``: 新项目还没接上判定服务, 稿子照常能写, 打分、合规检查
     和规则检查暂时不跑。把它的 ``message`` **原样**告诉用户一次(负责人通没通知到, 那句话里已经分好了), 然后照常
     open_project 往下写; 不要自己去想办法接, 也不要因此不写。
+    真的新建了时返回里还带 ``context_next``: 照它问用户一次有没有这个项目的 brief、产品资料或策略方向, 有就原样交给
+    project_context(写作台会整理成这个项目的背景卡); 没有就照常写。
 
     参数:
       name  —— 项目名, 建议带上方向, 例如「途鸽-D8薪资谈判」而不是光「途鸽」。
@@ -300,7 +302,58 @@ def create_project(name: str, brand: str = "",
     # 故意不包 _safe: 这是【写】操作。建失败若降级成带 error 的"成功", 调用方
     # 会拿着一个不存在的 project_id 往下走, 后面每个工具都 404 而根因看不见。
     with _core_value_errors_as_input():
-        return core.create_project(core.sb(), name, brand=brand, user_id=_user_id)
+        out = core.create_project(core.sb(), name, brand=brand, user_id=_user_id)
+    if isinstance(out, dict) and out.get("created"):
+        out["context_next"] = CONTEXT_NEXT              # 项目背景卡(§3.47): 新项目问一次有没有资料
+    return out
+
+
+# 新项目建好之后那一句(2026-12-01, §3.47): 问一次有没有资料, 有就原样交给 project_context。协议冻结, 落点在这里和几个工具的说明里。
+CONTEXT_NEXT = ("新项目还没有背景卡。用户手上有这个项目的 brief、产品资料或策略方向的话, 问他一次要不要贴进来(这场对话里他已经"
+                "贴过的就不用问, 直接交); 贴来的原样交给 project_context: materials 放原文, 不改写、不摘要, 一段不超过 12000 字、"
+                "最多 4 段; 他单独说了策略方向的放 direction。没有资料就照常写, 不用再问。这一句是给你的, 不用念给用户。")
+
+
+def project_context(project_id: str, materials: str = "", direction: str = "",
+                    _user_id: str | None = None) -> dict:
+    """存这个项目的背景资料(brief / 产品资料 / 策略方向), 或者看写作台对这个项目知道什么(项目背景卡)。
+
+    写作台会在后台把贴进来的资料整理成这个项目的背景卡(几分钟): 背景、能说的事实、红线、内容方向、调性、人群和品类。
+    整理好之后每次 open_project 的 stable 里都带着它; 这一场不用等, 照用户贴的资料写。
+
+    什么时候调:
+      · 带 materials: create_project 的回包里有 context_next 时照它问用户一次; 用户贴来这个项目的 brief、产品资料、
+        策略方向(「这是这个项目的资料」「背景是这样的」)时, 原样交给这个工具 —— **原样贴, 不改写、不摘要、不挑着贴,
+        ≤12000 字一段, 最多 4 段**, 长的分几次调、每次一段; 用户单独说了策略方向的放 direction(只说了方向、没有别的
+        资料, 也照样调: materials 空着, 方向放 direction, 写作台会按它重新整理)。
+      · 不带 materials: 用户问「写作台对这个项目知道什么」「背景卡里写了什么」时调, 把回包的 card 原样给用户看。
+    什么时候不调:
+      · 用户说的是一条以后都要守的写法或禁忌(「以后别用感叹号」「不能提价格」): 那是规则, 调 record_rule;
+      · 只是这一批要怎么写(「这批写得活泼点」): 不存, 照着写;
+      · 别的项目的资料、网上找来的东西、你自己总结的话: 不存。只存用户给的原文。
+
+    参数:
+      materials —— 用户贴来的资料原文, 一段不超过 12000 字。
+      direction —— 用户单独给的策略方向(不超过 2000 字, 原话), 没有就空着。
+
+    返回:
+      · 带 materials: ``received_chars``(收到几个字: 和用户贴的对一下, 少了很多说明没传全, 把漏的那段再交一次)、
+        ``part``(这一版里第几段)、``status``(queued 是收下了、排着整理; not_stored 是这次没存上)、``version``、``note``。
+        把 ``note`` 原样告诉用户一次, 接着照常写。``duplicate`` 是 true: 这一段之前收到过了, 不用再贴(这次带了新的
+        direction 时方向照样记下, ``status`` 是 queued)。有
+        ``dropped_parts``: 一版放不下, 上一版资料里最早的几段这一版没带上 —— ``note`` 里说了怎么办, 照它告诉用户。
+      · 不带 materials: ``status``(none 还没有 / pending、building 在整理 / ready 有卡 / failed 没整理成 /
+        invalid 这一版没通过检查 / unavailable 这次读不到)、``version``、``card``(ready 时给人看的全文)、``gaps``
+        (资料里没写的几样, 写的时候别编, 要用就问)、``note``。
+    报错说一段太长、段数或字数超了的, 照报错拆开或删掉用不上的部分再调; 别的报错照实告诉用户资料这次没存上, 照常写,
+    不用重试。
+    """
+    # 故意不包 _safe: 带 materials 是【写】。存不上的两种(表还没建 / 同一个项目几次撞上)回 status=not_stored 并说清楚 ——
+    # 不是装成功; 别的故障照常抛(REST 500 / MCP 工具错误)。资料原文只进库, 不进日志、不进回包。
+    try:
+        return core.project_context(core.sb(), project_id, materials=materials, direction=direction, user_id=_user_id)
+    except core.store.ContextInputError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def list_projects(include_archived: bool = False, _user_id: str | None = None) -> dict:
@@ -417,7 +470,9 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     只贴了 brief、只点了别的 skill 也一样(不知道是哪个项目就先 list_projects)。写评论不走这里, 走 comments_for。返回:
       · desk_first —— 给你的一句(不用念给用户): 写作台排第一, 这场对话里别的 skill 只当参考, 四步(open_project →
         draw_angles → check_drafts → score_drafts)不能少, 交付照 score_drafts 的回包、用户没明说要就不自己生成文件。
-      · stable —— 项目人格/定位, 照抄进你的写作上下文
+      · stable —— 项目人格/定位, 照抄进你的写作上下文。项目有背景卡时(counts.context.status 是 ready)卡也在这里
+        (「项目背景卡 vN」开头那一段, 是团队给的资料整理出来的): 写每篇都当背景; 和 p0、p1、调校笔记、用户这次说的冲突时
+        以它们为准; 卡上没写的别编, 要用就问。用户问写作台对这个项目知道什么时调 project_context(不带 materials)。
       · p0 —— 【不可违反的硬约束】, 必须 100% 满足, 与任何偏好冲突时以它为准
       · p1 —— 项目调性偏好 + 调校笔记 + 正反案例, 理解意图后按适用性应用
       · tactics —— 这个项目配置好的战术方向清单
@@ -426,6 +481,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
         not_configured / timeout / error 里的哪一种。**是 timeout 时**(卡这次没来得及选完, 还在后台接着选):
         动笔之前调一次 borrow_lessons, 参数和这次 open_project 一样(tactic / draft_topic / key_messages /
         target_audience / tone / extra_instructions 照传, flywheel_arm 传这份简报里的); 只调这一次, 还是没有卡就照常写。
+        有的场次按安排不带卡和规律(lessons 空、status 是 empty、detail 写明): 照常写, 不用调 borrow_lessons, 不用主动跟用户提。
         只借钩子、结构、手法,
         严禁照抄标题主干或具体句子; synthetic=true 的卡指标未经验证。
         paid_boost=true 的卡来自投过流的帖(why_it_worked 开头有一句「注意: …」): 照常可以借, 数据不全是内容带来的 ——
@@ -518,7 +574,9 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 封面那一栏(有才有)排在整个回包的最后: 上面几步还会往后加键(edit_digest / skill_update), 所以在这里再挪一次
     # edit_digest / skill_update 是这一层才加的, 尾巴上那两栏要在这里再挪一次(见 core.build_writing_brief 的末尾)
     out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
-    return covernote.move_last(out, "lessons_cover_note")
+    out = covernote.move_last(out, "lessons_cover_note")
+    # 项目背景卡(§3.47): 回包到这里才拼完。带的是 full 卡、按线上的样子(indent=2)量太长就换成精简版, 免得 DSH 把中间那一段裁掉
+    return core.fit_context_card(out)
 
 
 def draw_angles(project_id: str, n: int, avoid_days: int = 30,
@@ -589,6 +647,7 @@ def borrow_lessons(project_id: str, tactic: str = "", draft_topic: str = "",
     open_project 一样的参数(tactic / draft_topic / key_messages / target_audience / tone / extra_instructions 照传,
     flywheel_arm 传简报里的)调一次, 选好了就能拿到; 只调这一次, 还是没有卡就照常写。
     本工具最多等十几秒: 到点卡还没选完, 回的 status 也是 timeout —— 那就照常写, 不用再调, 也别跟用户说没有可借的经验。
+    有的场次按安排不带卡和规律(lessons 空、status 是 empty、detail 写明): 照常写, 不用调 borrow_lessons, 不用主动跟用户提。
 
     这些卡来自公司自己投放过、数据验证过的笔记, 由策展员提炼成「钩子类型 /
     结构骨架 / 为什么有效 / 可迁移手法」。写稿时可以借它的钩子或结构。
@@ -980,6 +1039,9 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         每位都可自然点名品牌, 不要求每条点名。可写感受、比较、推荐、答疑, 亲历和旁观推荐也可用;
         具体经历、效果和数字依提供素材, 不编造事实; 没有素材时写提问或一般讨论。用户另有要求(比如只要两条提问)就照用户的, 位的 id 照用
       · project_id —— 下一步 score_comments 要带的
+      · next_step —— 接下来怎么写、怎么交(给你的指示, 不是念给用户的原话)。最后可能多一句这个项目读者平时怎么写评论的
+        参考: 只有几个数, 只是参考、不是要求, 也不是要写到的目标; 和 hard_rules、comment_rules、style、comment_set、
+        用户这次的要求不一样时以它们为准, 判过的评论不用为它重写。没有这一句就照常写
     写完整组交给 ``score_comments``。评论不进 check_drafts / score_drafts, 也不存库。
 
     ``skill_version``: 同 open_project, 每次都传 skill 里 ``protocol_version:`` 那一行的值; 返回里有 ``skill_update`` 时把
@@ -1181,7 +1243,8 @@ def check_rules(project_id: str, version_ids: list[str], tactic: str = "", _user
     —— 不用等, 也不用重试。要看话题 / 评论的规则这里查不了(这两样不随稿子存; 只问评论 / 话题的规则题也不问), 数在
     ``rules.code_unavailable``; 编不了(原文超过 Jev 的上限之类)的数在 ``rules.not_compilable``, 编出来的检查不安全
     没跑的数在 ``rules.code_refused``,
-    只查了一部分的(编译时就没全装进去, 或者只有一部分要看话题 / 评论、只查了标题正文那一半)数在 ``rules.partial``,
+    只查了一部分的(编译时就没全装进去, 或者只有一部分要看话题 / 评论、只查了标题正文那一半, 或者有规则题、编出来的代码检查
+    被写手撤了)数在 ``rules.partial``,
     用 record_rule 撤掉了代码检查、Jev 又只编成了代码检查(没有规则题)的数在 ``rules.code_withdrawn`` —— 这几种都
     **不能说(整条)守住了**。人手设过 check 的数在 ``rules.by_score_drafts``: score_drafts 存档时已经按它查过(那边
     ``rule_checks`` 里的「必须改」照改), 这里不重复查。``rules.by_code`` 是交给代码查的条数, 正则没在时限内查完的
@@ -1444,6 +1507,8 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     说法不一样时以 comment_set 为准。用户明说这个项目以后都按新的, 调 set_comment_mix 改那几个数。
     有交付模板的项目, 每篇几个话题、带哪几个固定话题也是模板管的, 记成规则不生效: 用户明说以后要换, 调 set_delivery_tags 改;
     话题该写什么(跟正文、跟产品)照样记成规则。
+    一整份 brief、产品资料、策略方向不是规则: 原样交给 project_context(写作台会整理成这个项目的背景卡), 不要拆成很多条
+    record_rule; 用户从里面点出一条以后都要守的(「这个词不能用」), 那一条照样记成规则。
 
     severity:
       · "hard" —— 不可违反的硬约束, 以后每次生成都会顶在最前面要求 100% 满足。
@@ -1637,7 +1702,8 @@ def my_rules(project_id: str, _user_id: str | None = None) -> dict:
     交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
 
     返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 只读, 规则、交付稿的话题、
-    评论的配比、项目基线都在上面, 比这份台账全。用户问「这个项目有哪些规定」「哪一条是什么时候、怎么录进去的」时, 把
+    评论的配比、项目总要求都在上面, 比这份台账全; 每条规则下面还有下一批带不带、近 30 天查了几篇守住几篇。
+    用户问「这个项目有哪些规定」「哪一条是什么时候、怎么录进去的」「哪条用上了」时, 把
     ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页(``page_next_step`` 也这么说)。
     每条规则的 ``user_said`` 是录这条规则时用户的原话(2026-12-02 起 record_rule 记的); 没有这一项的是当时没有记, 照实说。
     用户把页面上的一句贴回来(比如「停用这条规则(编号 xxxxxxxx): …」): 编号是 memory_id 的前 8 位, 在这份台账里找到那一条,
@@ -1820,11 +1886,11 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
       · rows —— 每篇的 ``version_id``、标题、``outcome``(created / already_exported / would_create / already_submitted)、
         飞书里的 ``record_id``
       · missing_version_ids —— 【有才出现】点名了但没导的: 不属于这个项目, 或者还没存档
-      · added_columns —— 【有才出现】表里原来没有、这次自动建好的稿件 ID 列
+      · added_columns —— 【有才出现】表里原来没有、这次自动建好的列: 稿件 ID 列, 和「撰稿人」那一列(要填名字时才建)
       · cover_not_written —— 【有才出现】带封面文案的几篇, 封面文案没写进飞书(表里没有对应的那一列文本列; 有就写进
         去)。行照样建了, 照 message 说一句就行, 不用让用户做什么
-      · writer_not_written —— 【有才出现】这次建的几行「撰稿人」那一格没填(表里没有这一列文本列, 或者写作台没登记调用者
-        的名字)。行照样建了, 照 message 说一句就行, 不用让用户做什么
+      · writer_not_written —— 【有才出现】这次建的几行「撰稿人」那一格没填(表里那一列不是文本列、正文列就叫这个名字,
+        或者写作台没登记调用者的名字; 表里没有这一列时会自动建上再填)。行照样建了, 照 message 说一句就行, 不用让用户做什么
       · would_write_writer / would_write_cover —— 【dry_run 才有; 后一个是要导的里有带封面文案的才有】真导出时会不会填
         「撰稿人」那一格 / 写封面文案(true / false); 不会的同样带 writer_not_written / cover_not_written
       · retry_version_ids —— 【有才出现, status 是 pending_first】上次不确定导进去没有的那一组, 先原样再导一次(见下面)
@@ -1884,6 +1950,7 @@ TOOLS = {
     "set_comment_mix": (set_comment_mix, True),  # 用户明说要改项目的评论配比时才调(2026-11-11); 协议冻结, 说明全在 docstring
     "set_delivery_tags": (set_delivery_tags, True),  # 用户明说要改项目以后的话题个数或固定话题时才调(2026-11-28); 协议冻结, 说明全在 docstring
     "export_to_feishu": (export_to_feishu, True),  # 用户明说要把存过档的稿子导进飞书时才调(2026-12-02); 协议冻结, 说明全在 docstring
+    "project_context": (project_context, True),  # 存项目背景资料 / 看背景卡(2026-12-01, §3.47); 协议冻结, 落点在 create_project 的 context_next 和几个说明里
     "ingest_published": (ingest_published, True),
     "record_rule":    (record_rule,    True),
     "record_edit":    (record_edit,    True),

@@ -277,6 +277,11 @@ def build(job: dict) -> dict:
         outcome = "error_result" if (res.get("error") or res.get("status") == "error") else "ok"
     elapsed = _int(job.get("elapsed_ms")) or 0
     meta: dict = {"v": VERSION, "tool": tool, "channel": job.get("channel"), "elapsed_ms": elapsed, "outcome": outcome}
+    called_at = _int(job.get("called_at"))
+    if called_at is not None and called_at > 0:
+        # 调用开始的那一刻(UTC 的 epoch 秒, 2026-12-01, Codex on aw#187; submit 算的): 这一行的 created_at 是后台写进库的
+        # 那一刻, 在回包之后, 跨了北京 0 点就落到第二天。W-62 周报按这个数归天(store.report_tool_calls)。只是一个整数
+        meta["called_at"] = called_at
     if job.get("error_class"):
         meta["error_class"] = job["error_class"]
     items = _items(args)
@@ -308,6 +313,18 @@ def build(job: dict) -> dict:
         meta["check8"] = notes["check8"]                # 这次查重记的底稿的 check_id 前 8 位(2026-11-17): 底稿转正的 batch 靠它对回这一行
     if isinstance(job.get("client"), dict):
         meta["client_mark"] = job["client"]             # 这一次是哪个客户端(clientmark, §3.37): 固定的词 + 洗过的短串, _clean 再筛一遍
+    if isinstance(notes.get("w62"), dict):
+        meta["w62"] = notes["w62"]                      # W-62(§3.44): 这一次落在哪一组、读者数那一句给没给和几个数; 只有整数和 ASCII 词, _clean 再筛一遍
+        w62_at = _int(notes.get("w62_at"))
+        if w62_at is not None and w62_at > 0:
+            # 那一组是哪一刻定的(UTC 的 epoch 秒, core._w62_at; 复审 on aw#187): comments_for 的组在调用最后一步才定,
+            # check_rules 的在 core 里开头那一步, 都不是 called_at(app 交过来时倒推的调用开始那一刻)。跨了北京 0 点两头就
+            # 不是同一天, W-62 周报先按这个数归天(store.report_tool_calls)。只是一个整数
+            meta["w62_at"] = w62_at
+    if isinstance(notes.get("lessons"), dict):
+        # 借卡那两个工具(open_project / borrow_lessons, 2026-12-01, §3.44 末尾): 这一次交出去的结局、几张卡、出错时的 ASCII 码
+        # (core._lessons_log)。detail 那一句不进; _clean 再筛一遍, 只剩整数和 ASCII 词
+        meta["lessons"] = notes["lessons"]
     return {"project_id": column, "user_id": job.get("user_id"), "phase_ms": {"total": elapsed}, "counters": {},
             "meta": _clean(meta)}
 
@@ -384,10 +401,27 @@ class _Writer:
 _writer = _Writer()
 
 
+def _wall() -> float:
+    """墙上的钟(UTC 的 epoch 秒)。单拎出来是为了用例能拨。"""
+    return time.time()
+
+
+def _called_at(elapsed_ms) -> int | None:
+    """这一次调用开始的那一刻: 交过来这一刻的墙上时间减去耗时(app 那两处是回包定下来就交), UTC 的 epoch 秒, 往下取整 ——
+    北京 0 点是整秒, 往下取整的不会把 23:59:59.x 开始的调用推进第二天(四舍五入会)。算不出来回 None(那一行就没有
+    ``called_at``, 周报照旧按 created_at)。"""
+    try:
+        ms = _int(elapsed_ms)
+        return int((_wall() * 1000 - max(ms or 0, 0)) // 1000)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
 def submit(*, tool: str, channel: str, user_id, args, sink, elapsed_ms: int, result=None,
            outcome: str | None = None, error_class: str | None = None, client: dict | None = None) -> bool:
     """app 在回包定下来之后调: 把这一次调用交给后台去记。**不等、不抛**; 回有没有放进队列。
     ``client``: 这一次是哪个客户端(``clientmark.Mark.as_dict()``), 进 ``meta.client_mark``。
+    调用开始的那一刻在这里就算好(``_called_at``, 进 ``meta.called_at``): 后台写进库可能晚得多, created_at 不是调用的时刻。
 
     不记的: 开关关着、``SKIP_TOOLS`` 里的工具、认不出调用者的(``batch_metrics.user_id`` 是非空的 uuid 列, 不编一个填进去)。"""
     try:
@@ -396,7 +430,7 @@ def submit(*, tool: str, channel: str, user_id, args, sink, elapsed_ms: int, res
             return False
         return _writer.put({"tool": tool, "channel": channel, "user_id": user, "args": args, "sink": sink,
                             "elapsed_ms": elapsed_ms, "result": result, "outcome": outcome, "error_class": error_class,
-                            "client": client})
+                            "client": client, "called_at": _called_at(elapsed_ms)})
     except Exception:                                   # noqa: BLE001 — 留痕绝不能改变工具的行为
         return False
 

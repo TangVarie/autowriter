@@ -303,14 +303,18 @@ jobs:
           print("  ✓ memories.embedding 过 _parse_pgvector; 未解析时确实静默得 0.0 而不是报错")
 
           # ── 9. soft 规则确实过了相关性过滤 + 分 scope 封顶 ───────────────────
+          # 方向闸 → 相关性 → 封顶写在 select_soft_rules 里(规则页算「下一批会不会带上」也用它), 简报调它
           brief_src = inspect.getsource(C.build_writing_brief)
-          assert "filter_soft_by_relevance" in brief_src, "soft 规则没过相关性过滤"
-          assert "_rank_memories_for_injection" in brief_src, "soft 规则没封顶"
-          assert brief_src.index("soft = memory.filter_soft_by_relevance") < \
+          pick_src = inspect.getsource(C.select_soft_rules)
+          assert "memory.filter_soft_by_relevance" in pick_src, "soft 规则没过相关性过滤"
+          assert "_cap_soft_rules(" in pick_src and \
+                 "_rank_memories_for_injection" in inspect.getsource(C._cap_soft_rules), "soft 规则没封顶"
+          assert brief_src.index("= select_soft_rules(soft,") < \
                  brief_src.index("layers = memory.build_layered_system_prompt"), \
               "过滤必须在组装 prompt 之前"
           # hard 不能被过滤/封顶 —— 合规规则全量保留
-          assert "_rank_memories_for_injection(hard" not in brief_src, "hard 规则被封顶了"
+          for _f in ("_rank_memories_for_injection(hard", "_cap_soft_rules(hard", "select_soft_rules(hard"):
+              assert _f not in brief_src, "hard 规则被封顶了"
           ranked = _db._rank_memories_for_injection(
               [{"id": str(i), "frequency": 1, "created_at": "2020-01-01"} for i in range(40)], 12)
           assert len(ranked) == 12, len(ranked)
@@ -1572,6 +1576,10 @@ jobs:
                   # `autowriter` 本身会被当成一个裸表名 —— 以前没暴露, 是因为凡是
                   # 这么写的函数 search_path 里正好都有 autowriter, 断言碰巧通过。
                   stmt_bare = re.sub(r"\b[a-z_][a-z0-9_]*\.(?=[a-z_])", "@@", stmt)
+                  # 2026-12-08: `x IS DISTINCT FROM _project_id` 是比较, FROM 后面是参数不是表
+                  # (025 的两个函数)。不排的话参数名被当成够不着的裸表, 这一步对着一份没毛病的基线报红。
+                  # 换成 "<>" 再找表: 换成的字里不能再带 FROM(下面的正则 FROM 前面不要求词边界)。
+                  stmt_bare = re.sub(r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b", "<>", stmt_bare, flags=re.I)
                   refs = {t for t in re.findall(
                       r"(?:FROM|UPDATE|JOIN)\s+([a-z_][a-z0-9_]*+)(?!\s*\()", stmt_bare)}
                   # CTE 名(`WITH m AS (` / `, jbest AS (`)不是表, 它们按词法解析,
