@@ -3235,7 +3235,9 @@ env：
 | 变量 | 必需 | 说明 |
 |---|---|---|
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | ✅ | service_role，绕 RLS |
-| `DESKCORE_KEYS` | 生产必需 | `{"k-xxx": {"user_id": "<团队身份的 uuid>", "name": "写手甲"}}`。钥匙一人一把，`user_id` 全填团队身份（2026-11-02 D-136）；加写手就加一行，见 runbook「加一个写手」。`name` 是给人看的备注：台账、留痕里记它，导出到飞书时也写进表里的「撰稿人」一列（表里没有就建，§3.49），所以填团队里对这位写手的叫法 |
+| `DESKCORE_KEYS` | 生产必需 | `{"k-xxx": {"user_id": "<写手个人或团队 uuid>", "name": "写手甲", "team_id": "<团队项目 owner_id>", "team_rule_admin": false}}`。钥匙一人一把；`team_id` / `team_rule_admin` 均为可选（未填 `team_id` 时兼容单人/共号模式，`team_id` 与 `projects.owner_id` 对齐用于团队项目归属与查重，`user_id` 各自独立用于个人规则、个人调校笔记、正负例与发牌欠账隔离；`team_rule_admin: true` 可叠加在写手钥匙上管理团队层规则）。`name` 是给人看的备注：台账、留痕里记它，导出到飞书时也写进表里的「撰稿人」一列（表里没有就建，§3.49） |
+| `DESKCORE_DEFAULT_TEAM_ID` | 可选 | 单 key 模式（`DESKCORE_API_KEY` + `DESKCORE_DEFAULT_USER_ID`）的默认团队归属 UUID；不设则等同 `DESKCORE_DEFAULT_USER_ID` |
+| `DESKCORE_WRITER_NOTICE` | 可选 | 写作台全员更新通知 JSON（`{"id":"...","message":"...","expires_at":"...","audience":"all|posts|comments","repeat_hours":0}`）。不设或为空 = 关闭；开启后在 `list_projects` / `open_project` / `comments_for` 入口按受众向写手（含仅写评论的写手）广播，`/health` 仅回显 `enabled / status / id / audience`，不回显正文 |
 | `GOOGLE_API_KEY` | 强烈建议 | embedding。不设则查重降级为纯确定性 |
 | `LIBRARIAN_URL` / `LIBRARIAN_API_KEY` | 可选 | 借爆款经验卡；不设则 `open_project` 的 `lessons` 与 `borrow_lessons` 都返回空，`status` 为 `not_configured`，服务日志记 WARN。馆员回 200 但 `status` 是 `degraded` / `error`（TV 侧选卡失败）记 `error` 不记 `empty` |
 | `OPEN_PROJECT_BORROW_SEC` | 可选 | 默认 `15`（2026-10-30 起，原 10；最近冷借 14–18 秒），夹在 1–20。`open_project` 随简报借卡**最多等这么久**，而且不超过整次回包目标 `OPEN_PROJECT_RESPONSE_BUDGET_SEC`（20 秒，不开 env）扣掉借阅之前已用的时间和借阅之后几步的预留（`core.OPEN_PROJECT_TAIL_RESERVE_SEC`，2.5 秒）剩下的那段；到点先交简报（`lessons_status.status=timeout`，`detail` 里叫模型动笔之前用同样的参数调一次 `borrow_lessons`，命中缓存即回；只调一次，还没有就照常写）；借阅线程继续跑完，TV 那边照样写缓存。MCP 客户端只容忍 ~22 秒，超过的是整份简报连 P0 一起丢。`borrow_lessons` 工具有自己的等待上限（下一行；2026-11-11 之前等满 `LIBRARIAN_TIMEOUT_SEC`），2026-10-30 起也收 `extra_instructions`（它在馆员的缓存键里） |
@@ -3277,8 +3279,8 @@ env：
 `015_rule_compiles.sql` / `016_tv_notes_skip_vanished.sql` / `017_tv_link_text_fp.sql` /
 `018_draft_snapshots.sql` / `019_dedup_gin_first.sql` / `020_tv_link_gate.sql` /
 `021_style_distillation_cas.sql` / `022_lesson_exposure.sql` /
-`023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql`
-**二十六个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
+`023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql`
+**二十七个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
 Supabase branch 库跑 + `get_advisors` 核验再进 prod）。每个各自不跑会怎样，看
 `migrations/README.md` 的清单表，那份是唯一真源。
 
@@ -3312,6 +3314,7 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 - `011_angle_outcomes_view.sql`：视图 `v_angle_outcomes`，发牌台账用掉的坐标 → 那一版 → TV 笔记 → `tier`（§3.8 末尾）。**要用底表属主（Supabase 上就是 SQL Editor / `apply_migration` 的默认身份 `postgres`）跑**：视图以属主身份读三张 RLS-on 无 policy 的底表，换个普通角色建出来会永远 0 行且不报错，所以迁移先验当前角色、不够格当场报错。只 GRANT 给 `service_role`。库里没有 `truth_vault.notes` 时它只打 NOTICE 跳过，TV 落库后重跑。今天没有代码读它，缺了不坏任何功能；`doctor` 探得到。
 
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
+- `027_writer_layers.sql`（2026-12-09，D-208 / W-76）：多写手团队层 / 个人层隔离。`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'`（存量自动归入团队层，两条部分索引），`deskcore_save_style_cas` 升级为 6 参（加可选 `_team_id`），`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加可选 `_team_id` / `_team_rule_admin`，个人层只允许本人改、团队层需 `team_rule_admin`）。单人/共号模式向后兼容；**切换 `DESKCORE_KEYS` 为独立 `user_id` + `team_id` 之前必须先跑 `027`**（另按 `scripts/migrate_calibration_notes_w76.sql` 先清理并迁入历史共享 `user_calibration_notes`）。`doctor` 探 `memories.layer` 与 6 参 `deskcore_save_style_cas`。
 - `026_strategy_current.sql`（2026-12-08，owner：策略版本存在我们自己的库里，写作台只拿摘要；**12-08 合并（aw#200）后生产库已执行，当天只读核过**，读数见 runbook §1.22）：新函数 `deskcore_strategy_current(_project_id)`，经 `tv_project_map` 读 TV 的 `strategy.v_current`（每个项目当前那一版，「当前版」怎么算只在 TV 那边写一处），每个对上的 TV 代号一行：版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点。**不回原文和文档链接**，也不回谁改的、几号起。只授 `service_role`。**先跑 TV 的 `schemas/strategy_v1.sql`**（生产库上 12-08 已跑过、核过），顺序反了也不坏（读不到就返回空）；两份都用 `postgres` 跑，`strategy`、`v_current` 和这个函数的属主不是同一个角色时它一直返回空（runbook §1.22 有核对的 SQL）。今天没有调用方，规定页和简报读它是后面的 PR；`doctor` 探这个 RPC。
 - `025_rule_edits.sql`（2026-12-08，负责人定，**生产库已执行，当天只读核过**）：新表 `rule_edits`，规则的每次改动一行（谁改的、从页面还是对话、改前改后、撤销的是哪一次）；只追加，改、删、清空由两个触发器挡，只随项目一起删。另建两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`：在一个事务里改规则的档位并记一行（值没变就不记）、撤销一次档位改动。都只授 `service_role`，表开 RLS、不建 policy。**今天没有代码读写它**，跑没跑写手都不受影响；以后规定页的停用 / 恢复 / 撤销用它。12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版文件，跑完只读核过（runbook §1.21）。不依赖 024，先于 024 跑也行。`doctor` 探这张表和两个函数；两个触发器探不到，报 `unprobeable` 并给出查的 SQL。
 - `023_dedup_no_seqscan.sql`（2026-11-23）：`deskcore_check_drafts` 和 `deskcore_commit_fingerprints` 各加一个计划器开关 `enable_seqscan = off`（§3.38）。函数体、签名、授权、数据都不动。指纹表长到约 8,000 行之后，计划器绕开 GIN 索引改走全表顺序扫描，一批 5 篇十几秒，超过 PostgREST 的 8 秒上限，`check_drafts` / `score_drafts` 报 `APIError code=57014`、写手交付不了；2026-11-23 负责人让工程直接在生产库跑了，跑完 5 篇 19.3 秒 → 0.26 秒。`doctor` 探不到函数配置，报 `unprobeable` 并给出查的 SQL。

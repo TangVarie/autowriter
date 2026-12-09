@@ -321,6 +321,17 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.23 `027_writer_layers` —— 多写手团队层 / 个人层隔离（2026-12-09，D-208 / W-76，**待生产执行**）
+
+为多写手团队引入「团队层 + 个人层」隔离：`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'` 列及两条部分索引（存量规则自动归入团队层）；`deskcore_save_style_cas` 升级为 6 参（加 `_team_id DEFAULT NULL`）；`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加 `_team_id` / `_team_rule_admin DEFAULT NULL`），所有函数仍只授 `service_role`。
+
+上线顺序：
+1. 按 `scripts/migrate_calibration_notes_w76.sql` 先审阅并清理历史上共用的 `user_calibration_notes`（去掉过时/冲突项），迁入 `projects.calibration_notes` 作为项目共享基线；
+2. 执行 `migrations/027_writer_layers.sql` 并跑 `python -m deskcore.cli doctor` 核验 `memories 的 layer 列` 与 `deskcore_save_style_cas(6 参, 含 _team_id)` 为 `applied`；
+3. 部署代码并核 `/health` 绿灯；
+4. 在 Railway 更新 `DESKCORE_KEYS`：为每位写手分配独立 `user_id`，统一 `team_id` 指向原有 `projects.owner_id`，并给需要维护团队规则的写手钥匙加上 `"team_rule_admin": true`；
+5. 上线并完成切换后，再配置可选环境变量 `DESKCORE_WRITER_NOTICE` 通过写作台向全部写手（含仅写评论的写手）广播本次升级说明。
+
 ### 1.22 `026_strategy_current` —— 写作台读 TV 的策略当前版，只回摘要（2026-12-08，**合并（aw#200）后生产库已执行，当天只读核过**：工程跑的，owner 12-08「SQL你去跑」）
 
 策略版本存在 TV 的 `strategy` 里（`schemas/strategy_v1.sql`：只能新增的版本表 + 每个项目当前那一版的视图 `strategy.v_current`）。026 只建一个函数 `deskcore_strategy_current(_project_id)`：写作台项目 → `tv_project_map` → `v_current`，每个对上的 TV 代号一行，回版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点；不回原文、文档链接、谁改的、几号起。只授 `service_role`。今天没有调用方（规定页和简报读它是后面的 PR）。

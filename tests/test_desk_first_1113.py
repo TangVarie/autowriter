@@ -131,7 +131,7 @@ def test_mcp_instructions_carry_the_priority_rule():
 
 def test_open_project_reply_starts_with_desk_first(monkeypatch):
     monkeypatch.setattr(core, "build_writing_brief",
-                        lambda client, pid, *, user_id=None, brief=None: {"project_name": "测试", "p0": ["x"], "counts": {}})
+                        lambda client, pid, *, user_id=None, team_id=None, brief=None: {"project_name": "测试", "p0": ["x"], "counts": {}})
     monkeypatch.setattr(core, "edit_digest", lambda *a, **k: None)
     out = tools.open_project("p", skill_version="0123456789ab", _user_id=ME)
     assert list(out)[0] == "desk_first", "简报很长, 这一句要在最前面"
@@ -185,7 +185,7 @@ def test_tool_docs_mention_the_new_fields():
 
 def _check(monkeypatch, drafts):
     verdict = {"results": [{"status": "pass"} for _ in drafts], "summary": {"pass": len(drafts), "warn": 0, "reject": 0}}
-    monkeypatch.setattr(core, "check_drafts", lambda client, pid, ds, *, user_id=None, record_snapshot=False: dict(verdict))
+    monkeypatch.setattr(core, "check_drafts", lambda client, pid, ds, *, user_id=None, team_id=None, record_snapshot=False: dict(verdict))
     monkeypatch.setattr(core, "archive_pending", lambda *a, **k: None)
     return tools.check_drafts("p", drafts, _user_id=ME), verdict
 
@@ -248,7 +248,7 @@ def test_a_version_without_its_own_sentence_gets_the_neutral_notice():
 def test_an_old_skill_keeps_working_against_the_new_server(monkeypatch):
     """旧版 skill 对新服务端: 入口工具照常回简报(多的键只是多), get_protocol 发新正文, 不拦任何调用。"""
     monkeypatch.setattr(core, "build_writing_brief",
-                        lambda client, pid, *, user_id=None, brief=None: {"project_name": "测试"})
+                        lambda client, pid, *, user_id=None, team_id=None, brief=None: {"project_name": "测试"})
     monkeypatch.setattr(core, "edit_digest", lambda *a, **k: None)
     out = tools.open_project("p", skill_version="2d357c4b6075", _user_id=ME)
     assert out["project_name"] == "测试" and out["skill_update"]["local"] == "2d357c4b6075"

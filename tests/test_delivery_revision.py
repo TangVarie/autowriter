@@ -31,7 +31,8 @@ def _embed(c):
     for v in c.rows.get("versions", []):
         it = items.get(v.get("item_id"))
         if it:
-            v["items"] = {"id": it["id"], "status": it.get("status"), "decision_source": it.get("decision_source"),
+            v["items"] = {"id": it["id"], "user_id": it.get("user_id"), "status": it.get("status"),
+                          "decision_source": it.get("decision_source"),
                           "batch_id": it.get("batch_id"),
                           "batches": {"project_id": (batches.get(it.get("batch_id")) or {}).get("project_id")}}
     return c

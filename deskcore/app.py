@@ -74,7 +74,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from logger_utils import SecretMaskingFormatter
 
-from . import calllog, clientmark, core, dshindex, feishuexport, identity, skillcheck, tools, viewpage, vocab
+from . import (calllog, clientmark, core, dshindex, feishuexport, identity,
+               skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -203,19 +204,28 @@ def _extract_key(request: Request) -> str | None:
     return None
 
 
-# 服务端注入、调用方不许自己传的参数。_caller_name(2026-11-11): 钥匙在 DESKCORE_KEYS 里的备注名, 只给签名里要它的工具
-# (set_comment_mix / set_delivery_tags 留痕用); 它不是身份 —— 归属校验只认 _user_id。
-_INJECTED_PARAMS = ("_user_id", "_caller_name")
+# 服务端注入、调用方不许自己传的参数。
+# · _caller_name(2026-11-11): 钥匙在 DESKCORE_KEYS 里的备注名(留痕 / 导出撰稿人用), 不是身份;
+# · _team_id / _team_rule_admin / _caller_key_fp(2026-12-09, W-76): 团队归属、团队规则管理权限与钥匙短指纹,
+#   只从服务端鉴权结果注入, 绝不信任调用方入参。
+_INJECTED_PARAMS = ("_user_id", "_caller_name", "_team_id", "_team_rule_admin", "_caller_key_fp")
 
 
 def _inject_caller(fn, kwargs: dict, needs_user: bool) -> dict:
     for k in _INJECTED_PARAMS:
-        kwargs.pop(k, None)               # 不允许调用方伪造身份 / 署名
+        kwargs.pop(k, None)               # 不允许调用方伪造身份 / 团队 / 权限 / 署名
     caller = _caller.get()
+    params = inspect.signature(fn).parameters
     if needs_user:
         kwargs["_user_id"] = caller.user_id
-    if "_caller_name" in inspect.signature(fn).parameters:
-        kwargs["_caller_name"] = caller.name
+    if "_caller_name" in params:
+        kwargs["_caller_name"] = getattr(caller, "name", "")
+    if "_team_id" in params:
+        kwargs["_team_id"] = getattr(caller, "team_id", None) or getattr(caller, "user_id", None)
+    if "_team_rule_admin" in params:
+        kwargs["_team_rule_admin"] = getattr(caller, "team_rule_admin", None)
+    if "_caller_key_fp" in params:
+        kwargs["_caller_key_fp"] = getattr(caller, "key_fp", None)
     return kwargs
 
 
@@ -865,6 +875,8 @@ async def _collect_health() -> dict:
         "auth_rejections": identity.auth_rejections(),
         # 排好版的页面(viewpage.py)现在发不发得出链接; 发不出时一个固定的原因名。没有钥匙、没有地址、没有任何一批稿子。
         "view_page": viewpage.status(),
+        # 写作台全员更新通知(writernotice.py)的开关状态、id 与受众(绝不回显通知正文)。
+        "writer_notice": writernotice.status(),
         "tools": sorted(tools.TOOLS),
         "config": {
             # deskcore 【不调 LLM】。蒸馏搬给调用方模型之后, 服务端一次
@@ -1038,10 +1050,15 @@ def _view_html(batch_ids: list[str], expires_at: int, nonce: str) -> str:
 _VIEW_RULES_USE_MARGIN = 1.5
 
 
-def _rules_html(project_id: str, expires_at: int, nonce: str, deadline: float | None = None) -> str:
-    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。``deadline``(time.monotonic 的时刻)见
+def _rules_html(project_id: str, expires_at: int, nonce: str, deadline: float | None = None, *,
+                viewer_user_id: str | None = None, team_rule_admin: bool | None = None) -> str:
+    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级 / 写手级令牌)。``deadline``(time.monotonic 的时刻)见
     core.rules_page_data。"""
-    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline), nonce)
+    return viewpage.render_rules(
+        core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline,
+                             viewer_user_id=viewer_user_id, team_rule_admin=team_rule_admin),
+        nonce,
+    )
 
 
 def _view_log_ids(batch_ids) -> str:
@@ -1053,7 +1070,7 @@ async def view_page(token: str):
     """一批稿子排好版的页面。令牌不对 / 过期 / 那一批找不到 → 同一张出错页、同一个状态码(不分原因); 读库慢了或者出错 → 503
     那一页。日志里只有 batch id 的前 8 位, 没有令牌。
 
-    2026-12-02 同一条路上多一种页面: 令牌是项目级的那一种(viewpage.open_rules_token)时, 出的是「本项目的规定」(只读)。
+    2026-12-02 同一条路上多一种页面: 令牌是项目级 / 写手级(viewpage.open_rules_viewer_token)时, 出的是「本项目的规定」(只读)。
     两种令牌互相冒充不了(签名的标签和版本号都不同), 所以先按批的验、不是再按项目的验; 两样都不是才是出错页。顺序还是死的:
     验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。"""
     started = time.monotonic()
@@ -1065,7 +1082,7 @@ async def view_page(token: str):
 
     key, now = viewpage.signing_key(), time.time()
     opened = viewpage.open_token(token, key, now)
-    rules = viewpage.open_rules_token(token, key, now) if opened is None else None
+    rules = viewpage.open_rules_viewer_token(token, key, now) if opened is None else None
     if opened is not None:
         batch_ids, expires_at = opened
         kind, what = "batch", "batches=" + _view_log_ids(batch_ids)
@@ -1073,10 +1090,15 @@ async def view_page(token: str):
         def build() -> str:
             return _view_html(batch_ids, expires_at, nonce)
     elif rules is not None:
-        kind, what = "project", "project=" + rules[0][:8]
+        kind, what = "project", "project=" + rules["project_id"][:8]
 
         def build() -> str:
-            return _rules_html(rules[0], rules[1], nonce, deadline=started + _VIEW_TIMEOUT - _VIEW_RULES_USE_MARGIN)
+            return _rules_html(
+                rules["project_id"], rules["expires_at"], nonce,
+                deadline=started + _VIEW_TIMEOUT - _VIEW_RULES_USE_MARGIN,
+                viewer_user_id=rules["viewer_user_id"],
+                team_rule_admin=rules["team_rule_admin"],
+            )
     else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
     slot = _ViewSlot.claim()
@@ -1313,7 +1335,9 @@ def _register_mcp():
                                        "每一版要给用户看的笔记稿都先过 check_drafts, 哪一轮都一样: 改稿、接着写、仿写、"
                                        "去 AI 味重写的都算; 仿写一篇参考稿时把参考原文放进 check_drafts 的 reference_text。"
                                        "任何工具的返回里出现 skill_update, 就把它的 message 原样放进开场、"
-                                       "复述项目名之后(同一条只放一次), 这就是升级提醒, 不另说别的。"))
+                                       "复述项目名之后(同一条只放一次), 这就是升级提醒, 不另说别的。"
+                                       "出现 writer_notice 时, 同样把它的 message 原样放进开场转告用户(同一条只放一次), "
+                                       "不要改写要点, 然后照常继续。"))
 
     def _wrap(fn, needs_user: bool, name: str):
         # 把 _user_id 从签名里摘掉再注册 —— 模型不该看到它, 也不该能传它。

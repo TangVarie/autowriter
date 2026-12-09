@@ -132,14 +132,15 @@ def test_rejected_drafts_get_no_identity():
     assert len(c.rows["versions"]) == 1
 
 
-def _seed_version(c, vid: str, project_id: str = PROJ) -> None:
+def _seed_version(c, vid: str, project_id: str = PROJ, *, user_id: str = ME) -> None:
     """库里本来就有的一版(UI 生成的稿): batches → items → versions, 嵌好 items_for_versions 要的那层(假库没有真 join)。"""
     bid, iid = f"batch-{vid[:8]}-{project_id[-4:]}", f"item-{vid[:8]}-{project_id[-4:]}"
-    c.rows.setdefault("batches", []).append({"id": bid, "project_id": project_id})
-    c.rows.setdefault("items", []).append({"id": iid, "batch_id": bid, "status": "pending", "decision_source": None})
+    c.rows.setdefault("batches", []).append({"id": bid, "project_id": project_id, "user_id": user_id})
+    c.rows.setdefault("items", []).append({"id": iid, "batch_id": bid, "user_id": user_id,
+                                           "status": "pending", "decision_source": None})
     c.rows.setdefault("versions", []).append({
         "id": vid, "item_id": iid, "version_num": 1, "title": "UI 生成的那版", "body": "",
-        "items": {"id": iid, "status": "pending", "decision_source": None, "batch_id": bid,
+        "items": {"id": iid, "user_id": user_id, "status": "pending", "decision_source": None, "batch_id": bid,
                   "batches": {"project_id": project_id}}})
 
 
@@ -494,7 +495,7 @@ def _embed(c):
     for v in c.rows.get("versions", []):
         it = items.get(v.get("item_id"))
         if it:
-            v["items"] = {"id": it["id"], "status": it.get("status"),
+            v["items"] = {"id": it["id"], "user_id": it.get("user_id"), "status": it.get("status"),
                           "decision_source": it.get("decision_source"),
                           "batch_id": it.get("batch_id"),
                           "batches": {"project_id": (batches.get(it.get("batch_id")) or {}).get("project_id", PROJ)}}

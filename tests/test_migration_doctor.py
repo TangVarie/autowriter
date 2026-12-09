@@ -58,6 +58,8 @@ _TABLES = {
     "draft_snapshots": [],
     # 024 的项目背景卡
     "project_context": [],
+    # 027 探 memories 的 layer 列(多写手团队层 / 个人层)
+    "memories": [],
     "items": [{"id": PID, "updated_at": "2026-08-26T00:00:00Z",
                "decision_source": None, "reviewer_id": None, "decided_at": None,
                # 012 的两列
@@ -154,7 +156,9 @@ def test_bare_001_db_reports_every_later_migration_missing():
                 RuntimeError("PGRST202 Could not find the function"))},
         missing_columns={"items": {"decision_source", "reviewer_id", "decided_at",
                                    # 012 的两列同样不在
-                                   "decision_note", "decided_within_s"}},
+                                   "decision_note", "decided_within_s"},
+                         # 027 的 layer 列同样不在
+                         "memories": {"layer"}},
     )
     report = core.migration_state(sb)
 
@@ -170,6 +174,7 @@ def test_bare_001_db_reports_every_later_migration_missing():
         "021_style_distillation_cas.sql",
         "025_rule_edits.sql",         # 改档位 / 撤销的两个函数不在 → 025 没跑
         "026_strategy_current.sql",   # 读策略当前版的 RPC 不在 → 026 没跑
+        "027_writer_layers.sql",      # memories.layer 列 + 6 参 style_cas 都不在 → 027 没跑
     ]
     st = _states(report)
     assert st["表 draft_fingerprints"] == "applied"      # 001 在
@@ -999,3 +1004,45 @@ def test_025_probe_matches_the_real_sql():
         assert f"'{trigger}'" in core.MIGRATION_025_PROBE_SQL
         assert f"CREATE OR REPLACE TRIGGER {trigger}\n" in sql
         assert f"\nALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER {trigger};" in sql
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 10 · 027 的多写手分层(2026-12-09, W-76 / D-208): memories.layer + 6 参 style_cas
+# ══════════════════════════════════════════════════════════════════════
+
+_027_PROBES = ("memories 的 layer 列",
+               "deskcore_save_style_cas(6 参, 含 _team_id)")
+
+
+def test_027_applied_reads_only_id_and_layer_and_probes_6_arg_style_cas():
+    sb = FakeClient(rows=_TABLES, rpc_impl=_ALL_RPCS)
+    report = core.migration_state(sb)
+    st = _states(report)
+    for probe in _027_PROBES:
+        assert st[probe] == "applied", (probe, st[probe])
+    assert core.MIGRATION_WRITER_LAYERS == "027_writer_layers.sql"
+    assert core.MIGRATION_WRITER_LAYERS not in report["missing"]
+    assert [(c["op"], c["cols"]) for c in sb.calls if c["table"] == "memories"] == [("select", "id,layer")]
+    style_calls = [args for name, args in sb.rpc_calls if name == "deskcore_save_style_cas"]
+    assert any("_team_id" in a and a.get("_notes") == "" for a in style_calls), style_calls
+
+
+def test_027_missing_layer_column_or_old_5_arg_style_cas_reports_missing():
+    # 缺 memories.layer 列
+    sb1 = FakeClient(rows=_TABLES, rpc_impl=_ALL_RPCS, missing_columns={"memories": {"layer"}})
+    rep1 = core.migration_state(sb1)
+    assert _states(rep1)["memories 的 layer 列"] == "missing"
+    assert core.MIGRATION_WRITER_LAYERS in rep1["missing"] and rep1["errors"] == []
+
+    # 停在 021(5 参 style_cas, 不接受 _team_id)
+    def old_style_cas(args):
+        if "_team_id" in args:
+            raise RuntimeError("PGRST202 Could not find the function autowriter.deskcore_save_style_cas(_team_id)")
+        return []
+    sb2 = FakeClient(rows=_TABLES, rpc_impl={**_ALL_RPCS, "deskcore_save_style_cas": old_style_cas})
+    rep2 = core.migration_state(sb2)
+    st2 = _states(rep2)
+    assert st2["deskcore_save_style_cas(空笔记探测, 不写行)"] == "applied"
+    assert st2["deskcore_save_style_cas(6 参, 含 _team_id)"] == "missing"
+    assert rep2["missing"] == [core.MIGRATION_WRITER_LAYERS] and rep2["errors"] == []
+
