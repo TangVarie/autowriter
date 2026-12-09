@@ -357,6 +357,14 @@ def _mixed(kind: str):
     elif kind == "coverage_partial":        # Jev 编译时没全装进题
         r = rule(33, "规则丑：正文不写虚构的示例宣称, 发布时间选在晚上")
         res = {**_questions_result(r["id"], _sha(r), Q_BODY), "coverage": "partial", "uncovered": "发布时间"}
+    elif kind == "code_comments_only":      # 题 + 只看评论的 code(不跑, check_rules 数进 code_unavailable)
+        r = rule(37, "规则亥：正文不写虚构的示例宣称, 评论里不用示例禁词")
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY),
+               "code": {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["comments"]}}
+    elif kind == "code_refused":            # 题 + 形状不对的 code(spec_of 不收, check_rules 数进 code_refused)
+        r = rule(38, "规则戌：正文不写虚构的示例宣称, 标题不用示例禁词")
+        res = {**_questions_result(r["id"], _sha(r), Q_BODY),
+               "code": {"kind": "forbidden_word", "words": [], "where": ["title"]}}
     elif kind == "comment_half":            # 一道只问评论(不发), 一道问正文
         r = rule(34, "规则寅：正文不写虚构的示例宣称, 评论里带上示例牌")
         res = _questions_result(r["id"], _sha(r), Q_COMMENT, Q_BODY)
@@ -369,7 +377,8 @@ def _mixed(kind: str):
 
 
 @pytest.mark.parametrize("kind, part", [("code_too", "code"), ("hand_set", "code"), ("coverage_partial", "unchecked"),
-                                        ("comment_half", "unchecked"), ("malformed_half", "unchecked")])
+                                        ("comment_half", "unchecked"), ("malformed_half", "unchecked"),
+                                        ("code_comments_only", "unchecked"), ("code_refused", "unchecked")])
 def test_a_rule_only_partly_sent_to_the_checker_says_the_count_is_only_that_part(kind, part):
     """check_rules 不说这种规则整条守住了(rules.partial; 代码那一半的结果不逐条留): 页面也不能光说「守住 1 篇」。"""
     r, res, answers = _mixed(kind)

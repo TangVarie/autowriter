@@ -10059,7 +10059,8 @@ def _rule_check_plan(row: dict, res) -> dict:
     ``partial``: 规则题只是这条的一部分, 守住几篇只算题那部分 —— check_rules 那边题全守住也不说整条守住了(rules.partial),
     页面也不能说。``code``: 另一部分是代码查的(人手设的 check 由 score_drafts 查, 编出来的 code 由 check_rules 跑), 代码查的
     结果不逐条留; ``unchecked``: 另一部分没查(Jev 编译时标了 coverage=partial、有几道只问评论 / 话题的题不发、有几道题形状不对
-    或题号重复、编出来的 code 拿掉了话题 / 评论那一处); 两样都有是 ``both``。"""
+    或题号重复、编出来的 code 拿掉了话题 / 评论那一处、编出来的 code 只看话题 / 评论整段没跑(check_rules 数进 code_unavailable)、
+    编出来的 code 不安全或形状不对没跑(check_rules 数进 code_refused)); 两样都有是 ``both``。"""
     usable = rulecompile.usable(res)
     qids = rulecompile.sent_questions(res)
     code, unavailable = rulecompile.code_rules([(row, res)]) if usable else ([], [])
@@ -10069,7 +10070,7 @@ def _rule_check_plan(row: dict, res) -> dict:
         raw = res.get("questions") if isinstance(res.get("questions"), list) else []
         unseen = rulecompile.unseen_questions(res)
         unchecked = (res.get("coverage") == "partial" or bool(unseen) or len(qids) < len(raw) - len(unseen)
-                     or any(c.get("stripped") for c in runnable))
+                     or any(c.get("stripped") for c in runnable) or bool(unavailable) or len(runnable) < len(code))
         partial = ("both" if by_code and unchecked else "code" if by_code else "unchecked" if unchecked else None)
         return {"qids": qids, "partial": partial}
     if not _rule_active(row):
