@@ -647,3 +647,80 @@ def test_upsert_memory_schema_fallback_preserves_layer_and_enforces_strict_layer
         )
     assert c2.rows["memories"] == []
 
+
+def test_rule_compile_preserves_every_queued_writer_and_per_caller_cooldown(monkeypatch):
+    """P2: 写手 A 编译期间, 写手 B / C / D 依次入队(含重复)时, 每位排队写手的个人规则池都必须被编到,
+    且不会因单个 pending_caller 被覆盖而漏编, 也不会被其他写手的冷却挡住。"""
+    import threading
+    import config
+
+    WRITER_C = "20000000-0000-4000-8000-00000000000c"
+    WRITER_D = "20000000-0000-4000-8000-00000000000d"
+    WRITER_E = "20000000-0000-4000-8000-00000000000e"
+
+    monkeypatch.setattr(core, "_RULE_COMPILE_STATE", {})
+    monkeypatch.setattr(core, "_RULE_COMPILE_FAILED", {})
+    monkeypatch.setattr(core, "_RULE_COMPILE_SLOTS", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(core, "_RULE_COMPILE_JEV", {"slow_until": 0.0})
+    monkeypatch.setattr(config, "RULE_COMPILE_AUTO", True)
+    monkeypatch.setattr(core.judge_client, "configured", lambda: True)
+
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    compiled_callers: list[tuple[str | None, str | None]] = []
+
+    def fake_compile(client, pid, **kw):
+        compiled_callers.append((kw.get("user_id"), kw.get("team_id")))
+        if len(compiled_callers) == 1:
+            entered_first.set()
+            assert release_first.wait(timeout=5.0)
+        return {"status": "ok", "pool": 1, "cached": 0, "compiled": 1, "errors": []}
+
+    monkeypatch.setattr(core, "compile_rules", fake_compile)
+    c = _team_db()
+
+    # A 启动第一轮编译
+    assert core._kick_rule_compile(c, PROJ, reason="record_rule", bypass_cooldown=True,
+                                   user_id=WRITER_A, team_id=TEAM) == "started"
+    assert entered_first.wait(timeout=5.0)
+
+    # A 还在跑时: B、C、B(重复)、D 依次入队
+    assert core._kick_rule_compile(c, PROJ, reason="record_rule", bypass_cooldown=True,
+                                   user_id=WRITER_B, team_id=TEAM) == "queued"
+    assert core._kick_rule_compile(c, PROJ, reason="record_rule", bypass_cooldown=True,
+                                   user_id=WRITER_C, team_id=TEAM) == "queued"
+    assert core._kick_rule_compile(c, PROJ, reason="record_rule", bypass_cooldown=True,
+                                   user_id=WRITER_B, team_id=TEAM) == "queued"
+    assert core._kick_rule_compile(c, PROJ, reason="record_rule", bypass_cooldown=True,
+                                   user_id=WRITER_D, team_id=TEAM) == "queued"
+
+    release_first.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = core._RULE_COMPILE_STATE.get(PROJ)
+        if st is not None and not st["running"]:
+            break
+        time.sleep(0.01)
+    assert core._RULE_COMPILE_STATE[PROJ]["running"] is False
+
+    # A、B、C、D 全部按 FIFO 去重编过一遍, B 未被 C/D 覆盖
+    assert compiled_callers == [
+        (WRITER_A, TEAM),
+        (WRITER_B, TEAM),
+        (WRITER_C, TEAM),
+        (WRITER_D, TEAM),
+    ]
+
+    # 冷却按调用者隔离: B 刚编过 → cooldown, 新写手 E 不受 B 冷却阻塞 → started
+    assert core._kick_rule_compile(c, PROJ, reason="open_project",
+                                   user_id=WRITER_B, team_id=TEAM) == "cooldown"
+    assert core._kick_rule_compile(c, PROJ, reason="open_project",
+                                   user_id=WRITER_E, team_id=TEAM) == "started"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not core._RULE_COMPILE_STATE[PROJ]["running"]:
+            break
+        time.sleep(0.01)
+    assert compiled_callers[-1] == (WRITER_E, TEAM)
+
+

@@ -11183,41 +11183,52 @@ def compile_rules(client, project_id: str, *, user_id: str | None = None, team_i
     return _done("ok")
 
 
+RULE_COMPILE_MAX_TOTAL_ROUNDS = 20          # 多写手并发入队时单次后台线程的总轮次硬上限
+
+
 def _kick_rule_compile(client, project_id: str, *, reason: str, bypass_cooldown: bool = False,
                        user_id: str | None = None, team_id: str | None = None) -> str:
     """有没编的规则就在后台补编, **调用方不等**。返回这次做了什么(给日志、测试和 check_rules 的措辞看): started /
     queued / running / cooldown / held / jev_slow / off / error。绝不抛 —— 它挂在 open_project / record_rule / check_rules
     的尾巴上, 是增强项。
 
-    每个项目同时最多一个线程(进程内锁); 线程跑完之后 RULE_COMPILE_COOLDOWN_SEC 之内再触发不起新线程, 免得每次
-    open_project 都去查一遍。``bypass_cooldown``(record_rule 用): 刚记下的规则要尽快编, 不等冷却; 正在编的话让那个线程
-    跑完再来一轮(它读池子的时候这条规则可能还没写进去)。不管从哪儿触发, 编的都是整个池子里还没编的, 已经编过的不花钱。
+    每个项目同时最多一个线程(进程内锁); 线程跑完之后 RULE_COMPILE_COOLDOWN_SEC 之内同一调用者再触发不起新线程, 免得每次
+    open_project 都去查一遍(按调用者记冷却, 避免写手 A 刚跑完把写手 B 的首次补编挡住)。``bypass_cooldown``(record_rule 用):
+    刚记下的规则要尽快编, 不等冷却; 正在编的话把该调用者排进 ``pending_callers`` 去重队列, 线程跑完当前轮后依次处理每位
+    排队写手的规则池(避免多写手同时记个人规则时后一位覆盖前一位)。不管从哪儿触发, 编的都是该池子里还没编的, 已经编过的不花钱。
     本进程里任何一次编译读超时之后的停发期里(``_RULE_COMPILE_JEV``)一律不起, 回 jev_slow —— ``bypass_cooldown`` 也一样。
     """
     try:
         if not (config.RULE_COMPILE_AUTO and judge_client.configured()):
             return "off"
         pid = str(project_id)
+        caller_key = (user_id, team_id)
         now = time.monotonic()
         with _RULE_COMPILE_LOCK:
             if now < _RULE_COMPILE_JEV["slow_until"]:
                 return RULE_COMPILE_JEV_SLOW
             st = _RULE_COMPILE_STATE.setdefault(pid, {"running": False, "again": False, "last": None,
+                                                     "last_by_caller": {}, "pending_callers": [],
                                                      "hold_until": 0.0, "last_status": None})
+            last_by_caller = st.setdefault("last_by_caller", {})
+            pending = st.setdefault("pending_callers", [])
             if st["running"]:
                 if bypass_cooldown:
                     st["again"] = True
-                    if user_id:
-                        st["pending_caller"] = (user_id, team_id)
+                    if caller_key not in pending:
+                        pending.append(caller_key)
                     return "queued"
                 return "running"
             if not bypass_cooldown:
                 if now < st["hold_until"]:
                     return "held"
-                if st["last"] is not None and now - st["last"] < RULE_COMPILE_COOLDOWN_SEC:
+                caller_last = st["last"] if user_id is None else last_by_caller.get(caller_key)
+                if caller_last is not None and st["last"] is not None:
+                    caller_last = min(caller_last, st["last"])
+                if caller_last is not None and now - caller_last < RULE_COMPILE_COOLDOWN_SEC:
                     return "cooldown"
             st.update(running=True, again=False, last=now)
-            st.pop("pending_caller", None)
+            pending.clear()
         try:
             threading.Thread(target=_rule_compile_worker, args=(client, pid, reason, user_id, team_id),
                              name=f"rule-compile-{pid[:8]}", daemon=True).start()
@@ -11233,17 +11244,21 @@ def _kick_rule_compile(client, project_id: str, *, reason: str, bypass_cooldown:
 
 def _rule_compile_worker(client, project_id: str, reason: str,
                          user_id: str | None = None, team_id: str | None = None) -> None:
-    """后台线程本体: 编到没有新触发为止(最多 RULE_COMPILE_MAX_ROUNDS 轮), 每轮先排 _RULE_COMPILE_SLOTS 的队。任何异常只记日志。
+    """后台线程本体: 编到没有新触发为止(单调用者最多 RULE_COMPILE_MAX_ROUNDS 轮, 多写手并发排队总计最多
+    RULE_COMPILE_MAX_TOTAL_ROUNDS 轮), 每轮先排 _RULE_COMPILE_SLOTS 的队。任何异常只记日志。
 
     整批被挡下(或停在某种 hold 结局上)停 RULE_COMPILE_HOLD_SEC, 读超时停 RULE_COMPILE_TIMEOUT_HOLD_SEC; 这一轮的结局记进
     ``last_status``, check_rules 拿它说清「为什么还没有编译结果」。拿到槽位之后先看进程级的停发期(``_RULE_COMPILE_JEV``):
     排在前面的项目刚读超时的话这一轮不发, 记 jev_slow(2026-10-20 第二轮复审: 原来 hold 只记在超时的那个项目上, 排着队的
     项目拿到槽位就发, 一个接一个读超时)。"""
     rounds = 0
+    rounds_by_caller: dict[tuple[str | None, str | None], int] = {}
     cur_user, cur_team = user_id, team_id
     try:
         while True:
             rounds += 1
+            cur_key = (cur_user, cur_team)
+            rounds_by_caller[cur_key] = rounds_by_caller.get(cur_key, 0) + 1
             hold = 0.0
             status = None
             try:
@@ -11276,31 +11291,42 @@ def _rule_compile_worker(client, project_id: str, reason: str,
                 logger.exception("后台补编失败(project=%s, reason=%s)", project_id, reason)
             with _RULE_COMPILE_LOCK:
                 st = _RULE_COMPILE_STATE.setdefault(project_id, {"running": True, "again": False, "last": None,
+                                                                 "last_by_caller": {}, "pending_callers": [],
                                                                  "hold_until": 0.0, "last_status": None})
+                now = time.monotonic()
                 st["last_status"] = status
+                st.setdefault("last_by_caller", {})[cur_key] = now
                 if hold:
-                    st["hold_until"] = time.monotonic() + hold
+                    st["hold_until"] = now + hold
                     st["hold_status"] = status
                 elif status in ("ok", "partial"):
                     # 这一轮真编成了(record_rule 不等 hold): Jev 好了, 项目的 hold 清掉(独立复审 on aw E: 原来只在 hold 时设、
                     # 从不清, Jev 恢复后改过的规则照样被扣到 hold 到期, check_rules 还说「上次整批没编成(ok)」)。
                     # up_to_date / error 不算: 没发、或者是库的事, 说明不了被挡的那件事好了
                     st["hold_until"] = 0.0
-                if st["again"] and rounds < RULE_COMPILE_MAX_ROUNDS and status != RULE_COMPILE_JEV_SLOW:
-                    st["again"] = False
-                    nxt = st.pop("pending_caller", None)
-                    if nxt is not None:
-                        cur_user, cur_team = nxt
+                pending = st.setdefault("pending_callers", [])
+                nxt = None
+                if status != RULE_COMPILE_JEV_SLOW and rounds < RULE_COMPILE_MAX_TOTAL_ROUNDS:
+                    while pending:
+                        cand = pending.pop(0)
+                        if rounds_by_caller.get(cand, 0) < RULE_COMPILE_MAX_ROUNDS:
+                            nxt = cand
+                            break
+                    if nxt is None and st.get("again") and rounds_by_caller.get(cur_key, 0) < RULE_COMPILE_MAX_ROUNDS:
+                        nxt = cur_key
+                if nxt is not None:
+                    st["again"] = bool(pending)
+                    cur_user, cur_team = nxt
                     continue
-                st.pop("pending_caller", None)
-                st.update(running=False, again=False, last=time.monotonic())
+                pending.clear()
+                st.update(running=False, again=False, last=now)
                 return
     finally:
         with _RULE_COMPILE_LOCK:
             st = _RULE_COMPILE_STATE.get(project_id)
             if st is not None and st.get("running"):
-                st.pop("pending_caller", None)
-                st.update(running=False, last=time.monotonic())
+                st.setdefault("pending_callers", []).clear()
+                st.update(running=False, again=False, last=time.monotonic())
 
 
 CHECK_RULES_MAX_VERSIONS = 20
