@@ -10006,7 +10006,11 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
 #     store.shared_memories)。硬约束每批都带; 软规则过方向闸(按项目名判, 同 my_rules 的「方向不符」)、每类封顶, 排不进的
 #     是「现在挤不进去」; 另一个方向的(简报 P1 末尾那一截, 只管卡上标了那种贴的稿)单独标「只管另一种贴」, 不算没用。
 #     按这批写什么还会再筛一道(这批的 tactic 定的方向、按要写的内容挑的相关性), 页面上不算, 页面顶上那句说清;
-#   · 近 30 天(北京日)查了几篇、守住几篇: 只有 check_rules 问 Jev 的规则题在 TV 账本里有逐条的答案(store.rule_answers_since 那段)。
+#   · 近 30 天(北京日)查了几篇、守住几篇: 只有 check_rules 问 Jev 的规则题在 TV 账本里有逐条的答案(store.rule_answers_for_versions
+#     上面那段)。只数这个项目的稿子: 先读这个项目的版本(近 30 天的起点再往前 RULE_SWEEP_DAYS 天以来建的), 再按版本读账本
+#     (不按题号读: global 规则的题号在 owner 别的项目上也有答案, 那样读的次数和行数跟着别的项目涨)。往前多看 RULE_SWEEP_DAYS
+#     天是因为后台补查(_rule_sweep)只查建了不到这么多天的稿子, 写手存档后自己查的是刚存的那几篇: 近 30 天查过的稿子都在里面
+#     (写手特意拿更早的稿子来查的那几次不算, 照实记在 docs)。
 #     题号是这条规则现在这版原文编出来的(rulecompile.sent_questions, 同 check_rules 的筛法), 改过字的从改完那次算起; 一篇
 #     (item)改过几版的按判出了结果的最新一版算(这条的题一道都没判出来的那一版不算, 同 check_rules 的「没判完」); 守住 = 那一版
 #     这条规则的每道题都判成守住(rulecompile.answer_verdict, 同 check_rules 的判法: 拿不准、没判出来都不算守住)。题只是这条的
@@ -10014,11 +10018,15 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
 #     check_rules 那边也不说它整条守住了。一道题都不发的写「这条查不到」并说是哪种(_rule_check_plan), 不写 0; 项目没接查稿时
 #     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」;
 #   · 一共被记过几次: memories.frequency(同一句话再记一次 +1, db.upsert_memory), 台账里本来就读了;
-#   · 读的次数和规则条数无关: 池子两路、编译结果、tv_project_map 各一次, 账本按题号分块、版本按 id 分块各一次(都翻页)。哪一样
-#     读挂了(或者前面花的时间过了 RULES_PAGE_USE_BUDGET_SEC)就只有受它影响的那几项写「这次没读到」, 页面照出; 页面只读。
+#   · 读的次数和规则条数、别的项目都无关, 跟着这个项目自己的稿子量走: 池子两路、编译结果、tv_project_map 各一次, 版本翻页,
+#     账本按 100 版一块翻页; 版本、账本行数各有上限(过了当没读到, 不拿截了一半的数充数)。这几次读在一个工作线程里跑, 最多等到
+#     截止(请求开始后 RULES_PAGE_USE_BUDGET_SEC 秒, 路由给了整页的截止就取早的那个): 到点没读完的那几项写「这次没读到」,
+#     页面照出; 线程被放下(不占页面的名额 app._ViewSlot), 手上那一次读回来之后不再发下一次(编译结果、版本、账本那几个读每次
+#     请求前问 ``stop``)。读挂了也一样; 页面只读。
 RULES_PAGE_USE_DAYS = 30
 RULES_PAGE_USE_BUDGET_SEC = 4.0                     # 整页的墙钟上限是 8 秒(app._VIEW_TIMEOUT), 「用没用上」那几次读最多等到这
-RULES_PAGE_USE_MAX_ROWS = 20000                     # 账本行数过了这个就当没读到(读不全, 不拿半截的数充数)
+RULES_PAGE_USE_MAX_ROWS = 20000                     # 账本行数过了这个就当没读到
+RULES_PAGE_USE_MAX_VERSIONS = 5000                  # 这个项目那段时间建的版本(见上)过了这个也当没读到
 
 
 def _rules_page_next(client, project: dict, owner: str) -> dict[str, str]:
@@ -10079,19 +10087,23 @@ def _rule_check_plan(row: dict, res) -> dict:
     return {"none": "broken"}                           # 编出来的检查跑不了(spec_of 不收、题形状全不对)
 
 
-def _rules_page_checks(client, project: dict, rows: list[dict], *, since: datetime, out_of_time) -> dict[str, dict]:
-    """近 30 天查了几篇、守住几篇: ``{memory_id: {"checked", "held", "partial"?} | {"none": 原因} | {"unread": True}}``。不抛。"""
+def _rules_page_checks(client, project: dict, rows: list[dict], *, since: datetime, stop,
+                       publish=None) -> dict[str, dict]:
+    """近 30 天查了几篇、守住几篇: ``{memory_id: {"checked", "held", "partial"?} | {"none": 原因} | {"unread": True}}``。不抛。
+
+    ``publish``: 读到编译结果、知道哪几条「这条查不到」之后先交一份(新的 dict)出去 —— 后面的读到点没回来时, 页面上这几条照样
+    说得出是哪种, 只有要等账本的那几条写「这次没读到」。"""
     ids = [str(r.get("id")) for r in rows if r.get("id")]
     unread = {rid: {"unread": True} for rid in ids}
     shas = {}
     for r in rows:
         item, sha = rulecompile.compile_input(r)
         shas[str(r.get("id"))] = sha if item is not None else None
-    if not ids or out_of_time():
+    if not ids or stop():
         return unread
     pid = str(project["id"])
     try:
-        compiled = store.rule_compiles_for(client, [rid for rid, sha in shas.items() if sha])
+        compiled = store.rule_compiles_for(client, [rid for rid, sha in shas.items() if sha], stop=stop)
     except Exception as exc:                            # noqa: BLE001 — 页面照出, 这几项写「这次没读到」
         logger.warning("rules_page_data: 读 rule_compiles 失败(%s, project=%s)", type(exc).__name__, pid[:8])
         return unread
@@ -10109,45 +10121,48 @@ def _rules_page_checks(client, project: dict, rows: list[dict], *, since: dateti
         plan = _rule_check_plan(r, res)
         if "qids" in plan:
             plans[rid] = plan
+        elif plan["none"] == "uncompiled":
+            pending.append(rid)                         # 还没编 / 没接查稿, 下面问过 tv_project_map 才知道是哪种
         else:
             out[rid] = {"none": plan["none"]}
-            if plan["none"] == "uncompiled":
-                pending.append(rid)
     if not plans and not pending:
         return out
+    if publish is not None:
+        publish(dict(out))
     # 没接查稿(check_rules 发题之前那一步: 没配判定服务、项目没在 tv_project_map 里对上 TV 代号)的, 规则题一道都不发;
     # compile_rules 也在同一处停下(_judge_project_context), 所以这种项目自己的规则本来就编不出题 —— 写「没接查稿」, 不写「还没编」
     try:
         connected = judge_client.configured()
         if connected:
-            if out_of_time():
-                raise TimeoutError("rules page budget")
+            store._halt(stop)
             connected = any(m.get("tv_project_id") for m in store.tv_projects_of(client, pid))
     except Exception as exc:                            # noqa: BLE001 — 同上
         logger.warning("rules_page_data: tv_project_map 没读到(%s, project=%s)", type(exc).__name__, pid[:8])
         return {**out, **{rid: {"unread": True} for rid in [*plans, *pending]}}
     if not connected:
         return {**out, **{rid: {"none": "not_connected"} for rid in [*plans, *pending]}}
+    out.update({rid: {"none": "uncompiled"} for rid in pending})
     if not plans:
         return out
+    if publish is not None:
+        publish(dict(out))
     try:
-        if out_of_time():
-            raise TimeoutError("rules page budget")
-        qid_rule = {qid: (rid, pass_if) for rid, plan in plans.items() for qid, pass_if in plan["qids"].items()}
-        since_utc = since.astimezone(timezone.utc).isoformat()     # extracted_at 存的是 UTC; 起点是北京零点换过去
-        answers = store.rule_answers_since(client, list(qid_rule), since_utc, run_tag=judge_client.RULES_RUN_TAG,
-                                           subject_type=judge_client.SUBJECT_TYPE, max_rows=RULES_PAGE_USE_MAX_ROWS)
+        # 起点都是北京零点换成 UTC(created_at、extracted_at 存的都是 UTC)
+        drafts_since = (since - timedelta(days=RULE_SWEEP_DAYS)).astimezone(timezone.utc).isoformat()
+        mine = store.project_versions_since(client, pid, drafts_since, max_rows=RULES_PAGE_USE_MAX_VERSIONS, stop=stop)
+        if mine is None:
+            raise OverflowError(f"more than {RULES_PAGE_USE_MAX_VERSIONS} versions")
+        mine = {str(uuid.UUID(v)): meta for v, meta in mine.items() if _is_uuid(v)}
+        answers = store.rule_answers_for_versions(
+            client, sorted(mine), since.astimezone(timezone.utc).isoformat(), run_tag=judge_client.RULES_RUN_TAG,
+            subject_type=judge_client.SUBJECT_TYPE, max_rows=RULES_PAGE_USE_MAX_ROWS, stop=stop) if mine else []
         if answers is None:
             raise OverflowError(f"more than {RULES_PAGE_USE_MAX_ROWS} answer rows")
-        canon = {str(a.get("subject_id")): str(uuid.UUID(str(a.get("subject_id"))))
-                 for a in answers if _is_uuid(str(a.get("subject_id")))}
-        if canon and out_of_time():
-            raise TimeoutError("rules page budget")
-        mine = store.version_items_in_project(client, pid, sorted(set(canon.values()))) if canon else {}
     except Exception as exc:                            # noqa: BLE001 — 同上
         logger.warning("rules_page_data: 规则题的答案没读到(%s, project=%s)", type(exc).__name__, pid[:8])
         return {**out, **{rid: {"unread": True} for rid in plans}}
-    mine = {str(uuid.UUID(v)): meta for v, meta in mine.items() if _is_uuid(v)}
+    canon = {str(a.get("subject_id")): str(uuid.UUID(str(a.get("subject_id"))))
+             for a in answers if _is_uuid(str(a.get("subject_id")))}
     out.update(_rules_page_tally(plans, answers, canon, mine))
     return out
 
@@ -10157,7 +10172,8 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
     """账本里的答案行 → 每条规则查了几篇、守住几篇。``canon``: 账本里的 subject_id → 规范写法的版本 id; ``mine``: 这个项目的
     版本 → {"item_id", "created_at"}(不在里面的是别的项目的稿子, 不数)。
 
-    · 同一版同一题有几行(Jev 换过模型重判、题目升过版本)时取最后判的那一行(按 extracted_at, 同 store._latest_answer);
+    · 同一版同一题有几行(Jev 换过模型重判、题目升过版本)时取最后判的那一行(按 extracted_at, 同 store._latest_answer;
+      不按抽取器的名字排);
     · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 这条规则的题在那一版上一道都没判出来 ——
       Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版不算, 同 check_rules 的「没判完」, 往前找);
       一版都没判出来的那篇不算查过;
@@ -10168,7 +10184,7 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
     for a in answers:
         vid, qid = canon.get(str(a.get("subject_id"))), str(a.get("question_id") or "")
         if vid not in mine or qid not in qid_rule:
-            continue                                    # 别的项目的稿子(global 规则), 或者不是这几道题
+            continue                                    # 不是这个项目的稿子, 或者不是这几道题(改字之前的、别的规则的)
         cur = latest.get((vid, qid))
         at = store._ts(a.get("extracted_at")) or datetime.min.replace(tzinfo=timezone.utc)
         if cur is None or at >= cur[0]:
@@ -10202,28 +10218,49 @@ def _rules_page_use_since(now: datetime | None = None) -> datetime:
     return datetime(day.year, day.month, day.day, tzinfo=_CN_TZ)
 
 
-def _rules_page_use(client, project: dict, owner: str, rows: list[dict], started: float) -> dict[str, dict]:
-    """每条规则的「用没用上」: ``{memory_id: {"next", "check", "times"}}``。不抛: 读挂了的那一项是 unread。"""
-    def out_of_time() -> bool:
-        return time.monotonic() - started > RULES_PAGE_USE_BUDGET_SEC
+def _rules_page_use(client, project: dict, owner: str, rows: list[dict], deadline: float) -> dict[str, dict]:
+    """每条规则的「用没用上」: ``{memory_id: {"next", "check", "times"}}``。不抛, 不等过 ``deadline``(time.monotonic 的时刻):
+    读挂了的、到点还没读完的那一项是 unread。
 
-    nxt: dict[str, str] | None = None
-    if not out_of_time():
+    读在一个工作线程里跑(同 check_rules 等 Jev 的那一处): 一次慢读(视图那个客户端一次请求最多等 6 秒)不会把整页拖过
+    8 秒的墙钟、变成「这会儿忙」那一页。到点没回来的放下不等; 它手上那一次读回来之后, store 的读每次发请求前问 ``stop``,
+    不会再发下一次。"""
+    pid8 = str(project["id"])[:8]
+
+    def stop() -> bool:
+        return time.monotonic() >= deadline
+
+    box: dict = {}
+
+    def work() -> None:
+        if stop():
+            return
         try:
-            nxt = _rules_page_next(client, project, owner)
+            box["next"] = _rules_page_next(client, project, owner)
         except Exception as exc:                        # noqa: BLE001 — 页面照出, 这一项写「这次没读到」
-            logger.warning("rules_page_data: 读规则池失败(%s, project=%s)", type(exc).__name__, str(project["id"])[:8])
-    checks = _rules_page_checks(client, project, rows, since=_rules_page_use_since(), out_of_time=out_of_time)
+            logger.warning("rules_page_data: 读规则池失败(%s, project=%s)", type(exc).__name__, pid8)
+        box["checks"] = _rules_page_checks(client, project, rows, since=_rules_page_use_since(), stop=stop,
+                                           publish=lambda part: box.update(checks=part))
+
+    if not stop():
+        ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-use")
+        try:
+            fut = ex.submit(contextvars.copy_context().run, work)
+            done, _pending = cf.wait([fut], timeout=max(0.0, deadline - time.monotonic()))
+            if fut not in done:
+                logger.warning("rules_page_data: 「用没用上」到点没读完, 没读完的写「这次没读到」(project=%s)", pid8)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    nxt, checks = box.get("next"), box.get("checks") or {}
     out = {}
     for r in rows:
         rid = str(r.get("id"))
         out[rid] = {"next": "unread" if nxt is None else nxt.get(rid, "off"),
-                    "check": checks.get(rid) or {"unread": True},
-                    "times": int(r.get("frequency") or 1)}
+                    "check": checks.get(rid) or {"unread": True}, "times": int(r.get("frequency") or 1)}
     return out
 
 
-def rules_page_data(client, project_id: str, expires_at: int) -> dict:
+def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None) -> dict:
     """``GET /v/{令牌}`` 读库的那一步(项目级的令牌): 这个项目 → ``viewpage.render_rules`` 吃的那份数据。调用方已经验过令牌。
 
     项目不在了(或者没有 owner: 那样的项目哪个工具也打不开, 发不出过链接)抛 ``ViewNotFound``; 查库出错原样上抛(页面回 503)。
@@ -10232,15 +10269,19 @@ def rules_page_data(client, project_id: str, expires_at: int) -> dict:
     跨在截断点上的钥匙只剩半截, 认不出来)。
 
     2026-12-09 每条规则多一项 ``use``(「用没用上」, 见 _rules_page_use 上面那段): 那几次读挂了不上抛, 只有受影响的那几项
-    写「这次没读到」。global 规则不带复制回对话的那一句(``copy`` 空着): 它在所有项目上都生效, 页面上写要改找负责人。"""
-    started = time.monotonic()
+    写「这次没读到」; 最多等到这一步开始后 RULES_PAGE_USE_BUDGET_SEC 秒, 路由给了 ``deadline``(time.monotonic 的时刻, 从请求
+    开始算, 等线程额度的时间也在里面)时取早的那个。global 规则不带复制回对话的那一句(``copy`` 空着): 它在所有项目上都生效,
+    页面上写要改找负责人。"""
+    use_deadline = time.monotonic() + RULES_PAGE_USE_BUDGET_SEC
+    if deadline is not None:
+        use_deadline = min(use_deadline, deadline)
     project = store.project_row(client, str(project_id))
     owner = (project or {}).get("owner_id")
     if project is None or not owner:
         raise ViewNotFound("project missing")
     rows = store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"]))
     entries = _ledger_entries(project, rows)
-    use = _rules_page_use(client, project, str(owner), rows, started)
+    use = _rules_page_use(client, project, str(owner), rows, use_deadline)
     rules = [{"content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
               "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
               "said": e.get("user_said"), "copy": "" if e["scope"] == "global" else _rule_copy_line(e),

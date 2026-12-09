@@ -12,12 +12,14 @@
      代码查的(编出来的 code、人手设的 check)、只问评论 / 话题的、查不了的、还没编出题的、编不了的、撤了代码检查的、编出来
      用不了的、试用 / 停着的、项目没接查稿的写「这条查不到」并说是哪种, 不写 0;
   3. 一共被记过几次: memories.frequency;
-  4. 读挂了只有受影响的那几项写「这次没读到」, 页面照出(过路由也是 200); 读的次数和规则条数无关; 只读;
+  4. 读挂了、慢了只有受影响的那几项写「这次没读到」, 页面照出(过路由也是 200), 不等过截止(路由从请求开始算的那个);
+     只读这个项目自己的稿子和它们的答案(owner 别的项目的稿子再多也不读、不占行数上限); 读的次数和规则条数无关; 只读;
   5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名。
 规则原文、题目、稿子、编号全是合成的。
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -58,10 +60,10 @@ def rule(i: int, content: str, *, severity: str = "soft", scope: str = "project"
             "applicability": applicability, "source_feedback": None}
 
 
-def client(rules, *, compiles=(), answers=(), versions=(), maps=True) -> FakeClient:
+def client(rules, *, compiles=(), answers=(), versions=(), maps=True, make=FakeClient, **kw) -> FakeClient:
     proj = {"id": PROJ, "name": "示例项目丙-产品向", "brand": "示例牌", "owner_id": ME, "calibration_notes": "",
             "tactics": "[]", "custom_roles": [], "system_prompt": "示例总要求第一句。\n第二句。"}
-    return FakeClient(rows={
+    return make(**kw, rows={
         "projects": [proj, {**proj, "id": PROJ_ELSE, "name": "示例项目丁"}],
         "memories": list(rules),
         "rule_compiles": list(compiles),
@@ -221,10 +223,10 @@ def vid(n: int) -> str:
     return f"cccccccc-0000-4000-8000-{n:012x}"
 
 
-def version(n: int, item: int, created: str, project: str = PROJ) -> dict:
+def version(n: int, item: int, created: str, project: str = PROJ, params=None) -> dict:
     iid = f"dddddddd-0000-4000-8000-{item:012x}"
     return {"id": vid(n), "item_id": iid, "created_at": created, "title": "合成标题", "body": "合成正文",
-            "items": {"id": iid, "batch_id": None, "batches": {"project_id": project}}}
+            "items": {"id": iid, "batch_id": None, "batches": {"project_id": project, "params": params}}}
 
 
 VERSIONS = [version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 2, "2026-11-21T00:00:00+00:00"),
@@ -437,10 +439,13 @@ def _boom(*_a, **_k):
     raise RuntimeError("示例: 库这会儿读不出来")
 
 
-@pytest.mark.parametrize("what", ["rule_answers_since", "version_items_in_project", "tv_projects_of", "too_many"])
+@pytest.mark.parametrize("what", ["rule_answers_for_versions", "project_versions_since", "tv_projects_of", "too_many",
+                                  "too_many_versions"])
 def test_a_failed_check_read_only_blanks_the_counts(what, monkeypatch):
     if what == "too_many":
         monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_ROWS", 3)
+    elif what == "too_many_versions":
+        monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_VERSIONS", 3)
     else:
         monkeypatch.setattr(store, what, _boom)
     db = checks_client()
@@ -508,9 +513,123 @@ def test_the_page_only_reads():
                                               "truth_vault.note_feature_answers", "versions"}
     asked = [c for c in db.calls if c["table"] == "truth_vault.note_feature_answers"]
     assert ("eq", "run_tag", "shadow-rules") in asked[0]["filters"] and "evidence" not in asked[0]["cols"]
+    assert ("eq", "subject_type", "aw_version") in asked[0]["filters"]
     assert ("gte", "extracted_at", SINCE.isoformat()) in asked[0]["filters"], "北京日的 30 天"
+    assert asked[0]["orders"] == ["subject_id", "question_id", "question_version", "extractor"], "按主键排, 翻页不漏不重"
     v = [c for c in db.calls if c["table"] == "versions"][0]
-    assert "body" not in v["cols"] and "title" not in v["cols"], "核归属只取 id 和时间"
+    assert "body" not in v["cols"] and "title" not in v["cols"], "版本只取 id 和时间"
+    assert ("eq", "items.batches.project_id", PROJ) in v["filters"] and v["orders"] == ["created_at", "id"]
+    assert ("gte", "created_at", (SINCE - timedelta(days=core.RULE_SWEEP_DAYS)).isoformat()) in v["filters"]
+    assert {f[2] for f in asked[0]["filters"] if f[0] == "in"} == {tuple(sorted(
+        x["id"] for x in VERSIONS if x["items"]["batches"]["project_id"] == PROJ))}, "账本只按这个项目的稿子问"
+
+
+# ── 只读这个项目的稿子; 慢了不等过截止 ────────────────────────────────────────────────────────────────
+
+def test_the_owners_other_projects_are_never_read_and_cannot_blank_this_one(monkeypatch):
+    """owner 的 global 规则在他别的项目上也查: 那些答案不读、不占行数上限, 别的项目稿子再多, 这一页读的次数也不变。"""
+    monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_ROWS", 10)
+
+    def shape(n_else: int) -> list[tuple]:
+        others = [version(100 + k, 100 + k, "2026-11-25T00:00:00+00:00", PROJ_ELSE) for k in range(n_else)]
+        answers = ([ans(1, QA1, "否"), ans(1, QA2, "否"), ans(1, QG, "否")]
+                   + [ans(100 + k, QG, "否") for k in range(n_else)])
+        db = client([R_A, R_GLOBAL], compiles=[stored(R_A, RES_A), stored(R_GLOBAL, RES_GLOBAL)], answers=answers,
+                    versions=[version(1, 1, "2026-11-20T00:00:00+00:00")] + others)
+        got = {c: u["check"] for c, u in uses(db).items()}
+        assert got[R_A["content"]] == {"checked": 1, "held": 1}, "别的项目的答案再多也不挤掉这个项目自己的规则"
+        assert got[R_GLOBAL["content"]] == {"checked": 1, "held": 1}
+        asked = {v for c in db.calls if c["table"] == "truth_vault.note_feature_answers"
+                 for f in c["filters"] if f[0] == "in" for v in f[2]}
+        assert asked == {vid(1)}
+        return [(c["table"], c["op"]) for c in db.calls]
+    assert shape(12) == shape(450)
+
+
+def test_copies_brought_in_from_the_vault_are_not_drafts():
+    """补录副本(从 TV 复制进来的笔记)不是写作台写的稿子: 同 delivered_versions_between, 不数。"""
+    versions = [version(1, 1, "2026-11-20T00:00:00+00:00"),
+                version(2, 2, "2026-11-21T00:00:00+00:00", params={"source": "ingest"}),
+                version(3, 3, "2026-11-22T00:00:00+00:00", params='{"source": "ingest"}')]
+    answers = [ans(n, q, "否") for n in (1, 2, 3) for q in (QA1, QA2)]
+    assert uses(_one(R_A, RES_A, answers, versions))[R_A["content"]]["check"] == {"checked": 1, "held": 1}
+
+
+def test_counts_are_the_same_when_the_server_clamps_every_page():
+    """PostgREST 每次最多回几行(假件 max_rows): 两次读都按主键排序翻页, 不漏不重。"""
+    assert ({c: u["check"] for c, u in uses(checks_client(max_rows=3)).items()}
+            == {c: u["check"] for c, u in uses(checks_client()).items()})
+
+
+def test_the_row_caps_are_exact():
+    db = client([], answers=[ans(1, QA1, "否"), ans(1, QA2, "否")], versions=VERSIONS)
+
+    def answers(cap):
+        return store.rule_answers_for_versions(db, [vid(1)], EDGE, run_tag="shadow-rules", subject_type="aw_version",
+                                               max_rows=cap)
+    assert len(answers(2)) == 2 and answers(1) is None
+
+    def versions(cap):
+        return store.project_versions_since(db, PROJ, "2026-10-01T00:00:00+00:00", max_rows=cap)
+    n = len(versions(100))
+    assert n == 7 and len(versions(n)) == n and versions(n - 1) is None
+
+
+class _SlowOn(FakeClient):
+    """第一次读某一张表时卡 ``delay`` 秒(真的库慢、网络慢); 请求一发出就记下(``calls``), 卡完才回。"""
+
+    def __init__(self, *, slow: str, delay: float, **kw):
+        super().__init__(**kw)
+        self.slow, self.delay, self.stalled = slow, delay, False
+
+    def _execute(self, q):
+        res = super()._execute(q)
+        if q.table_name == self.slow and not self.stalled:
+            self.stalled = True
+            time.sleep(self.delay)
+        return res
+
+
+_READ_ORDER = ["rule_compiles", "tv_project_map", "versions", "truth_vault.note_feature_answers"]
+
+
+@pytest.mark.parametrize("slow", _READ_ORDER)
+def test_a_slow_read_never_holds_the_page_past_its_deadline_and_nothing_after_it_is_sent(slow, monkeypatch):
+    """「用没用上」那几次读里有一次卡住: 页面到截止就出(不拖成「这会儿忙」那一页), 卡住之前读到的照用(下一批带不带),
+    没读完的写「这次没读到」; 卡住的那次回来之后, 后面那几次读一次都不再发(每次请求前都看截止)。"""
+    monkeypatch.setattr(core, "RULES_PAGE_USE_BUDGET_SEC", 0.4)
+    db = checks_client(make=_SlowOn, slow=slow, delay=1.0)
+    t0 = time.monotonic()
+    got = uses(db)
+    assert time.monotonic() - t0 < 0.9, "到截止就出页"
+    assert got[R_A["content"]] == {"next": "carried", "check": {"unread": True}, "times": 1}
+    assert got[R_CODE["content"]]["check"] == ({"unread": True} if slow == "rule_compiles" else {"none": "code"})
+    time.sleep(1.3)                                     # 放下的那个线程手上那一次读回来
+    later = _READ_ORDER[_READ_ORDER.index(slow) + 1:]
+    assert not [c for c in db.calls if c["table"] in later], f"{slow} 卡住之后还接着读了"
+    assert sum(1 for c in db.calls if c["table"] == slow) == 1, "卡住的那次回来之后不再翻下一页"
+
+
+def test_the_deadline_the_route_gives_cuts_the_usage_reads_short():
+    db = checks_client()
+    out = core.rules_page_data(db, PROJ, EXP, deadline=time.monotonic() - 1)
+    assert all(r["use"]["next"] == "unread" and r["use"]["check"] == {"unread": True} for r in out["rules"])
+    assert {c["table"] for c in db.calls} == {"projects", "memories"}, "只读了项目行和台账"
+
+
+def test_the_route_counts_the_deadline_from_the_request(http, monkeypatch):  # noqa: F811
+    import deskcore.app as A
+    seen: dict = {}
+    real = core.rules_page_data
+
+    def spy(*a, **k):
+        seen.update(k, at=time.monotonic())
+        return real(*a, **k)
+    monkeypatch.setattr(core, "rules_page_data", spy)
+    t0 = time.monotonic()
+    assert http.get(f"/v/{_rules_token()}").status_code == 200
+    assert t0 + A._VIEW_TIMEOUT - A._VIEW_RULES_USE_MARGIN <= seen["deadline"] <= seen["at"] + A._VIEW_TIMEOUT - 1.0
+    assert seen["deadline"] < t0 + A._VIEW_TIMEOUT
 
 
 # ── 4. 所有项目通用的、改了名的那一块 ─────────────────────────────────────────────────────────────────

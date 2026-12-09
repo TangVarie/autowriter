@@ -521,19 +521,22 @@ def set_memory_check(sb, memory_id: str, rule_kind: str, rule_payload: dict | No
 RULE_COMPILE_COLS = "memory_id, sha, result, model, compiled_at"
 
 
-def rule_compiles_for(sb, memory_ids: list[str]) -> dict[tuple[str, str], dict]:
+def rule_compiles_for(sb, memory_ids: list[str], *, stop=None) -> dict[tuple[str, str], dict]:
     """这些规则已经存下的编译结果: ``{(memory_id, sha): 行}``。分块 + 翻页(同 rule_counts_bulk)。
 
     ⚠️ 出错上抛, 不回空: 回空等于"一条都没编过", 后台会把整个池子重编一遍、白花一轮钱;
-    check_rules 那边会把它当成"都还在编", 一条都不查却不报错。"""
+    check_rules 那边会把它当成"都还在编", 一条都不查却不报错。
+    ``stop``(「本项目的规定」那一页用, 2026-12-09): 每发一次请求前问一句, 到点了抛 TimeoutError(见 _halt)。"""
     out: dict[tuple[str, str], dict] = {}
     ids = [str(i) for i in dict.fromkeys(memory_ids) if i]
     for chunk in db._in_chunks(ids, 100):
-        for r in _paged(lambda off, lim, _c=chunk: (
-                sb.table("rule_compiles").select(RULE_COMPILE_COLS)
-                  .in_("memory_id", _c)
-                  .order("memory_id").order("sha")
-                  .range(off, off + lim - 1))):
+        def build(off: int, lim: int, _c=chunk):
+            _halt(stop)
+            return (sb.table("rule_compiles").select(RULE_COMPILE_COLS)
+                      .in_("memory_id", _c)
+                      .order("memory_id").order("sha")
+                      .range(off, off + lim - 1))
+        for r in _paged(build):
             out[(str(r.get("memory_id")), str(r.get("sha")))] = r
     return out
 
@@ -666,46 +669,64 @@ def versions_with_answers(sb, version_ids: list[str], *, run_tag: str) -> set[st
 # check_rules 每篇稿子问的规则题, 答案由 Jev 落在 TV 账本(judge_client.build_rules_request: subject_type = aw_version,
 # subject_id = versions.id, run_tag = shadow-rules, question_id = 编译出来的题号)。每条规则一题一行, 只这一处有逐条的结果:
 # 代码查的(score_drafts 的人设 check、check_rules 跑的编译出来的 code)只在 batch_metrics 里留条数, 没有哪条规则。
-# 两次读, 都按 id 分块 + 翻页, 不按规则一条一条问: 账本按题号(有索引 idx_tv_nfa_question)读近 30 天的行, 再把这些行的版本
-# 拿回写作台核一次是不是这个项目的(global 规则在别的项目上也查)。
-RULE_USAGE_QID_CHUNK = 100
+# 两次读, 都先从**这个项目自己的稿子**出发, 不按规则、也不按题号去问: 账本里没有项目这一列, 按题号问的话 owner 的 global
+# 规则会把他别的项目的答案一起拉回来(复审: 读的次数、行数跟着别的项目涨, 过了行数上限连这个项目自己的规则也读不全)。
+#   1. 这个项目某个时刻以来建的版本(归属同 versions_in_project: items!inner → batches!inner 再 .eq 上 project_id; 补录副本
+#      不算, 同 delivered_versions_between): 只取 id、item_id、时间, 不取标题正文;
+#   2. 这些版本在账本里某个时刻以来的规则题答案: 按版本 id 分块(主键就是 subject_type, subject_id 打头), 块里翻页。
+# 两样都有行数上限(过了回 None: 读不全就当没读到, 不拿截了一半的数充数), 都收一个 ``stop``: 每发一次请求之前问一句, 到点了
+# 抛 TimeoutError —— 页面那边的工作线程过了截止就被放下, 手上最多还有一次读没回来, 读完就停, 不会接着翻页。**读挂了上抛**。
+RULE_USAGE_VERSION_CHUNK = 100
 
 
-def rule_answers_since(sb, question_ids, since: str, *, run_tag: str, subject_type: str,
-                       max_rows: int) -> list[dict] | None:
-    """这几道规则题 ``since``(含)以来在 TV 账本里的答案行: ``subject_id, question_id, answer, prob, invalid_reason,
-    extracted_at``。不取 evidence(稿子原文片段)。行数过了 ``max_rows`` 回 None —— 读不全就当没读到, 不拿截了一半的数充数。
-    **读挂了上抛**(调用方自己兜)。"""
-    out: list[dict] = []
-    qids = sorted({str(q) for q in (question_ids or ()) if q})
-    for chunk in db._in_chunks(qids, RULE_USAGE_QID_CHUNK):
-        for page in _paged_iter(lambda off, lim, _c=chunk: (
-                sb.schema("truth_vault").table("note_feature_answers")
-                .select("subject_id, question_id, answer, prob, invalid_reason, extracted_at")
-                .eq("subject_type", subject_type).eq("run_tag", run_tag)
-                .in_("question_id", _c).gte("extracted_at", since)
-                # subject_type / run_tag 钉死了, 剩下这四列就是主键: 排序唯一, 翻页不漏不重
-                .order("subject_id").order("question_id").order("question_version").order("extractor")
-                .range(off, off + lim - 1))):
-            out += page
-            if len(out) > max_rows:
-                return None
+def _halt(stop) -> None:
+    if stop is not None and stop():
+        raise TimeoutError("read stopped: out of time")
+
+
+def project_versions_since(sb, project_id: str, since: str, *, max_rows: int, stop=None) -> dict[str, dict] | None:
+    """这个项目 ``since``(含)以来建的版本: ``{版本 id: {"item_id", "created_at"}}``。补录副本(``batches.params.source ==
+    'ingest'``)不算。过了 ``max_rows`` 版回 None。"""
+    out: dict[str, dict] = {}
+
+    def build(off: int, lim: int):
+        _halt(stop)
+        return (sb.table("versions")
+                .select("id, item_id, created_at, items!inner(batches!inner(project_id, params))")
+                .eq("items.batches.project_id", project_id).gte("created_at", since)
+                .or_("params->>source.is.null,params->>source.neq.ingest", reference_table="items.batches")
+                .order("created_at").order("id").range(off, off + lim - 1))
+    for page in _paged_iter(build):
+        for v in page:
+            if is_ingest_batch((v.get("items") or {}).get("batches")):     # 老行的 params 还可能是 JSON 字符串
+                continue
+            if v.get("id") and v.get("item_id"):
+                out[str(v["id"])] = {"item_id": str(v["item_id"]), "created_at": v.get("created_at")}
+        if len(out) > max_rows:
+            return None
     return out
 
 
-def version_items_in_project(sb, project_id: str, version_ids) -> dict[str, dict]:
-    """这几版里属于这个项目的: ``{版本 id: {"item_id", "created_at"}}``(归属同 versions_in_project: items!inner →
-    batches!inner 再 .eq 上 project_id)。只取 id 和时间, 不取标题正文。调用方先把不是 UUID 的挑掉。**读挂了上抛**。"""
-    out: dict[str, dict] = {}
-    for chunk in db._in_chunks(list(dict.fromkeys(str(v) for v in version_ids if v)), 100):
-        res = (sb.table("versions")
-                 .select("id, item_id, created_at, items!inner(id, batches!inner(project_id))")
-                 .in_("id", chunk)
-                 .eq("items.batches.project_id", project_id)
-                 .execute())
-        for v in (res.data or []):
-            if (v.get("items") or {}).get("id") and v.get("item_id"):
-                out[str(v["id"])] = {"item_id": str(v["item_id"]), "created_at": v.get("created_at")}
+def rule_answers_for_versions(sb, version_ids, since: str, *, run_tag: str, subject_type: str, max_rows: int,
+                              stop=None) -> list[dict] | None:
+    """这几版 ``since``(含)以来在 TV 账本里的答案行(``run_tag`` 下, 每道题都在): ``subject_id, question_id, answer, prob,
+    invalid_reason, extracted_at``。不取 evidence(稿子原文片段)。过了 ``max_rows`` 行回 None。"""
+    out: list[dict] = []
+    ids = list(dict.fromkeys(str(v) for v in (version_ids or ()) if v))
+    for chunk in db._in_chunks(ids, RULE_USAGE_VERSION_CHUNK):
+        def build(off: int, lim: int, _c=chunk):
+            _halt(stop)
+            return (sb.schema("truth_vault").table("note_feature_answers")
+                    .select("subject_id, question_id, answer, prob, invalid_reason, extracted_at")
+                    .eq("subject_type", subject_type).eq("run_tag", run_tag)
+                    .in_("subject_id", _c).gte("extracted_at", since)
+                    # subject_type / run_tag 钉死了, 剩下这四列就是主键: 排序唯一, 翻页不漏不重
+                    .order("subject_id").order("question_id").order("question_version").order("extractor")
+                    .range(off, off + lim - 1))
+        for page in _paged_iter(build):
+            out += page
+            if len(out) > max_rows:
+                return None
     return out
 
 
