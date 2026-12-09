@@ -670,7 +670,7 @@ def versions_with_answers(sb, version_ids: list[str], *, run_tag: str) -> set[st
 # subject_id = versions.id, run_tag = shadow-rules, question_id = 编译出来的题号)。每条规则一题一行, 只这一处有逐条的结果:
 # 代码查的(score_drafts 的人设 check、check_rules 跑的编译出来的 code)只在 batch_metrics 里留条数, 没有哪条规则。
 # 两次读, 都先从**这个项目自己的稿子**出发, 不按规则、也不按题号去问: 账本里没有项目这一列, 按题号问的话 owner 的 global
-# 规则会把他别的项目的答案一起拉回来(复审: 读的次数、行数跟着别的项目涨, 过了行数上限连这个项目自己的规则也读不全)。
+# 规则会把 owner 别的项目的答案一起拉回来(复审: 读的次数、行数跟着别的项目涨, 过了行数上限连这个项目自己的规则也读不全)。
 #   1. 这个项目某个时刻以来建的版本(归属同 versions_in_project: items!inner → batches!inner 再 .eq 上 project_id; 补录副本
 #      不算, 同 delivered_versions_between): 只取 id、item_id、时间, 不取标题正文;
 #   2. 这些版本在账本里某个时刻以来的规则题答案: 按版本 id 分块(主键就是 subject_type, subject_id 打头), 块里翻页。

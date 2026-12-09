@@ -545,7 +545,7 @@ def test_the_page_only_reads():
 # ── 只读这个项目的稿子; 慢了不等过截止 ────────────────────────────────────────────────────────────────
 
 def test_the_owners_other_projects_are_never_read_and_cannot_blank_this_one(monkeypatch):
-    """owner 的 global 规则在他别的项目上也查: 那些答案不读、不占行数上限, 别的项目稿子再多, 这一页读的次数也不变。"""
+    """owner 的 global 规则在 owner 别的项目上也查: 那些答案不读、不占行数上限, 别的项目稿子再多, 这一页读的次数也不变。"""
     monkeypatch.setattr(core, "RULES_PAGE_USE_MAX_ROWS", 10)
 
     def shape(n_else: int) -> list[tuple]:
