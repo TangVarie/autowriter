@@ -1823,43 +1823,49 @@ def _upsert_memory_locked(
             error=str(exc)[:200],
         )
 
-    try:
-        res = client.table("memories").insert(data).execute()
-    except Exception as exc:
-        # 仅在错误明确指向"新列缺失"（未跑迁移）时才剥列重试；其它错误
-        # 抛回去让调用方/UI 看见。之前裸 except 会把 RLS 拒绝、唯一冲突、
-        # 网络中断都当成"老部署"，导致 rule_kind / rule_payload 静默丢失。
-        msg = str(exc)
-        low = msg.lower()
-        layer_missing = (
+    def _is_layer_missing(exc: Exception) -> bool:
+        low = str(exc).lower()
+        return (
             "layer" in low
             and any(tok in low for tok in ("does not exist", "pgrst204", "42703", "could not find"))
         )
-        if layer_missing:
-            if strict_layer:
+
+    new_cols = ("severity", "applicability", "embedding", "rule_kind", "rule_payload")
+    stripped_new_cols = False
+    stripped_layer = False
+    while True:
+        try:
+            res = client.table("memories").insert(data).execute()
+            break
+        except Exception as exc:
+            # 仅在错误明确指向"新列缺失"（未跑迁移）时才剥列重试；其它错误
+            # 抛回去让调用方/UI 看见。之前裸 except 会把 RLS 拒绝、唯一冲突、
+            # 网络中断都当成"老部署"，导致 rule_kind / rule_payload 静默丢失。
+            # 剥离无关历史列(new_cols)时保留 layer，若重试后发现 layer 自身也缺失再走 strict_layer 判定。
+            msg = str(exc)
+            if not stripped_layer and "layer" in data and _is_layer_missing(exc):
+                if strict_layer:
+                    telemetry.log_event(
+                        "upsert_memory_layer_missing_refused",
+                        error=msg[:200],
+                    )
+                    raise RuntimeError(
+                        "服务端尚未完成团队/个人规则分层升级，暂时无法保存个人层规则；请告知负责人完成升级后再试。"
+                    ) from exc
+                telemetry.log_event("upsert_memory_layer_fallback", error=msg[:200])
+                data.pop("layer", None)
+                stripped_layer = True
+                continue
+            if not stripped_new_cols and any(col in msg for col in new_cols):
                 telemetry.log_event(
-                    "upsert_memory_layer_missing_refused",
+                    "upsert_memory_schema_fallback",
                     error=msg[:200],
                 )
-                raise RuntimeError(
-                    "服务端尚未完成团队/个人规则分层升级，暂时无法保存个人层规则；请告知负责人完成升级后再试。"
-                ) from exc
-            telemetry.log_event("upsert_memory_layer_fallback", error=msg[:200])
-            data.pop("layer", None)
-            res = client.table("memories").insert(data).execute()
-        else:
-            new_cols = ("severity", "applicability", "embedding",
-                        "rule_kind", "rule_payload")
-            if not any(col in msg for col in new_cols):
-                raise
-            telemetry.log_event(
-                "upsert_memory_schema_fallback",
-                error=msg[:200],
-            )
-            for col in new_cols:
-                data.pop(col, None)
-            data.pop("layer", None)
-            res = client.table("memories").insert(data).execute()
+                for col in new_cols:
+                    data.pop(col, None)
+                stripped_new_cols = True
+                continue
+            raise
     _invalidate_memory_caches()
     return _first_row(res, "写入记忆", scope=scope, content=content[:60])
 

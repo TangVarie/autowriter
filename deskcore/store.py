@@ -738,15 +738,16 @@ def projects_with_rules(sb) -> list[dict]:
 
 
 def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str, dict]:
-    """``version_id`` → ``{"title", "body", "batch_id"}``, **只认本项目的**(check_rules 用, 2026-10-20)。
+    """``version_id`` → ``{"title", "body", "batch_id", "user_id"}``, **只认本项目的**(check_rules 用, 2026-10-20)。
 
     归属走 ``items_for_versions`` 同一条路: ``items!inner → batches!inner`` 再 ``.eq`` 上 project_id, 别的项目的
     version_id 根本查不出来, 不用在 Python 里再判一次。调用方先把不是 UUID 的挑掉(一个坏值会让 PG 拒掉整条 IN 查询)。
-    ``batch_id``(2026-12-02): 这一版所在的批, check_rules 拿它去 batch 记的那一份里读封面文案; 读不到是 None。"""
+    ``batch_id``(2026-12-02): 这一版所在的批, check_rules 拿它去 batch 记的那一份里读封面文案; 读不到是 None。
+    ``user_id``(2026-12-09, W-76): 稿件作者 id, 防止多写手共享项目时错拿他人稿子用自己的个人规则查。"""
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, title, body, items!inner(id, batch_id, batches!inner(project_id))")
+                 .select("id, title, body, items!inner(id, user_id, batch_id, batches!inner(project_id))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
                  .execute())
@@ -755,7 +756,8 @@ def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str
             if not item.get("id"):
                 continue
             out[str(v["id"])] = {"title": v.get("title") or "", "body": v.get("body") or "",
-                                 "batch_id": str(item["batch_id"]) if item.get("batch_id") else None}
+                                 "batch_id": str(item["batch_id"]) if item.get("batch_id") else None,
+                                 "user_id": str(item["user_id"]) if item.get("user_id") else None}
     return out
 
 
@@ -763,16 +765,18 @@ def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str
 RULE_ANSWERS_CHUNK = 20        # 一次 .in_() 问几版: 一版三四十道规则题, 20 版一页(PAGE)基本装得下, 装不下 _paged 会接着翻
 
 
-def delivered_versions_between(sb, project_id: str, since: datetime, before: datetime) -> list[dict]:
+def delivered_versions_between(sb, project_id: str, since: datetime, before: datetime, *,
+                               include_author: bool = False) -> list[dict]:
     """这个项目 ``since`` 到 ``before`` 之间建的稿子, 每篇只回交出去的那一版(``items.best_version_id`` 指的; 没指就这段
-    时间里最新那一版, 同 ``versions_for_linking`` 的挑法), **旧的在前**: ``[{"id", "created_at"}]``。
+    时间里最新那一版, 同 ``versions_for_linking`` 的挑法), **旧的在前**: ``[{"id", "created_at"}]``
+    (``include_author=True`` 时多带 ``"user_id"``, 供后台规则补查按作者分组选用各自的个人规则池, W-76)。
 
     补录副本(``batches.params.source == 'ingest'``, 从 TV 笔记复制来的)不回 —— 那不是写作台写的稿子。只取 id、时间和
     归属字段, 不取标题正文。归属同 ``versions_in_project``: ``items!inner → batches!inner`` 再 ``.eq`` 上 project_id。"""
     rows = _paged(lambda off, lim: (
         sb.table("versions")
         .select("id, item_id, version_num, created_at, "
-                "items!inner(best_version_id, batches!inner(project_id, params))")
+                "items!inner(best_version_id, user_id, batches!inner(project_id, params))")
         .eq("items.batches.project_id", project_id)
         .gte("created_at", since.isoformat()).lte("created_at", before.isoformat())
         .or_("params->>source.is.null,params->>source.neq.ingest", reference_table="items.batches")
@@ -787,14 +791,18 @@ def delivered_versions_between(sb, project_id: str, since: datetime, before: dat
             by_item.setdefault(str(v["item_id"]), []).append(v)
     out: list[tuple[datetime, str, dict]] = []
     for vs in by_item.values():
-        best = (vs[0].get("items") or {}).get("best_version_id")
+        item0 = vs[0].get("items") or {}
+        best = item0.get("best_version_id")
         if best:
             chosen = next((v for v in vs if str(v["id"]) == str(best)), None)   # 交出去的那版不在这段时间里: 这篇不回
         else:
             chosen = max(vs, key=lambda v: (v.get("version_num") or 0, str(v.get("created_at") or "")))
         if chosen is not None:
-            out.append((_ts(chosen["created_at"]), str(chosen["id"]),
-                        {"id": str(chosen["id"]), "created_at": chosen["created_at"]}))
+            entry = {"id": str(chosen["id"]), "created_at": chosen["created_at"]}
+            if include_author:
+                uid = (chosen.get("items") or {}).get("user_id") or item0.get("user_id")
+                entry["user_id"] = str(uid) if uid else None
+            out.append((_ts(chosen["created_at"]), str(chosen["id"]), entry))
     return [row for _t, _id, row in sorted(out, key=lambda x: (x[0], x[1]))]
 
 
@@ -2609,7 +2617,7 @@ def items_for_versions(sb, project_id: str,
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, created_at, items!inner(id, status, decision_source, "
+                 .select("id, created_at, items!inner(id, user_id, status, decision_source, "
                          "batch_id, batches!inner(project_id, created_at))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
@@ -2620,6 +2628,7 @@ def items_for_versions(sb, project_id: str,
                 continue
             out[str(v["id"])] = {
                 "item_id": str(item["id"]),
+                "user_id": str(item["user_id"]) if item.get("user_id") else None,
                 "status": item.get("status"),
                 "decision_source": item.get("decision_source"),
                 "version_created_at": v.get("created_at"),

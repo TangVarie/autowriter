@@ -484,3 +484,166 @@ def test_http_strips_spoofed_admin_and_team_params(monkeypatch):
     )
     assert r.status_code == 403, r.text
     assert c.rows["memories"] == []
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 7 · Codex Review 回归(PR #202: 2×P1 + 2×P2)
+# ══════════════════════════════════════════════════════════════════════
+
+def test_writer_b_cannot_replace_or_claim_writer_a_draft_version():
+    """P1: 多写手共享 team_id 时, 写手 B 不得通过 replaces_version_id 或 version_id 覆盖/挂靠写手 A 的稿子。"""
+    body_a = "写手 A 独立完成的合成通勤收纳正文，讲的是双肩包肩带减压与电脑仓缓冲设计，适合每天背电脑的上班族。" * 3
+    body_b = "写手 B 试图替换写手 A 稿件的新正文，完全不同的写法与内容，讲的是周末短途徒步轻量化装备选择。" * 3
+    c = _team_db()
+
+    # 写手 A 先存档
+    first = core.commit_drafts(
+        c, PROJ, [{"title": "写手 A 的通勤包笔记", "body": body_a}],
+        user_id=WRITER_A, team_id=TEAM,
+    )
+    assert first["written"] == 1
+    vid_a = first["version_ids"][0]
+    # 模拟真实 PG inner join: items_for_versions 从 versions → items!inner(user_id) → batches!inner(project_id)
+    it_a = c.rows["items"][0]
+    c.rows["versions"][0]["items"] = {
+        "id": it_a["id"], "user_id": it_a["user_id"], "status": it_a.get("status"),
+        "decision_source": it_a.get("decision_source"), "batch_id": it_a["batch_id"],
+        "batches": {"project_id": PROJ},
+    }
+    fp_before = [dict(r) for r in c.rows["draft_fingerprints"]]
+    vers_before = len(c.rows["versions"])
+
+    # 写手 B 在 check_drafts 尝试替换写手 A 的版本 → 立即被 replace_lookup 拒掉
+    chk = core.check_drafts(
+        c, PROJ, [{"title": "写手 B 的替换标题", "body": body_b, "replaces_version_id": vid_a}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert chk["results"][0]["status"] == "reject" and chk["results"][0].get("gate") == "replace_lookup"
+    assert "不属于当前写手" in (chk["results"][0].get("reason") or "")
+
+    # 写手 B 在 commit_drafts 尝试替换写手 A 的版本 → 拒写, A 的指纹与版本原样不动
+    rep = core.commit_drafts(
+        c, PROJ, [{"title": "写手 B 的替换标题", "body": body_b, "replaces_version_id": vid_a}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert rep["written"] == 0 and len(rep["rejected"]) == 1
+    assert "不属于当前写手" in rep["rejected"][0]["reason"]
+    assert c.rows["draft_fingerprints"] == fp_before, "写手 A 的指纹一根未动"
+    assert len(c.rows["versions"]) == vers_before, "写手 A 的 item 未新增版本"
+
+    # 写手 B 直接带写手 A 的 version_id 也拒写
+    claim = core.commit_drafts(
+        c, PROJ, [{"title": "冒领版本", "body": body_b, "version_id": vid_a}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert claim["written"] == 0 and "不属于当前写手" in claim["rejected"][0]["reason"]
+
+    # 写手 A 自己替换自己的版本 → 正常放行
+    own_rep = core.commit_drafts(
+        c, PROJ, [{"title": "写手 A 改后标题", "body": body_b, "replaces_version_id": vid_a}],
+        user_id=WRITER_A, team_id=TEAM,
+    )
+    assert own_rep["written"] == 1 and len(own_rep["replaced"]) == 1
+
+
+def test_rule_sweep_groups_drafts_by_author_and_check_rules_excludes_foreign_writer(monkeypatch):
+    """P1: 写手 B 触发后台补查时, 写手 A 的旧稿按写手 A 的身份(团队+A个人规则)查, 绝不套写手 B 的个人规则;
+    且写手 B 直接调 check_rules 传写手 A 的 version_id 时被排除。"""
+    from datetime import datetime, timedelta, timezone
+
+    va = "70000000-0000-4000-8000-00000000000a"
+    vb = "70000000-0000-4000-8000-00000000000b"
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    c = _team_db(versions=[
+        {"id": va, "item_id": ITEM_A, "version_num": 1, "created_at": old_ts,
+         "title": "写手 A 旧稿", "body": "写手 A 正文",
+         "items": {"id": ITEM_A, "user_id": WRITER_A, "best_version_id": va, "batch_id": "b-a",
+                   "batches": {"project_id": PROJ, "params": {"source": "deskcore"}}}},
+        {"id": vb, "item_id": ITEM_B, "version_num": 1, "created_at": old_ts,
+         "title": "写手 B 旧稿", "body": "写手 B 正文",
+         "items": {"id": ITEM_B, "user_id": WRITER_B, "best_version_id": vb, "batch_id": "b-b",
+                   "batches": {"project_id": PROJ, "params": {"source": "deskcore"}}}},
+    ])
+
+    # 1) 写手 B 直接调 check_rules 传写手 A 的版本 → 被排除, 不评估也不泄露
+    monkeypatch.setattr(core, "_kick_rule_compile", lambda *a, **k: "off")
+    direct = core.check_rules(c, PROJ, [va], user_id=WRITER_B, team_id=TEAM)
+    assert direct["versions"] == []
+    assert [e["version_id"] for e in direct.get("excluded") or []] == [va]
+
+    # 2) 写手 B 触发后台 _rule_sweep → 分别以 WRITER_A 和 WRITER_B 调 check_rules
+    calls: list[tuple[str | None, str | None, list[str]]] = []
+
+    def spy_check_rules(client, pid, vids, *, user_id=None, team_id=None, tactic=""):
+        calls.append((user_id, team_id, list(vids)))
+        return {"status": "checked", "versions": [{"version_id": v, "judge_status": "ok"} for v in vids]}
+
+    monkeypatch.setattr(core, "_rule_sweep_on", lambda: True)
+    monkeypatch.setattr(core.store, "versions_with_answers", lambda *a, **k: set())
+    monkeypatch.setattr(core, "check_rules", spy_check_rules)
+    core._RULE_SWEEP_SEEN.clear()
+
+    out = core._rule_sweep(c, PROJ, WRITER_B, team_id=TEAM)
+    assert out["checked"] == 2
+    assert calls == [
+        (WRITER_A, TEAM, [va]),
+        (WRITER_B, TEAM, [vb]),
+    ]
+
+
+def test_legacy_v2_rules_page_excludes_owner_personal_rules():
+    """P2: 旧 v2 令牌(无 viewer_user_id)严格只放行 layer='team', 连项目 owner 自己后记的 personal 规则也不暴露。"""
+    exp = int(time.time()) + 3600
+    c = _team_db(memories=[
+        {"id": "11111111-0000-4000-8000-000000000011", "project_id": PROJ, "scope": "project",
+         "user_id": TEAM, "layer": "team", "memory_type": "rule", "status": "confirmed",
+         "rule_kind": "hard", "content": "团队共享规则", "created_at": "2026-10-01T00:00:00+00:00"},
+        {"id": "11111111-0000-4000-8000-000000000012", "project_id": PROJ, "scope": "project",
+         "user_id": TEAM, "layer": "personal", "memory_type": "rule", "status": "confirmed",
+         "rule_kind": "soft", "content": "项目属主自己后记的个人规则",
+         "source_feedback": core.RULE_SAID_PREFIX + "这是属主的私密原话",
+         "created_at": "2026-12-09T00:00:00+00:00"},
+    ])
+    page_v2 = core.rules_page_data(c, PROJ, exp, viewer_user_id=None)
+    assert [r["content"] for r in page_v2["rules"]] == ["团队共享规则"]
+    assert "属主的私密原话" not in json.dumps(page_v2, ensure_ascii=False)
+    next_v2 = core._rules_page_next(c, c.rows["projects"][0], TEAM, viewer_user_id=None)
+    assert "11111111-0000-4000-8000-000000000012" not in next_v2
+
+    # 属主持 v3 令牌本人查看则看得到自己的个人规则
+    page_v3 = core.rules_page_data(c, PROJ, exp, viewer_user_id=TEAM, team_rule_admin=True)
+    assert {r["content"] for r in page_v3["rules"]} == {"团队共享规则", "项目属主自己后记的个人规则"}
+
+
+def test_upsert_memory_schema_fallback_preserves_layer_and_enforces_strict_layer():
+    """P2: 剥离无关缺失列(如 severity)时必须保留 layer; 若重试后发现 layer 也缺失且 strict_layer=True 仍必须拒写。"""
+    # 1) 缺 severity 但有 layer 列 → 剥 severity 后保留 layer="personal" 写入
+    c1 = _team_db()
+    c1.missing_columns["memories"] = {"severity"}
+    row = aw_db.upsert_memory(
+        c1, scope="project", project_id=PROJ, user_id=WRITER_A,
+        content="保留层级的个人规则", source_feedback="deskcore",
+        severity="hard", layer="personal", strict_layer=True,
+    )
+    assert row["layer"] == "personal"
+    assert c1.rows["memories"][0]["layer"] == "personal"
+
+    # 2) 同时缺 severity 和 layer, 且库先报 severity → 剥完 severity 重试碰到 layer 缺失时仍严格拒写
+    class _SeverityThenLayerMissing(FakeClient):
+        def _execute(self, q):
+            if q.table_name == "memories" and q.op == "insert":
+                if "severity" in q.payload:
+                    raise RuntimeError('column "severity" of relation "memories" does not exist')
+                if "layer" in q.payload:
+                    raise RuntimeError('column "layer" of relation "memories" does not exist')
+            return super()._execute(q)
+
+    c2 = _SeverityThenLayerMissing(rows=_team_db().rows)
+    with pytest.raises(RuntimeError, match="个人层规则"):
+        aw_db.upsert_memory(
+            c2, scope="project", project_id=PROJ, user_id=WRITER_A,
+            content="不该绕过拒写的个人规则", source_feedback="deskcore",
+            severity="hard", layer="personal", strict_layer=True,
+        )
+    assert c2.rows["memories"] == []
+
