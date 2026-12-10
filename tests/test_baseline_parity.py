@@ -41,7 +41,8 @@ FINAL_SOURCE = {
         "021_style_distillation_cas.sql", "021: per-update monotonic revision, including same-transaction updates",
     ),
     "deskcore_save_style_cas": (
-        "021_style_distillation_cas.sql", "021: atomic calibration revision check and edit acknowledgement",
+        "027_writer_layers.sql",
+        "021 建; 027 升级为 6 参(_team_id DEFAULT NULL), 多写手按 team_id 核项目归属、按 user_id 存个人调校笔记",
     ),
     "deskcore_check_drafts": (
         "019_dedup_gin_first.sql",
@@ -58,6 +59,21 @@ FINAL_SOURCE = {
     "deskcore_tv_clear_lineage": (
         "017_tv_link_text_fp.sql",
         "017 建: 撤回写作台自己写进 TV 的血缘(两列都还等于才清), 回清了的 note_id",
+    ),
+    "deskcore_rule_edits_append_only": (
+        "025_rule_edits.sql", "025 建: rule_edits 只追加, 只放行项目删了带过来的级联删除",
+    ),
+    "deskcore_rule_set_state": (
+        "027_writer_layers.sql",
+        "025 建; 027 升级为 10 参(_team_id / _team_rule_admin), 按 team/personal 层核权限",
+    ),
+    "deskcore_rule_undo": (
+        "027_writer_layers.sql",
+        "025 建; 027 升级为 8 参(_team_id / _team_rule_admin), 按 team/personal 层核权限及层级变更",
+    ),
+    "deskcore_strategy_current": (
+        "026_strategy_current.sql",
+        "026 建: 写作台读 TV strategy.v_current 的当前版, 只回摘要(不回原文和文档链接)",
     ),
 }
 
@@ -178,3 +194,50 @@ def test_every_function_the_increments_replace_is_listed_here():
         f"这些函数被增量 DROP 掉重建过, 但没登记进 FINAL_SOURCE: {missing}\n"
         f"意味着基线里那版是不是最终形态没人验 —— 补一条登记(值写最后改它的那个文件)。"
     )
+
+
+def test_baseline_carries_the_025_block_byte_for_byte():
+    """025 的建表段(表、索引、授权、RLS、触发器、append_only 函数)在基线里逐字节相同。
+
+    上面几条只比函数块。表这一半在 sql_parity_check 的完整链条上验不到: 链条先跑 000, 表已经在了,
+    025 的 ``CREATE TABLE IF NOT EXISTS`` 连 CHECK 都不解析就跳过 —— 两边的 CHECK、列序、索引写得不一样,
+    链条照样绿, 而生产库(没有这张表, 只跑 025)走的恰恰是 025 那一份。所以整段钉成字节相同,
+    两份里不管改哪一份都会在这里红。
+    (deskcore_rule_set_state / deskcore_rule_undo 已在 027 升级, 由上面的 FINAL_SOURCE 逐字节校验。)
+    """
+    start = "CREATE TABLE IF NOT EXISTS autowriter.rule_edits"
+    end = ("GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_edits_append_only()"
+           " TO service_role;\n")
+
+    def block(path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        assert text.count(start) == 1, f"{path.name} 里 {start} 该正好出现一次"
+        i = text.index(start)
+        j = text.index(end, i) + len(end)
+        return text[i:j]
+
+    final = block(MIGRATIONS / "025_rule_edits.sql")
+    assert block(MIGRATIONS / "000_baseline.sql") == final, (
+        "000_baseline.sql 的 rule_edits 建表段和 025_rule_edits.sql 漂了。修法: 把 025 里从建表到 "
+        "deskcore_rule_edits_append_only 的 GRANT 整段原样复制进基线。")
+    # 025 自己只多包一层事务和锁等待上限
+    body = (MIGRATIONS / "025_rule_edits.sql").read_text(encoding="utf-8")
+    code = [ln for ln in body[:body.index(start)].splitlines() if ln.strip() and not ln.startswith("--")]
+    assert code == ["BEGIN;", "SET LOCAL lock_timeout = '3s';"], code
+    tail_end = ("GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_undo"
+                "(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) TO service_role;\n")
+    tail = [ln for ln in body[body.index(tail_end) + len(tail_end):].splitlines() if ln.strip()]
+    assert tail == ["COMMIT;"], tail
+
+
+def test_baseline_carries_027_memories_layer_schema():
+    """027 新增的 memories.layer 列、CHECK 约束和两条部分索引必须同时在 000_baseline.sql 里。"""
+    baseline = (MIGRATIONS / "000_baseline.sql").read_text(encoding="utf-8")
+    for marker in (
+        "ADD COLUMN IF NOT EXISTS layer TEXT NOT NULL DEFAULT 'team'",
+        "memories_layer_ck",
+        "CHECK (layer IN ('team', 'personal'))",
+        "memories_team_project_layer_idx",
+        "memories_personal_user_layer_idx",
+    ):
+        assert marker in baseline, f"000_baseline.sql 缺 027 的 {marker!r}"

@@ -245,16 +245,54 @@ def projects_with_brand(sb, *, owner_id: str, brand: str) -> list[dict]:
     ))
 
 
-# ── 规则(共享层) ──────────────────────────────────────────────────────────
+# ── 规则(团队共享层 + 写手个人层) ───────────────────────────────────────────
+
+RULE_LAYERS = ("team", "personal")
+
+
+def row_layer(row: dict | None) -> str:
+    """一条规则行属于哪一层: 'team'(默认/存量) 或 'personal'。缺列或为 NULL 一律按 'team'。"""
+    raw = str((row or {}).get("layer") or "team").strip().lower()
+    return raw if raw in RULE_LAYERS else "team"
+
+
+def _memory_layer_column_missing(exc: Exception) -> bool:
+    """memories.layer 列还没建(migrations/027 没跑)时的读路径识别。"""
+    msg = str(exc).lower()
+    return "layer" in msg and ("does not exist" in msg or "42703" in msg or "pgrst204" in msg)
+
+
+def _row_visible_to_writer(row: dict, *, user_id: str | None) -> bool:
+    """团队规则全员可见; 个人规则仅写手本人可见。
+    user_id=None(只读团队层, 如未带身份的后台或旧 v2 链接)时只放行 team 层。"""
+    if row_layer(row) != "personal":
+        return True
+    return bool(user_id) and str(row.get("user_id") or "") == str(user_id)
+
+
+def _dedup_rows_by_id(rows: list[dict]) -> list[dict]:
+    seen: set[str] = set()
+    out: list[dict] = []
+    for r in rows:
+        rid = str(r.get("id") or "")
+        if rid:
+            if rid in seen:
+                continue
+            seen.add(rid)
+        out.append(r)
+    return out
+
 
 def shared_memories(sb, project_id: str,
                     user_id: str | None = None, *,
+                    team_id: str | None = None,
                     rule_kinds: tuple[str, ...] | None = None,
-                    vectors: bool = True) -> tuple[list[dict], list[dict]]:
-    """项目的 confirmed 规则。
+                    vectors: bool = True,
+                    stop=None) -> tuple[list[dict], list[dict]]:
+    """项目的 confirmed 规则(团队共享层 + 当前写手的个人层)。
 
     返回 (hard, soft)。muted_until 未到期的过滤掉(用户临时静音一条规则而不删)。
-    同时带上 scope='global' 的通用规则。
+    同时带上 scope='global' 的通用规则(团队全局 + 本人个人全局)。
 
     ``vectors=False``(2026-10-20): 规则编译(core.compile_rules)和 check_rules 要的是**同一个池子**的全部规则, 但用不着
     向量 —— 不取 embedding 列, 每次省下几百 KB。
@@ -264,12 +302,16 @@ def shared_memories(sb, project_id: str,
     都多拉几百 KB(一条 768 维)。
     给了就在服务端按 rule_kind 收窄、不取 embedding; 生产库目前一条带 check 的都没有, 这次查询几乎是空的。
 
+    ``stop``(「本项目的规定」那一页用, 2026-12-09): 每翻一页之前问一句, 到点了抛 TimeoutError(见 _halt), 不再发下一页、
+    也不再去读 global 那一份。简报、编译、查稿都不传, 照旧读全。
+
     ⚠️ 【故意不吞异常】。这里读的是项目的强制合规规则(禁词/必含话术/绝对不能
     提的内容)。查询失败若降级成空列表, build_writing_brief 会返回一个 p0 为空、
     却没有任何错误标记的正常简报 —— 调用方照常开写, 而这一批稿子【不带任何
     硬约束】。那正是这个服务存在的意义所在, 也是最坏的失败模式: 不报错、
     看起来一切正常、产出的却是违规内容。宁可整个 open_project 报错。
     """
+    effective_team = team_id or user_id
     # ⚠️ 判据必须和 db._is_rule_memory 一致: memory_type IS NULL(老行) 或
     # 'rule'。原来写的是 `neq('session')` —— 那只排掉了 session, 于是
     # memory_type='note' 的行会被当成规则按 severity 塞进 P0/P1。note 不是
@@ -294,7 +336,7 @@ def shared_memories(sb, project_id: str,
                    .or_("memory_type.is.null,memory_type.eq.rule")
                    .order("created_at").order("id")
                    .range(off, off + lim - 1)
-        ))
+        ), stop=stop)
         return [r for r in rows if db._is_rule_memory(r)]
 
     # embedding: 给 memory.filter_soft_by_relevance 用。
@@ -308,16 +350,40 @@ def shared_memories(sb, project_id: str,
     # 于是方向过滤【永远不生效】而调用方看到的一切都正常。
     # (这正是 tests/fakes.py 的 select() 从前不做列投影时验不出来的那类 bug,
     #  test_applicability_gate.py 里有一条专门盯着这个列名。)
-    cols = ("id, content, severity, scope, rule_kind, rule_payload, "
-            "muted_until, user_id, memory_type, created_at, frequency, "
-            "applicability" + ("" if (rule_kinds or not vectors) else ", embedding"))
+    base_cols = ("id, content, severity, scope, rule_kind, rule_payload, "
+                 "muted_until, user_id, memory_type, created_at, frequency, "
+                 "applicability" + ("" if (rule_kinds or not vectors) else ", embedding"))
 
-    def _base():
-        q = sb.table("memories").select(cols)
-        return q.in_("rule_kind", list(rule_kinds)) if rule_kinds else q
-    proj = _rows(lambda: _base().eq("project_id", project_id).eq("scope", "project"))
-    glob = (_rows(lambda: _base().eq("scope", "global").eq("user_id", user_id))
-            if user_id else [])
+    def _fetch(with_layer: bool) -> tuple[list[dict], list[dict]]:
+        cols = base_cols + (", layer" if with_layer else "")
+
+        def _base():
+            q = sb.table("memories").select(cols)
+            return q.in_("rule_kind", list(rule_kinds)) if rule_kinds else q
+
+        proj_raw = _rows(lambda: _base().eq("project_id", project_id).eq("scope", "project"))
+        proj = [m for m in proj_raw if _row_visible_to_writer(m, user_id=user_id)]
+
+        glob: list[dict] = []
+        if effective_team and user_id and str(effective_team) != str(user_id):
+            team_g = [m for m in _rows(lambda: _base().eq("scope", "global").eq("user_id", effective_team))
+                      if row_layer(m) == "team"]
+            own_g = [m for m in _rows(lambda: _base().eq("scope", "global").eq("user_id", user_id))
+                     if row_layer(m) == "personal"]
+            glob = _dedup_rows_by_id(team_g + own_g)
+        elif user_id:
+            glob = _rows(lambda: _base().eq("scope", "global").eq("user_id", user_id))
+        elif effective_team:
+            glob = [m for m in _rows(lambda: _base().eq("scope", "global").eq("user_id", effective_team))
+                    if row_layer(m) == "team"]
+        return glob, proj
+
+    try:
+        glob, proj = _fetch(True)
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        glob, proj = _fetch(False)
 
     # ⚠️ 静音判定必须复用 db.is_memory_muted_now, 不能在这里自己写一份
     # (审计 COR-007)。本地那版直接 datetime.fromisoformat 后与 aware now 比较,
@@ -328,11 +394,12 @@ def shared_memories(sb, project_id: str,
     # db.is_memory_muted_now(:2819-2856) 正是为这两种输入写的, 它把 naive 按
     # UTC 解释、截掉多余微秒, 并在解析失败时保守返回"未静音"。判据只留一处。
     rows = [
-        m for m in (glob + proj)
+        m for m in _dedup_rows_by_id(glob + proj)
         if not db.is_memory_muted_now(m.get("muted_until"))
         and (m.get("content") or "").strip()
     ]
     for r in rows:
+        r["layer"] = row_layer(r)
         if "embedding" in r:
             r["embedding"] = db._parse_pgvector(r.get("embedding"))   # R-034, 见上
     hard = [m for m in rows if (m.get("severity") or "soft").lower() == "hard"]
@@ -340,7 +407,7 @@ def shared_memories(sb, project_id: str,
     return hard, soft
 
 
-def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
+def rule_counts_bulk(sb, project_ids: list[str], *, user_id: str | None = None) -> dict[str, tuple[int, int]]:
     """一次查全部项目的规则条数, 返回 ``{project_id: (hard, soft)}``(审计 SUP-004)。
 
     list_projects 原来是每个项目调一次 shared_memories —— 40 个项目就是 40 次
@@ -348,8 +415,7 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
     ``len(soft)`` 两个数字, 却把每条规则的 **768 维 embedding** 一起拉了回来。
 
     判据与 shared_memories 完全一致(``db._is_rule_memory`` + ``muted_until``
-    + 非空 content), 只是不取 embedding、也不取 global scope ——
-    list_projects 传的 user_id 本来就是 None, 那一路取的是空列表。
+    + 非空 content + 层级可见性), 只是不取 embedding、也不取 global scope。
 
     两层都不能省:
       · **按 id 分块**(``db._in_chunks``) —— 一次把几百个 UUID 塞进 ``.in_()``
@@ -361,19 +427,33 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
     out: dict[str, tuple[int, int]] = {pid: (0, 0) for pid in project_ids}
     if not project_ids:
         return out
-    cols = "id, project_id, severity, muted_until, memory_type, content"
-    rows: list[dict] = []
-    for chunk in db._in_chunks(list(project_ids)):
-        rows += _paged(lambda off, lim, _c=chunk: (
-            sb.table("memories").select(cols)
-              .in_("project_id", _c)
-              .eq("scope", "project").eq("status", "confirmed")
-              .or_("memory_type.is.null,memory_type.eq.rule")
-              .order("id")
-              .range(off, off + lim - 1)
-        ))
+    cols_with_layer = "id, project_id, severity, muted_until, memory_type, content, user_id, layer"
+    cols_legacy = "id, project_id, severity, muted_until, memory_type, content, user_id"
+
+    def _query(cols: str) -> list[dict]:
+        collected: list[dict] = []
+        for chunk in db._in_chunks(list(project_ids)):
+            collected += _paged(lambda off, lim, _c=chunk: (
+                sb.table("memories").select(cols)
+                  .in_("project_id", _c)
+                  .eq("scope", "project").eq("status", "confirmed")
+                  .or_("memory_type.is.null,memory_type.eq.rule")
+                  .order("id")
+                  .range(off, off + lim - 1)
+            ))
+        return collected
+
+    try:
+        rows = _query(cols_with_layer)
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        rows = _query(cols_legacy)
+
     for r in rows:
         if not db._is_rule_memory(r):
+            continue
+        if not _row_visible_to_writer(r, user_id=user_id):
             continue
         if db.is_memory_muted_now(r.get("muted_until")):
             continue
@@ -398,34 +478,63 @@ def rule_counts_bulk(sb, project_ids: list[str]) -> dict[str, tuple[int, int]]:
 # 看不见就只能回来找运维, 那正是这套东西要消灭的环节。
 
 # source_feedback(2026-12-02): record_rule 存用户原话的那一列(基线里就有), 台账和「本项目的规定」那一页带出来。
-_LEDGER_COLS = ("id, content, severity, scope, project_id, status, "
-                "muted_until, user_id, memory_type, created_at, frequency, "
-                "applicability, rule_kind, rule_payload, source_feedback")
+_LEDGER_COLS_LEGACY = ("id, content, severity, scope, project_id, status, "
+                       "muted_until, user_id, memory_type, created_at, frequency, "
+                       "applicability, rule_kind, rule_payload, source_feedback")
+_LEDGER_COLS = _LEDGER_COLS_LEGACY + ", layer"
 
 
-def rules_ledger(sb, *, user_id: str, project_id: str | None = None) -> list[dict]:
-    """一个人能管的全部规则: 自己的 global 规则 + (可选)某个项目的项目规则。
+def rules_ledger(sb, *, user_id: str, project_id: str | None = None,
+                 team_id: str | None = None) -> list[dict]:
+    """一个人可见的全部规则: 团队全局规则 + 本人个人全局规则 + (可选)某项目的团队规则与本人个人规则。
 
     ⚠️ **不过滤 status, 也不过滤 muted_until** —— 见上面那段。过滤了就等于
     "试用档的规则对写手不可见", 而试用档正是要他们去裁决的那一档。
 
-    ⚠️ global 一路必须 ``.eq("user_id", user_id)``。global 规则是**私人**的
-    (shared_memories 里那一路也是这么取的), 漏掉这个条件就会把别人的个人
-    技艺库端到这个人面前 —— 跨租户泄漏。
+    ⚠️ 个人层规则只返 ``user_id`` 本人的, 绝不露出同团队其他写手的个人规则;
+    global 一路也严格按 ``team_id``(仅 team 层) 与 ``user_id``(仅 personal 层) 分开查。
     """
-    def _rows(build):
-        rows = _paged(lambda off, lim: (
-            build().or_("memory_type.is.null,memory_type.eq.rule")
-                   .order("created_at").order("id")
-                   .range(off, off + lim - 1)))
-        return [r for r in rows if db._is_rule_memory(r)]
+    effective_team = team_id or user_id
 
-    out = _rows(lambda: sb.table("memories").select(_LEDGER_COLS)
-                          .eq("scope", "global").eq("user_id", user_id))
-    if project_id:
-        out += _rows(lambda: sb.table("memories").select(_LEDGER_COLS)
-                               .eq("scope", "project").eq("project_id", project_id))
-    return [r for r in out if (r.get("content") or "").strip()]
+    def _fetch(cols: str) -> list[dict]:
+        def _rows(build):
+            rows = _paged(lambda off, lim: (
+                build().or_("memory_type.is.null,memory_type.eq.rule")
+                       .order("created_at").order("id")
+                       .range(off, off + lim - 1)))
+            return [r for r in rows if db._is_rule_memory(r)]
+
+        out: list[dict] = []
+        if effective_team and str(effective_team) != str(user_id):
+            out += [r for r in _rows(lambda: sb.table("memories").select(cols)
+                                     .eq("scope", "global").eq("user_id", effective_team))
+                    if row_layer(r) == "team"]
+            out += [r for r in _rows(lambda: sb.table("memories").select(cols)
+                                     .eq("scope", "global").eq("user_id", user_id))
+                    if row_layer(r) == "personal"]
+        else:
+            out += _rows(lambda: sb.table("memories").select(cols)
+                                   .eq("scope", "global").eq("user_id", user_id))
+        if project_id:
+            proj = _rows(lambda: sb.table("memories").select(cols)
+                                   .eq("scope", "project").eq("project_id", project_id))
+            out += [r for r in proj if _row_visible_to_writer(r, user_id=user_id)]
+        return out
+
+    try:
+        out = _fetch(_LEDGER_COLS)
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        out = _fetch(_LEDGER_COLS_LEGACY)
+
+    cleaned = []
+    for r in _dedup_rows_by_id(out):
+        if not (r.get("content") or "").strip():
+            continue
+        r["layer"] = row_layer(r)
+        cleaned.append(r)
+    return cleaned
 
 
 def _count_missing_embedding(build) -> int:
@@ -445,8 +554,9 @@ def _rules_missing_q(sb):
 
 
 def count_rules_missing_embedding(sb, *, user_id: str,
-                                  project_id: str | None = None) -> int | None:
-    """**台账口径**: 我的 global 规则 + 这个项目的项目规则, 有多少缺向量。
+                                  project_id: str | None = None,
+                                  team_id: str | None = None) -> int | None:
+    """**台账口径**: 可见的全局规则(团队+个人) + 这个项目的可见规则(团队+个人), 有多少缺向量。
 
     查不出来返回 ``None``(不是 0) —— 台账少显示一个数字无所谓, 但不能让
     调用方把"查不出来"当成"补齐了"。
@@ -455,14 +565,43 @@ def count_rules_missing_embedding(sb, *, user_id: str,
     ``_LEDGER_COLS`` 顺手数 —— 那是 768 维浮点数组, 为了数个数把它们全拉
     回来是纯浪费(``rule_counts_bulk`` 的注释里记着同一个教训)。
     """
+    effective_team = team_id or user_id
+    multi = bool(effective_team and str(effective_team) != str(user_id))
     try:
-        total = _count_missing_embedding(
-            lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", user_id))
-        if project_id:
+        if not multi:
+            total = _count_missing_embedding(
+                lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", user_id))
+            if project_id:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id))
+            return total
+        try:
+            total = _count_missing_embedding(
+                lambda: _rules_missing_q(sb).eq("scope", "global")
+                                            .eq("user_id", effective_team).eq("layer", "team"))
             total += _count_missing_embedding(
-                lambda: _rules_missing_q(sb).eq("scope", "project")
-                                            .eq("project_id", project_id))
-        return total
+                lambda: _rules_missing_q(sb).eq("scope", "global")
+                                            .eq("user_id", user_id).eq("layer", "personal"))
+            if project_id:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id).eq("layer", "team"))
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id)
+                                                .eq("layer", "personal").eq("user_id", user_id))
+            return total
+        except Exception as exc:
+            if not _memory_layer_column_missing(exc):
+                raise
+            total = _count_missing_embedding(
+                lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", effective_team))
+            if project_id:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                .eq("project_id", project_id))
+            return total
     except Exception:
         logger.warning("数缺向量规则失败(台账口径)", exc_info=True)
         return None
@@ -484,16 +623,28 @@ def count_own_rules_missing_embedding(sb, *, user_id: str) -> int:
 
 
 def memory_row(sb, memory_id: str) -> dict | None:
-    """按 id 取一条规则 —— 给改状态之前的**归属校验**用。
+    """按 id 取一条规则 —— 给改状态之前的**归属与层级校验**用。
 
     只取校验和回报需要的列, 不取 embedding(768 维, 白花流量)。
     """
-    res = (sb.table("memories")
-             .select("id, scope, project_id, user_id, content, severity, "
-                     "status, muted_until, applicability, memory_type")
-             .eq("id", memory_id).limit(1).execute())
+    cols_legacy = ("id, scope, project_id, user_id, content, severity, "
+                   "status, muted_until, applicability, memory_type")
+    try:
+        res = (sb.table("memories")
+                 .select(cols_legacy + ", layer")
+                 .eq("id", memory_id).limit(1).execute())
+    except Exception as exc:
+        if not _memory_layer_column_missing(exc):
+            raise
+        res = (sb.table("memories")
+                 .select(cols_legacy)
+                 .eq("id", memory_id).limit(1).execute())
     rows = getattr(res, "data", None) or []
-    return rows[0] if rows else None
+    if not rows:
+        return None
+    row = dict(rows[0])
+    row["layer"] = row_layer(row)
+    return row
 
 
 def set_memory_check(sb, memory_id: str, rule_kind: str, rule_payload: dict | None) -> dict | None:
@@ -521,19 +672,22 @@ def set_memory_check(sb, memory_id: str, rule_kind: str, rule_payload: dict | No
 RULE_COMPILE_COLS = "memory_id, sha, result, model, compiled_at"
 
 
-def rule_compiles_for(sb, memory_ids: list[str]) -> dict[tuple[str, str], dict]:
+def rule_compiles_for(sb, memory_ids: list[str], *, stop=None) -> dict[tuple[str, str], dict]:
     """这些规则已经存下的编译结果: ``{(memory_id, sha): 行}``。分块 + 翻页(同 rule_counts_bulk)。
 
     ⚠️ 出错上抛, 不回空: 回空等于"一条都没编过", 后台会把整个池子重编一遍、白花一轮钱;
-    check_rules 那边会把它当成"都还在编", 一条都不查却不报错。"""
+    check_rules 那边会把它当成"都还在编", 一条都不查却不报错。
+    ``stop``(「本项目的规定」那一页用, 2026-12-09): 每发一次请求前问一句, 到点了抛 TimeoutError(见 _halt)。"""
     out: dict[tuple[str, str], dict] = {}
     ids = [str(i) for i in dict.fromkeys(memory_ids) if i]
     for chunk in db._in_chunks(ids, 100):
-        for r in _paged(lambda off, lim, _c=chunk: (
-                sb.table("rule_compiles").select(RULE_COMPILE_COLS)
-                  .in_("memory_id", _c)
-                  .order("memory_id").order("sha")
-                  .range(off, off + lim - 1))):
+        def build(off: int, lim: int, _c=chunk):
+            _halt(stop)
+            return (sb.table("rule_compiles").select(RULE_COMPILE_COLS)
+                      .in_("memory_id", _c)
+                      .order("memory_id").order("sha")
+                      .range(off, off + lim - 1))
+        for r in _paged(build):
             out[(str(r.get("memory_id")), str(r.get("sha")))] = r
     return out
 
@@ -584,15 +738,16 @@ def projects_with_rules(sb) -> list[dict]:
 
 
 def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str, dict]:
-    """``version_id`` → ``{"title", "body", "batch_id"}``, **只认本项目的**(check_rules 用, 2026-10-20)。
+    """``version_id`` → ``{"title", "body", "batch_id", "user_id"}``, **只认本项目的**(check_rules 用, 2026-10-20)。
 
     归属走 ``items_for_versions`` 同一条路: ``items!inner → batches!inner`` 再 ``.eq`` 上 project_id, 别的项目的
     version_id 根本查不出来, 不用在 Python 里再判一次。调用方先把不是 UUID 的挑掉(一个坏值会让 PG 拒掉整条 IN 查询)。
-    ``batch_id``(2026-12-02): 这一版所在的批, check_rules 拿它去 batch 记的那一份里读封面文案; 读不到是 None。"""
+    ``batch_id``(2026-12-02): 这一版所在的批, check_rules 拿它去 batch 记的那一份里读封面文案; 读不到是 None。
+    ``user_id``(2026-12-09, W-76): 稿件作者 id, 防止多写手共享项目时错拿他人稿子用自己的个人规则查。"""
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, title, body, items!inner(id, batch_id, batches!inner(project_id))")
+                 .select("id, title, body, items!inner(id, user_id, batch_id, batches!inner(project_id))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
                  .execute())
@@ -601,7 +756,8 @@ def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str
             if not item.get("id"):
                 continue
             out[str(v["id"])] = {"title": v.get("title") or "", "body": v.get("body") or "",
-                                 "batch_id": str(item["batch_id"]) if item.get("batch_id") else None}
+                                 "batch_id": str(item["batch_id"]) if item.get("batch_id") else None,
+                                 "user_id": str(item["user_id"]) if item.get("user_id") else None}
     return out
 
 
@@ -609,16 +765,18 @@ def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str
 RULE_ANSWERS_CHUNK = 20        # 一次 .in_() 问几版: 一版三四十道规则题, 20 版一页(PAGE)基本装得下, 装不下 _paged 会接着翻
 
 
-def delivered_versions_between(sb, project_id: str, since: datetime, before: datetime) -> list[dict]:
+def delivered_versions_between(sb, project_id: str, since: datetime, before: datetime, *,
+                               include_author: bool = False) -> list[dict]:
     """这个项目 ``since`` 到 ``before`` 之间建的稿子, 每篇只回交出去的那一版(``items.best_version_id`` 指的; 没指就这段
-    时间里最新那一版, 同 ``versions_for_linking`` 的挑法), **旧的在前**: ``[{"id", "created_at"}]``。
+    时间里最新那一版, 同 ``versions_for_linking`` 的挑法), **旧的在前**: ``[{"id", "created_at"}]``
+    (``include_author=True`` 时多带 ``"user_id"``, 供后台规则补查按作者分组选用各自的个人规则池, W-76)。
 
     补录副本(``batches.params.source == 'ingest'``, 从 TV 笔记复制来的)不回 —— 那不是写作台写的稿子。只取 id、时间和
     归属字段, 不取标题正文。归属同 ``versions_in_project``: ``items!inner → batches!inner`` 再 ``.eq`` 上 project_id。"""
     rows = _paged(lambda off, lim: (
         sb.table("versions")
         .select("id, item_id, version_num, created_at, "
-                "items!inner(best_version_id, batches!inner(project_id, params))")
+                "items!inner(best_version_id, user_id, batches!inner(project_id, params))")
         .eq("items.batches.project_id", project_id)
         .gte("created_at", since.isoformat()).lte("created_at", before.isoformat())
         .or_("params->>source.is.null,params->>source.neq.ingest", reference_table="items.batches")
@@ -633,14 +791,18 @@ def delivered_versions_between(sb, project_id: str, since: datetime, before: dat
             by_item.setdefault(str(v["item_id"]), []).append(v)
     out: list[tuple[datetime, str, dict]] = []
     for vs in by_item.values():
-        best = (vs[0].get("items") or {}).get("best_version_id")
+        item0 = vs[0].get("items") or {}
+        best = item0.get("best_version_id")
         if best:
             chosen = next((v for v in vs if str(v["id"]) == str(best)), None)   # 交出去的那版不在这段时间里: 这篇不回
         else:
             chosen = max(vs, key=lambda v: (v.get("version_num") or 0, str(v.get("created_at") or "")))
         if chosen is not None:
-            out.append((_ts(chosen["created_at"]), str(chosen["id"]),
-                        {"id": str(chosen["id"]), "created_at": chosen["created_at"]}))
+            entry = {"id": str(chosen["id"]), "created_at": chosen["created_at"]}
+            if include_author:
+                uid = (chosen.get("items") or {}).get("user_id") or item0.get("user_id")
+                entry["user_id"] = str(uid) if uid else None
+            out.append((_ts(chosen["created_at"]), str(chosen["id"]), entry))
     return [row for _t, _id, row in sorted(out, key=lambda x: (x[0], x[1]))]
 
 
@@ -660,6 +822,71 @@ def versions_with_answers(sb, version_ids: list[str], *, run_tag: str) -> set[st
             .range(off, off + lim - 1)))
         have.update(str(r.get("subject_id")) for r in rows if r.get("subject_id"))
     return have
+
+
+# ── 「本项目的规定」那一页的「近 30 天查了几篇、守住几篇」(2026-12-09, core.rules_page_data) ──────────────────────────────
+# check_rules 每篇稿子问的规则题, 答案由 Jev 落在 TV 账本(judge_client.build_rules_request: subject_type = aw_version,
+# subject_id = versions.id, run_tag = shadow-rules, question_id = 编译出来的题号)。每条规则一题一行, 只这一处有逐条的结果:
+# 代码查的(score_drafts 的人设 check、check_rules 跑的编译出来的 code)只在 batch_metrics 里留条数, 没有哪条规则。
+# 两次读, 都先从**这个项目自己的稿子**出发, 不按规则、也不按题号去问: 账本里没有项目这一列, 按题号问的话 owner 的 global
+# 规则会把 owner 别的项目的答案一起拉回来(复审: 读的次数、行数跟着别的项目涨, 过了行数上限连这个项目自己的规则也读不全)。
+#   1. 这个项目某个时刻以来建的版本(归属同 versions_in_project: items!inner → batches!inner 再 .eq 上 project_id; 补录副本
+#      不算, 同 delivered_versions_between): 只取 id、item_id、时间, 不取标题正文;
+#   2. 这些版本在账本里某个时刻以来的规则题答案: 按版本 id 分块(主键就是 subject_type, subject_id 打头), 块里翻页。
+# 两样都有行数上限(过了回 None: 读不全就当没读到, 不拿截了一半的数充数), 都收一个 ``stop``: 每发一次请求之前问一句, 到点了
+# 抛 TimeoutError —— 页面那边的工作线程过了截止就被放下, 手上最多还有一次读没回来, 读完就停, 不会接着翻页。**读挂了上抛**。
+RULE_USAGE_VERSION_CHUNK = 100
+
+
+def _halt(stop) -> None:
+    if stop is not None and stop():
+        raise TimeoutError("read stopped: out of time")
+
+
+def project_versions_since(sb, project_id: str, since: str, *, max_rows: int, stop=None) -> dict[str, dict] | None:
+    """这个项目 ``since``(含)以来建的版本: ``{版本 id: {"item_id", "created_at"}}``。补录副本(``batches.params.source ==
+    'ingest'``)不算。过了 ``max_rows`` 版回 None。"""
+    out: dict[str, dict] = {}
+
+    def build(off: int, lim: int):
+        _halt(stop)
+        return (sb.table("versions")
+                .select("id, item_id, created_at, items!inner(batches!inner(project_id, params))")
+                .eq("items.batches.project_id", project_id).gte("created_at", since)
+                .or_("params->>source.is.null,params->>source.neq.ingest", reference_table="items.batches")
+                .order("created_at").order("id").range(off, off + lim - 1))
+    for page in _paged_iter(build):
+        for v in page:
+            if is_ingest_batch((v.get("items") or {}).get("batches")):     # 老行的 params 还可能是 JSON 字符串
+                continue
+            if v.get("id") and v.get("item_id"):
+                out[str(v["id"])] = {"item_id": str(v["item_id"]), "created_at": v.get("created_at")}
+        if len(out) > max_rows:
+            return None
+    return out
+
+
+def rule_answers_for_versions(sb, version_ids, since: str, *, run_tag: str, subject_type: str, max_rows: int,
+                              stop=None) -> list[dict] | None:
+    """这几版 ``since``(含)以来在 TV 账本里的答案行(``run_tag`` 下, 每道题都在): ``subject_id, question_id, answer, prob,
+    invalid_reason, extracted_at``。不取 evidence(稿子原文片段)。过了 ``max_rows`` 行回 None。"""
+    out: list[dict] = []
+    ids = list(dict.fromkeys(str(v) for v in (version_ids or ()) if v))
+    for chunk in db._in_chunks(ids, RULE_USAGE_VERSION_CHUNK):
+        def build(off: int, lim: int, _c=chunk):
+            _halt(stop)
+            return (sb.schema("truth_vault").table("note_feature_answers")
+                    .select("subject_id, question_id, answer, prob, invalid_reason, extracted_at")
+                    .eq("subject_type", subject_type).eq("run_tag", run_tag)
+                    .in_("subject_id", _c).gte("extracted_at", since)
+                    # subject_type / run_tag 钉死了, 剩下这四列就是主键: 排序唯一, 翻页不漏不重
+                    .order("subject_id").order("question_id").order("question_version").order("extractor")
+                    .range(off, off + lim - 1))
+        for page in _paged_iter(build):
+            out += page
+            if len(out) > max_rows:
+                return None
+    return out
 
 
 def update_memory_fields(sb, memory_id: str, fields: dict) -> dict | None:
@@ -1399,7 +1626,7 @@ def version_layers(sb, project_id: str, version_ids) -> dict[str, str] | None:
 PAGE = 1000        # PostgREST 默认 max-rows, 见下方说明
 
 
-def _paged(build, *, page: int = PAGE, hard_cap: int | None = None) -> list[dict]:
+def _paged(build, *, page: int = PAGE, hard_cap: int | None = None, stop=None) -> list[dict]:
     """按 offset 翻页拉全一个查询的结果(审计 COR-005 / COR-006)。
 
     ``build(offset, limit)`` 必须**每次从 sb.table(...) 重新构造** query ——
@@ -1416,11 +1643,12 @@ def _paged(build, *, page: int = PAGE, hard_cap: int | None = None) -> list[dict
     漏掉中间那一段。
 
     ``hard_cap`` 非空时最多取这么多行(调用方的上界), 到顶即停。
+    ``stop`` 非空时每发一页之前问一句, 回真就抛 TimeoutError(见 _halt), 不发这一页。
     """
-    return [r for pg in _paged_iter(build, page=page, hard_cap=hard_cap) for r in pg]
+    return [r for pg in _paged_iter(build, page=page, hard_cap=hard_cap, stop=stop) for r in pg]
 
 
-def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None):
+def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None, stop=None):
     """``_paged`` 的生成器形态: 逐页 yield, 调用方处理完一页就能让它被回收。
 
     审计 ROB-011: 回填原来先把【全部】历史成稿(全文 + 768 维向量)攒成一个列表
@@ -1434,6 +1662,7 @@ def _paged_iter(build, *, page: int = PAGE, hard_cap: int | None = None):
         want = page if hard_cap is None else min(page, hard_cap - taken)
         if want <= 0:
             return
+        _halt(stop)
         rows = build(offset, want).execute().data or []
         if not rows:
             return
@@ -2388,7 +2617,7 @@ def items_for_versions(sb, project_id: str,
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, created_at, items!inner(id, status, decision_source, "
+                 .select("id, created_at, items!inner(id, user_id, status, decision_source, "
                          "batch_id, batches!inner(project_id, created_at))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
@@ -2399,6 +2628,7 @@ def items_for_versions(sb, project_id: str,
                 continue
             out[str(v["id"])] = {
                 "item_id": str(item["id"]),
+                "user_id": str(item["user_id"]) if item.get("user_id") else None,
                 "status": item.get("status"),
                 "decision_source": item.get("decision_source"),
                 "version_created_at": v.get("created_at"),
@@ -2668,26 +2898,30 @@ def save_user_calibration(sb, project_id: str, user_id: str, notes: str) -> None
 
 
 def save_user_calibration_cas(sb, project_id: str, user_id: str, notes: str, *,
-                              expected_revision: str, edit_ids: list[str]) -> dict | None:
-    """021: 比较旧版本、替换完整笔记、销指定精修, 同一事务。冲突回 None。
+                              expected_revision: str, edit_ids: list[str],
+                              team_id: str | None = None) -> dict | None:
+    """021 / 027: 比较旧版本、替换完整笔记、销指定精修, 同一事务。冲突回 None。
 
-    021 的函数还没建(负责人还没跑那份 SQL)时, 退回 021 之前的写法: 整份 upsert 笔记, 再按 id 销精修, 回包里
+    021/027 的函数还没建(负责人还没跑那份 SQL)时, 退回 021 之前的写法: 整份 upsert 笔记, 再按 id 销精修, 回包里
     ``revision`` 是 None、``fallback`` 是 True, 进程里只响一次警告。别的 RPC 错误照旧上抛, 不退回。
     """
     global _style_cas_missing_warned
+    params = {
+        "_project_id": project_id, "_user_id": user_id, "_notes": notes,
+        "_expected_updated_at": None if expected_revision == "new" else expected_revision,
+        "_edit_ids": edit_ids,
+    }
+    if team_id and str(team_id) != str(user_id):
+        params["_team_id"] = team_id
     try:
-        data = sb.rpc(STYLE_CAS_RPC, {
-            "_project_id": project_id, "_user_id": user_id, "_notes": notes,
-            "_expected_updated_at": None if expected_revision == "new" else expected_revision,
-            "_edit_ids": edit_ids,
-        }).execute().data
+        data = sb.rpc(STYLE_CAS_RPC, params).execute().data
     except Exception as exc:
         if not style_cas_missing(exc):
             raise
         if not _style_cas_missing_warned:
             _style_cas_missing_warned = True
-            logger.warning("deskcore_save_style_cas 还没建(migrations/021_style_distillation_cas.sql 没跑): "
-                           "调校笔记这次按 021 之前的写法保存(不比较版本), 跑过 021 之后自动改用新写法")
+            logger.warning("migrations/021_style_distillation_cas.sql / 027_writer_layers.sql 还没跑或版本落后: "
+                           "调校笔记这次按 021 之前的写法保存(不比较版本), 跑过迁移之后自动改用新写法")
         save_user_calibration(sb, project_id, user_id, notes)
         return {"revision": None, "fallback": True,
                 "edits_absorbed": mark_edits_distilled(sb, project_id, user_id, edit_ids)}
@@ -3371,36 +3605,213 @@ def report_title_answers(sb, version_ids) -> dict[str, str] | None:
 
 
 # ── lesson-exposure(2026-11-15, 运维 CLI, 只读): 哪张经验卡被几批稿子看到过、那几批发出去的帖里有几篇起量 ──────────
-REPORT_EXPOSURE_BATCH_CAP = 5000
+# 批次这一读也翻页翻到窗口读完(W-62 复核 on aw#187, 同下面 report_tool_calls): 原来到 5000 个就静默停下、回最早的那一段,
+# 曝光表和 W-62 两组都当成读全了 —— 后面几天看着一批都没有。REPORT_EXPOSURE_BATCH_CEILING 只是防跑飞的安全上限: 窗口里的
+# 批次比它多时回 truncated=True, 靠批次算的那几层标「不全」。碰到了就把窗口改小(--since / --until / --days)或者加 --project。
+REPORT_EXPOSURE_BATCH_CEILING = 100_000
 
 
 def report_exposure_batches(sb, days: int, project_id: str | None = None,
-                            cap: int = REPORT_EXPOSURE_BATCH_CAP) -> list[dict] | None:
-    """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): ``[{"id", "project_id", "created_at",
-    "exposure"}]``, 旧的在前。``exposure`` 是 ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 /
-    没借过卡); 没有这个键的(这个功能之前的批次)记 ``"absent"``。读挂了回 None。"""
-    since = iso_ago(max(int(days), 1))
+                            ceiling: int = REPORT_EXPOSURE_BATCH_CEILING, *, since: str | None = None,
+                            until: str | None = None) -> tuple[list[dict], bool] | None:
+    """近 ``days`` 天写作台自己建的 batch(存档的和底稿转正的; 补录副本、只由写手手改版转正的不算): 回 ``(rows, truncated)``,
+    rows 是 ``[{"id", "project_id", "created_at", "exposure", "flywheel_arm"}]``, 旧的在前。``exposure`` 是
+    ``params.lesson_exposure``: dict = 记下了; None = 那一批不知道(进程重启过 / 没借过卡); 没有这个键的(这个功能之前的批次)记
+    ``"absent"``。``flywheel_arm``(W-62 周报数探索臂的项目天用): 那一批记的臂, 不是字就是 None。读挂了回 None。
+
+    ``since`` / ``until``(UTC 的 ISO 时刻, W-62 周报按北京日给的窗口): 给了 ``since`` 就不看 ``days``; ``until`` 不含。
+
+    翻页翻到窗口读完(同 ``report_tool_calls``): 库里筛出来的行超过 ``ceiling``(安全上限)时只回最早的那一段、``truncated``
+    是 True —— 调用方必须把靠这些批次算的那几层标成不全, 不能当读全了(W-62 复核 on aw#187)。多要一行(``ceiling + 1``)来
+    判断后面还有没有, 不靠「正好拿满」猜。逐页摘, 原样的 params 不攒着。"""
+    since = since or iso_ago(max(int(days), 1))
+    limit = max(int(ceiling), 0)
+    out: list[dict] = []
+    taken = 0
     try:
-        rows = _paged(lambda off, lim: _maybe_eq(
-            sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
-            .eq("params->>source", "deskcore")          # 在库里就筛(同 desk_batches_since): 补录、界面生成的批次不占上限(Codex on #161)
-            .gte("created_at", since).order("created_at").order("id").range(off, off + lim - 1), hard_cap=cap)
+        def _q(off, lim):
+            q = (_maybe_eq(sb.table("batches").select("id, project_id, created_at, params"), "project_id", project_id)
+                 .eq("params->>source", "deskcore")     # 在库里就筛(同 desk_batches_since): 补录、界面生成的批次不占上限(Codex on #161)
+                 .gte("created_at", since))
+            if until:
+                q = q.lt("created_at", until)
+            return q.order("created_at").order("id").range(off, off + lim - 1)
+        for page in _paged_iter(_q, hard_cap=limit + 1):
+            for r in page:
+                taken += 1
+                if taken > limit:                       # 第 ceiling + 1 行: 只用来知道后面还有, 不收
+                    break
+                params = _as_params(r.get("params"))
+                if not r.get("id") or params.get("source") != "deskcore":
+                    continue
+                if params.get("via") == "record_edit":
+                    # 只由 record_edit 记下的写手手改版转正的(2026-11-26): 是人写的字, 故意不记 lesson_exposure —— 不跳过的话
+                    # 没有这个键, 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
+                    continue
+                exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
+                arm = params.get("flywheel_arm")
+                out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""),
+                            "created_at": r.get("created_at"),
+                            "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None,
+                            "flywheel_arm": arm if isinstance(arm, str) else None})
     except Exception as exc:                            # noqa: BLE001
-        logger.warning("lesson exposure report: batches unreadable: %s", f"{type(exc).__name__}: {exc}"[:200])
+        # 只记异常类型(W-62 周报的窗口也走这一读): PostgREST 的报错原文里可能带着行的内容
+        logger.warning("lesson exposure report: batches unreadable (%s)", type(exc).__name__)
         return None
-    out = []
-    for r in rows:
-        params = _as_params(r.get("params"))
-        if not r.get("id") or params.get("source") != "deskcore":
-            continue
-        if params.get("via") == "record_edit":
-            # 只由 record_edit 记下的写手手改版转正的(2026-11-26): 是人写的字, 故意不记 lesson_exposure —— 不跳过的话没有这个键,
-            # 会被当成「这个功能之前的批次」, 每晚越攒越多(复审 11-26)
-            continue
-        exposure = params.get(SNAPSHOT_EXPOSURE_COL, "absent")
-        out.append({"id": str(r["id"]), "project_id": str(r.get("project_id") or ""), "created_at": r.get("created_at"),
-                    "exposure": exposure if isinstance(exposure, dict) or exposure == "absent" else None})
+    truncated = taken > limit
+    if truncated:
+        logger.warning("lesson exposure report: batches hit the safety ceiling (%d); the readout marks them incomplete",
+                       limit)
+    return out, truncated
+
+
+# ── W-62 两组的周报(docs/deskcore.md §3.44, 运维 CLI ``lesson-exposure``, 只读) ───────────────────────────────────
+# 两样新读的都只回整数、布尔和 ASCII 的词: 改稿差异只取几个计数列(不取标题、原句), 调用留痕只取 meta 里那几块、再过一遍
+# calllog._clean。读挂了回 None(周报里那一层写「读不到」), 日志只记异常类型 —— PostgREST 的报错原文里可能带着行的内容。
+# 调用留痕那两读翻页翻到窗口读完为止(Codex on aw#187: 原来到 2 万行就静默停下、回最早的那一段, 周报当成读全了 —— 后面
+# 几天看着一次调用都没有, 漏了也看不出来)。REPORT_TOOL_CALL_CEILING 只是防跑飞的安全上限: 窗口里的行比它多时不截一段
+# 冒充读全, 而是明说没读全(report_tool_calls 回 truncated=True; report_scored_posts_before 认不全就回 None), 周报那几层
+# 标「不全」。碰到了就把窗口改小(--since / --until)或者加 --project。
+REPORT_TOOL_CALL_CEILING = 100_000
+_REPORT_CALL_KEYS = ("tool", "outcome", "w62", "comments", "rules")
+# 调用留痕按调用的那一刻归(Codex on aw#187): 一行的 created_at 是 calllog 的后台线程把它写进库的那一刻, 在回包之后 —— 北京
+# 23:59:59 的一次 check_rules 记了 w62.g = give, 0 点之后才写进库, 按 created_at 就落进第二天(双号那天)那一组。calllog 从
+# 2026-12-01 起在 meta 里记 called_at(调用开始那一刻, UTC 的 epoch 秒): 窗口和按天归都按它, 没有它的旧行照旧按 created_at。
+# 记了 W-62 组的那几行另有 w62_at(那一组是哪一刻定的, 复审 on aw#187): comments_for 的组在调用最后一步才定, 23:59:58 开始、
+# 0 点之后才定组的一次记的是第二天的组 —— 按 called_at 归就把双号那天的「没给」记到单号那天。有 w62_at 就先按它。
+# 库里先按 created_at 筛, 上头多读 REPORT_CALL_INSERT_SLACK(调用之后这么久还没写进库的那几行, 和原来一样不在窗口里), 读回来
+# 再按调用的那一刻筛一遍。写进库不会早于调用, 下头不用多读。
+REPORT_CALL_INSERT_SLACK = timedelta(hours=1)
+
+
+def _call_at(created_at, called_at, w62_at=None) -> tuple[datetime | None, bool]:
+    """一行调用留痕算哪一刻: ``(时刻, 是不是调用里记下的那一刻)``。先认 ``meta.w62_at``(这一次的组定下来的那一刻), 再认
+    ``meta.called_at``(调用开始的那一刻), 都是 epoch 秒; 都没有(旧行)用 ``created_at``; 都认不出是 ``(None, False)``。"""
+    for v in (w62_at, called_at):
+        if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 10 ** 11:
+            return datetime.fromtimestamp(v, timezone.utc), True
+    return _ts(created_at) if created_at else None, False
+
+
+def _int0(v) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else 0
+
+
+def report_edit_diffs(sb, version_ids) -> dict[str, dict] | None:
+    """这几版稿子发出去以后人改了多少(``tv_edit_diffs``, 013 / 014): ``{版本 id: {"rev", "changed", "title_changed",
+    "removed", "added", "edited"}}``, 值只有整数和布尔。一版对上两条笔记(重复发)只取一条(按 note_id 排的第一条,
+    同 desk_adoption)。还没算出差异的版本不在里面。只取这几列, 标题、原句一样不取。读挂了回 None。"""
+    vids = sorted({str(v) for v in (version_ids or ()) if v})
+    out: dict[str, dict] = {}
+    try:
+        for chunk in db._in_chunks(vids, NOTE_ANSWERS_CHUNK):
+            for r in _paged(lambda off, lim, _c=chunk: (
+                    sb.table("tv_edit_diffs")
+                    .select("version_id, diff_rev, changed, title_changed, removed_count, added_count, edited_count")
+                    .in_("version_id", _c).order("note_id").range(off, off + lim - 1))):
+                vid = str(r.get("version_id") or "")
+                if vid in out or not vid:
+                    continue
+                out[vid] = {"rev": _int0(r.get("diff_rev")), "changed": r.get("changed") is True,
+                            "title_changed": r.get("title_changed") is True, "removed": _int0(r.get("removed_count")),
+                            "added": _int0(r.get("added_count")), "edited": _int0(r.get("edited_count"))}
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: tv_edit_diffs unreadable (%s)", type(exc).__name__)
+        return None
     return out
+
+
+def report_tool_calls(sb, since: str, until: str, tools, project_id: str | None = None,
+                      ceiling: int = REPORT_TOOL_CALL_CEILING) -> tuple[list[dict], bool] | None:
+    """``[since, until)`` 里这几个工具的调用留痕(``batch_metrics``, ``meta.mode = 'tool_call'``, calllog): 回
+    ``(rows, truncated)``, rows 是 ``[{"at", "tool", "meta"}]``, 按写进库的先后。``at`` 是这一次的 W-62 组定下来的那一刻
+    (``meta.w62_at``; 复审 on aw#187), 没有就是调用开始的那一刻(``meta.called_at``, 2026-12-01 起有; Codex on aw#187), 旧行
+    都没有就是写进库的那一刻(``created_at``, 原样的串); 窗口也按它算(见 REPORT_CALL_INSERT_SLACK)。``meta`` 只留 tool / outcome / w62 / comments / rules 这几块, 再过一遍 ``calllog._clean`` ——
+    只剩整数、布尔和 ASCII 的词。``project_id`` 给了只看这个项目(那一列只在调用成了的时候有)。读挂了回 None。
+
+    翻页翻到窗口读完(同 ``fingerprints`` 回 ``(rows, truncated)``): 窗口里的行超过 ``ceiling``(安全上限)时只回最早的
+    ``ceiling`` 行、``truncated`` 是 True —— 调用方必须把靠这些行算的那几层标成不全, 不能当读全了(Codex on aw#187)。
+    多要一行(``ceiling + 1``)来判断后面还有没有, 不靠「正好拿满」猜。逐页摘, 原样的 meta 不攒着。"""
+    from . import calllog
+    names = sorted({str(t) for t in (tools or ()) if t})
+    if not names:
+        return [], False
+    limit = max(int(ceiling), 0)
+    out: list[dict] = []
+    taken = 0
+    lo, hi = _ts(since), _ts(until)
+    read_until = (hi + REPORT_CALL_INSERT_SLACK).isoformat() if hi is not None else until
+    try:
+        for page in _paged_iter(lambda off, lim: _maybe_eq(
+                sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                .eq("meta->>mode", TOOL_CALL_MODE).in_("meta->>tool", names)
+                .gte("created_at", since).lt("created_at", read_until)
+                .order("created_at").order("id").range(off, off + lim - 1), hard_cap=limit + 1):
+            for r in page:
+                taken += 1
+                if taken > limit:                       # 第 ceiling + 1 行: 只用来知道后面还有, 不收
+                    break
+                meta = _as_params(r.get("meta"))
+                tool = meta.get("tool")
+                if meta.get("mode") != TOOL_CALL_MODE or tool not in names:
+                    continue
+                at, called = _call_at(r.get("created_at"), meta.get("called_at"), meta.get("w62_at"))
+                if at is None or (lo is not None and at < lo) or (hi is not None and at >= hi):
+                    continue                            # 调用的那一刻不在窗口里(多读的那一段、或者调用在窗口开头之前)
+                clean = calllog._clean({k: meta[k] for k in _REPORT_CALL_KEYS if k in meta})
+                out.append({"at": at.isoformat() if called else str(r.get("created_at") or ""), "tool": tool,
+                            "meta": clean if isinstance(clean, dict) else {}})
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: tool-call rows unreadable (%s)", type(exc).__name__)
+        return None
+    truncated = taken > limit
+    if truncated:
+        logger.warning("w62 report: tool-call rows hit the safety ceiling (%d); the readout marks them incomplete", limit)
+    return out, truncated
+
+
+def report_scored_posts_before(sb, post8s, before: str, project_id: str | None = None,
+                               ceiling: int = REPORT_TOOL_CALL_CEILING) -> set[str] | None:
+    """这几篇帖(``post8``)在 ``before`` 之前有没有判过评论(``score_comments`` 的调用留痕, 不管是不是 W-62 之后): 回判过的
+    那几个 post8。W-62 周报每篇帖只取【第一次】score_comments; 窗口(连往前多读的 12 小时)里看到的那一次不一定是那篇的
+    第一次 —— 更早判过的, 整篇不进(不然后来那次重判会被当成第一次, 同一篇也会在两周的周报里各算一回)。
+
+    只在库里按 mode / tool / post8 / created_at 筛, 读回来只认 ``meta.comments.post8`` 这一个词。``project_id`` 同
+    ``report_tool_calls``。读挂了回 None(周报里「每篇帖第一次」那一列写读不到), 日志只记异常类型。
+    每一段 post8 翻页翻到都找到了或者读完为止; 一段里读了 ``ceiling`` 行还有、又还有没找到的, 认不全 —— 回 None(同读不到),
+    不把没找到的当成「之前没判过」(Codex on aw#187, 同 report_tool_calls)。"""
+    from . import calllog
+    wanted = sorted({p for p in (post8s or ()) if isinstance(p, str) and calllog._WORD.fullmatch(p)})
+    if not wanted:
+        return set()
+    limit = max(int(ceiling), 0)
+    found: set[str] = set()
+    try:
+        for chunk in db._in_chunks(wanted, NOTE_ANSWERS_CHUNK):
+            todo, taken = set(chunk), 0
+            for page in _paged_iter(lambda off, lim, _c=chunk: _maybe_eq(
+                    sb.table("batch_metrics").select("id, created_at, meta"), "project_id", project_id)
+                    .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
+                    .in_("meta->comments->>post8", _c).lt("created_at", before)
+                    .order("created_at").order("id").range(off, off + lim - 1), hard_cap=limit + 1):
+                for r in page[:max(limit - taken, 0)]:
+                    meta = _as_params(r.get("meta"))
+                    com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
+                    if (meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments"
+                            and com.get("post8") in todo):
+                        found.add(com["post8"])
+                        todo.discard(com["post8"])
+                taken += len(page)
+                if not todo:                            # 这一段的都找到了, 后面的行不用再读
+                    break
+            if todo and taken > limit:
+                logger.warning("w62 report: earlier score_comments rows hit the safety ceiling (%d); "
+                               "first scores marked incomplete", limit)
+                return None
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("w62 report: earlier score_comments rows unreadable (%s)", type(exc).__name__)
+        return None
+    return found
 
 
 def report_batch_versions(sb, batch_ids) -> dict[str, list[str]] | None:
@@ -4198,6 +4609,64 @@ def tv_note_comments(sb, note_id: str, limit: int = TV_COMMENTS_MAX) -> list[dic
     return list(_q(False).execute().data or [])
 
 
+# comments_for 末尾那一句读者数(W-62 ③, deskcore/readernums.py)读的评论。和上面的 tv_note_comments(已有评论、查重, W-59)
+# 完全分开: 这里读回来的字只给 readernums 算形状, 不进 existing_comments、不进查重。
+TV_READER_SOURCE = "linkcheck_records"      # 读者那一侧只认巡检的明细行(D-155)
+TV_COMMENT_TEXT_CHUNK = 100
+
+
+def tv_project_note_ids(sb, tv_project_id: str) -> list[str]:
+    """这个 TV 项目的笔记 id(按项目翻页读, 去重、保持顺序)。给 tv_comment_texts 用; **不吞异常**。"""
+    tv = str(tv_project_id or "")
+    if not tv:
+        return []
+    return list(dict.fromkeys(str(r["note_id"]) for r in _paged(lambda off, lim: (
+        sb.schema("truth_vault").table("notes").select("note_id")
+          .eq("project_id", tv).order("note_id").range(off, off + lim - 1))) if r.get("note_id")))
+
+
+def tv_comment_texts(sb, tv_project_id: str, *, reader: bool, cap: int, note_ids: list[str] | None = None) -> list[str]:
+    """这个 TV 项目帖子下的评论原文, 只给 readernums 算形状: ``reader=True`` 读者写的(``source = 'linkcheck_records'``、
+    ``is_scripted`` 不是真、``is_truncated`` 不是真、不是贴主), ``reader=False`` 我们铺的(``source`` 为空、不是贴主)。
+
+    先按项目翻页读笔记 id(``tv_project_note_ids``; 调用方已经读过就从 ``note_ids`` 传进来, 读者和我们铺的两种共用一份,
+    不重读), 再按 100 个一批 ``in_("note_id", …)`` 翻页读评论(同本文件别处读 truth_vault 的办法, 不用嵌入查询)。服务端
+    只按 ``source`` 筛; 只取 content / is_scripted / comment_role / is_truncated 四列, 其余在这里筛。
+    ``cap``: 读回来的评论行最多这么多(两种各算各的)。
+
+    **不吞异常**: 没有 ``source`` 这一列(TV v1.27 没跑)时照样报错, 不退回不筛 source 的读法 —— 那样读者和我们铺的就
+    混在一起了。调用方(readernums.build)自己兜住、只记异常类型。"""
+    tv = str(tv_project_id or "")
+    cap = max(int(cap), 0)
+    if not tv or not cap:
+        return []
+    if note_ids is None:
+        note_ids = tv_project_note_ids(sb, tv)
+    out: list[str] = []
+    taken = 0
+    for chunk in db._in_chunks(list(dict.fromkeys(note_ids)), TV_COMMENT_TEXT_CHUNK):
+        if taken >= cap:
+            break
+
+        def _q(off, lim, chunk=chunk):
+            q = (sb.schema("truth_vault").table("comments")
+                 .select("content, is_scripted, comment_role, is_truncated")
+                 .in_("note_id", chunk))
+            q = q.eq("source", TV_READER_SOURCE) if reader else q.is_("source", "null")
+            return q.order("comment_id").range(off, off + lim - 1)
+
+        rows = _paged(_q, hard_cap=cap - taken)
+        taken += len(rows)
+        for r in rows:
+            text = r.get("content")
+            if not isinstance(text, str) or not text.strip() or r.get("comment_role") == "贴主":
+                continue
+            if reader and (r.get("is_scripted") is True or r.get("is_truncated") is True):
+                continue
+            out.append(text)
+    return out
+
+
 def tv_note_extra_text(sb, note_id: str, key: str) -> str:
     """这条笔记 ``raw_extra`` 里 ``key`` 那一格的原文; 没有这一格回 ``""``(2026-11-10)。
 
@@ -4947,3 +5416,307 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
     if isinstance(data, list):
         data = data[0] if data else False
     return bool(data)
+
+
+# ── 项目背景卡(migrations/024, 2026-12-01 owner 定, D-193; docs/deskcore.md §3.47) ──────────────────────────────────
+# 团队贴的资料一版一行存进 autowriter.project_context, 三省六部的 worker 整理成卡(deskcore/context.py 是卡的格式和渲染)。
+# 这里只存资料、读卡: 写作台一次模型都不调。几条规矩:
+#   · 资料原样存(只去掉首尾空白)。一段 ≤ CONTEXT_PART_MAX_CHARS; 一版最多 CONTEXT_PARTS_MAX 段、拼起来 ≤
+#     CONTEXT_MATERIALS_MAX_CHARS。超了整段不收(ContextInputError, 一行不写), 不截断 —— 截掉的那半可能正是红线;
+#   · 同一段(sha256)已经在最新那一版里(攒着的 / 整理中的 / 整理好的)就不再存, 回 duplicate: 写手换个对话把同一份 brief
+#     再贴一遍, 不该再花一次整理的钱。最新那一版是整理失败的, 再贴同一段算重试。**同一段带着新的策略方向再来**(和那一版记的
+#     不一样; 复审 r2 12-01: 原来回 duplicate、方向悄悄丢了): 那一版还攒着就把方向改进去(比较并替换, 去抖从这一刻重新算);
+#     已经在整理 / 整理好了就开新的一版, 方向当一段存、同时记进 direction(同只给方向那一路), 回执 ``new_direction`` 是 True;
+#   · 有攒着的一版(pending)就并进去; 没有就开新的一版: 版本号 = 这个项目用过的最大版本号 + 1, 先把上一版(整理中 / 整理好的 /
+#     失败的, 不算退掉的)的资料带过来(carried), 再接上这一段 —— 只贴一段补充, 新卡也照全部资料整理。放不下时先丢最早
+#     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒。丢了几段记在回执的 ``dropped`` 里(工具和 CLI 都
+#     照实说, 那几段里可能有客户的禁用说法);
+#   · 每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理;
+#   · 并进 pending 是比较并替换(materials_sha 没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
+#   · 日志里只有版本号、段数、字数、sha 的前 8 位, 没有资料的字。
+CONTEXT_TABLE = "project_context"
+CONTEXT_PART_MAX_CHARS = 12000
+CONTEXT_PARTS_MAX = 4
+CONTEXT_MATERIALS_MAX_CHARS = 40000
+CONTEXT_DIRECTION_MAX_CHARS = 2000
+CONTEXT_DEBOUNCE_SEC = 90
+CONTEXT_PART_SEP = "\n\n"
+CONTEXT_STATUSES = ("pending", "building", "ready", "failed", "retired")
+CONTEXT_OPEN = ("pending", "building")
+CONTEXT_LIVE = ("pending", "building", "ready", "failed")
+CONTEXT_SOURCES = ("tool", "cli")
+CONTEXT_RETRIES = 3
+_CONTEXT_SRC_COLS = "id, project_id, version, status, materials, parts, direction, materials_sha"
+_CONTEXT_READ_COLS = "id, project_id, version, status, card, error_class, created_at, ready_at"
+CONTEXT_LIST_COLS = ("id, project_id, version, status, parts, card, attempts, error_class, "
+                     "created_at, updated_at, ready_at, retired_at")
+CONTEXT_SHOW_COLS = ("id, project_id, version, status, parts, direction, card, review, run, attempts, error_class, "
+                     "created_at, updated_at, ready_at, retired_at")
+
+
+class ContextInputError(ValueError):
+    """贴来的资料不收(空 / 一段太长 / 一版的段数或字数超了 / 方向太长)。一行没写。工具层映成 400(InvalidInput)。
+    话是说给写手的, 不带资料原文。"""
+
+
+class ContextBusy(RuntimeError):
+    """同一个项目同时有几次在存资料, 重试 CONTEXT_RETRIES 次还是撞上。这一段没写进去, 稍后再贴一次。"""
+
+
+def context_table_missing(exc: Exception) -> bool:
+    """024 没跑(点名 project_context 的缺表报错)。只认这张表 —— 别的缺表 / 权限 / 连接错误照旧当故障。"""
+    msg = str(exc).lower()
+    return CONTEXT_TABLE in msg and ("pgrst205" in msg or "does not exist" in msg)
+
+
+def _unique_violation(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "23505" in msg or "duplicate key" in msg
+
+
+def _sha256(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _context_parts(row: dict | None) -> list[tuple[dict, str]]:
+    """一行的资料按段切回来: [(这一段的记录, 这一段的原文)]。记录和原文对不上(位置越界、字数不符、sha 不符)的那一段不要 ——
+    宁可少带一段, 不把拼错的字带进下一版。"""
+    if not row:
+        return []
+    materials = row.get("materials") or ""
+    parts = row.get("parts")
+    if isinstance(parts, str):
+        try:
+            parts = json.loads(parts)
+        except ValueError:
+            parts = []
+    out = []
+    for p in parts if isinstance(parts, list) else []:
+        if not isinstance(p, dict):
+            continue
+        try:
+            start, n = int(p.get("offset")), int(p.get("chars"))
+        except (TypeError, ValueError):
+            continue
+        text = materials[start:start + n] if 0 <= start and 0 < n else ""
+        if len(text) == n and _sha256(text) == p.get("sha"):
+            out.append((dict(p), text))
+    return out
+
+
+def _context_join(entries: list[tuple[dict, str]]) -> tuple[str, list[dict]]:
+    texts, parts, pos = [], [], 0
+    for meta, text in entries:
+        if texts:
+            pos += len(CONTEXT_PART_SEP)
+        parts.append({**{k: meta[k] for k in ("sha", "at", "src") if k in meta},
+                      "chars": len(text), "offset": pos, "carried": bool(meta.get("carried"))})
+        texts.append(text)
+        pos += len(text)
+    return CONTEXT_PART_SEP.join(texts), parts
+
+
+def _context_fit(entries: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
+    """放进一版的上限(段数、拼起来的字数)。先丢最早带过来的(carried); 这一次贴的放不下就拒。丢了几段 = 进来的段数 -
+    回去的段数(调用方自己数)。"""
+    def fits(es):
+        return (len(es) <= CONTEXT_PARTS_MAX
+                and len(CONTEXT_PART_SEP.join(t for _m, t in es)) <= CONTEXT_MATERIALS_MAX_CHARS)
+    entries = list(entries)
+    while not fits(entries):
+        i = next((k for k, (m, _t) in enumerate(entries) if m.get("carried")), None)
+        if i is None:
+            fresh = len(entries)
+            chars = len(CONTEXT_PART_SEP.join(t for _m, t in entries))
+            raise ContextInputError(
+                f"这一版的资料放不下了: 加上这一段一共 {fresh} 段、{chars} 字, 一版最多 {CONTEXT_PARTS_MAX} 段、"
+                f"{CONTEXT_MATERIALS_MAX_CHARS} 字。这一段没存; 已经存下的照样会整理成卡。还有要补的, 等这一版整理好"
+                "(几分钟)之后再贴, 那时会开新的一版。")
+        del entries[i]
+    return entries
+
+
+def _context_live_rows(sb, project_id: str) -> list[dict]:
+    return list((sb.table(CONTEXT_TABLE).select(_CONTEXT_SRC_COLS)
+                 .eq("project_id", project_id).in_("status", list(CONTEXT_LIVE))
+                 .order("version", desc=True).limit(6).execute()).data or [])
+
+
+def _context_max_version(sb, project_id: str) -> int:
+    rows = (sb.table(CONTEXT_TABLE).select("version").eq("project_id", project_id)
+            .order("version", desc=True).limit(1).execute()).data or []
+    try:
+        return int(rows[0]["version"]) if rows else 0
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", source: str = "tool",
+                        now: datetime | None = None, hints: dict | None = None) -> dict:
+    """存一段资料(见上面那段规矩)。回执只有数: ``{version, part, parts, received_chars, total_chars, carried, status,
+    duplicate, dropped, new_direction}`` —— ``part`` 是这一段在这一版「这一次贴的」里排第几, ``status`` 是 queued(攒着, 等着整理) /
+    building / ready(重复的那一段已经在整理中 / 整理好的那一版里), ``dropped`` 是为了放下这一段丢掉了几段早先带过来的,
+    ``new_direction`` 是这一段重复了、但带来的新策略方向记下了(改进攒着的那一版, 或者当一段开了新的一版; 那时 ``status`` 是
+    queued)。异常: ContextInputError(不收) / ContextBusy(撞上了) / 别的原样上抛(缺表由调用方用 context_table_missing 认)。
+
+    ``hints`` 是这个项目的品类线索(priors.context_category_hint; 12-02 D-193 补): 开新的一版、并进攒着的那一版时写进 hints 列;
+    None 不写(不抹掉已有的)。"""
+    hints = hints if isinstance(hints, dict) and hints else None
+    text = (text or "").strip()
+    direction = (direction or "").strip()
+    if not text:
+        raise ContextInputError("资料是空的, 没有存。")
+    if len(text) > CONTEXT_PART_MAX_CHARS:
+        raise ContextInputError(
+            f"这一段 {len(text)} 字, 一段最多 {CONTEXT_PART_MAX_CHARS} 字。这一段没存: 分成几段、每段不超过 "
+            f"{CONTEXT_PART_MAX_CHARS} 字, 一段一段原样贴(一版最多 {CONTEXT_PARTS_MAX} 段)。")
+    if len(direction) > CONTEXT_DIRECTION_MAX_CHARS:
+        raise ContextInputError(f"策略方向 {len(direction)} 字, 最多 {CONTEXT_DIRECTION_MAX_CHARS} 字。这一段没存: "
+                                "方向写短一点, 长的那部分当资料贴。")
+    source = source if source in CONTEXT_SOURCES else "tool"
+    sha = _sha256(text)
+    for _attempt in range(CONTEXT_RETRIES):
+        rows = _context_live_rows(sb, project_id)
+        newest = rows[0] if rows else None
+        part, part_sha, new_direction = text, sha, False
+        if newest and newest.get("status") in ("pending", "building", "ready") and any(
+                m.get("sha") == sha for m, _t in _context_parts(newest)):
+            entries = _context_parts(newest)
+            at = now or datetime.now(timezone.utc)
+            if not direction or direction == (newest.get("direction") or "").strip():
+                logger.info("context part duplicate (project=%s version=%s sha=%s)",
+                            project_id, newest.get("version"), sha[:8])
+                return {"version": newest.get("version"), "part": None, "parts": len(entries),
+                        "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
+                        "carried": sum(1 for m, _t in entries if m.get("carried")),
+                        "status": "queued" if newest.get("status") == "pending" else newest.get("status"),
+                        "duplicate": True, "dropped": 0, "new_direction": False}
+            if newest.get("status") == "pending":
+                # 资料一样、方向是新的, 那一版还攒着: 只把方向改进去(比较并替换: 还攒着、资料没被别人并过)
+                res = (sb.table(CONTEXT_TABLE)
+                       .update({"direction": direction, "updated_at": at.isoformat(),
+                                "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat()})
+                       .eq("id", newest["id"]).eq("status", "pending")
+                       .eq("materials_sha", newest.get("materials_sha") or "").execute())
+                if not (res.data or []):
+                    continue                            # 别人刚并进去一段, 或者 worker 刚领走: 重读再来
+                logger.info("context direction updated on a duplicate part (project=%s version=%s sha=%s chars=%d)",
+                            project_id, newest.get("version"), sha[:8], len(direction))
+                return {"version": newest.get("version"), "part": None, "parts": len(entries),
+                        "received_chars": len(text), "total_chars": len(newest.get("materials") or ""),
+                        "carried": sum(1 for m, _t in entries if m.get("carried")), "status": "queued",
+                        "duplicate": True, "dropped": 0, "new_direction": True}
+            # 已经在整理 / 整理好了: 开新的一版, 方向当一段存、同时记进 direction(同只给方向那一路)
+            part, part_sha, new_direction = direction, _sha256(direction), True
+        at = now or datetime.now(timezone.utc)
+        meta = {"sha": part_sha, "at": at.isoformat(timespec="seconds"), "src": source, "carried": False}
+        pending = newest if newest and newest.get("status") == "pending" else None
+        if pending:
+            before = _context_parts(pending) + [(meta, part)]
+        else:
+            # 上一版里和这一段一样的那段不再带(失败之后原样再贴一次: 新的一版里只有一份)
+            before = [({**m, "carried": True}, t) for m, t in _context_parts(newest) if m.get("sha") != part_sha]
+            before.append((meta, part))
+        entries = _context_fit(before)
+        dropped = len(before) - len(entries)
+        materials, parts = _context_join(entries)
+        fresh = [p for p in parts if not p.get("carried")]
+        payload = {"materials": materials, "parts": parts, "materials_sha": _sha256(materials),
+                   "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat(),
+                   "updated_at": at.isoformat()}
+        if hints:
+            payload["hints"] = hints
+        if pending:
+            if direction:
+                payload["direction"] = direction
+            res = (sb.table(CONTEXT_TABLE).update(payload)
+                   .eq("id", pending["id"]).eq("status", "pending")
+                   .eq("materials_sha", pending.get("materials_sha") or "").execute())
+            if not (res.data or []):
+                continue                                # 别人刚并进去一段, 或者 worker 刚领走: 重读再来
+            version = pending.get("version")
+        else:
+            version = max(_context_max_version(sb, project_id), 0) + 1
+            payload.update({"project_id": project_id, "version": version, "status": "pending",
+                            "direction": direction or ((newest or {}).get("direction") or "")})
+            try:
+                sb.table(CONTEXT_TABLE).insert(payload).execute()
+            except Exception as exc:                    # noqa: BLE001
+                if _unique_violation(exc):
+                    continue                            # 同一个项目同时开了一版(或者版本号撞了): 重读再来
+                raise
+        logger.info("context part stored (project=%s version=%s part=%d/%d chars=%d total=%d dropped=%d sha=%s%s)",
+                    project_id, version, len(fresh), len(parts), len(part), len(materials), dropped, part_sha[:8],
+                    " direction_for_duplicate=" + sha[:8] if new_direction else "")
+        return {"version": version, "part": len(fresh), "parts": len(parts), "received_chars": len(text),
+                "total_chars": len(materials), "carried": len(parts) - len(fresh), "status": "queued",
+                "duplicate": new_direction, "dropped": dropped, "new_direction": new_direction}
+    raise ContextBusy("这个项目同时有几次在存资料, 这一段没存上; 稍后原样再贴一次。")
+
+
+def current_context(sb, project_id: str) -> dict:
+    """这个项目现在的背景卡: ``{"ready": 最新的一版整理好的(不算退掉的) | None, "open": 攒着 / 整理中的那一版 | None,
+    "failed": 比 ready 新的那一版失败的 | None}``。
+
+    ``ready`` 单读一次(最新的那一行 ready): 后面再失败多少版都盖不住它。``ready`` 那一行**多带 ``materials``**(这一版的
+    资料原文), 只给调用方核卡上的出处是不是资料原文(context.validate 的 ``materials``), 不进日志、不进回包、不进备忘;
+    ``open`` / ``failed`` 只有 id / 版本 / 状态 / 卡 / 失败类别 / 时刻。异常原样上抛(缺表由调用方用 context_table_missing 认)。"""
+    ready_rows = (sb.table(CONTEXT_TABLE).select(_CONTEXT_READ_COLS + ", materials")
+                  .eq("project_id", project_id).eq("status", "ready")
+                  .order("version", desc=True).limit(1).execute()).data or []
+    ready = ready_rows[0] if ready_rows else None
+    # 攒着 / 整理中的最多各一行(两条部分唯一索引), 而且总是最新的那几版(有攒着的那一版时新贴的都并进去, 不开新版)
+    rows = list((sb.table(CONTEXT_TABLE).select(_CONTEXT_READ_COLS)
+                 .eq("project_id", project_id).in_("status", ["pending", "building", "failed"])
+                 .order("version", desc=True).limit(8).execute()).data or [])
+    opened = next((r for r in rows if r.get("status") in CONTEXT_OPEN), None)
+    floor = int((ready or {}).get("version") or 0)
+    failed = next((r for r in rows if r.get("status") == "failed" and int(r.get("version") or 0) > floor), None)
+    return {"ready": ready, "open": opened, "failed": failed}
+
+
+def context_row(sb, project_id: str, version: int | None = None, *, with_materials: bool = False) -> dict | None:
+    """一版(不给版本号就是最新的一版整理好的)。CONTEXT_SHOW_COLS, 不带资料原文; ``with_materials`` 才多带 ``materials``
+    (context-show 拿它核出处, 不打印)。没有回 None。"""
+    cols = CONTEXT_SHOW_COLS + (", materials" if with_materials else "")
+    q = sb.table(CONTEXT_TABLE).select(cols).eq("project_id", project_id)
+    q = q.eq("version", int(version)) if version is not None else q.eq("status", "ready")
+    rows = (q.order("version", desc=True).limit(1).execute()).data or []
+    return rows[0] if rows else None
+
+
+def retire_context(sb, project_id: str, version: int, *, now: datetime | None = None) -> dict | None:
+    """把一版改成 retired(退掉; 简报回到上一版整理好的)。比较并替换: 读到什么状态就只在还是那个状态时改。
+    回 ``{"version", "was"}``; 没有这一版 / 已经退掉 / 刚被改了状态 → None。不删行(这张表不授 DELETE)。"""
+    rows = (sb.table(CONTEXT_TABLE).select("id, version, status").eq("project_id", project_id)
+            .eq("version", int(version)).limit(1).execute()).data or []
+    if not rows or rows[0].get("status") == "retired":
+        return None
+    at = (now or datetime.now(timezone.utc)).isoformat()
+    res = (sb.table(CONTEXT_TABLE).update({"status": "retired", "retired_at": at, "updated_at": at})
+           .eq("id", rows[0]["id"]).eq("status", rows[0]["status"]).execute())
+    if not (res.data or []):
+        return None
+    logger.info("context retired (project=%s version=%s was=%s)", project_id, version, rows[0]["status"])
+    return {"version": int(version), "was": rows[0]["status"]}
+
+
+def list_contexts(sb, project_id: str | None = None, *, limit: int = 200) -> list[dict]:
+    """各版的清单(CONTEXT_LIST_COLS, 不带资料原文), 新的在前。``project_id`` 不给就是所有项目。"""
+    q = sb.table(CONTEXT_TABLE).select(CONTEXT_LIST_COLS)
+    if project_id:
+        q = q.eq("project_id", project_id)
+    return list((q.order("created_at", desc=True).limit(int(limit)).execute()).data or [])
+
+
+def context_counts(sb) -> dict:
+    """/health 和 CLI 用的计数: ``{"rows", "by_status": {状态: 行数}, "projects_ready": 有整理好的卡的项目数}``。只有数。"""
+    rows = _paged(lambda lo, n: sb.table(CONTEXT_TABLE).select("project_id, status")
+                  .order("created_at").range(lo, lo + n - 1), hard_cap=20000)
+    by = {s: 0 for s in CONTEXT_STATUSES}
+    for r in rows:
+        if r.get("status") in by:
+            by[r["status"]] += 1
+    return {"rows": len(rows), "by_status": by,
+            "projects_ready": len({r.get("project_id") for r in rows if r.get("status") == "ready"})}

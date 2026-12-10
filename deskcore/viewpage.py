@@ -240,15 +240,18 @@ def mint(batch_ids, *, now: float | None = None, env=None) -> dict | None:
 # 过期了写手再问一句就有新的。
 RULES_VALID_DAYS = 7
 RULES_TOKEN_VERSION = 2
+RULES_WRITER_TOKEN_VERSION = 3
 _RULES_SIG_LABEL = b"deskcore.viewpage.rules-token.v1"
+_RULES_WRITER_SIG_LABEL = b"deskcore.viewpage.rules-writer-token.v1"
 _RULES_TOKEN_SIZE = 1 + 4 + 16 + SIG_BYTES
+_RULES_WRITER_TOKEN_SIZE = 1 + 4 + 16 + 16 + 1 + SIG_BYTES
 # 回包里那一句(my_rules 的 page.note)。开头和 NOTE 是同一个词: 这一行万一被连着稿子一起存回来、贴进飞书, 认 NOTE 的那段
 # 正则(tvlink._VIEW_NOTE_RE)同样把它整行拿掉, 链接不进 versions、指纹、底稿(tests/test_rules_page.py 钉着)。
 RULES_NOTE = "排好版的页面(这个项目现在的规定, 只读, 规定改了之后刷新就是最新): {url}"
 
 
 def make_rules_token(project_id, expires_at: int, key: bytes) -> str:
-    """一个项目的 id + 到期时间(unix 秒) → 项目级的令牌。id 不是 UUID、时间装不下、钥匙太短都抛 ValueError。"""
+    """一个项目的 id + 到期时间(unix 秒) → 项目级的令牌(v2)。id 不是 UUID、时间装不下、钥匙太短都抛 ValueError。"""
     pid = uuid.UUID(str(project_id))
     exp = int(expires_at)
     if not 0 < exp < 2 ** 32:
@@ -259,9 +262,26 @@ def make_rules_token(project_id, expires_at: int, key: bytes) -> str:
     return base64.urlsafe_b64encode(payload + _sign(payload, bytes(key), _RULES_SIG_LABEL)).rstrip(b"=").decode("ascii")
 
 
-def open_rules_token(token, key: bytes | None, now: float) -> tuple[str, int] | None:
-    """项目级的令牌 → (项目 id, 到期时间); 形状不对、被改过、过期、不是这一种令牌、钥匙不对都是 None(不分原因)。
-    每一步同 open_token; 按批的令牌在这里验不过(标签和版本号都不一样)。"""
+def make_rules_writer_token(project_id, user_id, expires_at: int, key: bytes, *,
+                            team_rule_admin: bool = False) -> str:
+    """写手维度的项目规定页令牌(v3): 带着 project_id + viewer user_id + team_rule_admin 标记, HMAC-SHA256 签名防篡改。"""
+    pid = uuid.UUID(str(project_id))
+    uid = uuid.UUID(str(user_id))
+    exp = int(expires_at)
+    if not 0 < exp < 2 ** 32:
+        raise ValueError("expiry out of range")
+    if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
+        raise ValueError("signing key too short")
+    flags = 1 if team_rule_admin else 0
+    payload = bytes([RULES_WRITER_TOKEN_VERSION]) + exp.to_bytes(4, "big") + pid.bytes + uid.bytes + bytes([flags])
+    return base64.urlsafe_b64encode(
+        payload + _sign(payload, bytes(key), _RULES_WRITER_SIG_LABEL)
+    ).rstrip(b"=").decode("ascii")
+
+
+def open_rules_viewer_token(token, key: bytes | None, now: float) -> dict | None:
+    """项目规定页令牌(兼容 v2 项目级与 v3 写手级) → ``{"project_id", "expires_at", "viewer_user_id",
+    "team_rule_admin", "version"}``; 形状不对、被改过、过期、不是规则页令牌、钥匙不对都是 None(不分原因)。"""
     if not key or not isinstance(token, str) or not 0 < len(token) <= _TOKEN_MAX_CHARS \
             or not _TOKEN_RE.fullmatch(token):
         return None
@@ -269,22 +289,55 @@ def open_rules_token(token, key: bytes | None, now: float) -> tuple[str, int] | 
         raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
     except (ValueError, TypeError):
         return None
-    if len(raw) != _RULES_TOKEN_SIZE or base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != token:
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != token:
         return None
-    payload, sig = raw[:-SIG_BYTES], raw[-SIG_BYTES:]
-    if not hmac.compare_digest(sig, _sign(payload, bytes(key), _RULES_SIG_LABEL)):
-        return None
-    if payload[0] != RULES_TOKEN_VERSION:
-        return None
-    exp = int.from_bytes(payload[1:5], "big")
-    if exp <= now:
-        return None
-    return str(uuid.UUID(bytes=payload[5:21])), exp
+    if len(raw) == _RULES_WRITER_TOKEN_SIZE:
+        payload, sig = raw[:-SIG_BYTES], raw[-SIG_BYTES:]
+        if not hmac.compare_digest(sig, _sign(payload, bytes(key), _RULES_WRITER_SIG_LABEL)):
+            return None
+        if payload[0] != RULES_WRITER_TOKEN_VERSION or payload[37] not in (0, 1):
+            return None
+        exp = int.from_bytes(payload[1:5], "big")
+        if exp <= now:
+            return None
+        return {
+            "project_id": str(uuid.UUID(bytes=payload[5:21])),
+            "expires_at": exp,
+            "viewer_user_id": str(uuid.UUID(bytes=payload[21:37])),
+            "team_rule_admin": bool(payload[37] & 1),
+            "version": RULES_WRITER_TOKEN_VERSION,
+        }
+    if len(raw) == _RULES_TOKEN_SIZE:
+        payload, sig = raw[:-SIG_BYTES], raw[-SIG_BYTES:]
+        if not hmac.compare_digest(sig, _sign(payload, bytes(key), _RULES_SIG_LABEL)):
+            return None
+        if payload[0] != RULES_TOKEN_VERSION:
+            return None
+        exp = int.from_bytes(payload[1:5], "big")
+        if exp <= now:
+            return None
+        return {
+            "project_id": str(uuid.UUID(bytes=payload[5:21])),
+            "expires_at": exp,
+            "viewer_user_id": None,
+            "team_rule_admin": None,
+            "version": RULES_TOKEN_VERSION,
+        }
+    return None
 
 
-def mint_rules(project_id, *, now: float | None = None, env=None) -> dict | None:
+def open_rules_token(token, key: bytes | None, now: float) -> tuple[str, int] | None:
+    """项目级的令牌(v2/v3) → (项目 id, 到期时间); 形状不对、被改过、过期、不是这一种令牌、钥匙不对都是 None(不分原因)。
+    每一步同 open_token; 按批的令牌在这里验不过(标签和版本号都不一样)。"""
+    got = open_rules_viewer_token(token, key, now)
+    return None if got is None else (got["project_id"], got["expires_at"])
+
+
+def mint_rules(project_id, *, now: float | None = None, env=None,
+               viewer_user_id: str | None = None, team_rule_admin: bool = False) -> dict | None:
     """给一个项目发「本项目的规定」那一页的链接: ``{"url", "expires", "note"}``; 发不了是 None(同 mint: 总开关关了、没有能用
-    的秘密、对外地址定不下来、id 不是 UUID)。⚠️ 回来的 url / note 不要记日志、不要落库: 拿到链接就能看这个项目的全部规定。"""
+    的秘密、对外地址定不下来、id 不是 UUID)。传了 ``viewer_user_id`` 时签 v3 写手令牌(仅展示团队规则 + 该写手自己的个人规则)。
+    ⚠️ 回来的 url / note 不要记日志、不要落库: 拿到链接就能看这个项目的规定。"""
     env = os.environ if env is None else env
     key, base = signing_key(env), public_base(env)
     if not key or not base:
@@ -292,7 +345,11 @@ def mint_rules(project_id, *, now: float | None = None, env=None) -> dict | None
     import time
     exp = int(time.time() if now is None else now) + RULES_VALID_DAYS * 86400
     try:
-        token = make_rules_token(project_id, exp, key)
+        if viewer_user_id:
+            token = make_rules_writer_token(project_id, viewer_user_id, exp, key,
+                                            team_rule_admin=bool(team_rule_admin))
+        else:
+            token = make_rules_token(project_id, exp, key)
     except (ValueError, TypeError, AttributeError):
         return None
     url = f"{base}/v/{token}"
@@ -545,11 +602,15 @@ def render(page: dict, nonce: str | None = None) -> str:
 # ══════════════════════════════════════════════════════════════════════
 # 写手 12-02: 「最初那版写作台有一个入口, 我可以看到我这个项目的硬性规定是哪些。现在这些规定它自己知道, 但是它什么时候录
 # 进去的、通过什么内容录进去的, 我不是特别知道 …… 最好是我问一句话, 它给我一个网页。」
-# 写手眼里的「硬性规定」分在四处, 一页上都列: 规则(memories)、交付模板的话题、评论配比、项目基线。只列规则会误导 ——
-# 11-27 有个项目就是规则停了、模板里的固定话题照出。数据由 core.rules_page_data 读库拼好, 这里只管排版和转义。
+# 写手眼里的「硬性规定」分在四处, 一页上都列: 规则(memories)、交付模板的话题、评论配比、项目总要求(12-09 前叫「项目基线」:
+# 那是负责人建项目时写的整体要求, 不是一条规则)。只列规则会误导 —— 11-27 有个项目就是规则停了、模板里的固定话题照出。
+# 数据由 core.rules_page_data 读库拼好, 这里只管排版和转义。
+#   · 每条规则下面一行「用没用上」(2026-12-09, _use_bits): 下一批会不会带上、近 30 天查了几篇守住几篇、一共被记过几次。
+#     这几样怎么算、哪几种照实写「这条查不到」、读不到写「这次没读到」见 core._rules_page_use 上面那段; 这里只把代号换成字。
 #   · 只读: 没有表单、没有按钮、没有脚本。每条规则下面那一句(「停用这条规则(编号 …): …」)是给写手复制回对话里的, 由写手
 #     那边的模型用现有的工具照做; 那一句整句一点就选中(user-select:all), 不靠脚本。
-#   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、基线开头)都过 _e。
+#   · 所有项目通用的规则(global)不带那一句(复制回去停的是所有项目的), 写「所有项目通用, 要改找负责人」。
+#   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、总要求开头)都过 _e。
 _RULES_CSS = _CSS + """
 .rules .blk{margin-top:18px;padding:20px 24px 8px}
 .rules h2{margin:0 0 4px}
@@ -566,16 +627,48 @@ _RULES_CSS = _CSS + """
 .said b,.kv b{margin-right:8px;font-weight:600}
 .ask{margin:10px 0 4px;color:var(--faint);font-size:13px}
 .say{margin:0;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:6px;font-size:14px;-webkit-user-select:all;user-select:all}
+.use{margin:8px 0 0;color:var(--sub);font-size:14px}
+.use b{margin-right:8px;font-weight:600;color:var(--text)}
 .kv,.log{margin:0 0 12px;padding:0;list-style:none}
 .kv li{padding:5px 0}
 .log li{padding:3px 0;color:var(--sub);font-size:14px}
 @media (max-width:820px){.rules .blk{padding:16px 16px 4px}}
 """.rstrip()
 
-_RULE_STATE_HINT = ("生效中: 每次写稿都带着。方向不符: 是另一个方向(产品向 / 流量向)的规则, 这个项目不用。"
-                    "试用: 还没生效。已停用: 现在停着, 到期自动恢复。")
+# 生效中不说「每次写稿都带着」(复审): 软规则多了, 排不进上限的那几条下一批不带, 同一条下面「用没用上」写着「现在挤不进去」。
+# 方向不符的硬约束照样每批都带(卡上没写是哪种贴的稿也照守, 简报 DIRECTION_RULE_TAIL), 所以那一句只说软规则不算没用。
+_RULE_STATE_HINT = ("生效中: 在用; 硬约束每批都带, 软规则多了排不进上限的那几条下一批不带, 看每条下面的「用没用上」。"
+                    "方向不符: 标的是另一个方向(产品向 / 流量向), 管的是卡上标了那种贴的稿, 不算没用; 是硬约束的, 卡上没写是哪种贴"
+                    "的稿也照守。试用: 还没生效。已停用: 现在停着, 到期自动恢复。")
 _RULE_SCOPES = {"global": "所有项目通用", "project": "只管本项目"}
+_RULE_LAYERS = {"team": "团队规则", "personal": "我的个人规则"}
 SAID_MISSING = "当时没有记"
+GLOBAL_RULE_NOTE = "所有项目通用, 要改找负责人。"
+TEAM_RULE_READONLY_NOTE = "团队共享规则，仅团队规则管理员可修改。"
+PERSONAL_GLOBAL_NOTE = "我的个人跨项目规则，可在写作台对话里修改。"
+
+# 「用没用上」那一行(core._rules_page_use 的代号 → 字)
+# 停着的不说「下一批不带」(复审): 停到几点就到几点, 过了点开的那一批照带(简报每次现读), 只说到期之前的不带。
+USE_NEXT = {"carried": "下一批会带上", "squeezed": "现在挤不进去", "other": "只管另一种贴",
+            "other_squeezed": "只管另一种贴, 现在挤不进去", "off": "现在不生效, 下一批不带",
+            "muted": "现在停着, 到期之前的批次不带"}
+USE_UNREAD = "这次没读到"
+USE_NONE = "这条查不到"
+USE_NONE_WHY = {"code": "代码查的, 不留每条的结果", "comments": "只看评论或话题, 不送去查",
+                "not_checkable": "稿子本身查不了, 比如流程、交付", "uncompiled": "还没编成查稿的题",
+                "not_connected": "这个项目没接查稿", "inactive": "现在不生效, 不送去查",
+                "not_compilable": "编不了查稿的题, 比如原文太长", "withdrawn": "代码检查撤了, 现在没查",
+                "broken": "编出来的检查用不了, 现在没查"}
+# 规则题只是这条的一部分时(core._rule_check_plan 的 partial), 「守住几篇」后面跟的那句
+USE_PARTIAL_WHY = {"code": "只算送去查的那部分, 代码查的那部分不留每条的结果",
+                   "unchecked": "这条只查了一部分, 没查的不在数里",
+                   "both": "只算送去查的那部分, 别的部分代码查的或没查, 不在数里"}
+USE_HINT = ("每条规则下面那一行「用没用上」: 下一批会不会带上, 照写作台挑规则的同一套算(硬约束每批都带; 软规则通用的、本项目的"
+            "各最多 {cap} 条, 排不进的写「现在挤不进去」; 「只管另一种贴」的只管卡上标了另一种贴的稿, 不算没用)。"
+            "按这批写什么(打法、题目)还会再筛一道, 这里没算: 跟这批不相干的会拿掉, 挤不进去的可能因此补上, 打法定了方向的那一批里"
+            "另一个方向的会分到「只管另一种贴」。查了几篇只数这个项目近 {days} 天(北京时间)查过的稿子: 一篇改过几版的按判出了结果的"
+            "最新一版算; 每道题都判了守住才算守住, 拿不准的算查了、不算守住; 规则改过字的从改完那次算起; 代码查的、只看评论或话题的、"
+            "项目没接查稿的, 写「这条查不到」。")
 
 
 def _day(value) -> str:
@@ -588,31 +681,59 @@ def _hashtags(tags) -> str:
     return " ".join("#" + t for t in shown) if shown else "没有"
 
 
-def _rule_html(r: dict) -> str:
+def _rule_html(r: dict, days: int = 30) -> str:
     state = str(r.get("state") or "").strip()
     until = _beijing(r.get("muted_until")) if state == "已停用" else None
     day = _day(r.get("created_at"))
-    marks = [(state + (f"(到 {until.month} 月 {until.day} 日)" if until else ""), state == "生效中"),
-             ("方向: " + (str(r.get("direction") or "").strip() or "通用"), False),
-             (_RULE_SCOPES.get(str(r.get("scope") or ""), _RULE_SCOPES["project"]), False),
-             (f"{day}录入" if day else "录入日期不详", False)]
+    layer = str(r.get("layer") or "").strip().lower()
+    marks = [(state + (f"(到 {until.month} 月 {until.day} 日)" if until else ""), state == "生效中")]
+    if layer in _RULE_LAYERS:
+        marks.append((_RULE_LAYERS[layer], False))
+    marks += [("方向: " + (str(r.get("direction") or "").strip() or "通用"), False),
+              (_RULE_SCOPES.get(str(r.get("scope") or ""), _RULE_SCOPES["project"]), False),
+              (f"{day}录入" if day else "录入日期不详", False)]
     said = str(r.get("said") or "").strip()
     lines = [ln.strip() for ln in str(r.get("content") or "").split("\n") if ln.strip()]
     out = [f"<article class=\"rule{'' if state == '生效中' else ' off'}\"><div class=\"marks\">",
            "".join(f"<span class=\"chip{' on' if on else ''}\">{_e(text)}</span>" for text, on in marks if text.strip()),
            "</div><div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in lines) + "</div>",
            f"<p class=\"said\"><b>录入时的原话</b>{_e(said or SAID_MISSING)}</p>"]
+    use = r.get("use")
+    if isinstance(use, dict):
+        out.append(f"<p class=\"use\"><b>用没用上</b>{_e('; '.join(_use_bits(use, days)))}</p>")
     copy = str(r.get("copy") or "").strip()
-    if copy:
+    if str(r.get("scope") or "") == "global":
+        out.append(f"<p class=\"ask\">{_e(PERSONAL_GLOBAL_NOTE if layer == 'personal' else GLOBAL_RULE_NOTE)}</p>")
+    elif r.get("readonly"):
+        out.append(f"<p class=\"ask\">{_e(TEAM_RULE_READONLY_NOTE)}</p>")
+    elif copy:
         out.append("<p class=\"ask\">要改它, 把下面这一句复制回写作台的对话里:</p>"
                    f"<p class=\"say\">{_e(copy)}</p>")
     out.append("</article>")
     return "".join(out)
 
 
-def _rules_block(title: str, hint: str, rules: list[dict]) -> str:
+def _use_bits(use: dict, days: int) -> list[str]:
+    """「用没用上」那一行的几段: 下一批带不带、近 N 天查了几篇守住几篇、一共被记过几次。读不到的那一段写「这次没读到」。"""
+    bits = [USE_NEXT.get(str(use.get("next") or "")) or f"下一批带不带: {USE_UNREAD}"]
+    check = use.get("check") if isinstance(use.get("check"), dict) else {}
+    if isinstance(check.get("checked"), int) and isinstance(check.get("held"), int):
+        part = USE_PARTIAL_WHY.get(str(check.get("partial") or "")) or (USE_PARTIAL_WHY["both"] if check.get("partial") else "")
+        bits.append(f"近 {days} 天查了 {check['checked']} 篇、守住 {check['held']} 篇" + (f"({part})" if part else ""))
+    elif check.get("none"):
+        why = USE_NONE_WHY.get(str(check["none"]))
+        bits.append(USE_NONE + (f"({why})" if why else ""))
+    else:
+        bits.append(f"近 {days} 天查了几篇: {USE_UNREAD}")
+    times = use.get("times")
+    if isinstance(times, int) and not isinstance(times, bool) and times > 0:
+        bits.append(f"一共被记过 {times} 次")
+    return bits
+
+
+def _rules_block(title: str, hint: str, rules: list[dict], days: int = 30) -> str:
     return (f"<section class=\"sheet blk\"><h2>{_e(title)}({len(rules)} 条)</h2><p class=\"hint\">{_e(hint)}</p>"
-            + ("".join(_rule_html(r) for r in rules) if rules else "<p class=\"empty\">现在没有。</p>") + "</section>")
+            + ("".join(_rule_html(r, days) for r in rules) if rules else "<p class=\"empty\">现在没有。</p>") + "</section>")
 
 
 def _tags_block(tags) -> str:
@@ -663,18 +784,23 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     comments = [str(x) for x in page.get("comments") or [] if str(x).strip()]
     base = page.get("baseline") if isinstance(page.get("baseline"), dict) else {}
     chars = int(base.get("chars") or 0)
+    use = page.get("use") if isinstance(page.get("use"), dict) else {}
+    days = int(use.get("days") or 30)
+    # 「用没用上」怎么算, 整页说一次(只在有规则带着这一行时说)
+    use_hint = (f"<p class=\"hint\">{_e(USE_HINT.format(cap=int(use.get('cap') or 0), days=days))}</p>"
+                if use and any(isinstance(r.get("use"), dict) for r in rules) else "")
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
-            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>",
-            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard),
-            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft),
+            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>" + use_hint,
+            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days),
+            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days),
             _tags_block(page.get("tags")),
             "<section class=\"sheet blk\"><h2>评论</h2>"
             + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
                else "<p class=\"empty\">这个项目没有另外定评论的条数和配比。</p>")
             + "<p class=\"hint\">要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。</p></section>",
-            "<section class=\"sheet blk\"><h2>项目基线</h2>"
-            "<p class=\"hint\">负责人建项目时写下的整体要求, 每次写稿都带着; 要改找负责人。</p>"
+            "<section class=\"sheet blk\"><h2>项目总要求</h2>"
+            "<p class=\"hint\">负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着; 要改找负责人。</p>"
             + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
                f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
                else "<p class=\"empty\">没有内容。</p>") + "</section>",

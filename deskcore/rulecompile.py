@@ -207,6 +207,19 @@ def unseen_questions(result) -> list[dict]:
                  or not _SEEN_ASK_RE.search(q["ask"]))]
 
 
+def sent_questions(result) -> dict[str, str]:
+    """一条编译结果里 check_rules 真会发给 Jev 的那几道题: ``{题号: pass_if}``(2026-12-09, 「本项目的规定」那一页数
+    「近 30 天查了几篇、守住几篇」用)。和 check_rules 同一套筛法: 只问评论 / 话题的不发(unseen_questions), 形状不对的
+    project_bank 会跳过(_question_ok)。一道都不发回空 dict。"""
+    if not usable(result) or result.get("verdict") != "questions":
+        return {}
+    raw = result.get("questions")
+    if not isinstance(raw, list):
+        return {}
+    unseen = unseen_questions(result)
+    return {q["qid"]: q["pass_if"] for q in raw if _question_ok(q) and not any(q is u for u in unseen)}
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 编出来的 code → rulecheck
 # ══════════════════════════════════════════════════════════════════════
@@ -318,6 +331,21 @@ def _what(label: str, q: dict, answer: str, p=None) -> str:
     return f"{label}: {point}({tail})"
 
 
+def answer_verdict(answer, p, invalid_reason, pass_if: str, *, ambiguous: bool = False) -> str:
+    """一道规则题的一个答案算什么: ``held``(守住) / ``violated``(没守住) / ``unsure``(拿不准) / ``unjudged``(没判出来)。
+    read_answers 和「本项目的规定」那一页(读 TV 账本里 check_rules 写下的行)共用这一处, 判法只有一份:
+      · 答案不是 是 / 否、或者带 invalid_reason: 没判出来;
+      · 歧义、或者把握不是数、或者 p < SURE_P: 拿不准, 不管偏向哪边;
+      · 剩下的: 答案和 pass_if 一样是守住, 不一样是没守住。
+    账本里没有 ambiguous 这一列(只有 prob): Jev 的是非题歧义是 p_yes 落在 noul_band(0.35–0.65), 那时所选答案的概率不过 0.65,
+    本来就 < SURE_P, 不带它判出来的一样。"""
+    if answer not in PASS_IF or invalid_reason:
+        return "unjudged"
+    if ambiguous or not _num(p) or p < SURE_P:
+        return "unsure"
+    return "held" if answer == pass_if else "violated"
+
+
 def read_answers(questions: dict[str, dict], detail) -> dict:
     """``/judge_draft`` 回的 ``detail.desk_rules`` → {"violations", "unsure", "unjudged"}。``violations`` 一条软规则只留
     一条, 硬约束只并指着同一句依据的(见 one_per_rule); ``unsure`` 一道题一条, 带 ``violated``(这个答案偏向没守住)和
@@ -338,11 +366,12 @@ def read_answers(questions: dict[str, dict], detail) -> dict:
         it = detail.get(qid)
         it = it if isinstance(it, dict) else {}
         ans, p, reason = it.get("answer"), it.get("p"), it.get("invalid_reason")
-        if ans not in PASS_IF or reason:
+        verdict = answer_verdict(ans, p, reason, q["pass_if"], ambiguous=bool(it.get("ambiguous")))
+        if verdict == "unjudged":
             unjudged.append({"rule_id": q["rule_id"], "reason": reason or "missing"})
             continue
         violated = ans != q["pass_if"]
-        if it.get("ambiguous") or not _num(p) or p < SURE_P:
+        if verdict == "unsure":
             # violated / point 给 check_rules 汇成 unsure_rules 用: 偏向没守住的才列, 列的时候不带每篇各自的答案和把握
             entry = {"rule_id": q["rule_id"], "severity": q["severity"], "what": _what(UNSURE_LABEL, q, ans, p),
                      "source": "jev", "violated": violated, "point": q["note"] or q["ask"]}

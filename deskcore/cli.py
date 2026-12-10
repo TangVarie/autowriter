@@ -32,9 +32,13 @@
                                                     ← 发牌 v2 的模拟(假台账, 不写库): 5 张/天判上线闸, 10 张/天只报数;
                                                       TV 项目号 / --profile 不连库(用 vendored 快照 / 给的 Profile)
   python -m deskcore.cli draw-report --days 28 [--project <uuid>] [--json]
-  python -m deskcore.cli lesson-exposure --days 90 [--project <uuid>] [--json]
                                                     ← 发牌 v2 的读数(只读): 来源 × 项目 × 周的 M1/M2/M3/D1/M5/M6、
                                                       MH 比较、配额内均匀乱抽和杠杆提升(都只用试新牌)、健康指标
+  python -m deskcore.cli lesson-exposure --days 90 [--since YYYY-MM-DD --until YYYY-MM-DD] [--project <uuid>]
+                                        [--stages <本地名单.json>] [--json]
+                                                    ← 经验卡曝光(只读), 末尾一段「W-62 两组」(北京日一天一行, 只有计数;
+                                                      --since / --until 是北京日, 两头都含, 给了就不看 --days;
+                                                      --stages 是 12-14 那一份项目阶段名单, 给了才按阶段分层)
   python -m deskcore.cli tv-sync --all [--dry-run] [--write-tv] [--gate-all]
                                                     ← TV 的笔记按内容对到写作台的版本,
                                                       对不上的补进指纹库(每天跑一次); --all 跑完
@@ -42,6 +46,13 @@
                                                       回流闸(每篇已发的帖记来源和结论, 要 migrations/020)
                                                     ← 把已发出去、没走 commit 的稿子
                                                       从飞书表补进指纹库(不过闸)
+  python -m deskcore.cli context-submit --project <uuid> --file 资料.txt [--direction-file 方向.txt]
+                                                    ← 项目背景卡: 存一份资料(文件不许在任何 git 工作树里),
+                                                      等三省六部整理; 只打印段数和字数
+  python -m deskcore.cli context-show --project <uuid> [--version N] [--level full|compact|show] [--json]
+  python -m deskcore.cli context-list [--project <uuid>]     ← 各版的状态、版本、建议的品类(没有资料的字)
+  python -m deskcore.cli context-retire --project <uuid> --version N
+                                                    ← 退掉一版(简报回到上一版整理好的; 不删)
   python -m deskcore.cli tv-sync --all --rescore-misses [--rescore-days 60] [--dry-run]
                                                     ← 一次性: 给对不上的旧对照补 score(只写这一列, 不同步)
 
@@ -56,6 +67,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 
 def _print(obj) -> None:
@@ -1021,13 +1033,52 @@ def _draw_report(sb, args) -> int:
 
 def _lesson_exposure(sb, args) -> int:
     """lesson-exposure(2026-11-15): 只读。带着曝光记录的 batch → 各自的版本 → 版本对上 TV 的情况 → 那几篇的 tier,
-    然后按卡 / 按规律数。只有 id 和计数。"""
+    然后按卡 / 按规律数。只有 id 和计数。
+
+    W-62(2026-11-30, docs/deskcore.md §3.44): 末尾多一段「W-62 两组」(JSON 是 ``rep["w62"]``): 再读两样, 都只读、只有数 ——
+    这几版发出去以后人改了多少(tv_edit_diffs 的计数列)和 check_rules / comments_for / score_comments 的调用留痕(从窗口
+    开头往前多读 12 小时, 给评论按帖归组); 再查一下窗口里判过评论的那几篇帖在窗口之前判过没有(每篇帖只取第一次, 更早判过的
+    整篇不进)。``--since`` / ``--until``(北京日, 两头都含)给了就按它, 不看 ``--days``。调用留痕翻页读到窗口读完; 超过
+    store.REPORT_TOOL_CALL_CEILING 行时印一句没读全, 靠调用算的那几层标「不全」(Codex on aw#187)。批次那一读同样: 超过
+    store.REPORT_EXPOSURE_BATCH_CEILING 个时印一句没读全, 曝光表和 W-62 两组里靠批次算的那几层标「不全」, 往下那几读
+    (版本、对上 TV、笔记、改稿差异)不读了(W-62 复核 on aw#187)。
+
+    ``--stages``(D-188 补, 12-01): 12-14 那一份项目阶段名单的本地 JSON(``{"base": [...], "own": [...]}``, 每项是写作台项目
+    id 或前 8 位; 不进仓库)。给了才有「单号那组、基础阶段的项目带了同品类卡的批次」和按阶段分层; 读不了、形状不对就不跑。"""
+    import pathlib
+
     from . import exposurereport, store
-    batches = store.report_exposure_batches(sb, args.days, args.project)
-    if batches is None:
+    since, until = getattr(args, "since", None), getattr(args, "until", None)
+    try:
+        win = exposurereport.window(days=args.days, since=since, until=until)
+    except (TypeError, ValueError) as exc:
+        print(f"lesson-exposure: --since / --until 要写成 YYYY-MM-DD(北京日), since 不能晚于 until ({type(exc).__name__})")
+        return 2
+    stages = None
+    if getattr(args, "stages", None):
+        try:
+            stages = exposurereport.load_stages(json.loads(pathlib.Path(args.stages).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            # 只报异常类型: 名单里是项目 id
+            print('lesson-exposure: --stages 那份名单读不了, 要写成 {"base": [...], "own": [...]}, 每项是写作台项目 id '
+                  f"或它的前 8 位, 同一个项目不能两边都有 ({type(exc).__name__})")
+            return 2
+    bceiling = store.REPORT_EXPOSURE_BATCH_CEILING
+    if win["explicit"]:
+        got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling, since=win["since_ts"],
+                                            until=win["until_ts"])
+    else:
+        got = store.report_exposure_batches(sb, args.days, args.project, ceiling=bceiling)
+    if got is None:
         print("lesson-exposure: batches 读不到, 什么都没算")
         return 1
-    known = [b["id"] for b in batches if isinstance(b.get("exposure"), dict)]
+    batches, batches_truncated = got
+    if batches_truncated:
+        # 翻到安全上限还没读完(W-62 复核 on aw#187): 不拿最早那一段当读全, 靠批次算的那几层这次都标「不全」, 往下那几读不读了
+        print(f"lesson-exposure: 批次超过 {bceiling} 个的安全上限, 没读全; 曝光表和 W-62 两组里靠批次算的那几层"
+              "(批次各几个、漏了的批次、单号带卡、探索臂、人改了多少、发出去 / 起量)这次标「不全」、不算。"
+              "把窗口改小(--since / --until / --days)或者加 --project 再跑")
+    known = [b["id"] for b in batches if isinstance(b.get("exposure"), dict)] if not batches_truncated else []
     versions = store.report_batch_versions(sb, known) if known else {}
     if versions is None:
         print("lesson-exposure: 批次的版本读不到, 发出去 / 起量这次不算")
@@ -1039,11 +1090,253 @@ def _lesson_exposure(sb, args) -> int:
     notes = store.report_note_outcomes(sb, note_ids) if note_ids else {}
     if notes is None:
         print("lesson-exposure: TV 笔记读不到, 起量这次不算")
-    rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days)
+    rep = exposurereport.report(batches, versions=versions, adoption=adoption, notes=notes, days=args.days,
+                                batches_truncated=batches_truncated)
+    if win["explicit"]:
+        rep["window"] = {"since": win["since"].isoformat(), "until": win["until"].isoformat()}
+    # W-62 两组: 人改了多少只按给 / 不给 / 混了 / 开关关着那四类的批次读(上面 versions 已经读了这些批次的版本)
+    w62_ids = {b["id"] for b in batches if exposurereport.batch_class(b.get("exposure")) in exposurereport.W62_OUTCOME_CLASSES}
+    w62_vids = sorted({v for bid, vs in (versions or {}).items() if bid in w62_ids for v in vs})
+    edits = store.report_edit_diffs(sb, w62_vids) if versions is not None else None
+    if versions is not None and edits is None:
+        print("lesson-exposure: tv_edit_diffs 读不到, W-62 两组里「人改了多少」这次不算")
+    ceiling = store.REPORT_TOOL_CALL_CEILING
+    got = store.report_tool_calls(sb, win["calls_since_ts"], win["until_ts"], exposurereport.W62_TOOLS, args.project,
+                                  ceiling=ceiling)
+    calls, calls_truncated = (None, False) if got is None else got
+    if calls is None:
+        print("lesson-exposure: 调用留痕读不到, W-62 两组里 check_rules / comments_for / score_comments 这次不算")
+    elif calls_truncated:
+        # 翻到安全上限还没读完(Codex on aw#187): 不拿最早那一段当读全, 靠调用算的那几层这次都标「不全」
+        print(f"lesson-exposure: 调用留痕超过 {ceiling} 行的安全上限, 没读全; W-62 两组里 check_rules / "
+              "comments_for / score_comments 和「双号那天给了读者数」这次标「不全」、不算。把窗口改小(--since / --until)"
+              "或者加 --project 再跑")
+    # 每篇帖只取第一次 score_comments: 上面只往前多读了 12 小时, 窗口里判过的那几篇再查一下更早有没有判过(没读全就不查了)
+    full = calls is not None and not calls_truncated
+    scored = sorted({c["meta"]["comments"]["post8"] for c in calls or ()
+                     if c.get("tool") == "score_comments" and isinstance((c.get("meta") or {}).get("comments"), dict)
+                     and isinstance(c["meta"]["comments"].get("post8"), str)}) if full else []
+    scored_before = (store.report_scored_posts_before(sb, scored, win["since_ts"], args.project, ceiling=ceiling)
+                     if full else set())
+    if scored_before is None:
+        print("lesson-exposure: 更早的 score_comments 留痕读不到(或超过安全上限没读全), W-62 两组里「每篇帖第一次」这次不算")
+    rep["w62"] = exposurereport.w62(batches, versions, edits, calls, win["since"], win["until"],
+                                    adoption=adoption, notes=notes, scored_before=scored_before,
+                                    calls_truncated=calls_truncated, batches_truncated=batches_truncated,
+                                    stages=stages)
     if args.json:
         _print(rep)
     else:
         print(exposurereport.format_report(rep))
+        print()
+        print(exposurereport.format_w62(rep["w62"]))
+    return 0
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 项目背景卡(migrations/024, docs/deskcore.md §3.47): 负责人存资料、看卡、退版本
+# ══════════════════════════════════════════════════════════════════════
+# 资料是客户的原文, 这几个命令的纪律:
+#   · context-submit 只读本地文件, 而且**文件不许在任何 git 工作树里**(本仓和 TV 都是公开仓, 放在工作树里的资料迟早被
+#     顺手 git add 进去)。打印的只有段数、字数、版本号, 没有资料的一个字;
+#   · context-show 只打到屏幕上(stdout), 不写任何文件;
+#   · context-list 只有状态、版本、建议的品类和计数。
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _inside_git_work_tree(path) -> bool:
+    """这个文件在不在 git 工作树里: 本仓里面一律算在; 别处问一次 git(去掉 GIT_* 环境变量, 免得被指到别的仓)。
+    没装 git 时只看本仓。"""
+    import os
+    import subprocess
+    p = Path(path).resolve()
+    try:
+        p.relative_to(REPO_ROOT)
+        return True
+    except ValueError:
+        pass
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        r = subprocess.run(["git", "-C", str(p.parent), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True, timeout=10, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def _read_outside_repo(path: str, what: str) -> tuple[str | None, str | None]:
+    """(文件内容, 拒的原因)。不在工作树外、读不了、不是 UTF-8 都拒; 原因里没有文件内容。"""
+    p = Path(path)
+    if not p.is_file():
+        return None, f"{what}文件不存在: {path}"
+    if _inside_git_work_tree(p):
+        return None, (f"{what}文件在 git 工作树里: {path} —— 客户资料不放进任何仓库的目录(本仓和 TV 都是公开仓)。"
+                      "挪到工作树外面(比如 ~/背景资料/)再跑。")
+    try:
+        return p.read_text(encoding="utf-8"), None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"{what}文件读不了({type(exc).__name__}): {path} —— 要 UTF-8 的纯文本"
+
+
+def _context_chunks(text: str, cap: int) -> list[str]:
+    """一份资料按行切成每段不超过 ``cap`` 字的几段(一行本身超长的硬切)。只在换行符 ``\n`` 处分开, 行里的字(回车、
+    全角空格、别的分隔符)原样留着; 每段存的时候和工具一样去掉首尾空白(store.insert_context_part), 所以段和段之间
+    那个换行、段首段尾的空白不留。"""
+    chunks, cur = [], ""
+    for line in text.strip().split("\n"):
+        while len(line) > cap:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:cap])
+            line = line[cap:]
+        if cur and len(cur) + 1 + len(line) > cap:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur.strip():
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()]
+
+
+def _context_submit(core, sb, args) -> int:
+    from . import priors, store
+    text, why = _read_outside_repo(args.file, "资料")
+    if why:
+        print(why)
+        return 1
+    direction = ""
+    if args.direction_file:
+        direction, why = _read_outside_repo(args.direction_file, "方向")
+        if why:
+            print(why)
+            return 1
+    chunks = _context_chunks(text or "", store.CONTEXT_PART_MAX_CHARS)
+    if not chunks:
+        print("资料文件是空的, 没有存。")
+        return 1
+    joined = len(store.CONTEXT_PART_SEP.join(chunks))
+    if len(chunks) > store.CONTEXT_PARTS_MAX or joined > store.CONTEXT_MATERIALS_MAX_CHARS:
+        print(f"资料太长: 切成 {len(chunks)} 段、{joined} 字, 一版最多 {store.CONTEXT_PARTS_MAX} 段、"
+              f"{store.CONTEXT_MATERIALS_MAX_CHARS} 字。一个字都没存; 删掉用不上的部分再跑。")
+        return 1
+    try:
+        project = store.project_row(sb, args.project)
+        if project is None:
+            print(f"项目不存在: {args.project}")
+            return 1
+        hints = priors.context_category_hint(project)
+        for chunk in chunks:
+            r = store.insert_context_part(sb, args.project, chunk, direction=direction or "", source="cli",
+                                          hints=hints)
+            if r["duplicate"] and not r.get("new_direction"):
+                print(f"v{r['version']}: 这一段({r['received_chars']} 字)已经在这一版里了, 没有再存({r['status']})")
+            elif r["duplicate"]:
+                print(f"v{r['version']}: 这一段({r['received_chars']} 字)已经收到过了, 没有再存; 这次的策略方向"
+                      f"({len(direction.strip())} 字)记下了, 这一版按它整理")
+                if r.get("dropped"):
+                    print(f"   ⚠️ 为了放下这段方向, 上一版带过来的资料里最早的 {r['dropped']} 段这一版没带上(一版最多 "
+                          f"{store.CONTEXT_PARTS_MAX} 段、{store.CONTEXT_MATERIALS_MAX_CHARS} 字): 新卡不会再用到它们。")
+            else:
+                print(f"v{r['version']}: 第 {r['part']} 段 {r['received_chars']} 字已存"
+                      f"(这一版共 {r['parts']} 段、{r['total_chars']} 字, 其中 {r['carried']} 段是上一版带过来的)")
+                if r.get("dropped"):
+                    print(f"   ⚠️ 为了放下这一段, 上一版带过来的资料里最早的 {r['dropped']} 段这一版没带上(一版最多 "
+                          f"{store.CONTEXT_PARTS_MAX} 段、{store.CONTEXT_MATERIALS_MAX_CHARS} 字): 新卡不会再用到它们。"
+                          "里面有还要用的(比如客户的禁用说法), 挑出来和这次的资料并成一份再存。")
+    except store.ContextInputError as exc:
+        print(f"没存: {exc}")
+        return 1
+    except store.ContextBusy as exc:
+        print(f"没存: {exc}")
+        return 1
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    print(f"最后一段进来 {store.CONTEXT_DEBOUNCE_SEC} 秒之后, 三省六部的 worker 会把这一版整理成卡(几分钟); "
+          "context-show 看, context-list 看状态。")
+    return 0
+
+
+def _context_show(core, sb, args) -> int:
+    from . import context, store
+    try:
+        row = store.context_row(sb, args.project, args.version, with_materials=True)
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    materials = row.pop("materials", None) if row else None     # 只拿来核出处(同简报), 不打印
+    if row is None:
+        print("没有这一版。" if args.version is not None else "这个项目还没有整理好的背景卡(context-list 看各版状态)。")
+        return 1
+    card = row.get("card")
+    d = context.describe(card) if card is not None else {"valid": False}
+    print(f"v{row.get('version')}  {row.get('status')}  品类 {d.get('category') or '-'}({d.get('basis') or '-'})"
+          f"  事实 {d.get('facts', 0)}  红线 {d.get('red_lines', 0)}  方向 {d.get('directions', 0)}"
+          f"  资料没写的 {d.get('gaps', 0)}  整理好 {row.get('ready_at') or '-'}")
+    if card is None:
+        print(f"还没有卡(失败类别: {row.get('error_class') or '-'})")
+        return 0
+    if args.json:
+        _print(card)
+    problems = context.validate(card, materials=materials)
+    if problems:
+        print("⚠️ 这张卡不合格, 简报里不会带它(fail closed): " + ", ".join(problems[:20]))
+    else:
+        text = context.render(card, args.level, version=row.get("version"), built_at=row.get("ready_at"),
+                              materials=materials)
+        print(f"\n── {args.level} 版({len(text or '')} 字, 上限 {context.CAPS[args.level]}) ──\n{text}")
+    for key in ("review", "run"):
+        if row.get(key):
+            print(f"\n{key}: " + json.dumps(row[key], ensure_ascii=False, default=str))
+    return 0
+
+
+def _context_list(core, sb, args) -> int:
+    from . import context, store
+    try:
+        rows = store.list_contexts(sb, args.project, limit=args.limit)
+        counts = store.context_counts(sb) if not args.project else None
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    if counts:
+        print("各状态: " + "  ".join(f"{k} {v}" for k, v in counts["by_status"].items())
+              + f"  有整理好的卡的项目 {counts['projects_ready']} 个")
+    for r in rows:
+        d = context.describe(r.get("card")) if r.get("card") is not None else {}
+        parts = r.get("parts") if isinstance(r.get("parts"), list) else []
+        chars = sum(int(p.get("chars") or 0) for p in parts if isinstance(p, dict))
+        cat = d.get("category") or "-"
+        print(f"{r.get('project_id')}  v{r.get('version')}  {r.get('status'):8s}  品类 {cat}({d.get('basis') or '-'})"
+              f"{'' if d.get('valid', True) else ' 卡不合格'}  {len(parts)} 段 {chars} 字"
+              f"  建于 {str(r.get('created_at') or '')[:16]}  {r.get('error_class') or ''}".rstrip())
+    if not rows:
+        print("还没有任何一版。")
+    return 0
+
+
+def _context_retire(core, sb, args) -> int:
+    from . import store
+    try:
+        out = store.retire_context(sb, args.project, args.version)
+    except Exception as exc:                            # noqa: BLE001
+        if store.context_table_missing(exc):
+            print("表还没建: 先在 SQL Editor 跑 migrations/024_project_context.sql")
+            return 1
+        raise
+    if out is None:
+        print(f"没退: v{args.version} 不存在、已经退掉了, 或者刚被改了状态(context-list 看一眼)。")
+        return 1
+    print(f"v{out['version']} 退掉了(原来是 {out['was']})。简报最多十分钟后改用上一版整理好的卡(没有就不带卡)。")
     return 0
 
 
@@ -1250,10 +1543,33 @@ def main(argv: list[str] | None = None) -> int:
 
     # 经验卡的曝光读数(2026-11-15): 运维命令, 只读, 同 draw-report 不要 --user。
     p = sub.add_parser("lesson-exposure",
-                       help="每张经验卡 / 每条规律被几批稿子看到过、那几批发出去几篇、几篇起量(只读, 只有计数; 是曝光不是归因)")
+                       help="每张经验卡 / 每条规律被几批稿子看到过、那几批发出去几篇、几篇起量, 末尾一段 W-62 两组"
+                            "(只读, 只有计数; 是曝光不是归因)")
     p.add_argument("--days", type=int, default=90)
+    p.add_argument("--since", default=None, help="W-62 周报的窗口开头, 北京日 YYYY-MM-DD(含); 给了就不看 --days")
+    p.add_argument("--until", default=None, help="窗口结尾, 北京日 YYYY-MM-DD(含); 不给是今天")
     p.add_argument("--project", default=None, help="只看这一个写作台项目(uuid); 不给就全部")
+    p.add_argument("--stages", default=None,
+                   help='12-14 那一份项目阶段名单(本地 JSON: {"base": [...], "own": [...]}, 项目 id 或前 8 位); '
+                        "给了才按阶段分层")
     p.add_argument("--json", action="store_true")
+
+    # 项目背景卡(migrations/024, §3.47): 运维命令, 同 delivery-format 不要 --user。资料只从本地文件读, 文件不许在 git 工作树里
+    p = sub.add_parser("context-submit", help="存一份资料成项目背景卡的一版, 等三省六部整理(只打印段数和字数)")
+    p.add_argument("--project", required=True)
+    p.add_argument("--file", required=True, help="资料: UTF-8 纯文本, 放在任何 git 工作树外面")
+    p.add_argument("--direction-file", default=None, help="策略方向(可选), 同样放在工作树外面")
+    p = sub.add_parser("context-show", help="打印一版背景卡(只打到屏幕上); 不给 --version 是简报现在用的那一版")
+    p.add_argument("--project", required=True)
+    p.add_argument("--version", type=int, default=None)
+    p.add_argument("--level", choices=("full", "compact", "show"), default="show")
+    p.add_argument("--json", action="store_true", help="另外打印卡的 JSON 原样")
+    p = sub.add_parser("context-list", help="背景卡各版的状态、版本、建议的品类(没有资料的字)")
+    p.add_argument("--project", default=None)
+    p.add_argument("--limit", type=int, default=50)
+    p = sub.add_parser("context-retire", help="退掉一版背景卡(简报回到上一版整理好的; 不删)")
+    p.add_argument("--project", required=True)
+    p.add_argument("--version", type=int, required=True)
 
     args = ap.parse_args(argv)
     # 命令行起的都没有 HTTP 调用方: 这期间建的 batch(ingest、每晚 tv-sync 的补录)记成 server_job(clientmark, docs/deskcore.md
@@ -1324,6 +1640,14 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return _draw_report(sb, args)
     if args.cmd == "lesson-exposure":
         return _lesson_exposure(sb, args)
+    if args.cmd == "context-submit":
+        return _context_submit(core, sb, args)
+    if args.cmd == "context-show":
+        return _context_show(core, sb, args)
+    if args.cmd == "context-list":
+        return _context_list(core, sb, args)
+    if args.cmd == "context-retire":
+        return _context_retire(core, sb, args)
     if args.cmd == "projects":
         _print(core.list_projects(sb, user_id=args.user, include_archived=args.include_archived))
     elif args.cmd == "open":

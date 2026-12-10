@@ -297,7 +297,7 @@ def test_a_new_tag_longer_than_twenty_characters_is_refused_but_one_already_in_t
 
 def test_the_tool_has_no_parameter_for_conditional_or_locked():
     params = list(inspect.signature(tools.set_delivery_tags).parameters)
-    assert params == ["project_id", "content", "fixed", "_user_id", "_caller_name"]
+    assert params == ["project_id", "content", "fixed", "_user_id", "_caller_name", "_team_id"]
     core_params = set(inspect.signature(core.set_delivery_tags).parameters)
     assert not core_params & {"conditional", "locked", "layout", "comments"}
 
@@ -675,8 +675,8 @@ def test_the_row_is_read_again_once_the_lock_is_held(monkeypatch):
     c = _client()
     real = core.assert_project_access
 
-    def stale(client, project_id, *, user_id):
-        row = dict(real(client, project_id, user_id=user_id))
+    def stale(client, project_id, *, user_id, team_id=None):
+        row = dict(real(client, project_id, user_id=user_id, team_id=team_id))
         _row(c)["default_params"] = json.dumps({"delivery": dict(TPL, tags=dict(TPL["tags"], content=6)),
                                                 "comment_set": {"brand_max": 0.6}, "archived": True},
                                                ensure_ascii=False)

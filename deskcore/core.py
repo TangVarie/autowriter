@@ -61,7 +61,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import priors, project_now, store, structure, tvlink, viewpage, vocab
+from . import context, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -212,8 +212,24 @@ class RuleInputError(ValueError):
     500 会让模型拿同一个参数一直重试(外部审计 11-02 F06)。"""
 
 
+def _effective_team(user_id: str | None, team_id: str | None = None) -> str | None:
+    """团队身份 UUID: 显式给了 team_id 用它(多写手团队模式), 否则退回 user_id(兼容单人/旧配置)。"""
+    tid = team_id.strip() if isinstance(team_id, str) and team_id.strip() else None
+    return tid or user_id
+
+
+def _is_team_rule_admin(user_id: str | None, team_id: str | None = None,
+                        team_rule_admin: bool | None = None) -> bool:
+    """能否新增 / 修改团队层规则: 显式传了 bool 就按传的; 没传时多写手模式(team_id != user_id)默认 False,
+    兼容单人 / 共号模式(team_id == user_id)默认 True。"""
+    if team_rule_admin is not None:
+        return bool(team_rule_admin)
+    tid = _effective_team(user_id, team_id)
+    return bool(user_id) and str(tid or "") == str(user_id)
+
+
 def assert_project_access(client, project_id: str, *,
-                          user_id: str | None) -> dict:
+                          user_id: str | None, team_id: str | None = None) -> dict:
     """**整套项目归属校验的唯一实现**。通过则返回项目整行。
 
     审计 COR-015: 在此之前 deskcore 对 project_id 【没有任何归属校验】——
@@ -228,6 +244,9 @@ def assert_project_access(client, project_id: str, *,
     共享)。本条指出的不是那个选择本身错, 而是它的代价: 整套隔离就只剩 key 这
     一层, 而 key 这一层有 ROB-003(配错就全开)。产品决策已定 —— **按
     ``projects.owner_id`` 隔离**, 读写两侧都校验。
+    W-76(2026-12-09): 多写手模式下每人持有独立个人 ``user_id`` 和共享的 ``team_id``
+    (= ``projects.owner_id``), 项目归属按 ``team_id``(未传时退回 ``user_id``) 校验,
+    同时仍然要求 ``user_id`` 非空(个人层资产严格按 ``user_id`` 隔离)。
 
     ── 为什么收敛成一个函数 ──────────────────────────────────────────
     归属口径是**产品决策**, 会变(今天按 owner, 明天可能按团队成员表)。散在十
@@ -258,8 +277,9 @@ def assert_project_access(client, project_id: str, *,
 
     # ↓↓↓ 换归属模型时【只改这三行】↓↓↓
     owner = project.get("owner_id")
-    if str(owner or "") != str(user_id):
-        # 按 projects.owner_id 隔离: 项目规则在同一 owner 的项目之间共享, 跨 owner 不共享。原来的报错以「project_id 是不是
+    effective_team = _effective_team(user_id, team_id)
+    if str(owner or "") != str(effective_team):
+        # 按 projects.owner_id 隔离: 项目规则在同一团队(owner_id)的项目之间共享, 跨团队不共享。原来的报错以「project_id 是不是
         # 传错了?」结尾 —— 那是叫模型换个 id 试, 协议禁止这件事(2026-10-30 复审)。
         raise PermissionError(
             f"project {project_id} 不属于当前调用者, 拒绝访问。{PROJECT_REFUSED_NEXT}")
@@ -400,6 +420,53 @@ def _annotate_direction_rules(rules: list[dict]) -> tuple[list[dict], int]:
         else:
             out.append(r)
     return out, n
+
+
+# ── 一批带哪几条软规则(简报和「本项目的规定」那一页共用这一处, 2026-12-09) ───────────────────────────────────
+# hard 全量保留(合规, 不能因为"跟本次不相关"就丢)。soft 要过一遍 autowriter 生产路径同样的两道(app.py:1096/3150 +
+# db.get_confirmed_memories 的 cap_per_scope), 否则 P1 会被历史偏好堆爆:
+#   · deskcore 的规则是【团队共享】的 —— 池子比 autowriter 单人视角大得多, 这一层不做, 二十条互相打架的旧偏好会一起进 P1,
+#     模型只能写出四不像;
+#   · 排序用 db._rank_memories_for_injection: 7 天内的新规则永远不被老的高频规则挤掉("我刚说过 → 立刻生效"), 这是
+#     工作台"规则不忘"的一部分。
+# 方向档闸(产品向 / 流量向)排在相关性过滤【前面】。相关性靠 embedding, 而库里绝大多数规则还没有向量 ——
+# filter_soft_by_relevance 对无向量的一律放行。也就是说今天相关性这一层几乎拦不住东西, 方向闸是真正在起作用的那道。
+# ⚠️ 顺序是 方向闸 → 相关性 → 排序封顶, 三者都在 cap 之前。别把相关性挪到 cap 后面: 那样 cap 先按"新 + 高频"挑满,
+# 相关性再从里面删, 最后注入的会【少于上限】, 而池子里本来还有相关的排在后面没能补上。
+# 规定页(rules_page_data)算「下一批会不会带上」直接调 select_soft_rules: 两处不各写一份, 页面上说的和写稿时真带的不会对不上。
+def soft_rule_cap() -> int:
+    """软规则每类(通用 / 本项目)最多带几条: config.MAX_INJECTED_MEMORIES_PER_SCOPE(默认 18)。"""
+    return int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 12) or 12)
+
+
+def _cap_soft_rules(rules: list[dict], cap: int) -> list[dict]:
+    """分两类(scope 是 global 的一类, 其余一类)各按 db._rank_memories_for_injection 排、各留 ``cap`` 条。"""
+    by_scope: dict[str, list[dict]] = {"global": [], "project": []}
+    for m in rules:
+        by_scope["global" if m.get("scope") == "global" else "project"].append(m)
+    return (db._rank_memories_for_injection(by_scope["global"], cap)
+            + db._rank_memories_for_injection(by_scope["project"], cap))
+
+
+def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", cap: int | None = None,
+                      report_sink: dict | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+    """一批写稿带哪几条软规则: 方向闸 → 相关性(``soft_ctx`` 空着就不过) → 每类封顶。回 ``(带的, 另一个方向那一截带的,
+    方向闸挡掉的全部)``。
+
+    方向闸挡掉的那些(另一个方向的; 贴型, 复审 2026-11-03)卡上标了那一族贴型的稿照查, 简报里另起一截给模型看
+    (OTHER_DIRECTION_BLOCK): 它们过同一道相关性、同样封顶, 但和上面那一份分开数 —— 上面那一份带哪几条一条不变。"""
+    kept_soft, dropped = filter_by_applicability(soft, direction)
+    other = list(dropped)
+    if soft_ctx:
+        if other:
+            # 相关性逐条判(门槛), 合在一起调一次只为少算一次上下文向量; 上面那一份留下哪几条和单独调一模一样
+            kept = {id(m) for m in memory.filter_soft_by_relevance(kept_soft + other, soft_ctx, report_sink=report_sink)}
+            kept_soft = [m for m in kept_soft if id(m) in kept]
+            other = [m for m in other if id(m) in kept]
+        else:
+            kept_soft = memory.filter_soft_by_relevance(kept_soft, soft_ctx, report_sink=report_sink)
+    cap = soft_rule_cap() if cap is None else cap
+    return _cap_soft_rules(kept_soft, cap), (_cap_soft_rules(other, cap) if other else []), dropped
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -544,22 +611,403 @@ def _patterns_usage_for(project_id, user_id, k: int) -> str:
     return validated_patterns_usage(k, _daily_rotation_seed(project_id, user_id, purpose="patterns"))
 
 
+# ── 项目背景卡(2026-12-01 owner 定, D-193; docs/deskcore.md §3.47; 卡的格式和渲染在 deskcore/context.py) ────────────
+# 团队贴的资料由三省六部的 worker 整理成这个项目自己的背景卡, 一版一行存在 project_context(migrations/024)。这里只读:
+#   · 简报: stable = 注入防护那句 + 项目原来的 system_prompt(写作台的项目都是空的) + 渲染好的卡。项目自己的规则 ≥ 10 条用
+#     精简版(context.level_for); 不到 10 条先放 full, open_project 的回包拼完之后按线上的样子量一次, 放了 full 回包太长就
+#     换成精简版(fit_context_card, 见那里)。counts.context = {status, v, level}; 没有任何一版(或表还没建)就不带这个键,
+#     简报和以前一个字节都不差。卡不合格(context.validate 报问题; 出处要是那一版资料里的原文)不渲染(fail closed), status
+#     记 invalid。校验从不抛: 一张怪卡只会被判不合格, 不会让 open_project 挂掉;
+#   · 馆员: 项目原来的 system_prompt 空着、有一版合格的卡、品类不是「其他」时, brief 里空着的 system_prompt 那一格填一行
+#     词表里的词(context.librarian_line, 「品类：教育；人群：学生党」), TV 的 _affinity 认得出品类和人群词; 卡上的事实、
+#     调性、资料原文一个字都不出去(馆员那一路经海外的中转站)。2027-02-08 之前只给没接 TV 的项目(tv_project_map 里一行都
+#     没有): 接了 TV 的项目在 W-62 两组里比, 它们发给馆员的 brief 在窗口里不能变(D-188 补);
+#   · 这一行在借卡那一层(_borrow_for_brief_bounded)定一次, 填进发给馆员的那份项目行(_borrow_request 和选卡线程用的是同一份):
+#     接没接 TV 用的就是那一层定组的那个答案(_project_mapped, W-62 那份备忘, 读也在那一层的等待里) —— W-62 开关开着时
+#     认不出(读挂了 / 到点了)就照单双号定组, 这一行也就不给, 后台那一读后来落进备忘也不改这一次(复审 r2 12-01: 原来这一行
+#     另看一次备忘, 到点之后才落进来的答案会让按单双号定了组的项目照样拿到这一行)。W-62 开关关着时不定组: open_project 那一次
+#     只在这一行给得出来时才读接没接(同一个限时的读, 算在借卡那一份等待里; 原来是在借卡之前另读, 最多 1 秒、不算在那一份
+#     里), borrow_lessons 只看备忘。卡的状态这一层不读: 用 12 小时里最近读到的那份(同一场 open_project 简报那一步读的);
+#     borrow_lessons **一次库都不为卡读**(复审 12-01)。所以 open_project 和接着那次 borrow_lessons 发给馆员的 brief 一样
+#     (缓存键、并到同一次选卡的键都不变); 进程重启过、或者 W-62 的开关关着又过了 10 分钟, borrow_lessons 那一次就不带这一行;
+#   · 存档那一行指标里记这一场简报里的卡是哪一版、哪一档(_commit_side_meta 的 context 块), 只有版本号和档位; 最近那次
+#     简报没带卡(退掉了、不合格了、开关关了)就清掉, 不拿旧的充数;
+#   · 两个开关: DESKCORE_CONTEXT_CARD(**默认关**, 12-02 定: 影子试跑期间三省六部照样整理、负责人先过目, 卡不进简报;
+#     =1 才带, 关着时和这一节之前一字不差; 存资料不受它管), DESKCORE_CONTEXT_LIBRARIAN(**默认关**,
+#     =1 才给馆员那一行): 那一行会让同品类的卡多借一些, 前提是成熟度计划 #4(别的客户的卡只给结构, D-191)已经在 TV 上线 ——
+#     TV 那边的事写作台看不见, 所以默认关着, 负责人确认 #4 上线了再打开。
+#   · 写作台一次模型都不调, 这里也不。读挂了只记异常类型, 简报照给。
+CONTEXT_CARD_ENV = "DESKCORE_CONTEXT_CARD"
+CONTEXT_LIBRARIAN_ENV = "DESKCORE_CONTEXT_LIBRARIAN"
+CONTEXT_MEMO_TTL_SEC = 600.0
+CONTEXT_SHOWN_TTL_SEC = 12 * 3600.0
+CONTEXT_LINE_TTL_SEC = 12 * 3600.0          # borrow_lessons 那一次用多久以前读到的卡(同一场 open_project 读的那份)
+# 这一天(北京日)之前, 给馆员的那一行只给没接 TV 的项目(W-62 的窗口到 2027-02-07, D-188)
+CONTEXT_LIBRARIAN_ALL_FROM = "2027-02-08"
+_ctx_memo: dict[str, tuple[float, dict | None]] = {}          # 写作台项目 id → (读到的时刻 monotonic, 卡的状态 | None)
+_ctx_shown: dict[str, tuple[float, dict]] = {}                # 写作台项目 id → (时刻, {v, level}): 最近那次简报里的卡
+_ctx_lock = threading.Lock()
+_ctx_missing_warned = {"warned": False}
+
+
+def _switch_on(name: str, default: str = "1") -> bool:
+    return (os.environ.get(name) or default).strip().lower() not in ("0", "false", "off", "no")
+
+
+def context_card_on() -> bool:
+    """卡进简报的开关, **默认关**(12-02): 影子试跑期间卡照样整理、负责人先过目, 设 =1 部署一次才进简报。"""
+    return _switch_on(CONTEXT_CARD_ENV, "0")
+
+
+def context_librarian_on() -> bool:
+    """给馆员那一行的开关, **默认关**(见上面那段: 前提是 TV 的成熟度计划 #4(别的客户的卡只给结构, D-191)已经上线)。"""
+    return _switch_on(CONTEXT_LIBRARIAN_ENV, "0")
+
+
+def _ctx_state_of(cur: dict, pid: str) -> dict | None:
+    ready, opened, failed = cur.get("ready"), cur.get("open"), cur.get("failed")
+    if ready is not None:
+        card = ready.get("card")
+        # 出处要是这一版资料里的原文(materials 只在这里用, 不进备忘、不进日志)
+        problems = context.validate(card, materials=ready.get("materials"))
+        status = "invalid" if problems else "ready"
+        if problems:
+            logger.warning("project context v%s is invalid, not rendered (project=%s): %s", ready.get("version"), pid,
+                           ",".join(problems[:8]))
+        return {"status": status, "v": ready.get("version"), "card": None if problems else card,
+                "ready_at": ready.get("ready_at"), "open": (opened or {}).get("status")}
+    if opened is not None:
+        return {"status": opened.get("status"), "v": None, "card": None, "open": opened.get("status")}
+    if failed is not None:
+        return {"status": "failed", "v": None, "card": None}
+    return None
+
+
+def _ctx_read(client, pid: str) -> dict | None:
+    """读一次库: 这个项目现在的卡是什么状态。None = 一版都没有(或者表还没建)。读挂了回 ``{"status": "unavailable"}``。
+    **不抛**: 读回来的东西怎么都理不清, 就当这一版不合格(invalid), 不让它把简报弄挂。"""
+    try:
+        cur = store.current_context(client, pid)
+    except Exception as exc:                            # noqa: BLE001 — 卡是附加的, 读不到简报照给
+        if store.context_table_missing(exc):
+            if not _ctx_missing_warned["warned"]:
+                _ctx_missing_warned["warned"] = True
+                logger.warning("project_context 表还没建(migrations/024_project_context.sql 没跑): 简报不带项目背景卡, "
+                               "和以前一样; 跑了之后最多十分钟自动用上")
+            return None
+        logger.warning("project context read failed (project=%s): %s", pid, type(exc).__name__)
+        return {"status": "unavailable"}
+    try:
+        return _ctx_state_of(cur, pid)
+    except Exception as exc:                            # noqa: BLE001 — 见 docstring
+        logger.warning("project context row unusable, treated as invalid (project=%s): %s", pid, type(exc).__name__)
+        return {"status": "invalid", "v": None, "card": None}
+
+
+def _ctx_state(client, project_id) -> dict | None:
+    """这个项目卡的状态(进程里记 CONTEXT_MEMO_TTL_SEC)。读挂了(unavailable)不记, 下一次再读。"""
+    pid = str(project_id or "").strip()
+    if not pid:
+        return None
+    now = time.monotonic()
+    with _ctx_lock:
+        hit = _ctx_memo.get(pid)
+        if hit is not None and now - hit[0] < CONTEXT_MEMO_TTL_SEC:
+            return hit[1]
+    state = _ctx_read(client, pid)
+    if state is None or state.get("status") != "unavailable":
+        with _ctx_lock:
+            _ctx_memo[pid] = (time.monotonic(), state)
+    return state
+
+
+def _ctx_brief_block(client, project: dict, project_rule_count: int) -> tuple[str, dict | None]:
+    """简报里那段卡和 counts.context。(渲染好的卡 | "", counts.context | None)。开关关着 / 一版都没有 → ("", None)。
+    顺手记下(或清掉)这一场简报带的是哪一版、哪一档, 给存档那一行指标(_ctx_meta)。"""
+    pid = str(project.get("id") or "")
+    text, counts = "", None
+    state = _ctx_state(client, pid) if context_card_on() else None
+    if state:
+        level = context.level_for(project_rule_count)
+        if state.get("status") == "ready":
+            text = context.render(state.get("card"), level, version=state.get("v"),
+                                  built_at=state.get("ready_at")) or ""
+        counts = {"status": state.get("status"), "v": state.get("v"), "level": level if text else None}
+    with _ctx_lock:
+        if text:
+            _ctx_shown[pid] = (time.monotonic(), {"v": state.get("v"), "level": counts["level"]})
+        else:
+            _ctx_shown.pop(pid, None)                   # 这一场没带卡: 存档指标里不能还挂着上一场的
+    return text, counts
+
+
+def _ctx_meta(project_id) -> dict | None:
+    """存档那一行指标里的 context 块: 这个项目 12 小时里最近那次简报里带的卡 {v, level}。最近那次没带卡 / 没开过 /
+    进程重启过 → None。"""
+    with _ctx_lock:
+        hit = _ctx_shown.get(str(project_id or ""))
+    if hit is None or time.monotonic() - hit[0] > CONTEXT_SHOWN_TTL_SEC:
+        return None
+    return dict(hit[1])
+
+
+def _ctx_line_wanted(project: dict) -> bool:
+    return (context_card_on() and context_librarian_on()
+            and not (project.get("system_prompt") or "").strip() and bool(project.get("id")))
+
+
+def _ctx_unmapped_only(now: datetime | None = None) -> bool:
+    """今天(北京日)是不是还在「只给没接 TV 的项目」那一段(CONTEXT_LIBRARIAN_ALL_FROM 之前)。"""
+    return (now or _utcnow()).astimezone(_CN_TZ).date().isoformat() < CONTEXT_LIBRARIAN_ALL_FROM
+
+
+def _ctx_memo_card(pid: str, max_age: float) -> dict | None:
+    """备忘里这个项目卡的状态(不读库); 比 ``max_age`` 秒还旧的不算。"""
+    with _ctx_lock:
+        hit = _ctx_memo.get(pid)
+    if hit is None or time.monotonic() - hit[0] >= max_age:
+        return None
+    return hit[1]
+
+
+def _ctx_line_card(project: dict) -> dict | None:
+    """馆员那一行给得出来时, 这一行要用的卡的状态(备忘里 CONTEXT_LINE_TTL_SEC 以内读到的、合格的、品类不是「其他」的);
+    给不出 → None。不读库。"""
+    if not _ctx_line_wanted(project):
+        return None
+    state = _ctx_memo_card(str(project.get("id")), CONTEXT_LINE_TTL_SEC)
+    if not state or state.get("status") != "ready" or context.librarian_line(state.get("card")) is None:
+        return None
+    return state
+
+
+def _ctx_line_needs_mapping(project: dict, now: datetime | None = None) -> bool:
+    """W-62 开关关着时, open_project 借卡那一层要不要为馆员那一行读一次接没接 TV: 这一行给得出来、还在「只给没接 TV 的」
+    那一段。**不抛**(出了意外就是不读, 那一行也就不给)。"""
+    try:
+        return _ctx_unmapped_only(now) and _ctx_line_card(project) is not None
+    except Exception as exc:                            # noqa: BLE001 — 只是少那一行
+        logger.debug("context line mapping check skipped (%s)", type(exc).__name__)
+        return False
+
+
+def _ctx_mapping_from_memo(project_id) -> bool | None:
+    """W-62 那份备忘(_project_tv_ids_memo)里这个项目接没接 TV: 接了 True、一行都没有 False、没有 / 过期了 None。
+    不读库, 也不投后台那一读(borrow_lessons 在 W-62 开关关着时用; 见上面那段)。"""
+    pid = str(project_id or "").strip()
+    with _project_tv_ids_lock:
+        hit = _project_tv_ids_memo.get(pid)
+    if hit is None or time.monotonic() - hit[0] >= _PROJECT_TV_IDS_TTL_SEC:
+        return None
+    return bool(hit[1])
+
+
+def _ctx_librarian_line(project: dict, *, mapped: bool | None, now: datetime | None = None) -> str | None:
+    """发给馆员的那一行(见上面那段)。不碰库: 卡用 CONTEXT_LINE_TTL_SEC 里最近读到的那份。还在「只给没接 TV 的」那一段时
+    (``now`` 是借卡那一层定组的那一刻), 只在 ``mapped`` 是 False 时给 —— ``mapped`` 是借卡那一层拿到的答案(W-62 开关开着时
+    就是定组用的那一个); 接了 TV(True)、不知道(None)都不给。**不抛**。"""
+    try:
+        state = _ctx_line_card(project)
+        if state is None:
+            return None
+        if _ctx_unmapped_only(now) and mapped is not False:
+            return None                                 # 不知道 / 接了 TV: 不给
+        return context.librarian_line(state.get("card"))
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("context librarian line skipped (%s)", type(exc).__name__)
+        return None
+
+
+# open_project 回包放不放得下 full 卡(复审 r2 12-01)。卡用哪一档原来只看项目规则有几条(≥ 10 条用精简版), 可规则少的新项目
+# 回包并不短: 借到的经验卡一张就上千字, 生产里一个一条规则都没有的项目头一天的 open_project 回包就有 7.5k~8.7k 字(calllog 的
+# 紧凑 JSON), 再加一张 full 卡(约 1.2k)就过了 DSH 的 8192 —— DSH 只留头 4096 + 尾 1024, 中间那一段(p1、正反案例、中间
+# 几张经验卡)写手模型整段看不见。所以 open_project 的回包拼完之后(tools 层: edit_digest / skill_update / desk_first 都加上了)
+# 按线上的样子量一次: FastMCP 把工具结果写成 indent=2 的 JSON(mcp 的 func_metadata 用 pydantic_core.to_json(..., indent=2)),
+# 比 calllog 量的紧凑 JSON 长约 6%。带的是 full 卡、量出来超过 CONTEXT_FULL_REPLY_MAX 就换成精简版(≤ 500 字, 必带的
+# 是品类人群、前 5 条事实和全部红线)。7800 和 DISTILL_RESULT_BUDGET_CHARS 同一个账: 8192 留 392 字给 FastMCP 的外壳和
+# 量法的细差(json.dumps 和 pydantic 的)。精简版不再往下换: 不带卡的回包本来就过了 8192 的, 卡在头 4096 里照样看得见。
+CONTEXT_FULL_REPLY_MAX = 7800
+
+
+def _reply_wire_chars(out) -> int | None:
+    """回包按线上的样子(indent=2 的 JSON, 非 ASCII 原样)有多少字。量不出来回 None。"""
+    try:
+        return len(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def fit_context_card(out):
+    """open_project 的回包拼完之后调(tools 层, 见 CONTEXT_FULL_REPLY_MAX 那段): 简报里带的是 full 卡、整个回包按线上的样子量
+    超过 CONTEXT_FULL_REPLY_MAX, 就把 stable 末尾那段卡换成精简版, counts.context.level 和存档那一行指标(_ctx_shown)跟着改成
+    compact。卡从进程里的备忘重新渲染(简报那一步读的那份); 备忘里的已经不是这一版(并发的另一次刚读到新的一版)、渲染出来和
+    stable 末尾对不上, 就不换。别的情形(没带卡、带的是精简版、量得下、量不出来)原样回。**不抛**: 出了意外就是不换。"""
+    try:
+        counts = out.get("counts") if isinstance(out, dict) else None
+        ctx = counts.get("context") if isinstance(counts, dict) else None
+        if not isinstance(ctx, dict) or ctx.get("status") != "ready" or ctx.get("level") != context.FULL:
+            return out
+        size = _reply_wire_chars(out)
+        if size is None or size <= CONTEXT_FULL_REPLY_MAX:
+            return out
+        pid = str(out.get("project_id") or "").strip()
+        state = _ctx_memo_card(pid, CONTEXT_LINE_TTL_SEC)
+        if not state or state.get("status") != "ready" or state.get("v") != ctx.get("v"):
+            logger.info("context card kept full: memo moved on (project=%s reply=%d)", pid, size)
+            return out
+        kw = {"version": state.get("v"), "built_at": state.get("ready_at")}
+        full = context.render(state.get("card"), context.FULL, **kw)
+        compact = context.render(state.get("card"), context.COMPACT, **kw)
+        stable = out.get("stable")
+        if not (full and compact and isinstance(stable, str) and stable.endswith(full)):
+            logger.info("context card kept full: stable does not end with it (project=%s reply=%d)", pid, size)
+            return out
+        out["stable"] = stable[:len(stable) - len(full)] + compact
+        ctx["level"] = context.COMPACT
+        with _ctx_lock:
+            hit = _ctx_shown.get(pid)
+            if hit is not None and hit[1].get("v") == ctx.get("v"):
+                _ctx_shown[pid] = (hit[0], {**hit[1], "level": context.COMPACT})
+        logger.info("context card compacted to fit the reply (project=%s v=%s reply=%d>%d)", pid, ctx.get("v"), size,
+                    CONTEXT_FULL_REPLY_MAX)
+    except Exception as exc:                            # noqa: BLE001 — 换不了就照 full 给, 不能碰简报
+        logger.debug("context card fit skipped (%s)", type(exc).__name__)
+    return out
+
+
+# project_context 工具(§3.47)回给写手模型的几句。资料原文从不进回包和日志。
+CONTEXT_STORED_NOTE = "资料收到{n}字，背景卡几分钟后整理好，以后打开这个项目会带上；这一场照你贴的资料写。"
+CONTEXT_DUPLICATE_NOTE = "这一段之前已经收到过了（在第{v}版里），不用再贴；这一场照你贴的资料写。"
+CONTEXT_NOT_STORED_NOTE = "资料这次没存上（{why}），这一场照你贴的资料写，不影响写稿；{then}"
+CONTEXT_READ_NOTES = {
+    "none": ("这个项目还没有背景卡。用户手上有这个项目的 brief、产品资料或策略方向的话，原样贴进来交给 project_context"
+             "（带 materials）；没有就照常写。"),
+    "pending": "资料收到了，背景卡还在排队整理（一般几分钟）；这一场照用户贴的资料写。",
+    "building": "资料收到了，背景卡正在整理（一般几分钟）；这一场照用户贴的资料写。",
+    "ready": ("这是写作台对这个项目知道的（背景卡第{v}版）。用户问起就把 card 原样给他看；哪里不对请他说清楚：以后都要守的"
+              "记成规则（record_rule），资料本身变了就把新资料原样交给 project_context。"),
+    "failed": "背景卡这次没整理成（已记下，负责人会看）；照常写，用户手上的资料照样可以贴进来。",
+    "invalid": "背景卡这一版没通过检查，简报里不带它（已记下，负责人会看）；照常写。",
+    "unavailable": "这次读不到背景卡（已记下）；照常写。",
+}
+CONTEXT_UPDATING_TAIL = "新的一版正在整理，整理好之后以新的为准。"
+# 新开的一版放不下上一版的全部资料, 丢了最早带过来的几段(store.insert_context_part 的 dropped; 复审 12-01: 原来不说)
+CONTEXT_DROPPED_TAIL = ("另外：一版最多 4 段、40000 字，上一版资料里最早的 {n} 段这一版没带上，新卡不会再用到它们。"
+                        "里面有以后都要守的（比如客户的禁用说法），请用户点出来记成规则（record_rule）；还要用的资料让用户挑出来再贴一次。")
+# 只给了策略方向、没有资料(复审 12-01: 原来走成「读卡」, 方向悄悄丢了): 方向本身就是用户给的原文, 当一段资料存, 同时记进 direction
+CONTEXT_DIRECTION_ONLY_NOTE = "策略方向收到{n}字，背景卡几分钟后按它重新整理，以后打开这个项目会带上；这一场照用户说的方向写。"
+# 同一份资料带着新的策略方向再交一次(复审 r2 12-01: 原来回「不用再贴」, 方向悄悄丢了): 资料不再存, 方向记下(store 回执的
+# new_direction)
+CONTEXT_DUPLICATE_DIRECTION_NOTE = ("这一段资料之前已经收到过了，不用再贴；这次给的策略方向（{n}字）记下了，背景卡几分钟后按它重新整理，"
+                                    "以后打开这个项目会带上；这一场照用户说的方向写。")
+# 卡进简报的开关还关着(影子试跑, 12-02): 资料照存, 回给写手的那句话照实说卡要过一阵才带
+CONTEXT_TRIAL_TAIL = "（背景卡还在试运行：整理好之后负责人先过目，过一阵才会带进简报。）"
+
+
+def project_context(client, project_id: str, *, materials: str = "", direction: str = "",
+                    user_id: str | None = None, team_id: str | None = None) -> dict:
+    """project_context 工具的身体(§3.47)。带 ``materials``: 存一段资料(store.insert_context_part), 回收到几个字、第几段、
+    状态和一句给写手的话(为了放下这一段丢了上一版最早的几段时, 多一个 ``dropped_parts`` 并在那句话里说清楚); 只带
+    ``direction``: 方向本身当一段资料存、同时记进 direction(不悄悄丢); 资料是重复的、方向是新的: 资料不再存, 方向记下
+    (status queued, ``duplicate`` 和 ``direction_chars``; 复审 r2 12-01); 都不带: 读这个项目现在的卡(不走备忘, 现读), 回状态、
+    版本、给人看的全文(show ≤ 4000 字)和资料没写的那几样。归属照常校验。资料原文只进库; 回包和日志里只有数。
+
+    异常: ``store.ContextInputError`` 原样上抛(工具层映成 400)。存不上的两种 —— 表还没建、同一个项目几次撞上 —— 回
+    ``status: not_stored`` 并说清楚(写手照常写); 别的故障照常抛。"""
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    pid = project.get("id") or project_id
+    text = (materials or "").strip()
+    direction_only = not text and bool((direction or "").strip())
+    if direction_only:
+        text = direction.strip()                        # 只给了方向: 它也是用户的原文, 当一段资料存(见常量那段)
+    if text:
+        try:
+            r = store.insert_context_part(client, pid, text, direction=direction or "", source="tool",
+                                          hints=priors.context_category_hint(project))
+        except store.ContextBusy:
+            return {"status": "not_stored", "received_chars": len(text),
+                    "note": CONTEXT_NOT_STORED_NOTE.format(why="同一个项目这会儿有几次在存", then="过一会儿原样再交一次")}
+        except store.ContextInputError:
+            raise
+        except Exception as exc:                        # noqa: BLE001
+            if not store.context_table_missing(exc):
+                raise
+            logger.warning("project_context: 表还没建(migrations/024 没跑), 这段资料没存 (project=%s chars=%d)",
+                           pid, len(text))
+            return {"status": "not_stored", "received_chars": len(text),
+                    "note": CONTEXT_NOT_STORED_NOTE.format(why="写作台这边还没准备好", then="已记下，不用重试")}
+        if r.get("duplicate") and not r.get("new_direction"):
+            return {"status": "duplicate", "duplicate": True, "received_chars": r["received_chars"],
+                    "version": r.get("version"), "note": CONTEXT_DUPLICATE_NOTE.format(v=r.get("version"))}
+        if r.get("new_direction"):
+            note = CONTEXT_DUPLICATE_DIRECTION_NOTE.format(n=len(direction.strip()))
+        else:
+            note = (CONTEXT_DIRECTION_ONLY_NOTE if direction_only else CONTEXT_STORED_NOTE).format(n=r["received_chars"])
+        out = {"status": "queued", "received_chars": r["received_chars"], "part": r["part"], "version": r.get("version"),
+               "note": note}
+        if r.get("new_direction"):
+            out["duplicate"] = True                     # 资料是重复的(没再存), 存下的是方向
+            out["direction_chars"] = len(direction.strip())
+        if r.get("dropped"):
+            out["dropped_parts"] = r["dropped"]
+            out["note"] += CONTEXT_DROPPED_TAIL.format(n=r["dropped"])
+        if not context_card_on():
+            out["note"] += CONTEXT_TRIAL_TAIL
+        return out
+
+    try:
+        cur = store.current_context(client, pid)
+    except Exception as exc:                            # noqa: BLE001 — 读卡是附加的
+        logger.warning("project_context read failed (project=%s): %s", pid, type(exc).__name__)
+        return {"status": "unavailable", "version": None, "card": None, "gaps": [],
+                "note": CONTEXT_READ_NOTES["unavailable"]}
+    ready, opened, failed = cur.get("ready"), cur.get("open"), cur.get("failed")
+    out: dict = {"status": "none", "version": None, "card": None, "gaps": []}
+    if ready is not None:
+        card = ready.get("card")
+        out["version"] = ready.get("version")
+        # 和简报同一个口径: 出处要是这一版资料里的原文; 校验和渲染都不抛, 怪卡就是 invalid
+        shown = context.render(card, context.SHOW, version=ready.get("version"), built_at=ready.get("ready_at"),
+                               materials=ready.get("materials"))
+        if shown:
+            out["status"] = "ready"
+            out["card"] = shown
+            out["gaps"] = [g for g in (card.get("gaps") or []) if isinstance(g, str)]
+        else:
+            out["status"] = "invalid"
+    elif opened is not None:
+        out["status"] = opened.get("status") or "pending"
+    elif failed is not None:
+        out["status"] = "failed"
+    note = CONTEXT_READ_NOTES.get(out["status"], CONTEXT_READ_NOTES["unavailable"]).format(v=out["version"])
+    if ready is not None and opened is not None:
+        note += CONTEXT_UPDATING_TAIL
+    out["note"] = note
+    return out
+
+
 def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
+                        team_id: str | None = None,
                         brief: dict | None = None) -> dict:
     """一次拿全写作上下文 —— 治「一个项目 5 个提示词要点 5 次」。
 
     分层【直接复用 memory.build_layered_system_prompt】, 只在调用前把
     calibration_notes 拼成「项目共享基线 + 我的个人叠加」两段 —— 这是 deskcore
-    唯一改动的语义(隔离口径: 项目规则团队共享 + 个人风格私有)。
+    唯一改动的语义(隔离口径: 团队层共享 + 个人层私有)。
     """
     brief = brief or {}
     # 整次 open_project 的回包目标从这里算起(OPEN_PROJECT_RESPONSE_BUDGET_SEC): 下面借卡只拿剩下的那段, 见 _brief_borrow_budget
     started = time.monotonic()
+    effective_team = _effective_team(user_id, team_id)
     # 归属校验 + 取项目行一次搞定 —— 这里本来就要 db.get_project, 所以 COR-015
     # 的校验在这条路径上【不多发一次查询】。
-    project = assert_project_access(client, project_id, user_id=user_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
 
-    hard, soft = store.shared_memories(client, project_id, user_id)
+    hard, soft = store.shared_memories(client, project_id, user_id, team_id=effective_team)
+    # 团队硬约束排在个人硬约束前面(不丢不裁, 全部进 P0)
+    hard = sorted(hard, key=lambda m: 0 if store.row_layer(m) == "team" else 1)
+    # 项目背景卡用哪一档看项目自己的规则有几条(硬的软的都算, 过滤和封顶之前): ≥ 10 条用精简版(context.level_for)
+    project_rule_count = sum(1 for m in (hard + soft) if isinstance(m, dict) and m.get("scope") != "global")
     pool = store.labeled_examples(client, project_id, "positive", user_id)
     positives, pos_mode = select_positive_examples(pool, brief, project_id=project_id, user_id=user_id)
     negatives = store.labeled_examples(client, project_id, "negative", user_id)[:MAX_NEGATIVE]
@@ -572,9 +1020,15 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     if shared_calib:
         calib_parts.append(f"[项目共享基线]\n{shared_calib}")
     if my_calib:
-        # 团队共用一个身份(2026-10-30 复审): 这份调校笔记是这个项目上大家共用的, 不是哪位写手私有的
-        calib_parts.append("[调校笔记 —— 从这个项目的手动改稿里提炼, 写这个项目的人共用这一份; 与项目基线冲突时以本节为准]\n"
-                           + my_calib)
+        multi_writer = bool(effective_team and user_id and str(effective_team) != str(user_id))
+        if multi_writer:
+            calib_parts.append(
+                "[个人调校笔记 —— 仅属于当前写手，从你自己的手动改稿里提炼；与团队项目基线冲突时，合规硬约束以团队为准，个人表达以本节为准]\n"
+                + my_calib)
+        else:
+            # 团队共用一个身份(2026-10-30 复审): 这份调校笔记是这个项目上大家共用的, 不是哪位写手私有的
+            calib_parts.append("[调校笔记 —— 从这个项目的手动改稿里提炼, 写这个项目的人共用这一份; 与项目基线冲突时以本节为准]\n"
+                               + my_calib)
     calibration = "\n\n".join(calib_parts)
 
     # 战术后缀: app.py 的队列/快速生成两条路径都调 get_tactic_prompt_suffix 并
@@ -594,15 +1048,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # (get_tactic_prompt_suffix 内部就是它), 口径保持一处。(codex review)
     tactics = proj_module._parse_json_field(project.get("tactics"), []) or []
 
-    # ── soft 规则: 相关性过滤 + 封顶 ────────────────────────────────
-    # hard 全量保留(合规, 不能因为"跟本次不相关"就丢)。soft 要过一遍
-    # autowriter 生产路径同样的两道(app.py:1096/3150 + db.get_confirmed_memories
-    # 的 cap_per_scope), 否则 P1 会被历史偏好堆爆:
-    #   · deskcore 的规则是【团队共享】的 —— 池子比 autowriter 单人视角大得多,
-    #     这一层不做, 二十条互相打架的旧偏好会一起进 P1, 模型只能写出四不像;
-    #   · 排序用 db._rank_memories_for_injection: 7 天内的新规则永远不被老的
-    #     高频规则挤掉("我刚说过 → 立刻生效"), 这是工作台"规则不忘"的一部分。
-    # (codex review round-5 P2)
+    # ── soft 规则: 方向闸 + 相关性过滤 + 封顶(为什么、什么顺序见 select_soft_rules 上面那段); hard 全量保留 ──
     soft_ctx = " ".join(filter(None, [
         brief.get("tactic", ""), brief.get("draft_topic", ""),
         brief.get("key_messages", ""), brief.get("target_audience", ""),
@@ -610,45 +1056,22 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     ])).strip()
     soft_report: dict = {}
     soft_all = len(soft)
-    # ── 方向档闸(产品向 / 流量向) ──────────────────────────────────
-    # 排在相关性过滤【前面】。相关性靠 embedding, 而库里绝大多数规则还没有
-    # 向量 —— filter_soft_by_relevance 对无向量的一律放行。也就是说今天相关性
-    # 这一层几乎拦不住东西, 方向闸是真正在起作用的那道。
-    #
-    # ⚠️ 顺序是 方向闸 → 相关性 → 排序封顶, 三者都在 cap 之前。别把相关性挪到
-    # cap 后面: 那样 cap 先按"新 + 高频"挑满 12 条, 相关性再从里面删, 最后注入
-    # 的会【少于 12 条】, 而池子里本来还有相关的排在第 13 位没能补上。
+    # 方向闸 → 相关性 → 排序封顶: 写在 select_soft_rules 里, 「本项目的规定」那一页算「下一批会不会带上」用的也是它
     direction = detect_direction(project.get("name") or "",
                                  brief.get("tactic") or "")
-    soft, dropped_by_direction = filter_by_applicability(soft, direction)
-    # 贴型(复审 2026-11-03): 挡掉的那些(另一个方向的)卡上标了那一族贴型的稿照查, 简报里另起一截给模型看(OTHER_DIRECTION_BLOCK)。
-    # 它们过同一道相关性、同样封顶, 但和上面那一份分开数 —— 上面那一份注入哪几条一条不变
-    other_dir = list(dropped_by_direction)
-    if soft_ctx:
-        if other_dir:
-            # 相关性逐条判(门槛), 合在一起调一次只为少算一次上下文向量; 上面那一份留下哪几条和单独调一模一样
-            kept = {id(m) for m in memory.filter_soft_by_relevance(soft + other_dir, soft_ctx, report_sink=soft_report)}
-            soft = [m for m in soft if id(m) in kept]
-            other_dir = [m for m in other_dir if id(m) in kept]
-        else:
-            soft = memory.filter_soft_by_relevance(soft, soft_ctx, report_sink=soft_report)
-    soft_cap = int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 12) or 12)
-
-    def _capped(rules: list[dict]) -> list[dict]:
-        by_scope = {"global": [], "project": []}
-        for m in rules:
-            by_scope["global" if m.get("scope") == "global" else "project"].append(m)
-        return (db._rank_memories_for_injection(by_scope["global"], soft_cap)
-                + db._rank_memories_for_injection(by_scope["project"], soft_cap))
-    soft = _capped(soft)
-    other_dir = _capped(other_dir) if other_dir else []
+    soft_cap = soft_rule_cap()
+    soft, other_dir, dropped_by_direction = select_soft_rules(soft, direction=direction, soft_ctx=soft_ctx,
+                                                              cap=soft_cap, report_sink=soft_report)
 
     # 贴型(2026-11-03): 带方向的规则注明只管哪种贴的稿 —— 发牌卡上标了贴型的那几篇按卡走, 没标的照原来的口径守
     # (DIRECTION_RULE_TAIL 接在那一层末尾说清楚)。只改给模型看的这一份, 方向闸、相关性、封顶都在上面照旧
     soft_shown, soft_noted = _annotate_direction_rules(soft)
     hard_shown, hard_noted = _annotate_direction_rules(hard)
+    # 项目背景卡(§3.47): 接在项目原来的 system_prompt 后面进 stable(注入防护那句之后)。没有卡就是 "", stable 和以前一字不差
+    ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count)
+    base_prompt = "\n\n".join(x for x in ((project.get("system_prompt") or "").strip(), ctx_text) if x)
     layers = memory.build_layered_system_prompt(
-        base_prompt=project.get("system_prompt") or "",
+        base_prompt=base_prompt,
         tactic_suffix=tactic_suffix,
         global_memories=[m for m in soft_shown + hard_shown if m.get("scope") == "global"],
         project_memories=[m for m in soft_shown + hard_shown if m.get("scope") != "global"],
@@ -669,6 +1092,13 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     other_block = _other_direction_block(other_dir, direction)
     if other_block:
         layers["p1"] = (layers["p1"] + "\n\n" + other_block) if layers.get("p1") else other_block
+    # 这一场规则的版本(W-62 ②, D-188): 硬约束 + 上面过完方向闸、相关性、封顶的软规则 + 另一个方向那一截, 加调校笔记。只有哈希
+    # 和数, 随借卡记进这一场的曝光(lesson_exposure.rules)。规则照给, 两组一样; 这里只是记下给的是哪一版。算不出来就不带
+    try:
+        rules_v = _rules_version(hard, soft, other_dir, calibration) or {}
+    except Exception as exc:                            # noqa: BLE001 — 附带的记录, 不能碰简报
+        logger.debug("rules version skipped (%s)", type(exc).__name__)
+        rules_v = {}
 
     out = {
         "project_id": project_id,
@@ -705,6 +1135,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     }
     # 归档的项目照开(2026-10-30, 见 project_archived 上面那段): 简报一样不少, 只多一个机器字段和一句给模型的话 ——
     # 用户点名了就照常写, 模型自己挑的才确认。项目行上面已经取了, 不多查。
+    if ctx_counts:
+        out["counts"]["context"] = ctx_counts           # {status, v, level}; 一版都没有就不带(见 _ctx_brief_block)
     if project_archived(project):
         out["archived"] = True
         out["archived_note"] = ARCHIVED_NOTE.format(name=project.get("name") or project_id)
@@ -723,7 +1155,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # ⚠️ 这一段的失败**不能**影响简报: P0 已经拿到了, 卡借不到只是少点参考。
     # fetch_flywheel_lessons 本身绝不抛, 但 build_brief / 其它意外仍兜一层 ——
     # 兜住之后照样留痕(status.state=error + WARN 日志), 不吞成看似成功。
-    borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started, client=client)
+    borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started, client=client,
+                                         rules=rules_v)
     out["lessons"] = borrowed["lessons"]
     if borrowed.get("paid_boost_note"):
         out["lessons_paid_boost_note"] = borrowed["paid_boost_note"]
@@ -839,7 +1272,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
 
     # ── 规则编译(2026-10-20, D-121): 有没编的规则就在后台补编, 简报一秒都不等它(编一次最坏 6 分钟) ──────────
     # 要不要编由后台线程自己查(按 (规则 id, sha) 比 rule_compiles), 这里不多查一次库; 冷却之内重复打开不起新线程。
-    _kick_rule_compile(client, project_id, reason="open_project")
+    _kick_rule_compile(client, project_id, reason="open_project",
+                       user_id=user_id, team_id=effective_team)
 
     # ── 发牌先验和 project_now 的后台预热(angle cards v2 §4): 只投递不等, 接下来那次 draw_angles 多半直接读到缓存 ──────
     # 放在最后、读完缓存之后: 上面的 project_now 说的是「打开这一刻缓存里有什么」, 预热不改这一次的回包。
@@ -1044,7 +1478,7 @@ def _rebalance_layers(reserved: list[dict], layer_spec, n_rest: int, rep_layers)
 
 
 def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
-                user_id: str | None = None, seed: int | None = None,
+                user_id: str | None = None, team_id: str | None = None, seed: int | None = None,
                 perpetual_bias: bool = False, pin: dict | None = None,
                 repeat_of: list[str] | None = None, layer=None) -> dict:
     """发 n 张互不重复、且避开台账的创作坐标, 写入台账(angle cards v2 §2.1)。
@@ -1066,7 +1500,7 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
     # 归属校验放在 n<=0 的早返回【之前】: 每个项目级入口都以这一行开头, 才能在
     # CI 里用一条断言把"有没有漏掉某个工具"验死。代价是 n=0 时多一次查询,
     # 而 n=0 本来就是退化调用。(审计 COR-015)
-    project = assert_project_access(client, project_id, user_id=user_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     if n <= 0:
         return {"angles": [], "requested": 0, "delivered": 0}
     clamped = n > DRAW_N_MAX
@@ -1802,7 +2236,8 @@ def _rpc_missing_telemetry(name: str, project_id: str) -> None:
 
 
 def check_drafts(client, project_id: str, drafts: list[dict],
-                 *, user_id: str | None = None, record_snapshot: bool = False) -> dict:
+                 *, user_id: str | None = None, team_id: str | None = None,
+                 record_snapshot: bool = False) -> dict:
     """比对全量历史 + 本批内互比。
 
     ⚠️ deskcore 唯一【不 fail-open】的路径。其它读类工具出错返回可用结构不阻塞
@@ -1821,7 +2256,7 @@ def check_drafts(client, project_id: str, drafts: list[dict],
     ``gate="replace_lookup"``, 和 score_drafts 那边拒的是同一种。**仍然只读**: 不摘指纹, 摘指纹是 score_drafts 存档时的事。
     """
     # 归属闸和空批次在 try 外面: 没权限 / 项目不存在的那一次一行底稿都不记
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     if not drafts:
         return {"results": [], "summary": {"total": 0, "pass": 0, "warn": 0, "reject": 0}}
 
@@ -1832,9 +2267,9 @@ def check_drafts(client, project_id: str, drafts: list[dict],
         # 没有改稿的批次一次多余的查询都不加(下推路径的 CI 守着"不拉指纹行")
         replace, bad_ref = ({}, {})
         if any(isinstance(d, dict) and d.get("replaces_version_id") for d in drafts):
-            replace, bad_ref = _lookup_replacements(client, project_id, drafts)
+            replace, bad_ref = _lookup_replacements(client, project_id, drafts, user_id=user_id)
         # 没有改稿就是原来那一次 _gate; 有改稿时排除哪些旧版和 score_drafts 一样(_gate_revisions, 里面跑的还是 _gate)
-        out = (_gate_revisions(client, project_id, drafts, titles, bodies, new_vecs, replace) if replace
+        out = (_gate_revisions(client, project_id, drafts, titles, bodies, new_vecs, replace, user_id=user_id) if replace
                else _gate(client, project_id, titles, bodies, new_vecs, own={}))
         if replace or bad_ref:
             _mark_replacements(out, replace, bad_ref)
@@ -2156,12 +2591,13 @@ def _gate(client, project_id: str, titles: list[str], bodies: list[str],
 COMMIT_STATUS_INSERTED = "inserted"
 
 
-def _prepare_replacements(client, project_id: str, drafts: list[dict]) -> tuple[dict, dict, dict]:
+def _prepare_replacements(client, project_id: str, drafts: list[dict], *,
+                          user_id: str | None = None) -> tuple[dict, dict, dict]:
     """改稿替换: 找出带 ``replaces_version_id`` 的稿子, 把旧 item 的指纹摘下来。
 
     回 ``(replace, rejected, stash)``:
       replace  {index: {"item_id", "old_version_id", "status", "next_version_num"}}
-      rejected {index: 原因}  —— 不是 UUID / 同时带了 version_id / 版本不在本项目 /
+      rejected {index: 原因}  —— 不是 UUID / 同时带了 version_id / 版本不在本项目或不属于当前写手 /
                                同一版被替换两次
       stash    {index: [指纹整行, …]} —— 已经从库里删掉、待会儿可能要放回的
 
@@ -2169,7 +2605,7 @@ def _prepare_replacements(client, project_id: str, drafts: list[dict]) -> tuple[
     删之前把**全部**要摘的行先读齐, 删到一半失败就把已删的放回再上抛 —— 否则前面
     几条的指纹就此消失, 而外层 try 还没拿到 stash(codex #84 P1)。
     """
-    replace, rejected = _lookup_replacements(client, project_id, drafts)
+    replace, rejected = _lookup_replacements(client, project_id, drafts, user_id=user_id)
     if not replace:
         return replace, rejected, {}
     versions = store.version_ids_of_items(client, [r["item_id"] for r in replace.values()])
@@ -2191,13 +2627,15 @@ def _prepare_replacements(client, project_id: str, drafts: list[dict]) -> tuple[
     return replace, rejected, stash
 
 
-def _lookup_replacements(client, project_id: str, drafts: list[dict]) -> tuple[dict, dict]:
+def _lookup_replacements(client, project_id: str, drafts: list[dict], *,
+                         user_id: str | None = None) -> tuple[dict, dict]:
     """核 ``replaces_version_id``, 只读。回 ``(replace, rejected)``:
       replace  {index: {"item_id", "old_version_id", "status"}}
-      rejected {index: 原因}  —— 不是 UUID / 同时带了 version_id / 版本不在本项目 / 同一版被替换两次
+      rejected {index: 原因}  —— 不是 UUID / 同时带了 version_id / 版本不在本项目或不属于当前写手 / 同一版被替换两次
 
     score_drafts(_prepare_replacements, 核完再摘指纹)和 check_drafts(核完只在比对时把旧版排除在外)共用这一处
     (2026-10-30): 同一个 id 两边的判断一个字不差, 不会查重时放过、存档时又拒。
+    多写手共享项目(W-76)下必须核 ``items.user_id == user_id``: 写手 B 不得替换写手 A 名下的稿件版本。
     """
     want = {i: str(d.get("replaces_version_id")).strip()
             for i, d in enumerate(drafts) if isinstance(d, dict) and d.get("replaces_version_id")}
@@ -2227,6 +2665,10 @@ def _lookup_replacements(client, project_id: str, drafts: list[dict]) -> tuple[d
             rejected[i] = (f"replaces_version_id={vid} 不是本项目里的版本 —— 只能替换"
                            "本项目 score_drafts 返回过的 version_id")
             continue
+        if user_id and str(hit.get("user_id") or "") != str(user_id):
+            rejected[i] = (f"replaces_version_id={vid} 不属于当前写手 —— 只能替换"
+                           "自己在本项目里 score_drafts 返回过的 version_id")
+            continue
         if hit["item_id"] in seen_items:
             rejected[i] = (f"replaces_version_id={vid} 与第 {seen_items[hit['item_id']]} 条"
                            "替换的是同一篇稿子, 一次只能替换一次")
@@ -2242,7 +2684,8 @@ def _lookup_replacements(client, project_id: str, drafts: list[dict]) -> tuple[d
 CALLER_VERSION_KEYS = ("version_id", "_source_autowriter_version_id")
 
 
-def _caller_version_problems(client, project_id: str, drafts: list[dict]) -> dict[int, str]:
+def _caller_version_problems(client, project_id: str, drafts: list[dict], *,
+                             user_id: str | None = None) -> dict[int, str]:
     """2026-11-02 外部审计 11-02 F05: 调用方自带的 version_id / _source_autowriter_version_id 入库之前先按**本项目**核一遍,
     回 ``{下标: 原因}`` —— 这几篇进 rejected(gate='version_lookup'): 不写指纹、不销牌、不算进 written。
 
@@ -2280,6 +2723,12 @@ def _caller_version_problems(client, project_id: str, drafts: list[dict]) -> dic
         missing = [(k, v) for k, v in ids if str(uuid.UUID(v)) not in known]
         if missing:
             bad[i] = f"{missing[0][0]}={missing[0][1]} 不是本项目里的版本(库里没有, 或属于别的项目) —— {fix}"
+            continue
+        if user_id:
+            foreign = [(k, v) for k, v in ids
+                       if str((known.get(str(uuid.UUID(v))) or {}).get("user_id") or "") != str(user_id)]
+            if foreign:
+                bad[i] = f"{foreign[0][0]}={foreign[0][1]} 不属于当前写手 —— {fix}"
     return bad
 
 
@@ -2300,20 +2749,21 @@ def _own_fingerprints(client, project_id: str, replace: dict) -> dict[int, list[
     return {i: [row for v in ids for row in by_version.get(str(v), [])] for i, ids in ids_of.items()}
 
 
-def _pulled_replacements(client, project_id: str, drafts: list[dict], replace: dict) -> set[int]:
+def _pulled_replacements(client, project_id: str, drafts: list[dict], replace: dict, *,
+                         user_id: str | None = None) -> set[int]:
     """``replace`` 里 score_drafts 存档时**真会摘旧版**的那几篇(2026-11-30): 和 commit_drafts 一样先拿掉页面那一行, 正文还
     不空、自带的 version_id 也核得上(_caller_version_problems)。正文空的、id 核不上的, score_drafts 不摘它的旧版(它自己
     反正要被拒), 那几行照旧是整批的对手 —— check_drafts 也得这么算, 不然同批另一篇照抄旧版, 查重放行、存档拦下。"""
     if not replace:
         return set()
-    bad_vid = _caller_version_problems(client, project_id, drafts)
+    bad_vid = _caller_version_problems(client, project_id, drafts, user_id=user_id)
     clean = _drafts_without_view_note(drafts)
     return {i for i in replace
             if i not in bad_vid and isinstance(clean[i], dict) and str(clean[i].get("body") or "").strip()}
 
 
 def _gate_revisions(client, project_id: str, drafts: list[dict], titles: list[str], bodies: list[str],
-                    new_vecs, replace: dict) -> dict:
+                    new_vecs, replace: dict, *, user_id: str | None = None) -> dict:
     """check_drafts 的 _gate, 改稿时哪些旧版不算对手和 score_drafts 摘的一样(2026-11-30)。
 
     score_drafts 是先把这一次要替换的旧 item 的指纹全摘了, 再拿整批(新稿也在内)去查; 判了 reject 的改稿存不进去, 它的
@@ -2332,7 +2782,7 @@ def _gate_revisions(client, project_id: str, drafts: list[dict], titles: list[st
     if not replace:
         return _gate(client, project_id, titles, bodies, new_vecs, own={})
     rows_of = _own_fingerprints(client, project_id, replace)
-    pulled = _pulled_replacements(client, project_id, drafts, replace)
+    pulled = _pulled_replacements(client, project_id, drafts, replace, user_id=user_id)
     restored: set[int] = set()          # 判了 reject 的改稿: 存档时旧版会放回去
     while True:
         shared, seen = [], set()
@@ -3021,12 +3471,13 @@ def _judge_tool_head(res: dict) -> dict:
 
 
 def judge_draft(client, project_id: str, title: str, body: str, *, user_id: str | None = None,
+                team_id: str | None = None,
                 judge_paras: str = "on_fail", banks: list | None = None, brief: dict | None = None,
                 hard_rules: dict | None = None, target: dict | None = None,
                 validated: list | None = None) -> dict:
     """判一篇稿子, 回 judge 抹掉暗题的视图(profile / hard_fails / unjudged / plan / recorded / para_stats / policy / banks /
     calls / usage)。judge_status != ok 时只回 judge_status / detail, 不抛。"""
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     res = _judge_tool_call(client, project_id, title, body, user_id=user_id, judge_paras=judge_paras, banks=banks,
                            brief=brief, hard_rules=hard_rules, target=target, validated=validated)
     out = _judge_tool_head(res)
@@ -3041,10 +3492,11 @@ def judge_draft(client, project_id: str, title: str, body: str, *, user_id: str 
 
 
 def repair_plan_for(client, project_id: str, title: str, body: str, *, user_id: str | None = None,
+                    team_id: str | None = None,
                     banks: list | None = None, brief: dict | None = None, hard_rules: dict | None = None,
                     target: dict | None = None, validated: list | None = None) -> dict:
     """同一次 /judge_draft, 只拿修改单: plan / recorded / passed / invalid_reason / policy / calls。"""
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     res = _judge_tool_call(client, project_id, title, body, user_id=user_id, judge_paras="on_fail", banks=banks,
                            brief=brief, hard_rules=hard_rules, target=target, validated=validated)
     out = _judge_tool_head(res)
@@ -3140,16 +3592,20 @@ def _skill_versions_meta(health) -> dict | None:
 
 
 def _commit_side_meta(project_id, user_id, skill_versions) -> dict:
-    """存档那一行指标里另外三小块(2026-11-11, 审计 A3 / A8 / A5), 都只有数和固定的词, 哪一块出错就不带哪一块。**不抛**。
+    """存档那一行指标里另外几小块(2026-11-11, 审计 A3 / A8 / A5; 2026-12-01 加 context), 都只有数和固定的词, 哪一块出错就不带
+    哪一块。**不抛**。
 
       · ``flywheel_lessons``: 这一场借卡实际带出去几张经验卡、什么结局(_lessons_meta);
       · ``skill_versions``: 近 24 小时报上来的 skill 版本构成(tools 层把 skillcheck.health 的结果传进来; 没传就不带);
-      · ``rule_compile``: 这个项目最近一次规则编译还有几条没编出来、是哪几种错(_rule_compile_meta; 本进程还没编过就不带)。
+      · ``rule_compile``: 这个项目最近一次规则编译还有几条没编出来、是哪几种错(_rule_compile_meta; 本进程还没编过就不带);
+      · ``context``(2026-12-01, §3.47): 这个项目 12 小时里最近那次简报里带的项目背景卡 {v, level}(_ctx_meta; 没带过就不带)。
+        接了 TV 的项目在 W-62 窗口里中途有了卡, 读数时按它分层。
     """
     blocks: dict = {}
     for key, make in (("flywheel_lessons", lambda: _lessons_meta(project_id, user_id)),
                       ("skill_versions", lambda: _skill_versions_meta(skill_versions)),
-                      ("rule_compile", lambda: _rule_compile_meta(project_id))):
+                      ("rule_compile", lambda: _rule_compile_meta(project_id)),
+                      ("context", lambda: _ctx_meta(project_id))):
         try:
             block = make()
         except Exception:                               # noqa: BLE001 — 少一小块, 不能连累这一行
@@ -3328,7 +3784,7 @@ _COVER_METRICS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("de
 
 
 def _revision_rule_recheck(client, project_id: str, user_id, version_ids: list[str], tactic: str,
-                           row_id: str, meta: dict) -> dict:
+                           row_id: str, meta: dict, team_id: str | None = None) -> dict:
     """后台跑: 对改过重存的那几版 check_rules(一次 CHECK_RULES_MAX_VERSIONS 篇, 剩下的接着查), 结果并进 meta 写回那一行。
     **不抛**; 回写进去的那一块(测试用)。"""
     started = time.monotonic()
@@ -3338,7 +3794,7 @@ def _revision_rule_recheck(client, project_id: str, user_id, version_ids: list[s
     token = _COVER_METRICS.set(cover)
     try:
         while ids:
-            res = check_rules(client, project_id, ids, user_id=user_id, tactic=tactic or "")
+            res = check_rules(client, project_id, ids, user_id=user_id, team_id=team_id, tactic=tactic or "")
             results.append(res)
             rest = res.get("remaining_version_ids") or []
             if len(rest) >= len(ids):                    # 防万一: 剩下的没变少就不再转
@@ -3364,7 +3820,7 @@ def _revision_rule_recheck(client, project_id: str, user_id, version_ids: list[s
 
 
 def _schedule_revision_recheck(client, project_id: str, user_id, out: dict, tactic: str,
-                               row_id: str | None, meta: dict) -> bool:
+                               row_id: str | None, meta: dict, *, team_id: str | None = None) -> bool:
     """这次真改过重存了几版、指标那一行也插进去了, 才在后台复查。排不上 / 关着就跳过。不抛; 回排上了没有。"""
     vids = [str(r["version_id"]) for r in out.get("replaced") or [] if r.get("version_id")]
     pool = _REVISION_RECHECK_POOL[0]
@@ -3373,7 +3829,7 @@ def _schedule_revision_recheck(client, project_id: str, user_id, out: dict, tact
     try:
         fut = _bounded_submit(pool, _REVISION_RECHECK_SLOTS, _revision_rule_recheck,
                               client, project_id, user_id, vids, tactic, row_id,
-                              meta if isinstance(meta, dict) else {})
+                              meta if isinstance(meta, dict) else {}, team_id)
     except Exception:                                   # noqa: BLE001 — 池子关了(进程在退)之类, 不影响存档
         logger.warning("改稿规则复查没排上(project=%s)", project_id, exc_info=True)
         return False
@@ -3418,7 +3874,7 @@ def _rule_sweep_on() -> bool:
     return bool(config.RULE_SWEEP_AUTO) and judge_client.configured()
 
 
-def _rule_sweep(client, project_id: str, user_id) -> dict:
+def _rule_sweep(client, project_id: str, user_id, team_id: str | None = None) -> dict:
     """后台跑(见上面那段): 补查这个项目还没有规则题答案的旧稿。**不抛**; 回这次的计数(测试和那一行日志用)。
 
     ``checked``: 这次 check_rules 真查了的版数(``judged``: 其中规则题判回来了的); ``skipped``: 还没有答案、这次没查的
@@ -3430,10 +3886,12 @@ def _rule_sweep(client, project_id: str, user_id) -> dict:
         if not _rule_sweep_on():
             return out
         # 排它的 commit_drafts 过过闸了; 这里是另一个线程、晚一会儿才跑, 读这个项目的版本之前自己再过一次(同一个调用者)
-        assert_project_access(client, project_id, user_id=user_id)
+        project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+        effective_team = str((project or {}).get("owner_id") or "") or _effective_team(user_id, team_id)
         now = datetime.now(timezone.utc)
         rows = store.delivered_versions_between(client, project_id, now - timedelta(days=RULE_SWEEP_DAYS),
-                                                now - timedelta(seconds=RULE_SWEEP_MIN_AGE_SEC))
+                                                now - timedelta(seconds=RULE_SWEEP_MIN_AGE_SEC),
+                                                include_author=True)
         out["candidates"] = len(rows)
         with _RULE_SWEEP_LOCK:
             seen = {r["id"]: _RULE_SWEEP_SEEN[r["id"]] for r in rows if r["id"] in _RULE_SWEEP_SEEN}
@@ -3451,15 +3909,22 @@ def _rule_sweep(client, project_id: str, user_id) -> dict:
             _RULE_SWEEP_SEEN.update({vid: _RULE_SWEEP_HAS_ANSWERS for vid in have})
             _RULE_SWEEP_SEEN.update({r["id"]: started for r in picked})   # 先记再查: 查挂了也不在每次存档时重来
         out.update(answered=len(rows) - unanswered, status="checked" if picked else "nothing_to_check")
-        ids = [r["id"] for r in picked]
-        while ids:
-            res = check_rules(client, project_id, ids, user_id=user_id, tactic="")
-            out["checked"] += len(res.get("versions") or [])
-            out["judged"] += sum(1 for v in res.get("versions") or [] if v.get("judge_status") == judge_client.JUDGE_OK)
-            rest = res.get("remaining_version_ids") or []
-            if len(rest) >= len(ids):                        # 防万一: 剩下的没变少就不再转
-                break
-            ids = list(rest)
+        # 多写手共享项目(W-76): 按每版稿子的作者分组，分别用各自规则池(团队规则 + 该作者个人规则)查，
+        # 防止写手 B 触发补查时把写手 B 的个人规则套到写手 A 的旧稿上并把错误答案写进账本。
+        by_author: dict[str | None, list[str]] = {}
+        for r in picked:
+            author = str(r.get("user_id") or "").strip() or user_id
+            by_author.setdefault(author, []).append(r["id"])
+        for author_uid, author_ids in by_author.items():
+            ids = list(author_ids)
+            while ids:
+                res = check_rules(client, project_id, ids, user_id=author_uid, team_id=effective_team, tactic="")
+                out["checked"] += len(res.get("versions") or [])
+                out["judged"] += sum(1 for v in res.get("versions") or [] if v.get("judge_status") == judge_client.JUDGE_OK)
+                rest = res.get("remaining_version_ids") or []
+                if len(rest) >= len(ids):                        # 防万一: 剩下的没变少就不再转
+                    break
+                ids = list(rest)
     except Exception:                                   # noqa: BLE001 — 只给校准攒数的后台活, 绝不冒泡
         out.update(status="error", skipped=unanswered - out["checked"])
         logger.warning("规则补查没跑完(project=%s, 已查 %d 版)", project_id, out["checked"], exc_info=True)
@@ -3472,20 +3937,20 @@ def _rule_sweep(client, project_id: str, user_id) -> dict:
     return out
 
 
-def _rule_sweep_job(client, project_id: str, user_id) -> dict:
+def _rule_sweep_job(client, project_id: str, user_id, team_id: str | None = None) -> dict:
     """池子里跑的那一层: 跑完(不管怎么完的)把这个项目从 _RULE_SWEEP_ACTIVE 里拿掉。
 
     补查不是哪一次工具调用: 它调的 check_rules 不经过 app 的那两处计时, 所以不留「每次工具调用一行」(calllog), 也不写
     batch_metrics。这里另把收数的字典摘掉再跑(calllog.collecting(None, …)): 池子就地跑(用例)或者线程带着排它的那次
     score_drafts 的上下文时, 补查里记的数也进不了那一次调用的那一行。"""
     try:
-        return calllog.collecting(None, _rule_sweep, client, project_id, user_id)
+        return calllog.collecting(None, _rule_sweep, client, project_id, user_id, team_id)
     finally:
         with _RULE_SWEEP_LOCK:
             _RULE_SWEEP_ACTIVE.discard(str(project_id))
 
 
-def _schedule_rule_sweep(client, project_id: str, user_id, out: dict) -> bool:
+def _schedule_rule_sweep(client, project_id: str, user_id, out: dict, *, team_id: str | None = None) -> bool:
     """这次真存进去了才排一个补查, 排在改稿复查后面(同一个单线程池子, 先投的先跑)。这个项目已经有一个在排 / 在跑、
     没配判定服务、关着(RULE_SWEEP_AUTO=0 / 池子是 None)就不排。不抛; 回排上了没有。"""
     pid = str(project_id)
@@ -3498,7 +3963,7 @@ def _schedule_rule_sweep(client, project_id: str, user_id, out: dict) -> bool:
                 return False
             _RULE_SWEEP_ACTIVE.add(pid)
         try:
-            pool.submit(_rule_sweep_job, client, pid, user_id)
+            pool.submit(_rule_sweep_job, client, pid, user_id, team_id)
         except BaseException:
             with _RULE_SWEEP_LOCK:
                 _RULE_SWEEP_ACTIVE.discard(pid)
@@ -3540,7 +4005,8 @@ def _shadow_human_on() -> bool:
     return bool(config.SHADOW_HUMAN) and judge_client.configured()
 
 
-def _shadow_human(client, project_id: str, user_id, targets: list[dict], row_id: str | None, meta: dict) -> dict:
+def _shadow_human(client, project_id: str, user_id, targets: list[dict], row_id: str | None, meta: dict,
+                  team_id: str | None = None) -> dict:
     """后台跑(见上面那段): 这一批的每一版发一次人感题的影子判定, 计数并进 meta 写回那一行。**不抛**; 回那一块(测试用)。
 
     ``status``: ``judged`` 至少一版判回来了 | ``none_judged`` 发了、一版都没判回来 | 没发的原因(``not_configured`` 项目没接
@@ -3550,7 +4016,7 @@ def _shadow_human(client, project_id: str, user_id, targets: list[dict], row_id:
                    "calls": 0, "written": 0, "ledger_errors": 0, "skipped": 0}
     try:
         # 排它的 commit_drafts 过过闸了; 这里是另一个线程、晚一会儿才跑, 发之前自己再过一次(同一个调用者, 同 _rule_sweep)
-        assert_project_access(client, project_id, user_id=user_id)
+        assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
         ctx = _judge_project_context(client, project_id)
         if ctx["project"] is None:
             block["status"] = str(ctx.get("status") or judge_client.JUDGE_ERROR)
@@ -3610,14 +4076,15 @@ def _shadow_human(client, project_id: str, user_id, targets: list[dict], row_id:
     return block
 
 
-def _shadow_human_job(client, project_id: str, user_id, targets: list[dict], row_id, meta: dict) -> dict:
+def _shadow_human_job(client, project_id: str, user_id, targets: list[dict], row_id, meta: dict,
+                      team_id: str | None = None) -> dict:
     """池子里跑的那一层: 把收数的字典摘掉再跑(同 _rule_sweep_job): 影子判定不是哪一次工具调用, 它记的数不进排它的
     那次 score_drafts 的那一行。"""
-    return calllog.collecting(None, _shadow_human, client, project_id, user_id, targets, row_id, meta)
+    return calllog.collecting(None, _shadow_human, client, project_id, user_id, targets, row_id, meta, team_id)
 
 
 def _schedule_shadow_human(client, project_id: str, user_id, targets: list[dict], row_id: str | None,
-                           meta: dict) -> bool:
+                           meta: dict, *, team_id: str | None = None) -> bool:
     """这次真存进去了版本(``targets`` = 存档那次判定要判的那几版: 有 versions 行、正文不空)才在后台排一次。关着 / 没配判定
     服务 / 排不上就跳过。指标那一行没插成也照跑(账本才是目的, 那一行只是计数)。不抛; 回排上了没有。"""
     try:
@@ -3630,7 +4097,7 @@ def _schedule_shadow_human(client, project_id: str, user_id, targets: list[dict]
         if not work:
             return False
         fut = _bounded_submit(pool, _SHADOW_HUMAN_SLOTS, _shadow_human_job, client, project_id, user_id, work, row_id,
-                              meta if isinstance(meta, dict) else {})
+                              meta if isinstance(meta, dict) else {}, team_id)
     except Exception:                                   # noqa: BLE001 — 池子关了(进程在退)之类, 不影响存档
         logger.warning("人感题影子判定没排上(project=%s)", project_id, exc_info=True)
         return False
@@ -3681,12 +4148,13 @@ def _vector_scores(vecs: dict[int, list], vs: list) -> dict[int, float]:
 
 
 def _cross_project_shadow(client, project_id, user_id, drafts, vectors, exclude_versions,
-                          partial: dict | None = None, deadline: float | None = None):
+                          partial: dict | None = None, deadline: float | None = None,
+                          team_id: str | None = None):
     """品牌词标记先算完放进 ``partial``: 外层超时也能把它带回去(10-14 / 10-19 五批超时, 以前连标记一起丢)。
     向量部分(拉样本 + 比)守 ``deadline``, 到点就带着已比完的返回, 不拖到外层把整次检查掐掉。"""
     from .isolation import foreign_markers
     deadline = time.monotonic() + _ISOLATION_TIMEOUT_SEC - 0.1 if deadline is None else deadline
-    projects = store.isolation_projects(client, owner_id=user_id)
+    projects = store.isolation_projects(client, owner_id=_effective_team(user_id, team_id))
     target = next((p for p in projects if str(p["id"]) == str(project_id)), None)
     if target is None:
         return {"status": "unavailable", "note": "当前项目标记未查到，无从判断是否串项目"}
@@ -3748,12 +4216,13 @@ _ISOLATION_COMPARE_RESERVE_SEC = 0.25
 _JUDGE_MIN_BUDGET_SEC = 1.0
 
 
-def _cross_project_shadow_bounded(client, project_id, user_id, drafts, vectors, exclude_versions):
+def _cross_project_shadow_bounded(client, project_id, user_id, drafts, vectors, exclude_versions,
+                                  team_id: str | None = None):
     partial: dict = {}
     try:
         future = _bounded_submit(_ISOLATION_POOL, _ISOLATION_SLOTS, _cross_project_shadow,
                                  client, project_id, user_id, drafts, vectors, exclude_versions,
-                                 partial, time.monotonic() + _ISOLATION_TIMEOUT_SEC - 0.1)
+                                 partial, time.monotonic() + _ISOLATION_TIMEOUT_SEC - 0.1, team_id)
         if future is None:
             return {"status": "busy", "flags": [], "note": "跨项目检查线程占满，无从判断；入库结果不变"}
         return future.result(timeout=_ISOLATION_TIMEOUT_SEC)
@@ -3810,20 +4279,22 @@ def _comment_tool_call(client, project_id: str, path: str, payload: dict, *,
 
 
 def comment_repair_plan_for(client, project_id: str, post_title: str, post_body: str, text: str, slot: dict, *,
-                            user_id: str | None = None, kind: str = "product", points: list | None = None,
+                            user_id: str | None = None, team_id: str | None = None,
+                            kind: str = "product", points: list | None = None,
                             reply_to_text: str = "") -> dict:
     """单条评论按目标画像判定并给修改单；项目归属由写作台确定。"""
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     return _comment_tool_call(client, project_id, "/comment_repair_plan_for",
                               {"post_title": post_title, "post_body": post_body, "text": text,
                                "slot": slot, "kind": kind, "points": points, "reply_to_text": reply_to_text})
 
 
 def judge_thread(client, project_id: str, post_title: str, post_body: str, comments: list, *,
-                 user_id: str | None = None, kind: str = "product", points: list | None = None,
+                 user_id: str | None = None, team_id: str | None = None,
+                 kind: str = "product", points: list | None = None,
                  max_named: int | None = None) -> dict:
     """整组评论判定；不写稿件库或评论账本。"""
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     return _comment_tool_call(client, project_id, "/judge_thread",
                               {"post_title": post_title, "post_body": post_body, "comments": comments,
                                "kind": kind, "points": points, "max_named": max_named})
@@ -4137,7 +4608,7 @@ def _comment_set_lines(cfg: dict) -> list[str]:
 #     after}。时间和是谁由工具那一层传进来, 这里不看钟、不认人。
 #   · 读、改、写不在一个事务里(同 delivery_format / project_archive)。复审 11-11: 这一列现在是写手的模型在对话里写, 不只是
 #     负责人手敲的命令, 所以这里多做三件事: ① 同一个项目的 set_comment_mix 在进程里排队(``_mix_lock``; 线上是单进程,
-#     railway.json 的 uvicorn 没开 --workers), ② 排到了再读一次项目行, 在最新的那份上合并(不拿排队之前读的那份),
+#     Railway 启动命令的 uvicorn 没开 --workers), ② 排到了再读一次项目行, 在最新的那份上合并(不拿排队之前读的那份),
 #     ③ 写完再读一次, 配比或这次的留痕有一样对不上就照实说没改成。
 #     还剩的一个口子: 这次读和写之间(一次库往返)另一个进程写了这一列(负责人正好在跑 delivery-format / project-archive),
 #     那一次会被这次盖掉, 两边都看不出来 —— 要关上得让库按「读到的值没变才写」来写, 这一版没做。
@@ -4276,13 +4747,14 @@ def _mix_comment_set(cfg: dict | None) -> dict | None:
     return {"lines": lines, "column": cfg.get("column")} if lines else None
 
 
-def set_comment_mix(client, project_id: str, *, user_id: str | None, mix, by: str, at: str) -> dict:
+def set_comment_mix(client, project_id: str, *, user_id: str | None, mix, by: str, at: str,
+                    team_id: str | None = None) -> dict:
     """改一个项目一组评论的配比(``default_params.comment_set`` 里的四个数), 回改之前 → 改之后和新的那几句。
 
     ``mix``: 只放要改的键; 值是 None 的去掉那一项(不再数)。``by`` / ``at``: 留痕用的是谁、什么时候(UTC ISO), 工具层传进来。
     入参不对、项目的设置读不出来或有这里改不了的毛病 → ``CommentMixError``, 一个字不写。和现在一样 → 不写, ``changed`` false。
     """
-    project = assert_project_access(client, project_id, user_id=user_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
     if not isinstance(mix, dict) or not mix:
         raise CommentMixError(MIX_EMPTY)
@@ -4492,7 +4964,8 @@ def _dtags_pair(tags: dict) -> dict:
     return {"content": tags.get("content"), "fixed": list(tags.get("fixed") or [])}
 
 
-def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=None, fixed=None, by: str, at: str) -> dict:
+def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=None, fixed=None, by: str, at: str,
+                      team_id: str | None = None) -> dict:
     """改一个项目交付模板里的话题设置(``delivery.tags`` 的 content / fixed), 回改之前 → 改之后和改完之后的
     ``delivery_requirements``。
 
@@ -4500,7 +4973,7 @@ def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=N
     是谁、什么时候(UTC ISO), 工具层传进来。入参不对、项目没有交付模板、模板或设置读不了 → ``DeliveryTagsError``, 一个字不写。
     和现在一样 → 不写、不留痕, ``changed`` false。
     """
-    project = assert_project_access(client, project_id, user_id=user_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
     if content is None and fixed is None:
         raise DeliveryTagsError(DTAGS_EMPTY.format(hi=delivery.MAX_CONTENT_TAGS))
@@ -4653,14 +5126,27 @@ def _post8(note: dict | None, body: str) -> str:
 
 
 def _note_comment_counts(cands: list[dict], earlier: list[str]) -> None:
-    """这一组几条、带了几条前面判过的、几条没带评论位、写法底线每样打回几条(只看每条自己的那五样, 不含整组的)。"""
+    """这一组几条、带了几条前面判过的、几条没带评论位、写法底线每样打回几条(只看每条自己的那五样, 不含整组的)。
+
+    W-62 ③(D-188): 另记 ``w62`` —— 这次调用落在哪一组(调用这一刻的 learned_group, 周报再按同一篇帖子前 12 小时里最近那次
+    comments_for 归组)和这一组评论的几个数(readernums.counts: 条数、字数的中位和合计、带表情或贴纸的条数、带问号的条数)。
+    只有整数和组名; 算不出来就不记这一块。"""
     if not calllog.active():
         return
     kinds: dict[str, int] = {}
     for c in cands:
         for kind in commentstyle.issue_kinds(c["text"]):
             kinds[kind] = kinds.get(kind, 0) + 1
-    calllog.note(n=len(cands), earlier=len(earlier), no_slot=sum(1 for c in cands if not c["slot"]), style=kinds)
+    extra: dict = {}
+    try:
+        now = _utcnow()
+        extra["w62"] = {"g": _learned_group_now(now=now)[0], "v": readernums.SHAPE_REV,
+                        **readernums.counts([c["text"] for c in cands])}
+        extra["w62_at"] = _w62_at(now)                  # 组定下来的那一刻(见 _w62_at)
+    except Exception as exc:                            # noqa: BLE001 — 附带的几个数, 不能碰判评论
+        logger.debug("w62 comment counts skipped (%s)", type(exc).__name__)
+    calllog.note(n=len(cands), earlier=len(earlier), no_slot=sum(1 for c in cands if not c["slot"]), style=kinds,
+                 **extra)
 
 
 def _note_comment_checks(checks: dict) -> None:
@@ -4867,7 +5353,8 @@ def _narrow_note_projects(targets: list[dict], mine: list[dict]) -> list[dict]:
     return [p for p in mine if not project_archived(p) or str(p["id"]) in home]
 
 
-def _project_for_note(client, note: dict, project_id: str | None, user_id) -> tuple[dict | None, list[dict]]:
+def _project_for_note(client, note: dict, project_id: str | None, user_id,
+                      *, team_id: str | None = None) -> tuple[dict | None, list[dict]]:
     """笔记所在的 TV 项目 → 调用者能访问的写作台项目: ``(项目, [])``, 或者定不下来时 ``(None, 可选的项目)``。
 
     一个 TV 项目可以对好几个写作台项目(WTG 15 个方向): 先看这条笔记夜里对上的是哪一个(tv_note_links), 对不上
@@ -4883,7 +5370,7 @@ def _project_for_note(client, note: dict, project_id: str | None, user_id) -> tu
             raise PermissionError(
                 f"这条链接的笔记不属于你给的项目 {project_id}。"
                 "是不是链接贴错了, 或者项目选错了? 帖子不在 TV 里对得上的话, 把正文贴过来、不带链接也行。")
-        return assert_project_access(client, project_id, user_id=user_id), []
+        return assert_project_access(client, project_id, user_id=user_id, team_id=team_id), []
     if len(ids) > 1 and note.get("note_id"):
         try:
             row = store.tv_link(client, str(note["note_id"])) or {}
@@ -4895,13 +5382,13 @@ def _project_for_note(client, note: dict, project_id: str | None, user_id) -> tu
             # 只认真对上的那几档: ingested / unmatched 那一行的 project_id 是这个 TV 项目的补录目标(按项目给的默认),
             # 不是这条笔记写的方向
             try:
-                return assert_project_access(client, linked, user_id=user_id), []
+                return assert_project_access(client, linked, user_id=user_id, team_id=team_id), []
             except (PermissionError, ProjectNotFound):
                 pass
     mine = []
     for pid in ids:
         try:
-            mine.append(assert_project_access(client, pid, user_id=user_id))
+            mine.append(assert_project_access(client, pid, user_id=user_id, team_id=team_id))
         except (PermissionError, ProjectNotFound):
             continue
     if len(mine) > 1:
@@ -5052,7 +5539,8 @@ def _note_from_text(client, project_id: str, post_body: str) -> dict | None:
 
 
 def _resolve_post(client, *, user_id, link: str, project_id: str, post_title: str,
-                  post_body: str, by_text: bool = False) -> tuple[dict | None, str, str, dict | None, dict | None]:
+                  post_body: str, by_text: bool = False,
+                  team_id: str | None = None) -> tuple[dict | None, str, str, dict | None, dict | None]:
     """评论要接的那篇帖子 → ``(项目, 标题, 正文, TV 笔记或 None, 缺东西时的回包或 None)``。
 
     有链接先按链接找 TV(找到了按笔记反查项目、过归属闸); 找不到、或没给链接, 就用贴过来的正文 + project_id
@@ -5069,7 +5557,7 @@ def _resolve_post(client, *, user_id, link: str, project_id: str, post_title: st
     project = choices = None
     if note is not None:
         try:
-            project, choices = _project_for_note(client, note, project_id or None, user_id)
+            project, choices = _project_for_note(client, note, project_id or None, user_id, team_id=team_id)
         except PermissionError:
             if not note.get(TV_VANISHED_FLAG):
                 raise
@@ -5094,7 +5582,7 @@ def _resolve_post(client, *, user_id, link: str, project_id: str, post_title: st
                         f"project_id={project['id']} 调一次。"}
         return project, title, body, note, None
     if post_body and project_id:
-        project = assert_project_access(client, project_id, user_id=user_id)
+        project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
         note = _note_from_text(client, str(project["id"]), post_body) if by_text else None
         return project, post_title, post_body, note, None
     need = []
@@ -5124,10 +5612,11 @@ COMMENT_SET_NEXT_STEP = ("这个项目定了一组的配比(comment_set.lines), 
                          "用户明说这个项目以后都按新的配比, 调 set_comment_mix 改, 不用找负责人。")
 
 
-def _comment_rules(client, project_id: str, user_id) -> tuple[list[str], list[str]]:
+def _comment_rules(client, project_id: str, user_id,
+                   *, team_id: str | None = None) -> tuple[list[str], list[str]]:
     """``(评论规则, 硬约束)``: 管评论的规则(_is_comment_rule, 任何 severity)+ 其余的 hard。合规硬约束对评论一样管用。
     一条 hard 的评论规则只在第一个列表里: 两个列表合起来, 生效的 hard 和管评论的 soft 一条不少、也不重复。"""
-    hard, soft = store.shared_memories(client, project_id, user_id)
+    hard, soft = store.shared_memories(client, project_id, user_id, team_id=_effective_team(user_id, team_id))
     text = lambda m: (m.get("content") or "").strip()
     comment = [text(m) for m in hard + soft if _is_comment_rule(m)]
     hard_only = [text(m) for m in hard if not _is_comment_rule(m)]
@@ -5135,7 +5624,8 @@ def _comment_rules(client, project_id: str, user_id) -> tuple[list[str], list[st
 
 
 def comments_for(client, *, user_id: str | None, link: str = "", project_id: str = "",
-                 post_title: str = "", post_body: str = "") -> dict:
+                 post_title: str = "", post_body: str = "",
+                 team_id: str | None = None) -> dict:
     """写评论之前一次拿齐: 帖子(按链接从 TV 找, 找不到就用贴过来的正文)、已有评论、本项目管评论的规则、默认评论位。
 
     只贴了正文 + project_id 时也按正文在这个项目的 TV 笔记里找一次(``_note_from_text``): 对上了 ``source`` 是
@@ -5144,13 +5634,14 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
     帖子所在的项目不归调用者时报 PermissionError, 不回帖子内容。归属闸在 ``_resolve_post`` 里, 两条路都过。
     项目配了 ``comment_set``(2026-11-10): 回包多一个 ``comment_set``(按配的数写的几句 + 列名); 配了列名时, 帖子那一格里
     已有的维护评论也放进 ``existing_comments``(``source`` 是列名), 读不到只记日志、回一句。
+    W-62 ③(2026-11-30): ``next_step`` 最后可能多一句这个项目读者评论的几个数(``_reader_numbers_step``), 别的键不变。
     """
     project, title, body, note, missing = _resolve_post(
         client, user_id=user_id, link=link, project_id=project_id, post_title=post_title, post_body=post_body,
-        by_text=True)
+        by_text=True, team_id=team_id)
     if missing is not None:
         return missing
-    comment_rules, hard_rules = _comment_rules(client, project["id"], user_id)
+    comment_rules, hard_rules = _comment_rules(client, project["id"], user_id, team_id=team_id)
     cfg, cfg_note = _comment_set(project)
     existing = []
     rows: list[dict] = []
@@ -5206,6 +5697,7 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
             out["next_step"] += (f"existing_comments 里 source 是「{column}」的, 是这条帖子那一格里已经有的维护评论: "
                                  "里面用过的说法也别再用; 它们是按以前的规矩写的(提品牌多、短评少), 只拿来避开重复, "
                                  "配比照 comment_set。")
+    _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
     if comment_rules or hard_rules:
         out["rules_note"] = RULE_SELF_SERVICE
     if cfg_note:
@@ -5238,6 +5730,32 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
                 + (f"里只列了库里我们自己铺的 {tv_existing} 条" if tv_existing else "里没有库里我们自己铺的评论")
                 + "; 避开重复时以列出来的为准, 不用叫用户去截读者评论。")
     return out
+
+
+# ── comments_for 末尾那一句读者数(W-62 ③, D-188, deskcore/readernums.py, docs/deskcore.md §3.44) ──────────────────────
+# 这个项目帖子下读者自己写的评论一半不超过几个字、几成带表情或贴纸、几成带问号(库里我们铺的够多时也说我们铺的那一半)。
+# 只接在 next_step 最后, 不进 style / comment_rules / hard_rules / slots / comment_set / existing_comments; 只是参考。
+#   · 组在这次调用这一刻定(learned_group): 单号(give)和开关关着(off)给, 双号(withhold)不给 —— 数照样记进留痕;
+#   · 缓存还没建好(cold)、读者评论不到 readernums.MIN_READER_N 条(thin)、读者数开关关着(off): 都没有那一句;
+#   · 留痕(calllog 的 w62): g 组名、rs 那一句的结局(given / withheld / cold / thin / off)、v、知道的几个数(r_ 读者、
+#     o_ 我们铺的)。只有整数和 ASCII 词; 评论的字不进留痕、不进日志。
+def _reader_numbers_step(client, project: dict, out: dict) -> None:
+    """comments_for(帖子对上了的那一路)最后一步: 按组和读者数的状态决定 next_step 末尾接不接那一句, 并记一笔留痕。**不抛**。"""
+    try:
+        now = _utcnow()
+        group = _learned_group_now(now=now)[0]
+        state, nums = readernums.numbers(client, project)
+        rs = state
+        if state == "ok":
+            if group == "withhold":
+                rs = "withheld"
+            else:
+                out["next_step"] = out["next_step"] + readernums.format_note(nums)
+                rs = "given"
+        calllog.note(w62={"g": group, "rs": rs, "v": readernums.SHAPE_REV, **readernums.log_fields(nums)},
+                     w62_at=_w62_at(now))               # 组是在这里(调用最后一步)定的: 周报按这一刻归天, 不按调用开始那一刻
+    except Exception as exc:                            # noqa: BLE001 — 只是少一句参考, 不能碰写评论
+        logger.debug("reader numbers step skipped (%s)", type(exc).__name__)
 
 
 # comments_for: 项目配了维护评论那一列、这条帖子那一格在库里是空的时给模型的一句(2026-11-24)。
@@ -5377,13 +5895,14 @@ def _existing_texts(client, note: dict, cfg: dict | None) -> list[str]:
     return out
 
 
-def _score_context(client, *, user_id, link, project_id, post_title, post_body) -> dict:
+def _score_context(client, *, user_id, link, project_id, post_title, post_body,
+                   team_id: str | None = None) -> dict:
     """score_comments 判之前要的: 帖子和项目(``_resolve_post``; 只贴正文时也按正文在 TV 里找一次, 对上的笔记只用来取
     已有评论)、项目的 comment_set、帖子下已有的评论。整个在同一个截止里跑。已有评论读不到不抛: 按链接找到的 ``existing_unread``
     记一笔、只查组内重复; 按正文对上的当没对上。"""
     project, title, body, note, missing = _resolve_post(
         client, user_id=user_id, link=link, project_id=project_id, post_title=post_title, post_body=post_body,
-        by_text=True)
+        by_text=True, team_id=team_id)
     ctx = {"project": project, "title": title, "body": body, "note": note, "missing": missing,
            "cfg": None, "cfg_note": None, "existing": [], "existing_unread": False}
     if missing is not None:
@@ -5401,7 +5920,8 @@ def _score_context(client, *, user_id, link, project_id, post_title, post_body) 
 
 def score_comments(client, *, user_id: str | None, comments: list, link: str = "", project_id: str = "",
                    post_title: str = "", post_body: str = "", kind: str = "product",
-                   max_named: int | None = None, earlier_comments: list | None = None) -> dict:
+                   max_named: int | None = None, earlier_comments: list | None = None,
+                   team_id: str | None = None) -> dict:
     """一组候选评论整体判一次(judge /judge_thread), 回每条过没过和修改建议。只判, 不写任何库。
 
     ``comments`` 每条 ``{"slot": "q1" | {评论位}, "text": "...", "reply_to_text"?}``: slot 写 comments_for 给的 id 就行;
@@ -5446,7 +5966,8 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
     # 2026-11-10: 帖子下已有的评论(TV 的评论 + 项目配的那一格)也在这里一起读, 一样算进截止。
     started, budget = time.monotonic(), judge_client.tool_timeout_sec()
     fut = _bounded_submit(_COMMENT_POOL, _COMMENT_SLOTS, lambda: _score_context(
-        client, user_id=user_id, link=link, project_id=project_id, post_title=post_title, post_body=post_body))
+        client, user_id=user_id, link=link, project_id=project_id, post_title=post_title, post_body=post_body,
+        team_id=team_id))
     if fut is None:
         return {"judge_status": judge_client.JUDGE_TIMEOUT, "note": COMMENT_SCORE_NOTE,
                 "detail": "评论判定线程占满, 这次没判", **_style_block(cands, style)}
@@ -6086,13 +6607,13 @@ def _add_layer_hints(judge: dict | None, layers: dict[int, str] | None) -> int:
     return n
 
 
-def _rule_texts(client, project_id: str, user_id) -> list[str]:
+def _rule_texts(client, project_id: str, user_id, *, team_id: str | None = None) -> list[str]:
     """项目规则的原文(hard + soft, 本项目 + 通用, 静音的不算; 不过方向闸): 重复说法那一项拿来豁免规则里要求照原样写的话术。
     存了「必须带的话术」检查(required_phrase)的, 检查里列的每一句也算一份原文 —— 规则原文常常只说「结尾带上售后那一句」,
     话术本身只在检查里; 不算的话这边叫第 3 篇起换个说法, 改完 rule_checks 又报「必须改: 没有那一句」, 两头打架。检查怎么读
     (老形状、坏了跳过)同 rulecheck.spec_of, rule_checks 查的就是这一份。
     只在头一遍查出重复说法时才读(大多数批次一句都不重复, 不为它多查一次库)。读失败上抛, 调用方这一次不报重复说法。"""
-    hard, soft = store.shared_memories(client, project_id, user_id, vectors=False)
+    hard, soft = store.shared_memories(client, project_id, user_id, team_id=_effective_team(user_id, team_id), vectors=False)
     out: list[str] = []
     for r in hard + soft:
         if isinstance(r.get("content"), str) and r["content"].strip():
@@ -6103,7 +6624,7 @@ def _rule_texts(client, project_id: str, user_id) -> list[str]:
 
 
 def _draft_checks(client, project: dict, project_id: str, user_id, picked: list[dict], indices: list[int],
-                  out: dict, *, tpl: dict | None, revised: set[int]) -> dict:
+                  out: dict, *, tpl: dict | None, revised: set[int], team_id: str | None = None) -> dict:
     """一批笔记的写法检查(2026-11-10, deskcore/poststyle.py): 只看存进去了的那几篇(``picked``, 调用方的位置是 ``indices``)。
 
     · ``out["draft_checks"]``(有才带): 每条 ``{index, kind, what}``。``kind`` 是 ``repeat``(同一批里重复的说法, 第 need 篇起)
@@ -6136,7 +6657,7 @@ def _draft_checks(client, project: dict, project_id: str, user_id, picked: list[
     rep_meta: dict = {"need": rep["need"], "grams": rep["grams"]}
     if rep["grams"]:
         try:
-            exempt = _rule_texts(client, project_id, user_id)
+            exempt = _rule_texts(client, project_id, user_id, team_id=team_id)
         except Exception as exc:                        # noqa: BLE001 — 读不到规则原文: 这一次不报重复说法
             logger.warning("score_drafts: 读规则原文失败(project=%s), 这一次不报重复说法", project_id, exc_info=True)
             rep_meta["error"] = f"{type(exc).__name__}: {exc}"[:200]
@@ -6179,7 +6700,8 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
                               indices: list[int], out: dict, *, tactic: str = "",
                               revised: dict[int, str] | None = None,
                               layers: dict[int, str] | None = None,
-                              view_batches: list[str] | None = None) -> dict:
+                              view_batches: list[str] | None = None,
+                              team_id: str | None = None) -> dict:
     """存完档之后的几样纯代码活(2026-10-20; 第 3 样 2026-11-10), 结果挂进 ``out``, 返回给 batch_metrics 的那一小块。**不抛**。
 
     1. 交付版式: 项目配了 ``default_params.delivery`` 就按模板把存进去的那几篇拼好(``out["delivery"]``)。
@@ -6253,7 +6775,9 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
     if picked:
         t0 = time.monotonic()
         try:
-            hard, soft = store.shared_memories(client, project_id, user_id, rule_kinds=rulecheck.CHECK_KINDS)
+            hard, soft = store.shared_memories(
+                client, project_id, user_id, team_id=_effective_team(user_id, team_id),
+                rule_kinds=rulecheck.CHECK_KINDS)
             # 开头那一句只说评论的规则, 检查只查评论(2026-11-11, 见 COMMENT_CHECK_NOTE 上面那段): 不拿它查标题和正文
             hard, soft = [_comment_check_rule(r) for r in hard], [_comment_check_rule(r) for r in soft]
             # 方向闸: 同简报(build_writing_brief)和 my_rules 的「方向不符」。标了另一个方向的 soft 规则简报里没有, 这里
@@ -6330,7 +6854,7 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
         t0 = time.monotonic()
         try:
             meta["draft_checks"] = _draft_checks(client, project, project_id, user_id, picked, indices, out,
-                                                 tpl=tpl, revised=set(revised or ()))
+                                                 tpl=tpl, revised=set(revised or ()), team_id=team_id)
             draft_tips = (_draft_checks_steps(out, set(revised or ()))
                           + ([BATCH_HINTS_NEXT_STEP] if "batch_hints" in out else []))
         except Exception as exc:                        # noqa: BLE001
@@ -6357,7 +6881,8 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
 
 
 def commit_drafts(client, project_id: str, drafts: list[dict],
-                  *, user_id: str | None = None, flywheel_arm: str | None = None, tactic: str = "",
+                  *, user_id: str | None = None, team_id: str | None = None,
+                  flywheel_arm: str | None = None, tactic: str = "",
                   skill_versions: dict | None = None) -> dict:
     """定稿入库: 写指纹(同一事务内重查) + 给坐标销账。
 
@@ -6424,15 +6949,15 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # total, 测试和查法都靠这一条)。从 started 起一段接一段量, 等锁那段不算(单列在 lock_wait)。
     commit_parts: dict[str, int] = {}
     # 审计 COR-015。项目整行留着: 交付模板(default_params.delivery)就在这一行里, 不再多查一次(10-20)
-    project = assert_project_access(client, project_id, user_id=user_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     if not drafts:
         return {"written": 0, "consumed_angles": 0, "rejected": []}
     # 2026-11-12: 标题 / 正文里带着那一行页面链接的先整行拿掉(在核 id、判空正文、算指纹之前: 后面每一步看见的都是同一份字;
     # 只有那一行的正文按空正文拒)
     drafts = _drafts_without_view_note(drafts)
-    # 外部审计 11-02 F05: 自带的 version_id 先按本项目核, 核不上的这几篇进 rejected(gate=version_lookup), 不写指纹、不销牌。
+    # 外部审计 11-02 F05: 自带的 version_id 先按本项目及当前写手核, 核不上的这几篇进 rejected(gate=version_lookup), 不写指纹、不销牌。
     # 在拿锁之前: 只读; 查库失败就上抛, 这时什么都没写
-    bad_vid = _caller_version_problems(client, project_id, drafts)
+    bad_vid = _caller_version_problems(client, project_id, drafts, user_id=user_id)
     _lap(commit_parts, "access", started)
     arm_meta: dict = {}      # 这次入库的臂 + 改稿挂到哪些旧 item, 进 batch_metrics.meta (分析对照组的第二份记录)
 
@@ -6450,7 +6975,8 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
         empty_idx = {i for i, d in enumerate(drafts) if not str(d.get("body") or "").strip()} - set(bad_vid)
         replace, replace_rejected, stash = _prepare_replacements(
             client, project_id, [{**d, "replaces_version_id": None} if i in empty_idx or i in bad_vid else d
-                                 for i, d in enumerate(drafts)])
+                                 for i, d in enumerate(drafts)],
+            user_id=user_id)
         lap = _lap(commit_parts, "replace_prep", lap)
         # 整段包在 try 里(而不是拆成子函数): ci.yml 用 inspect.getsource 守着"commit 走 _gate"
         # 和"commit 记 embedding_model"这两条, 拆出去它们就看不见了。
@@ -7078,7 +7604,8 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                                           revised={i: replace[i]["item_id"] for i in sorted(inserted_idx) if i in replace},
                                           layers=draft_layers,
                                           view_batches=_view_batches(replaced_ok, revised_batch_of,
-                                                                     out.get("batch_id") if minted_ok else None))
+                                                                     out.get("batch_id") if minted_ok else None),
+                                          team_id=team_id)
     delivery_rules_ms = _ms_since(post_started)
 
     # ── 入库判定(参考分): 锁已经放了, 恢复指纹的那个 try 也出来了 ─────────────
@@ -7118,7 +7645,8 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 不拆开的话一次等锁就把分位数带歪。
     isolation_started = time.monotonic()
     excluded = {drafts[i].get("version_id") or minted_ids.get(i) for i in inserted_idx}
-    out["project_isolation"] = _cross_project_shadow_bounded(client, project_id, user_id, drafts_seen, vecs, excluded)
+    out["project_isolation"] = _cross_project_shadow_bounded(
+        client, project_id, user_id, drafts_seen, vecs, excluded, team_id=team_id)
     out["elapsed_ms"] = _ms_since(started)
     out["phase_ms"] = {"lock_wait": lock_wait_ms, "commit": commit_ms, "delivery_rules": delivery_rules_ms,
                        "judge": judge_ms, "project_isolation": _ms_since(isolation_started), "total": out["elapsed_ms"]}
@@ -7128,11 +7656,11 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # 下面两个后台活各往这一行的 meta 里并一小块: 给它们同一个对象(见 _merge_metrics_block)
     metrics_meta = dict(metrics_meta or {})
     # 改过重存的那几版在后台按编译好的规则复查一次, 结果只进这一行指标(AU-F07, 见 _revision_rule_recheck 上面那段)
-    _schedule_revision_recheck(client, project_id, user_id, out, tactic, row_id, metrics_meta)
+    _schedule_revision_recheck(client, project_id, user_id, out, tactic, row_id, metrics_meta, team_id=team_id)
     # 这一批存进去的每一版在后台判一次人感题和暗题, 答案只落账本(见 _shadow_human 上面那段)。不进回包
-    _schedule_shadow_human(client, project_id, user_id, targets, row_id, metrics_meta)
+    _schedule_shadow_human(client, project_id, user_id, targets, row_id, metrics_meta, team_id=team_id)
     # 排在它后面: 这个项目还没有规则题答案的旧稿补查一轮(见 _rule_sweep 上面那段)。不进回包, 不写这一行指标
-    _schedule_rule_sweep(client, project_id, user_id, out)
+    _schedule_rule_sweep(client, project_id, user_id, out, team_id=team_id)
     return out
 
 
@@ -7187,7 +7715,8 @@ def _is_uuid(value: str) -> bool:
 
 def review_drafts(client, project_id: str, decisions: list[dict],
                   user_words: str | None = None,
-                  user_id: str | None = None) -> dict:
+                  user_id: str | None = None,
+                  team_id: str | None = None) -> dict:
     """给已定稿的稿子盖一枚**经代理转述的**人工审核决策。
 
     ── 2026-10-09 审计 A-01: 来源改记 ``human_via_agent``, 并留下原话 ─────
@@ -7251,7 +7780,7 @@ def review_drafts(client, project_id: str, decisions: list[dict],
     if words_error:
         return {"reviewed": 0, "results": [], "error": words_error,
                 "hint": "等用户读完稿子、亲口给出结论, 再把他的原话放进 user_words 调一次。"}
-    assert_project_access(client, project_id, user_id=user_id)   # 审计 COR-015
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
     if not decisions:
         return {"reviewed": 0, "results": []}
     if len(decisions) > MAX_REVIEW_DRAFTS:
@@ -7334,7 +7863,8 @@ MAX_EXPORT_DRAFTS = 200
 
 def export_drafts(client, project_id: str, *, batch_id: str | None = None,
                   version_ids: list[str] | None = None,
-                  user_id: str | None = None) -> dict:
+                  user_id: str | None = None,
+                  team_id: str | None = None) -> dict:
     """把定稿导成一个可以粘进飞书表的 Excel。
 
     ── 这一步在闭环里的位置 ────────────────────────────────────────────
@@ -7357,7 +7887,7 @@ def export_drafts(client, project_id: str, *, batch_id: str | None = None,
     正文全文本来就在调用方手里(稿子是它写的), 所以真正的额外开销只有 xlsx 的
     封装。``preview`` 只回标题和 id, 够核对导的是不是那一批, 不重复正文。
     """
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     if not batch_id and not version_ids:
         raise ValueError(
             "要导哪些稿子? 给 batch_id(commit_drafts 的返回值里有)或者 version_ids。"
@@ -7509,7 +8039,7 @@ def reembed_fingerprints(client, project_id: str | None, *, chunk: int = 50,
 
 # tv-sync 每晚顺手补标题向量(2026-10-30 发布收尾复审)。SPX 有一条有标题、没向量的指纹, 之后每一批 check_drafts /
 # score_drafts 都报 semantic_degraded(标题语义没比全); 补它的 reembed 是运维命令, 没有任何东西排着跑。tv-sync 的 cron 本来
-# 就带着 embedding 的 key(railway.cron.json), 同步完顺手补: 有标题、没有当前模型向量的行(三种, 见
+# 就带着 embedding 的 key(tv-sync cron 服务的变量), 同步完顺手补: 有标题、没有当前模型向量的行(三种, 见
 # store.fingerprints_needing_vectors), 每晚最多这么多行(跨所有项目, 不只是 tv_project_map 里的), 缺向量的排在换模型作废的
 # 前面。尽力而为: 补不成照其它步骤的警告报、退出码 1, 这晚写进去的对照一行不动; 没补完的明晚接着补。
 TV_SYNC_REEMBED_MAX = 200
@@ -7889,11 +8419,37 @@ MIGRATION_023_PROBE_SQL = (
     "from pg_proc p join pg_namespace n on n.oid=p.pronamespace "
     "where n.nspname='autowriter' and p.proname in ('deskcore_check_drafts','deskcore_commit_fingerprints');"
 )
+# 025 建 rule_edits(规则改动留痕, 只追加)+ 改档位 / 撤销两个函数(只授 service_role)。表和函数探得到;
+# 挡改、删、清空的两个触发器 PostgREST 看不见 —— 同 021 的触发器, 报 unprobeable 并交出 SQL(两行、都是 A)。
+MIGRATION_RULE_EDITS = "025_rule_edits.sql"
+_MIGRATION_025_TABLE = "rule_edits"
+_MIGRATION_025_PROBE_COLUMN = "id"       # 只取编号: before / after 里是规则原文, doctor 不读
+# 两个函数的探测参数: 没有默认值的那几个, 全是 NULL(为什么写不了东西见 migration_state 里 025 那段)
+_MIGRATION_025_RPC_ARGS = {
+    "deskcore_rule_set_state": {"_memory_id": None, "_project_id": None, "_user_id": None,
+                                "_fields": None, "_via": None, "_by_name": None},
+    "deskcore_rule_undo": {"_edit_id": None, "_project_id": None, "_user_id": None,
+                           "_via": None, "_by_name": None},
+}
+_MIGRATION_025_GUARD = "via must be page or chat"
+MIGRATION_025_PROBE_SQL = (
+    "select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok "
+    "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
+    "and tgname in ('rule_edits_append_only','rule_edits_no_truncate');"
+)
+# 026 建 deskcore_strategy_current(写作台读 TV 的 strategy.v_current, 只回摘要)。RPC 探得到: 全零的 UUID 对不上
+# 任何项目, 回空, 不写东西。TV 那份没跑时它也回空 —— 那要看 TV 那边, 这条只说 026 跑没跑。
+MIGRATION_STRATEGY_CURRENT = "026_strategy_current.sql"
+# 027 给 memories 加 layer 列(team / personal, W-76 / D-208)并在同一事务里升级 deskcore_save_style_cas(6 参)、
+# deskcore_rule_set_state(10 参)、deskcore_rule_undo(8 参)。列和 6 参 RPC 都探得到(全在同一事务里)。
+MIGRATION_WRITER_LAYERS = "027_writer_layers.sql"
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
 # 022 给 draft_snapshots 加 lesson_exposure(这次查重的那一场看到了哪几张经验卡、哪几条规律)。列探得到。
 MIGRATION_LESSON_EXPOSURE = "022_lesson_exposure.sql"
+# 024 建 project_context(项目背景卡: 团队贴的资料一版一行, 三省六部整理成卡)。表探得到。
+MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -8339,6 +8895,16 @@ def migration_state(client) -> dict:
          "tv-sync 读底稿退回原来那几列。存档的批次照样在 batches.params 里记, 只有「只查了重、没存档就发出去」的稿子"
          "转正时带不上这一场看到了哪几张卡。跑了之后最多十分钟自动用上, 不用重新部署")
 
+    # ── 024: 项目背景卡(团队贴的资料 + 整理好的卡, 一版一行)。只读一行的几列, 不碰资料原文那一列 ──
+    state, note = _probe_ok(lambda: client.table("project_context")
+                            .select("id, project_id, version, status, card").limit(1).execute(),
+                            predicate=store.schema_object_missing)
+    if state == "denied":
+        state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 024(它自己带 GRANT, 不是 007)。" + note
+    _add(MIGRATION_PROJECT_CONTEXT, "表 project_context", state, note,
+         "可降级: 没有项目背景卡, 简报照旧(读不到这张表就当没有卡, 日志里警告一次); 资料存不进来, CLI 的 context-* "
+         "命令说表还没建、退出码 1。跑了之后不用重新部署")
+
     # ── 023: 查重的两个函数不许走全表顺序扫描。只加了函数的计划器开关, 调用侧看跑没跑过完全一样 —— 与 019 同类,
     #    如实报 unprobeable 并交出 SQL。缺席时结论不变, 但大一点的批会超时、查重报错(写手那边照协议停下)。
     _add(MIGRATION_DEDUP_NO_SEQSCAN,
@@ -8347,6 +8913,61 @@ def migration_state(client) -> dict:
          "PostgREST 读不到函数配置; 用 SQL Editor 跑(两行、两个 true): " + MIGRATION_023_PROBE_SQL,
          "缺席→查重的结论不变, 但指纹表大了以后计划器会绕开 GIN 索引、逐行比全表(一篇约 3.5 秒), "
          "一批几篇就超过 PostgREST 的 8 秒上限: check_drafts / score_drafts 报 APIError code=57014, 写手交付不了")
+
+    # ── 025: 规则改动留痕(只追加的表)+ 改档位 / 撤销两个函数。今天没有代码用它, 以后规定页用。
+    #    表: 只取 id 一行, 同 015 / 018 —— 没授权报 missing 并指回 025(它自己带 GRANT, 不是 007)。
+    #    函数: 同 009 / 017 / 021, 有写不了东西的调法就要探(只探表的话, 函数被删了、换了签名, doctor 照样报到位,
+    #    规定页到运行时才炸)。参数全是 NULL: 两个函数体的第一句都是 `_via` 为空就报 22023「via must be page or chat」,
+    #    在读、锁、写任何东西之前; 只认这一句报错算在。就算以后这一句挪了位置, 后面 NULL 的身份(42501)、NULL 的规则 /
+    #    改动编号(一行都对不上)也写不了东西。tests 去 025 的 SQL 里核参数名和第一句。
+    #    两个触发器 PostgREST 看不见, 同 021 报 unprobeable 并交出 SQL。
+    rule_edits_impact = ("今天没有代码用它, 缺了不影响任何现有功能(写稿、查重、规则照旧), 写手不用做什么; "
+                         "以后规定页的停用 / 恢复 / 撤销要用它")
+    state, note = _probe_ok(lambda: client.table(_MIGRATION_025_TABLE)
+                            .select(_MIGRATION_025_PROBE_COLUMN).limit(1).execute(),
+                            predicate=store.schema_object_missing)
+    if state == "denied":
+        state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 025(它自己带 GRANT, 不是 007)。" + note
+    _add(MIGRATION_RULE_EDITS, f"表 {_MIGRATION_025_TABLE}", state, note, rule_edits_impact)
+    for fn_name, fn_args in _MIGRATION_025_RPC_ARGS.items():
+        def _rule_fn(fn_name=fn_name, fn_args=fn_args):
+            try:
+                client.rpc(fn_name, dict(fn_args)).execute()
+            except Exception as exc:
+                if getattr(exc, "code", None) == "22023" and _MIGRATION_025_GUARD in str(exc):
+                    return
+                raise
+        state, note = _probe_ok(_rule_fn)
+        _add(MIGRATION_RULE_EDITS, f"{fn_name}(via 为空的探测, 不写行)", state, note, rule_edits_impact)
+    _add(MIGRATION_RULE_EDITS, "rule_edits 只追加的两个触发器(ALWAYS)", "unprobeable",
+         "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A、fn_ok 都是 true): " + MIGRATION_025_PROBE_SQL,
+         "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的、能不能撤就不可信了。今天没有代码写它, 写手不受影响")
+
+    # ── 026: 写作台读 TV 的策略当前版(只回摘要) ──
+    state, note = _probe_ok(lambda: client.rpc("deskcore_strategy_current", {"_project_id": _PROBE_NIL_UUID}).execute())
+    _add(MIGRATION_STRATEGY_CURRENT, "deskcore_strategy_current", state, note,
+         "可降级: 今天没有调用方(规定页和简报读它是后面的 PR); 缺了只是写作台读不到策略版本")
+
+    # ── 027: 多写手分层(memories.layer + 6 参 deskcore_save_style_cas + 10/8 参规则函数, W-76 / D-208) ──
+    # 全部在同一事务里; 用 memories.layer 列和 6 参空笔记探测验证(不写行, 也不重复调 025 的两个规则函数)。
+    state, note = _probe_ok(lambda: client.table("memories").select("id,layer").limit(1).execute(),
+                            predicate=store.schema_object_missing)
+    _add(MIGRATION_WRITER_LAYERS, "memories 的 layer 列", state, note,
+         "单写手模式可降级(老规则按 team 读); 切换多写手独立身份之前必须先跑 027, 否则写手个人层规则无法保存(拒绝混进团队层)")
+
+    def _style_cas_027():
+        try:
+            client.rpc("deskcore_save_style_cas", {
+                "_project_id": None, "_user_id": None, "_notes": "",
+                "_expected_updated_at": None, "_edit_ids": [], "_team_id": None,
+            }).execute()
+        except Exception as exc:
+            if getattr(exc, "code", None) == "22023" and "notes must not be empty" in str(exc):
+                return
+            raise
+    state, note = _probe_ok(_style_cas_027)
+    _add(MIGRATION_WRITER_LAYERS, "deskcore_save_style_cas(6 参, 含 _team_id)", state, note,
+         "单写手模式可降级; 多写手独立身份保存个人调校笔记前必须先跑 027, 否则 021 旧版会按 projects.owner_id 拒绝写入")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
@@ -8451,24 +9072,26 @@ def _project_write_lock(client, project_id: str, holder: str):
 
 
 def ingest_published(client, project_id: str, entries: list[dict], *,
-                     user_id: str, source: str, dry_run: bool = False) -> dict:
+                     user_id: str, source: str, dry_run: bool = False,
+                     team_id: str | None = None) -> dict:
     """``_ingest_published_unlocked`` 的加锁形态 —— 调用方一律走这个。
 
     dry_run 不写库, 不拿锁(拿了只会让真在跑的补录多等)。
     """
     # 先过归属闸再去拿锁: 拿不到锁要等 90s, 等完再告诉人"不是你的项目"没有道理。
-    assert_project_access(client, project_id, user_id=user_id)   # 审计 COR-015
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
     if dry_run:
         return _ingest_published_unlocked(client, project_id, entries, user_id=user_id,
-                                          source=source, dry_run=True)
+                                          source=source, dry_run=True, team_id=team_id)
     holder = f"{source}:{uuid.uuid4().hex[:8]}"
     with _project_write_lock(client, project_id, holder):
         return _ingest_published_unlocked(client, project_id, entries, user_id=user_id,
-                                          source=source, dry_run=False)
+                                          source=source, dry_run=False, team_id=team_id)
 
 
 def _ingest_published_unlocked(client, project_id: str, entries: list[dict], *,
-                               user_id: str, source: str, dry_run: bool = False) -> dict:
+                               user_id: str, source: str, dry_run: bool = False,
+                               team_id: str | None = None) -> dict:
     """把【已经发出去、但没走 commit_drafts】的稿子补进库: 身份 + 指纹, **不过闸**。
 
     ── 为什么不过闸 ────────────────────────────────────────────────────
@@ -8504,7 +9127,7 @@ def _ingest_published_unlocked(client, project_id: str, entries: list[dict], *,
 
     ``dry_run`` 只数不写(但会查已有指纹, 所以 dry-run 的数字就是真跑会写的数)。
     """
-    assert_project_access(client, project_id, user_id=user_id)   # 审计 COR-015
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
     # 那一行页面链接不算稿子(2026-11-12, _no_view_note): 写手把交付稿整段贴进飞书时它可能跟着最后一篇进了同一格
     cleaned = [{"title": _no_view_note(e.get("title") or "").strip(),
                 "body": _no_view_note(e.get("body") or "").strip(), "index": i}
@@ -8839,13 +9462,14 @@ _desk_gap_cache: dict[str, tuple[float, list]] = {}
 DESK_GAP_TASK = "把 message 原样告诉用户, 同一场对话里说过就不再说; 然后照常继续, 不用等用户回答。"
 
 
-def _desk_gap_items(client, user_id: str) -> list[dict]:
-    # 按 user_id 缓存: store.client() 每次都新建一个 client, 拿它当键永远命中不了(codex review on aw#109)
+def _desk_gap_items(client, user_id: str, *, team_id: str | None = None) -> list[dict]:
+    # 按有效 owner 缓存: store.client() 每次都新建一个 client, 拿它当键永远命中不了(codex review on aw#109)
+    owner = _effective_team(user_id, team_id) or user_id
     now = time.monotonic()
-    hit = _desk_gap_cache.get(user_id)
+    hit = _desk_gap_cache.get(owner)
     if hit and now - hit[0] < DESK_GAP_CACHE_SEC:
         return hit[1]
-    mine = {p["id"]: p.get("name") or p["id"] for p in store.list_all_projects(client, owner_id=user_id)}
+    mine = {p["id"]: p.get("name") or p["id"] for p in store.list_all_projects(client, owner_id=owner)}
     groups: dict[str, list[str]] = {}
     target: dict[str, str] = {}
     for m in store.tv_project_map(client):
@@ -8880,16 +9504,17 @@ def _desk_gap_items(client, user_id: str) -> list[dict]:
                           "published": ing + caught, "caught": caught})
     for k in [k for k, (t, _) in _desk_gap_cache.items() if now - t >= DESK_GAP_CACHE_SEC]:
         _desk_gap_cache.pop(k, None)                 # 过期的顺手清掉, 进程里不越攒越多
-    _desk_gap_cache[user_id] = (now, items)
+    _desk_gap_cache[owner] = (now, items)
     return items
 
 
-def desk_gaps(client, *, user_id: str | None, current_project_id: str | None = None) -> dict | None:
+def desk_gaps(client, *, user_id: str | None, current_project_id: str | None = None,
+              team_id: str | None = None) -> dict | None:
     """调用者名下, 最近发出去的帖写作台没接住的项目 + 一段原话。没有就 None。只读, 只看调用者自己的项目。
     2026-10-30 起不进任何工具的回包(见上面 DESK_GAP_* 那段), 只留给排查时手动调。"""
     if not user_id:
         return None
-    items = _desk_gap_items(client, user_id)
+    items = _desk_gap_items(client, user_id, team_id=team_id)
     if not items:
         return None
     lines = []
@@ -9018,9 +9643,10 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
 
 
 def edit_digest(client, project_id: str, *, user_id: str | None = None,
+                team_id: str | None = None,
                 now: datetime | None = None) -> dict | None:
     """这个项目该不该给一份"人改了什么"的摘要: 上次看过不到一周、或者新改过的不到 3 篇 → None。"""
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     now = now or _utcnow()
     ack = store.tv_edit_digest_ack(client, project_id)
     if ack:
@@ -9065,9 +9691,10 @@ def edit_digest(client, project_id: str, *, user_id: str | None = None,
 
 
 def ack_edit_digest(client, project_id: str, through: str, *, user_id: str | None = None,
+                    team_id: str | None = None,
                     rules_recorded: int = 0) -> dict:
     """记下这份摘要看过了(through 之前的差异不再进摘要), 一周内不再给。"""
-    assert_project_access(client, project_id, user_id=user_id)
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     t = tvlink._as_dt(through)
     if t is None:
         raise ValueError(ACK_THROUGH_UNKNOWN)
@@ -9115,9 +9742,12 @@ def _rule_said(row) -> str | None:
 
 
 def record_rule(client, project_id: str, content: str, *, severity: str = "soft",
-                scope: str = "project", user_id: str | None = None,
+                scope: str = "project", layer: str = "personal",
+                user_id: str | None = None,
+                team_id: str | None = None,
+                team_rule_admin: bool | None = None,
                 applicability: str = "", check: dict | None = None, user_said: str = "") -> dict:
-    """沉淀一条规则(团队共享)。severity='hard' 的下次进 P0。
+    """沉淀一条规则(默认个人层 ``layer='personal'``, 只管自己; 显式 ``layer='team'`` 需团队规则管理权限, 全队共享)。severity='hard' 的下次进 P0。
 
     复用 db.upsert_memory —— 它带并发安全(keyed lock + CAS 重试)和
     rule_kind/rule_payload 的向后兼容 strip, 别绕过它自己 insert。
@@ -9138,8 +9768,9 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     # 审计 COR-015。scope='global' 时 project_id 其实不参与写入, 但照样校验 ——
     # 规则是"每个项目级入口都以这一行开头", 留例外就等于留一个以后会被忘掉的
     # 缺口, 而这里的代价只是一次主键查询。
-    assert_project_access(client, project_id, user_id=user_id)
-    # 2026-11-02 外部审计 11-02 F06: 参数校验(原文 / 档位 / 范围 / check / 方向)全部在写库之前做完, 错了一行不写、报
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    effective_team = _effective_team(user_id, team_id)
+    # 2026-11-02 外部审计 11-02 F06: 参数校验(原文 / 档位 / 范围 / 层级 / check / 方向)全部在写库之前做完, 错了一行不写、报
     # RuleInputError(工具层映成 400)。方向档原来是写完规则之后才查的: applicability="产品向为主" 报了错(还是 500), 可规则
     # 已经以「已确认、无方向」落了库 —— 每个方向的项目都注入它, 调用方收到的却是一次失败。
     content = (content or "").strip()
@@ -9150,6 +9781,14 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
         raise RuleInputError("severity 只能是 'hard' 或 'soft'")
     if scope not in ("project", "global"):
         raise RuleInputError("scope 只能是 'project' 或 'global'")
+    layer = (layer or "personal").strip().lower()
+    if layer not in store.RULE_LAYERS:
+        raise RuleInputError("layer 只能是 'personal'（只管自己）或 'team'（全队共享）")
+    if layer == "team" and not _is_team_rule_admin(user_id, effective_team, team_rule_admin):
+        raise PermissionError(
+            "这条规则请求记入团队共享层（layer='team'），但当前身份没有团队规则管理权限；"
+            "已拒绝写入。如果你只想自己生效，请改用默认的个人层（layer='personal'）；"
+            "确实要改团队共享规则，请联系团队规则管理员。")
     rule_check = rulecheck.normalize_check(check) if check is not None else None
     # 开头那一句只说评论的规则, check 只查评论(2026-11-11, 见 COMMENT_CHECK_NOTE 上面那段): 存下去的就是收窄之后的那一份
     # (没写 where 的也收窄; 明说了 where、里面没有 comments 的照存, 2026-11-12 复审 C1)
@@ -9169,7 +9808,7 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
             "半个词会让这条规则在两个方向上都被挡掉。")
 
     from .isolation import foreign_markers
-    projects = store.isolation_projects(client, owner_id=user_id)
+    projects = store.isolation_projects(client, owner_id=effective_team)
     target = next((p for p in projects if str(p["id"]) == str(project_id)), None)
     if target is None:
         raise RuntimeError("项目标记未查到，未写规则")
@@ -9190,8 +9829,11 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     if said_refused:
         said = ""
 
+    rule_owner = effective_team if layer == "team" else user_id
+    # 多写手模式下记个人规则时若库还没加 layer 列必须拒绝落库(不能静默混进团队层)
+    strict_layer = (layer == "personal" and bool(effective_team) and str(effective_team) != str(user_id))
     row = db.upsert_memory(
-        client, user_id=user_id, scope=scope, content=content,
+        client, user_id=rule_owner, scope=scope, content=content,
         source_feedback=RULE_SAID_PREFIX + said if said else "deskcore",
         project_id=project_id if scope == "project" else None,
         force_confirmed=True, severity=severity,
@@ -9206,12 +9848,15 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
         applicability=applicability or None,
         rule_kind=rule_check[0] if rule_check is not None else None,
         rule_payload=rule_check[1] if rule_check is not None else None,
+        layer=layer,
+        strict_layer=strict_layer,
     )
     # 以【库里实际的值】为准回报, 别回报入参 —— 回报入参正是上面那个 bug 之所以
     # 看不见的原因: 库里没改, 返回值却说改了。
     stored = (row or {}).get("severity") or severity
+    stored_layer = (row or {}).get("layer") or layer
     out = {"memory_id": (row or {}).get("id"), "severity": stored,
-           "scope": scope, "content": content}
+           "scope": scope, "layer": stored_layer, "content": content}
     if stored != severity:
         out["warning"] = (f"请求 severity={severity}, 但库里这条现在是 {stored} —— "
                           "以库里的为准, 请把这个差异告诉用户")
@@ -9269,7 +9914,8 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
         out["muted_note"] = RULE_MUTED_NOTE
 
     # 新记的(或改了原文 / 方向的)规则在后台编译(D-121), 不等冷却; 这个调用不等它。
-    _kick_rule_compile(client, project_id, reason="record_rule", bypass_cooldown=True)
+    _kick_rule_compile(client, project_id, reason="record_rule", bypass_cooldown=True,
+                       user_id=user_id, team_id=effective_team)
     return out
 
 
@@ -9314,6 +9960,7 @@ def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
             "state": state,
             "severity": (r.get("severity") or "soft").lower(),
             "scope": r.get("scope"),
+            "layer": store.row_layer(r),
             "direction": tag or "通用",
             "votes": r.get("frequency") or 1,
             "muted_until": r.get("muted_until"),
@@ -9337,7 +9984,8 @@ def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
     return out
 
 
-def my_rules(client, project_id: str, *, user_id: str) -> dict:
+def my_rules(client, project_id: str, *, user_id: str,
+             team_id: str | None = None, team_rule_admin: bool | None = None) -> dict:
     """我这个项目上**全部**规则的台账 —— 含试用档和被我关掉的。
 
     与简报的口径差别是故意的: 简报只给"现在生效的", 台账要给"库里有的",
@@ -9346,12 +9994,15 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
     2026-12-02: 回包带 ``page``(「本项目的规定」那一页的链接, 见 rules_page_link)和 ``page_next_step``; 发不出链接时
     两样都没有, 别的照旧。
     """
-    project = assert_project_access(client, project_id, user_id=user_id)
-    rows = store.rules_ledger(client, user_id=user_id, project_id=project_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    effective_team = _effective_team(user_id, team_id)
+    is_admin = _is_team_rule_admin(user_id, effective_team, team_rule_admin)
+    rows = store.rules_ledger(client, user_id=user_id, project_id=project_id, team_id=effective_team)
     direction = detect_direction(project.get("name") or "")
     out = _ledger_entries(project, rows)
     counts: dict = {}
     for r in out:
+        r["editable"] = (r["layer"] == "personal") or is_admin
         counts[r["state"]] = counts.get(r["state"], 0) + 1
 
     # 缺向量的条数要露出来。没向量的规则不会报错、照样注入, 只是**不参与
@@ -9361,7 +10012,7 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
     # None = 查不出来(不是 0)。查不出来就什么都不显示, 别把"不知道"渲染成
     # 一个看起来正常的数字。
     missing = store.count_rules_missing_embedding(
-        client, user_id=user_id, project_id=project_id)
+        client, user_id=user_id, project_id=project_id, team_id=effective_team)
     if missing:
         counts["缺向量"] = missing
 
@@ -9388,7 +10039,7 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
             "直到归零), 不用找别人。"
             "走 record_rule 新记的规则会在写入时自动算(db.upsert_memory), "
             "所以这个数只会往下走, 不会自己涨。")
-    page = rules_page_link(project)
+    page = rules_page_link(project, user_id=user_id, team_rule_admin=is_admin)
     if page:
         res["page"] = page
         res["page_next_step"] = RULES_PAGE_NEXT_STEP
@@ -9399,23 +10050,24 @@ def my_rules(client, project_id: str, *, user_id: str) -> dict:
 # 写手 12-02 要的: 问一句话, 给一个网页, 看得到这个项目的硬性规定是哪些、什么时候、通过什么内容录进去的。链接跟着 my_rules
 # 的回包发(``rules_page_link``), ``rules_page_data`` 是 ``GET /v/{令牌}`` 读库的那一步。开项目的简报一个字不动。
 #   · 一页上列四处: 规则台账(和 my_rules 同一份, 同一个状态判法)、交付模板的话题(连最近的改动留痕)、评论的条数和配比、
-#     项目基线(只说有没有、多少字、开头一小段)。
+#     项目总要求(负责人建项目时写的整体要求, system_prompt; 只说有没有、多少字、开头一小段; 12-09 前页面上叫「项目基线」)。
 #   · 只读这一个项目: 项目行、这个项目的项目规则、项目 owner 名下的 global 规则(它们在这个项目上也生效, 页面上标着
 #     「所有项目通用」)。别的项目的规则、话题、配比一个字不读。
 #   · 页面本身不写库。每条规则带一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
 #     那一句里的编号是 memory_id 的前 8 位。
-RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目基线都在上面, "
+RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目总要求都在上面, "
                         "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
-                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条规则下面有一句给用户"
+                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条本项目的规则下面有一句给用户"
                         "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
-                        "在 rules 里找到那一条, 用 set_rule_state 照做。")
+                        "在 rules 里找到那一条, 用 set_rule_state 照做。所有项目通用的规则页面上没有这一句, 写的是要改找负责人。")
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
-RULES_PAGE_BASELINE_CHARS = 120                     # 项目基线只露开头这么多字
+RULES_PAGE_BASELINE_CHARS = 120                     # 项目总要求只露开头这么多字
 RULES_PAGE_COPY_HEAD_CHARS = 30                     # 复制回对话的那一句里带规则开头这么多字
 _RULE_COPY_VERBS = {"生效中": "停用这条规则", "方向不符": "停用这条规则", "已停用": "恢复这条规则", "试用": "让这条规则生效"}
 
 
-def rules_page_link(project: dict) -> dict | None:
+def rules_page_link(project: dict, *, user_id: str | None = None,
+                    team_rule_admin: bool | None = None) -> dict | None:
     """给这个项目发「本项目的规定」那一页的链接: ``{"url", "expires", "note"}``。功能关着、对外地址定不下来、id 不是
     UUID 都回 None。**不抛**: 发不出链接不许连累 my_rules。
 
@@ -9423,7 +10075,12 @@ def rules_page_link(project: dict) -> dict | None:
     全部规定, 不给没过闸的 id 签。⚠️ 回来的 ``url`` / ``note`` 只放进回包: 不记日志、不落库(同 view_link)。"""
     pid = (project or {}).get("id") if isinstance(project, dict) else None
     try:
-        return viewpage.mint_rules(pid) if pid else None
+        if not pid:
+            return None
+        if user_id:
+            return viewpage.mint_rules(pid, viewer_user_id=user_id,
+                                       team_rule_admin=bool(team_rule_admin))
+        return viewpage.mint_rules(pid)
     except Exception as exc:                            # noqa: BLE001 — 增强项, 绝不冒泡; 日志里没有链接
         logger.warning("rules_page_link: 页面链接没发出来(%s, project=%s)", type(exc).__name__, str(pid)[:8])
         return None
@@ -9486,21 +10143,328 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
     return lines
 
 
-def rules_page_data(client, project_id: str, expires_at: int) -> dict:
+# ── 每条规则下面那一行「用没用上」(2026-12-09, owner 批的规则自己看自己改那份计划的第一步; viewpage._use_bits 排版) ─────────
+#   · 下一批会不会带上: 照写作台挑规则的同一处算(select_soft_rules, 简报 build_writing_brief 调的就是它; 池子也是同一个
+#     store.shared_memories)。硬约束每批都带; 软规则过方向闸(按项目名判, 同 my_rules 的「方向不符」)、每类封顶, 排不进的
+#     是「现在挤不进去」; 另一个方向的(简报 P1 末尾那一截, 只管卡上标了那种贴的稿)单独标「只管另一种贴」, 不算没用。
+#     按这批写什么还会再筛一道(这批的 tactic 定的方向、按要写的内容挑的相关性), 页面上不算, 页面顶上那句说清;
+#   · 近 30 天(北京日)查了几篇、守住几篇: 只有 check_rules 问 Jev 的规则题在 TV 账本里有逐条的答案(store.rule_answers_for_versions
+#     上面那段)。只数这个项目的稿子: 先读这个项目的版本(近 30 天的起点再往前 RULE_SWEEP_DAYS 天以来建的), 再按版本读账本
+#     (不按题号读: global 规则的题号在 owner 别的项目上也有答案, 那样读的次数和行数跟着别的项目涨)。往前多看 RULE_SWEEP_DAYS
+#     天是因为后台补查(_rule_sweep)只查建了不到这么多天的稿子, 写手存档后自己查的是刚存的那几篇: 近 30 天查过的稿子都在里面
+#     (写手特意拿更早的稿子来查的那几次不算, 照实记在 docs)。
+#     题号是这条规则现在这版原文编出来的(rulecompile.sent_questions, 同 check_rules 的筛法), 改过字的从改完那次算起; 一篇
+#     (item)改过几版的按判出了结果的最新一版算(这条的题一道都没判出来的那一版不算, 同 check_rules 的「没判完」); 守住 = 那一版
+#     这条规则的每道题都判成守住(rulecompile.answer_verdict, 同 check_rules 的判法: 拿不准、没判出来都不算守住)。题只是这条的
+#     一部分的(另有代码查的、编译时没全装进题、有只问评论的题)数照出, 带一句只算了哪部分(_rule_check_plan 的 partial):
+#     check_rules 那边也不说它整条守住了。一道题都不发的写「这条查不到」并说是哪种(_rule_check_plan), 不写 0; 项目没接查稿时
+#     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」;
+#   · 一共被记过几次: memories.frequency(同一句话再记一次 +1, db.upsert_memory), 台账里本来就读了;
+#   · 读的次数和规则条数、别的项目都无关, 跟着这个项目自己的稿子量走: 池子两路、编译结果、tv_project_map 各一次, 版本翻页,
+#     账本按 100 版一块翻页; 版本、账本行数各有上限(过了当没读到, 不拿截了一半的数充数)。这几次读在一个工作线程里跑, 最多等到
+#     截止(rules_page_data 开始拼这一页后 RULES_PAGE_USE_BUDGET_SEC 秒; 路由给了整页的截止, 从请求开始算的, 就取早的那个): 到点没读完的那几项写「这次没读到」,
+#     页面照出; 线程被放下(不占页面的名额 app._ViewSlot), 手上那一次读回来之后不再发下一次(编译结果、版本、账本那几个读每次
+#     请求前问 ``stop``)。读挂了也一样; 页面只读。
+RULES_PAGE_USE_DAYS = 30
+RULES_PAGE_USE_BUDGET_SEC = 4.0                     # 整页的墙钟上限是 8 秒(app._VIEW_TIMEOUT), 「用没用上」那几次读最多等到这
+RULES_PAGE_USE_MAX_ROWS = 20000                     # 账本行数过了这个就当没读到
+RULES_PAGE_USE_MAX_VERSIONS = 5000                  # 这个项目那段时间建的版本(见上)过了这个也当没读到
+
+
+def _rules_page_next(client, project: dict, owner: str, *, viewer_user_id: str | None = None,
+                     stop=None) -> dict[str, str]:
+    """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed}``。池子里没有的(试用、停用着的)不在里面,
+    _rules_page_use 另记 off / muted。
+    池子和挑法都同简报: store.shared_memories(团队规则 + 当前查看者的个人规则) → select_soft_rules(不带 tactic、不带要写的内容,
+    方向按项目名判)。读挂了上抛; ``stop`` 传给池子的每一次翻页(到点了不再发下一页, 抛 TimeoutError)。"""
+    if viewer_user_id:
+        hard, soft = store.shared_memories(
+            client, str(project["id"]), str(viewer_user_id), team_id=str(owner), vectors=False, stop=stop)
+    else:
+        hard, soft = store.shared_memories(client, str(project["id"]), str(owner), vectors=False, stop=stop)
+        hard = [r for r in hard if store.row_layer(r) == "team"]
+        soft = [r for r in soft if store.row_layer(r) == "team"]
+    picked, other, dropped = select_soft_rules(soft, direction=detect_direction(project.get("name") or ""))
+    out: dict[str, str] = {}
+    # 后面的盖前面的: 池子里的软规则先都算挤不进去, 再按挑出来的改。硬约束每批都带(标了另一个方向的也带, 简报 P0 里注明只管
+    # 哪种贴的稿, 卡上没标贴型的照常守 —— 所以不标「只管另一种贴」)
+    for rows, code in ((soft, "squeezed"), (dropped, "other_squeezed"), (other, "other"), (picked, "carried"),
+                       (hard, "carried")):
+        for r in rows:
+            out[str(r.get("id"))] = code
+    return out
+
+
+def _rule_active(row: dict) -> bool:
+    """这条现在在不在写作台的池子里(同 store.shared_memories: confirmed、没在停着)。试用的、停着的 check_rules 不问。"""
+    return (str(row.get("status") or "candidate").lower() == "confirmed"
+            and not db.is_memory_muted_now(row.get("muted_until")))
+
+
+def _rule_check_plan(row: dict, res) -> dict:
+    """check_rules 会怎么查这一条(同它那几道筛), 页面能数出什么: ``{"qids": {题号: pass_if}, "partial": None | "code" |
+    "unchecked" | "both"}``(有规则题发给 Jev), 或者 ``{"none": 原因}``(一道题都不发, 页面写「这条查不到」)。
+
+    ``partial``: 规则题只是这条的一部分, 守住几篇只算题那部分 —— check_rules 那边题全守住也不说整条守住了(rules.partial),
+    页面也不能说。``code``: 另一部分是代码查的(人手设的 check 由 score_drafts 查, 编出来的 code 由 check_rules 跑), 代码查的
+    结果不逐条留; ``unchecked``: 另一部分没查(Jev 编译时标了 coverage=partial、有几道只问评论 / 话题的题不发、有几道题形状不对
+    或题号重复、编出来的 code 拿掉了话题 / 评论那一处、编出来的 code 只看话题 / 评论整段没跑(check_rules 数进 code_unavailable)、
+    编出来的 code 不安全或形状不对没跑(check_rules 数进 code_refused)、写手撤了代码检查、编出来的 code 不跑(check_rules 数进
+    rules.partial)); 两样都有是 ``both``。"""
+    usable = rulecompile.usable(res)
+    qids = rulecompile.sent_questions(res)
+    code, unavailable = rulecompile.code_rules([(row, res)]) if usable else ([], [])
+    runnable = [c for c in code if rulecheck.spec_of(c) is not None]      # 同 check_rules: spec_of 不收的不跑
+    by_code = rulecompile.hand_set(row) or bool(runnable)
+    if qids:
+        raw = res.get("questions") if isinstance(res.get("questions"), list) else []
+        unseen = rulecompile.unseen_questions(res)
+        unchecked = (res.get("coverage") == "partial" or bool(unseen) or len(qids) < len(raw) - len(unseen)
+                     or any(c.get("stripped") for c in runnable) or bool(unavailable) or len(runnable) < len(code)
+                     or (isinstance(res.get("code"), dict) and rulecompile.withdrawn(row)))
+        partial = ("both" if by_code and unchecked else "code" if by_code else "unchecked" if unchecked else None)
+        return {"qids": qids, "partial": partial}
+    if not _rule_active(row):
+        return {"none": "inactive"}                     # 试用的、停着的: check_rules 不问, 编译也要等它生效
+    if by_code:
+        return {"none": "code"}                         # 代码查的: 只在 batch_metrics 里留条数, 没有逐条的结果
+    if not usable:
+        item, _sha = rulecompile.compile_input(row)
+        return {"none": "uncompiled" if item is not None else "not_compilable"}
+    if res.get("verdict") == "not_checkable":
+        return {"none": "not_checkable"}
+    if isinstance(res.get("code"), dict) and rulecompile.withdrawn(row):
+        return {"none": "withdrawn"}                    # 写手撤了代码检查, 又没有规则题(check_rules: rules.code_withdrawn)
+    if unavailable or rulecompile.unseen_questions(res):
+        return {"none": "comments"}                     # 只看评论 / 话题(版本行里没存这两样, 题不发、code 不跑)
+    return {"none": "broken"}                           # 编出来的检查跑不了(spec_of 不收、题形状全不对)
+
+
+def _rules_page_checks(client, project: dict, rows: list[dict], *, since: datetime, stop,
+                       publish=None) -> dict[str, dict]:
+    """近 30 天查了几篇、守住几篇: ``{memory_id: {"checked", "held", "partial"?} | {"none": 原因} | {"unread": True}}``。不抛。
+
+    ``publish``: 读到编译结果、知道哪几条「这条查不到」之后先交一份(新的 dict)出去 —— 后面的读到点没回来时, 页面上这几条照样
+    说得出是哪种, 只有要等账本的那几条写「这次没读到」。"""
+    ids = [str(r.get("id")) for r in rows if r.get("id")]
+    unread = {rid: {"unread": True} for rid in ids}
+    shas = {}
+    for r in rows:
+        item, sha = rulecompile.compile_input(r)
+        shas[str(r.get("id"))] = sha if item is not None else None
+    if not ids or stop():
+        return unread
+    pid = str(project["id"])
+    try:
+        compiled = store.rule_compiles_for(client, [rid for rid, sha in shas.items() if sha], stop=stop)
+    except Exception as exc:                            # noqa: BLE001 — 页面照出, 这几项写「这次没读到」
+        logger.warning("rules_page_data: 读 rule_compiles 失败(%s, project=%s)", type(exc).__name__, pid[:8])
+        return unread
+    out: dict[str, dict] = {}
+    plans: dict[str, dict] = {}                         # memory_id → 有题发给 Jev 的那几条的 _rule_check_plan
+    pending: list[str] = []                             # 还没编出题的(项目没接查稿时编译那一步就不发, 见下面)
+    for r in rows:
+        rid = str(r.get("id"))
+        res = (compiled.get((rid, shas[rid])) or {}).get("result") if shas.get(rid) else None
+        if isinstance(res, str):
+            try:
+                res = json.loads(res)
+            except ValueError:
+                res = None
+        plan = _rule_check_plan(r, res)
+        if "qids" in plan:
+            plans[rid] = plan
+        elif plan["none"] == "uncompiled":
+            pending.append(rid)                         # 还没编 / 没接查稿, 下面问过 tv_project_map 才知道是哪种
+        else:
+            out[rid] = {"none": plan["none"]}
+    if not plans and not pending:
+        return out
+    if publish is not None:
+        publish(dict(out))
+    # 没接查稿(check_rules 发题之前那一步: 没配判定服务、项目没在 tv_project_map 里对上 TV 代号)的, 规则题一道都不发;
+    # compile_rules 也在同一处停下(_judge_project_context), 所以这种项目自己的规则本来就编不出题 —— 写「没接查稿」, 不写「还没编」
+    try:
+        connected = judge_client.configured()
+        if connected:
+            store._halt(stop)
+            connected = any(m.get("tv_project_id") for m in store.tv_projects_of(client, pid))
+    except Exception as exc:                            # noqa: BLE001 — 同上
+        logger.warning("rules_page_data: tv_project_map 没读到(%s, project=%s)", type(exc).__name__, pid[:8])
+        return {**out, **{rid: {"unread": True} for rid in [*plans, *pending]}}
+    if not connected:
+        return {**out, **{rid: {"none": "not_connected"} for rid in [*plans, *pending]}}
+    out.update({rid: {"none": "uncompiled"} for rid in pending})
+    if not plans:
+        return out
+    if publish is not None:
+        publish(dict(out))
+    try:
+        # 起点都是北京零点换成 UTC(created_at、extracted_at 存的都是 UTC)
+        drafts_since = (since - timedelta(days=RULE_SWEEP_DAYS)).astimezone(timezone.utc).isoformat()
+        mine = store.project_versions_since(client, pid, drafts_since, max_rows=RULES_PAGE_USE_MAX_VERSIONS, stop=stop)
+        if mine is None:
+            raise OverflowError(f"more than {RULES_PAGE_USE_MAX_VERSIONS} versions")
+        mine = {str(uuid.UUID(v)): meta for v, meta in mine.items() if _is_uuid(v)}
+        answers = store.rule_answers_for_versions(
+            client, sorted(mine), since.astimezone(timezone.utc).isoformat(), run_tag=judge_client.RULES_RUN_TAG,
+            subject_type=judge_client.SUBJECT_TYPE, max_rows=RULES_PAGE_USE_MAX_ROWS, stop=stop) if mine else []
+        if answers is None:
+            raise OverflowError(f"more than {RULES_PAGE_USE_MAX_ROWS} answer rows")
+    except Exception as exc:                            # noqa: BLE001 — 同上
+        logger.warning("rules_page_data: 规则题的答案没读到(%s, project=%s)", type(exc).__name__, pid[:8])
+        return {**out, **{rid: {"unread": True} for rid in plans}}
+    canon = {str(a.get("subject_id")): str(uuid.UUID(str(a.get("subject_id"))))
+             for a in answers if _is_uuid(str(a.get("subject_id")))}
+    out.update(_rules_page_tally(plans, answers, canon, mine))
+    return out
+
+
+def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[str, str],
+                      mine: dict[str, dict]) -> dict[str, dict]:
+    """账本里的答案行 → 每条规则查了几篇、守住几篇。``canon``: 账本里的 subject_id → 规范写法的版本 id; ``mine``: 这个项目的
+    版本 → {"item_id", "created_at"}(不在里面的是别的项目的稿子, 不数)。
+
+    · 同一版同一题有几行(Jev 换过模型重判、题目升过版本)时取最后判的那一行(按 extracted_at, 同 store._latest_answer;
+      不按抽取器的名字排);
+    · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 这条规则的题在那一版上一道都没判出来 ——
+      Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版不算, 同 check_rules 的「没判完」, 往前找);
+      一版都没判出来的那篇不算查过;
+    · 守住 = 那一版这条规则每道题都判成守住(rulecompile.answer_verdict, 同 check_rules: 拿不准、没判出来都不算守住; 账本里
+      缺了哪道题的答案也不算)。"""
+    qid_rule = {qid: rid for rid, plan in plans.items() for qid in plan["qids"]}
+    latest: dict[tuple[str, str], tuple] = {}
+    for a in answers:
+        vid, qid = canon.get(str(a.get("subject_id"))), str(a.get("question_id") or "")
+        if vid not in mine or qid not in qid_rule:
+            continue                                    # 不是这个项目的稿子, 或者不是这几道题(改字之前的、别的规则的)
+        cur = latest.get((vid, qid))
+        at = store._ts(a.get("extracted_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        if cur is None or at >= cur[0]:
+            latest[(vid, qid)] = (at, a)
+    verdicts: dict[str, dict[str, dict[str, str]]] = {}     # memory_id → {版本: {题号: 判法}}
+    for (vid, qid), (_at, a) in latest.items():
+        rid = qid_rule[qid]
+        verdicts.setdefault(rid, {}).setdefault(vid, {})[qid] = rulecompile.answer_verdict(
+            a.get("answer"), a.get("prob"), a.get("invalid_reason"), plans[rid]["qids"][qid])
+    out: dict[str, dict] = {}
+    for rid, plan in plans.items():
+        last: dict[str, tuple] = {}                     # 一篇(item) → 判出了结果的最新一版 (版本时间, 版本 id)
+        for vid, got in verdicts.get(rid, {}).items():
+            if all(v == "unjudged" for v in got.values()):
+                continue
+            key = (store._ts(mine[vid].get("created_at")) or datetime.min.replace(tzinfo=timezone.utc), vid)
+            item = mine[vid]["item_id"]
+            if item not in last or key > last[item]:
+                last[item] = key
+        held = sum(1 for _t, vid in last.values()
+                   if all(verdicts[rid][vid].get(qid) == "held" for qid in plan["qids"]))
+        out[rid] = {"checked": len(last), "held": held}
+        if plan["partial"]:
+            out[rid]["partial"] = plan["partial"]
+    return out
+
+
+def _rules_page_use_since(now: datetime | None = None) -> datetime:
+    """近 RULES_PAGE_USE_DAYS 天(北京日, 含今天)从哪一刻算起: 往前第 29 天的北京零点。"""
+    day = (now or _utcnow()).astimezone(_CN_TZ).date() - timedelta(days=RULES_PAGE_USE_DAYS - 1)
+    return datetime(day.year, day.month, day.day, tzinfo=_CN_TZ)
+
+
+def _rules_page_use(client, project: dict, owner: str, rows: list[dict], deadline: float,
+                    *, viewer_user_id: str | None = None) -> dict[str, dict]:
+    """每条规则的「用没用上」: ``{memory_id: {"next", "check", "times"}}``。不抛, 不等过 ``deadline``(time.monotonic 的时刻):
+    读挂了的、到点还没读完的那一项是 unread。
+
+    读在一个工作线程里跑(同 check_rules 等 Jev 的那一处): 一次慢读(视图那个客户端一次请求最多等 6 秒)不会把整页拖过
+    8 秒的墙钟、变成「这会儿忙」那一页。到点没回来的放下不等; 它手上那一次读回来之后, store 的读每次发请求前问 ``stop``,
+    不会再发下一次。"""
+    pid8 = str(project["id"])[:8]
+
+    def stop() -> bool:
+        return time.monotonic() >= deadline
+
+    box: dict = {}
+
+    def work() -> None:
+        if stop():
+            return
+        try:
+            box["next"] = _rules_page_next(client, project, owner, viewer_user_id=viewer_user_id, stop=stop)
+        except Exception as exc:                        # noqa: BLE001 — 页面照出, 这一项写「这次没读到」
+            logger.warning("rules_page_data: 读规则池失败(%s, project=%s)", type(exc).__name__, pid8)
+        box["checks"] = _rules_page_checks(client, project, rows, since=_rules_page_use_since(), stop=stop,
+                                           publish=lambda part: box.update(checks=part))
+
+    if not stop():
+        ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-use")
+        try:
+            fut = ex.submit(contextvars.copy_context().run, work)
+            done, _pending = cf.wait([fut], timeout=max(0.0, deadline - time.monotonic()))
+            if fut not in done:
+                logger.warning("rules_page_data: 「用没用上」到点没读完, 没读完的写「这次没读到」(project=%s)", pid8)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    nxt, checks = box.get("next"), box.get("checks") or {}
+    out = {}
+    for r in rows:
+        rid = str(r.get("id"))
+        if nxt is None:
+            code = "unread"
+        elif rid in nxt:
+            code = nxt[rid]
+        else:                                           # 不在池子里: 试用的(off), 或者停着的(muted, 到期之后的批次照带)
+            muted = (str(r.get("status") or "").lower() == "confirmed" and db.is_memory_muted_now(r.get("muted_until")))
+            code = "muted" if muted else "off"
+        out[rid] = {"next": code, "check": checks.get(rid) or {"unread": True}, "times": int(r.get("frequency") or 1)}
+    return out
+
+
+def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
+                    viewer_user_id: str | None = None, team_rule_admin: bool | None = None) -> dict:
     """``GET /v/{令牌}`` 读库的那一步(项目级的令牌): 这个项目 → ``viewpage.render_rules`` 吃的那份数据。调用方已经验过令牌。
 
     项目不在了(或者没有 owner: 那样的项目哪个工具也打不开, 发不出过链接)抛 ``ViewNotFound``; 查库出错原样上抛(页面回 503)。
-    规则那一块和 my_rules 是同一份台账(``_ledger_entries``): 这个项目的项目规则加项目 owner 名下的 global 规则。交付模板
-    或 default_params 坏了页面照样出, 话题那一块照实说读不出来。项目基线先打码再截(同别处: 反过来的话跨在截断点上的
-    钥匙只剩半截, 认不出来)。"""
+    规则那一块和 my_rules 是同一份台账(``_ledger_entries``): 团队共享规则 + 当前查看者的个人规则(v2 旧令牌无查看者,
+    只显示团队规则, 绝不泄露任何写手或项目 owner 的个人规则)。交付模板
+    或 default_params 坏了页面照样出, 话题那一块照实说读不出来。项目总要求(``system_prompt``)先打码再截(同别处: 反过来的话
+    跨在截断点上的钥匙只剩半截, 认不出来)。
+
+    2026-12-09 每条规则多一项 ``use``(「用没用上」, 见 _rules_page_use 上面那段): 那几次读挂了不上抛, 只有受影响的那几项
+    写「这次没读到」; 最多等到这一步开始后 RULES_PAGE_USE_BUDGET_SEC 秒, 路由给了 ``deadline``(time.monotonic 的时刻, 从请求
+    开始算, 等线程额度的时间也在里面)时取早的那个。团队 global 规则和无管理权限的团队项目规则不带复制回对话的那一句(``copy`` 空着)。"""
+    use_deadline = time.monotonic() + RULES_PAGE_USE_BUDGET_SEC
+    if deadline is not None:
+        use_deadline = min(use_deadline, deadline)
     project = store.project_row(client, str(project_id))
     owner = (project or {}).get("owner_id")
     if project is None or not owner:
         raise ViewNotFound("project missing")
-    entries = _ledger_entries(project, store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"])))
-    rules = [{"content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
-              "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
-              "said": e.get("user_said"), "copy": _rule_copy_line(e)} for e in entries]
+    if viewer_user_id:
+        rows = store.rules_ledger(client, user_id=str(viewer_user_id), project_id=str(project["id"]), team_id=str(owner))
+        can_edit_team = _is_team_rule_admin(viewer_user_id, str(owner), team_rule_admin)
+    else:
+        raw_rows = store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"]))
+        rows = [r for r in raw_rows if store.row_layer(r) == "team"]
+        can_edit_team = True if team_rule_admin is None else bool(team_rule_admin)
+    entries = _ledger_entries(project, rows)
+    use = _rules_page_use(client, project, str(owner), rows, use_deadline, viewer_user_id=viewer_user_id)
+    rules = []
+    for e in entries:
+        layer = e.get("layer") or "team"
+        team_global = (e["scope"] == "global" and layer == "team")
+        readonly = (layer == "team" and e["scope"] != "global" and not can_edit_team)
+        item = {
+            "content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
+            "layer": layer,
+            "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
+            "said": e.get("user_said"),
+            "copy": "" if (team_global or readonly) else _rule_copy_line(e),
+            "use": use.get(str(e["memory_id"])),
+        }
+        if readonly:
+            item["readonly"] = True
+        rules.append(item)
     try:
         params = delivery.parse_params(project.get("default_params"))
         tpl = delivery.template_of({"default_params": params})
@@ -9513,11 +10477,13 @@ def rules_page_data(client, project_id: str, expires_at: int) -> dict:
     head = str(mask_secrets(first))[:RULES_PAGE_BASELINE_CHARS]
     return {"project": project.get("name") or "", "expires_at": int(expires_at), "rules": rules, "tags": tags,
             "comments": _rules_page_comments(project, tpl),
-            "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text}}
+            "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text},
+            "use": {"cap": soft_rule_cap(), "days": RULES_PAGE_USE_DAYS}}
 
 
-def reembed_my_rules(client, *, user_id: str, batch: int = 50) -> dict:
-    """给**我自己**缺向量的规则补算, 一次一批。
+def reembed_my_rules(client, *, user_id: str, batch: int = 50,
+                     team_id: str | None = None, team_rule_admin: bool | None = None) -> dict:
+    """给**我自己**缺向量的规则补算(团队规则管理员也会顺带补算团队层), 一次一批。
 
     为什么做成工具而不是只留 CLI: 补向量需要 Supabase 的 service_role key 和
     GOOGLE_API_KEY, 两样都只在服务端有 —— 做成 CLI 就意味着每次都要有人进
@@ -9532,10 +10498,24 @@ def reembed_my_rules(client, *, user_id: str, batch: int = 50) -> dict:
     if not user_id:
         raise PermissionError("无法识别调用者身份, 拒绝补算")
     batch = max(1, min(int(batch or 50), 50))
+    effective_team = _effective_team(user_id, team_id)
+    include_team = (bool(effective_team) and str(effective_team) != str(user_id)
+                    and _is_team_rule_admin(user_id, effective_team, team_rule_admin))
 
     out = db.backfill_memory_embeddings(client, user_id, max_rows=batch)
     status = (out or {}).get("status")
     updated = int((out or {}).get("updated") or 0)
+    if include_team and status in ("ok", "noop") and updated < batch:
+        team_out = db.backfill_memory_embeddings(client, effective_team, max_rows=batch - updated)
+        team_status = (team_out or {}).get("status")
+        team_updated = int((team_out or {}).get("updated") or 0)
+        updated += team_updated
+        if team_status in ("no_embedding_sdk", "schema_missing", "query_failed"):
+            out, status = team_out, team_status
+        elif updated > 0:
+            status = "ok"
+        elif status == "noop" and team_status:
+            status = team_status
 
     # ⚠️ 失败状态必须**抛**, 不能返回一个带 error 字段的字典。
     # MCP 会把"返回了字典"当成调用成功, 于是调用方模型看到的是一次成功调用 +
@@ -9567,6 +10547,8 @@ def reembed_my_rules(client, *, user_id: str, batch: int = 50) -> dict:
     # 项目里的项目规则 → 第一批之后就报 remaining: 0 让人收工。
     # (codex review · PR #74 · P1)
     remaining = store.count_own_rules_missing_embedding(client, user_id=user_id)
+    if include_team:
+        remaining += store.count_own_rules_missing_embedding(client, user_id=effective_team)
 
     res = {"updated": updated, "remaining": remaining, "status": status}
     if status == "noop":
@@ -9584,13 +10566,16 @@ def reembed_my_rules(client, *, user_id: str, batch: int = 50) -> dict:
 
 
 def set_rule_state(client, memory_id: str, action: str, *,
-                   user_id: str, days: int = 90, direction: str = "") -> dict:
+                   user_id: str, team_id: str | None = None,
+                   team_rule_admin: bool | None = None,
+                   days: int = 90, direction: str = "") -> dict:
     """写手自己改一条规则的档位。**不改内容** —— 改内容是 record_rule 的事。
 
-    归属校验分两路, 因为这两种规则的归属定义本来就不同:
-      · scope='global' —— 私人技艺库, 判 ``user_id`` 相等;
-      · scope='project' —— 团队共享, 判项目归属(assert_project_access)。
-    少判任何一路都等于让持 key 的人改别人的规则。
+    归属与层级校验(W-76 / D-208):
+      · layer='personal' —— 严格要求 ``row.user_id == user_id``(project 规则同时核 assert_project_access),
+                            即使 ``team_rule_admin=true`` 也不能改他人个人规则;
+      · layer='team'     —— 必须 ``team_rule_admin`` 为真(单人模式默认真), 且 global 判 ``row.user_id == effective_team``、
+                            project 判 ``assert_project_access``。
     """
     action = (action or "").strip().lower()
     if action not in _RULE_ACTIONS:
@@ -9603,12 +10588,26 @@ def set_rule_state(client, memory_id: str, action: str, *,
         raise ValueError(f"{memory_id} 不是一条写作规则(memory_type="
                          f"{row.get('memory_type')!r}), 拒绝改动")
 
-    if (row.get("scope") or "") == "global":
+    effective_team = _effective_team(user_id, team_id)
+    is_admin = _is_team_rule_admin(user_id, effective_team, team_rule_admin)
+    layer = store.row_layer(row)
+    scope = (row.get("scope") or "")
+
+    if layer == "personal":
         if str(row.get("user_id") or "") != str(user_id):
-            raise PermissionError(
-                "这条 global 规则不在这个身份名下, 不能改; 请用户找负责人看一下。")
+            raise PermissionError("这条个人规则不属于当前身份，不能修改。")
+        if scope != "global":
+            assert_project_access(client, row.get("project_id"), user_id=user_id, team_id=team_id)
     else:
-        assert_project_access(client, row.get("project_id"), user_id=user_id)
+        if not is_admin:
+            raise PermissionError(
+                "这条是团队共享规则，当前身份没有团队规则管理权限，不能修改；如需调整请联系团队规则管理员。")
+        if scope == "global":
+            if str(row.get("user_id") or "") != str(effective_team):
+                raise PermissionError(
+                    "这条 global 规则不在这个身份名下, 不能改; 请用户找负责人看一下。")
+        else:
+            assert_project_access(client, row.get("project_id"), user_id=user_id, team_id=team_id)
 
     if action == "mute":
         days = int(days or 90)
@@ -9640,22 +10639,24 @@ def set_rule_state(client, memory_id: str, action: str, *,
             and (action in ("promote", "unmute") or (action == "set_direction"
                  and (saved.get("applicability") or "").strip() != (row.get("applicability") or "").strip()))):
         compile_project = row.get("project_id")
-        if row.get("scope") == "global":
-            # 全局缓存跨项目共用; 选择 owner 自己已接 TV 的项目, 避免第一批先漏查。
+        if scope == "global":
+            # 全局缓存跨项目共用; 选择当前团队已接 TV 的项目, 避免第一批先漏查。
             compile_project = None
             try:
-                for project in store.list_all_projects(client, owner_id=row["user_id"]):
+                for project in store.list_all_projects(client, owner_id=effective_team):
                     if any(m.get("tv_project_id") for m in store.tv_projects_of(client, project["id"])):
                         compile_project = project["id"]
                         break
             except Exception:                      # 后台增强失败不能把已保存的修改报成失败
                 logger.warning("global 规则激活后查编译项目失败(memory=%s)", memory_id, exc_info=True)
         if compile_project:
-            _kick_rule_compile(client, compile_project, reason="set_rule_state", bypass_cooldown=True)
+            _kick_rule_compile(client, compile_project, reason="set_rule_state", bypass_cooldown=True,
+                               user_id=user_id, team_id=effective_team)
     return {
         "memory_id": memory_id,
         "content": (row.get("content") or "")[:120],
         "action": action,
+        "layer": layer,
         # 一律以库里的值回报。回报入参 = record_rule 那条 severity bug 的复刻。
         "now": {
             "status": (saved or {}).get("status"),
@@ -9855,7 +10856,8 @@ def _failed_at(error) -> float:
     return now
 
 
-def compile_rules(client, project_id: str, *, user_id: str | None = None, force: bool = False,
+def compile_rules(client, project_id: str, *, user_id: str | None = None, team_id: str | None = None,
+                  force: bool = False,
                   dry_run: bool = False, skip_recent_failures: bool = False,
                   seen: set[tuple[str, str]] | None = None) -> dict:
     """把这个项目规则池里还没编过的规则发给 Jev 编译, 结果写进 rule_compiles。**Jev 那边怎么失败都不抛**, 回一份报告。
@@ -9864,8 +10866,8 @@ def compile_rules(client, project_id: str, *, user_id: str | None = None, force:
     soft 都编, 方向闸不在这里过(global 规则跨项目共用, 方向是查的时候按项目定的)。每条按 rulecompile.rule_sha 算 sha,
     (规则 id, sha) 已经有一行的跳过(``force`` 时全部重编、覆盖)。超过 Jev 字段上限的不发, 记在 ``not_compilable``。
 
-    ``user_id`` 给了就过归属闸(同其它入口); 不给是运维 / 后台路径(CLI compile-rules、open_project 和 record_rule 过了闸
-    之后起的后台线程), 按项目 owner 取池子。``skip_recent_failures``: 后台用, 近 6 小时编失败过的同一版本这次不编(Jev 生成端
+    ``user_id`` 给了就过归属闸(同其它入口), 并连带编译该写手的个人规则; 不给是运维 / 后台路径(CLI compile-rules),
+    按项目 owner 取团队池子。``skip_recent_failures``: 后台用, 近 6 小时编失败过的同一版本这次不编(Jev 生成端
     没计费的 429 / 5xx 只 30 分钟, 见 _failed_at)。
     ``dry_run``: 只数要编几条, 不发; 没配 JUDGE_* / 没接 tv-map 的照样报出来(和真编同一个结局, 2026-10-20 复审)。
     ``seen``(CLI ``--all`` 用, 2026-10-20 复审): 这次运行里已经编进库(dry-run 时: 已经数过)的 (规则 id, sha), 在里面的
@@ -9903,15 +10905,17 @@ def compile_rules(client, project_id: str, *, user_id: str | None = None, force:
         return out
 
     if user_id:
-        project = assert_project_access(client, project_id, user_id=user_id)
+        project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     else:
         project = store.project_row(client, project_id)
         if project is None:
             raise ProjectNotFound(f"project not found: {project_id}")
     out["project_name"] = project.get("name") or ""
     owner = str(project.get("owner_id") or "") or None
+    pool_user = user_id or owner
+    pool_team = _effective_team(user_id, team_id) or owner if user_id else owner
     try:
-        hard, soft = store.shared_memories(client, project_id, owner, vectors=False)
+        hard, soft = store.shared_memories(client, project_id, pool_user, team_id=pool_team, vectors=False)
     except Exception as exc:                                 # noqa: BLE001 — 报告里说清, 不抛
         logger.exception("compile_rules: 读规则池失败(project=%s)", project_id)
         return _done("error", f"读规则池失败: {type(exc).__name__}: {exc}", counted=False)
@@ -10179,39 +11183,54 @@ def compile_rules(client, project_id: str, *, user_id: str | None = None, force:
     return _done("ok")
 
 
-def _kick_rule_compile(client, project_id: str, *, reason: str, bypass_cooldown: bool = False) -> str:
+RULE_COMPILE_MAX_TOTAL_ROUNDS = 20          # 多写手并发入队时单次后台线程的总轮次硬上限
+
+
+def _kick_rule_compile(client, project_id: str, *, reason: str, bypass_cooldown: bool = False,
+                       user_id: str | None = None, team_id: str | None = None) -> str:
     """有没编的规则就在后台补编, **调用方不等**。返回这次做了什么(给日志、测试和 check_rules 的措辞看): started /
     queued / running / cooldown / held / jev_slow / off / error。绝不抛 —— 它挂在 open_project / record_rule / check_rules
     的尾巴上, 是增强项。
 
-    每个项目同时最多一个线程(进程内锁); 线程跑完之后 RULE_COMPILE_COOLDOWN_SEC 之内再触发不起新线程, 免得每次
-    open_project 都去查一遍。``bypass_cooldown``(record_rule 用): 刚记下的规则要尽快编, 不等冷却; 正在编的话让那个线程
-    跑完再来一轮(它读池子的时候这条规则可能还没写进去)。不管从哪儿触发, 编的都是整个池子里还没编的, 已经编过的不花钱。
+    每个项目同时最多一个线程(进程内锁); 线程跑完之后 RULE_COMPILE_COOLDOWN_SEC 之内同一调用者再触发不起新线程, 免得每次
+    open_project 都去查一遍(按调用者记冷却, 避免写手 A 刚跑完把写手 B 的首次补编挡住)。``bypass_cooldown``(record_rule 用):
+    刚记下的规则要尽快编, 不等冷却; 正在编的话把该调用者排进 ``pending_callers`` 去重队列, 线程跑完当前轮后依次处理每位
+    排队写手的规则池(避免多写手同时记个人规则时后一位覆盖前一位)。不管从哪儿触发, 编的都是该池子里还没编的, 已经编过的不花钱。
     本进程里任何一次编译读超时之后的停发期里(``_RULE_COMPILE_JEV``)一律不起, 回 jev_slow —— ``bypass_cooldown`` 也一样。
     """
     try:
         if not (config.RULE_COMPILE_AUTO and judge_client.configured()):
             return "off"
         pid = str(project_id)
+        caller_key = (user_id, team_id)
         now = time.monotonic()
         with _RULE_COMPILE_LOCK:
             if now < _RULE_COMPILE_JEV["slow_until"]:
                 return RULE_COMPILE_JEV_SLOW
             st = _RULE_COMPILE_STATE.setdefault(pid, {"running": False, "again": False, "last": None,
+                                                     "last_by_caller": {}, "pending_callers": [],
                                                      "hold_until": 0.0, "last_status": None})
+            last_by_caller = st.setdefault("last_by_caller", {})
+            pending = st.setdefault("pending_callers", [])
             if st["running"]:
                 if bypass_cooldown:
                     st["again"] = True
+                    if caller_key not in pending:
+                        pending.append(caller_key)
                     return "queued"
                 return "running"
             if not bypass_cooldown:
                 if now < st["hold_until"]:
                     return "held"
-                if st["last"] is not None and now - st["last"] < RULE_COMPILE_COOLDOWN_SEC:
+                caller_last = st["last"] if user_id is None else last_by_caller.get(caller_key)
+                if caller_last is not None and st["last"] is not None:
+                    caller_last = min(caller_last, st["last"])
+                if caller_last is not None and now - caller_last < RULE_COMPILE_COOLDOWN_SEC:
                     return "cooldown"
             st.update(running=True, again=False, last=now)
+            pending.clear()
         try:
-            threading.Thread(target=_rule_compile_worker, args=(client, pid, reason),
+            threading.Thread(target=_rule_compile_worker, args=(client, pid, reason, user_id, team_id),
                              name=f"rule-compile-{pid[:8]}", daemon=True).start()
         except Exception:
             with _RULE_COMPILE_LOCK:
@@ -10223,22 +11242,33 @@ def _kick_rule_compile(client, project_id: str, *, reason: str, bypass_cooldown:
         return "error"
 
 
-def _rule_compile_worker(client, project_id: str, reason: str) -> None:
-    """后台线程本体: 编到没有新触发为止(最多 RULE_COMPILE_MAX_ROUNDS 轮), 每轮先排 _RULE_COMPILE_SLOTS 的队。任何异常只记日志。
+def _rule_compile_worker(client, project_id: str, reason: str,
+                         user_id: str | None = None, team_id: str | None = None) -> None:
+    """后台线程本体: 编到没有新触发为止(单调用者最多 RULE_COMPILE_MAX_ROUNDS 轮, 多写手并发排队总计最多
+    RULE_COMPILE_MAX_TOTAL_ROUNDS 轮), 每轮先排 _RULE_COMPILE_SLOTS 的队。任何异常只记日志。
 
     整批被挡下(或停在某种 hold 结局上)停 RULE_COMPILE_HOLD_SEC, 读超时停 RULE_COMPILE_TIMEOUT_HOLD_SEC; 这一轮的结局记进
     ``last_status``, check_rules 拿它说清「为什么还没有编译结果」。拿到槽位之后先看进程级的停发期(``_RULE_COMPILE_JEV``):
     排在前面的项目刚读超时的话这一轮不发, 记 jev_slow(2026-10-20 第二轮复审: 原来 hold 只记在超时的那个项目上, 排着队的
     项目拿到槽位就发, 一个接一个读超时)。"""
     rounds = 0
+    rounds_by_caller: dict[tuple[str | None, str | None], int] = {}
+    cur_user, cur_team = user_id, team_id
     try:
         while True:
             rounds += 1
+            cur_key = (cur_user, cur_team)
+            rounds_by_caller[cur_key] = rounds_by_caller.get(cur_key, 0) + 1
             hold = 0.0
             status = None
             try:
+                compile_kw: dict = {"skip_recent_failures": True}
+                if cur_user:
+                    compile_kw["user_id"] = cur_user
+                    if cur_team:
+                        compile_kw["team_id"] = cur_team
                 with _RULE_COMPILE_SLOTS:
-                    rep = None if _jev_slow_now() else compile_rules(client, project_id, skip_recent_failures=True)
+                    rep = None if _jev_slow_now() else compile_rules(client, project_id, **compile_kw)
                 if rep is None:
                     status = RULE_COMPILE_JEV_SLOW
                     logger.info("rule compile (project=%s, reason=%s, round=%d): 本进程刚有一批编译读超时, 停发期内"
@@ -10261,26 +11291,42 @@ def _rule_compile_worker(client, project_id: str, reason: str) -> None:
                 logger.exception("后台补编失败(project=%s, reason=%s)", project_id, reason)
             with _RULE_COMPILE_LOCK:
                 st = _RULE_COMPILE_STATE.setdefault(project_id, {"running": True, "again": False, "last": None,
+                                                                 "last_by_caller": {}, "pending_callers": [],
                                                                  "hold_until": 0.0, "last_status": None})
+                now = time.monotonic()
                 st["last_status"] = status
+                st.setdefault("last_by_caller", {})[cur_key] = now
                 if hold:
-                    st["hold_until"] = time.monotonic() + hold
+                    st["hold_until"] = now + hold
                     st["hold_status"] = status
                 elif status in ("ok", "partial"):
                     # 这一轮真编成了(record_rule 不等 hold): Jev 好了, 项目的 hold 清掉(独立复审 on aw E: 原来只在 hold 时设、
                     # 从不清, Jev 恢复后改过的规则照样被扣到 hold 到期, check_rules 还说「上次整批没编成(ok)」)。
                     # up_to_date / error 不算: 没发、或者是库的事, 说明不了被挡的那件事好了
                     st["hold_until"] = 0.0
-                if st["again"] and rounds < RULE_COMPILE_MAX_ROUNDS and status != RULE_COMPILE_JEV_SLOW:
-                    st["again"] = False
+                pending = st.setdefault("pending_callers", [])
+                nxt = None
+                if status != RULE_COMPILE_JEV_SLOW and rounds < RULE_COMPILE_MAX_TOTAL_ROUNDS:
+                    while pending:
+                        cand = pending.pop(0)
+                        if rounds_by_caller.get(cand, 0) < RULE_COMPILE_MAX_ROUNDS:
+                            nxt = cand
+                            break
+                    if nxt is None and st.get("again") and rounds_by_caller.get(cur_key, 0) < RULE_COMPILE_MAX_ROUNDS:
+                        nxt = cur_key
+                if nxt is not None:
+                    st["again"] = bool(pending)
+                    cur_user, cur_team = nxt
                     continue
-                st.update(running=False, again=False, last=time.monotonic())
+                pending.clear()
+                st.update(running=False, again=False, last=now)
                 return
     finally:
         with _RULE_COMPILE_LOCK:
             st = _RULE_COMPILE_STATE.get(project_id)
             if st is not None and st.get("running"):
-                st.update(running=False, last=time.monotonic())
+                st.setdefault("pending_callers", []).clear()
+                st.update(running=False, again=False, last=time.monotonic())
 
 
 CHECK_RULES_MAX_VERSIONS = 20
@@ -10523,6 +11569,7 @@ def _version_layers(client, project_id: str, version_ids: list[str]) -> dict[str
 
 
 def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str | None = None,
+                team_id: str | None = None,
                 tactic: str = "") -> dict:
     """写完存过档之后, 按编译好的规则逐篇查(D-121)。只作建议, 不拦任何东西, 不改库里的稿子。
 
@@ -10559,7 +11606,18 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
        (``cover_text``)或没读成(``cover_text_read_failed``), 跟着进那一行 batch_metrics(_COVER_METRICS)。
     """
     started = time.monotonic()
-    project = assert_project_access(client, project_id, user_id=user_id)
+    # W-62(D-188; Codex on aw#187): 这一次调用落在哪一组, 调用这一刻定一次(同 comments_for / score_comments, 同一个
+    # _learned_group_now), 记进这一次的调用留痕。周报拿它当「这一天是哪一组」的凭据: 原来 check_rules 不记组, 一个项目
+    # 那天只查了规则(没借卡、没写评论)时认不出组, 必须改的条数全算到「没有记录」那一栏。没接 TV 的项目过了归属闸改记
+    # unmapped(下面)
+    w62_now = _utcnow()
+    calllog.note(w62={"g": _learned_group_now(now=w62_now)[0]}, w62_at=_w62_at(w62_now))
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    effective_team = _effective_team(user_id, team_id)
+    # 没接 TV 的项目(D-188 补, 见 W62_UNMAPPED 那段): 过了归属闸再问一句接没接(同借卡那一处, 进程里记 10 分钟), 没接就把这一次
+    # 改记 unmapped —— 周报把它的必须改单列, 不归到那天的组。开关关着不问(照记 off); 不知道(读挂了)照单双号
+    if learned_holdout_on() and _project_mapped(client, project_id) is False:
+        calllog.note(w62={"g": W62_UNMAPPED})
     ids, rest = _check_rules_ids(version_ids)
     canon = {raw: str(uuid.UUID(raw)) for raw in ids if _is_uuid(raw)}
     found = store.versions_in_project(client, project_id, sorted(set(canon.values()))) if canon else {}
@@ -10567,6 +11625,8 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     for raw in ids:
         vid = canon.get(raw)
         if vid is None or vid not in found:
+            excluded.append({"version_id": raw, "reason": JUDGE_SKIP_NOT_IN_PROJECT})
+        elif user_id and found[vid].get("user_id") and str(found[vid]["user_id"]) != str(user_id):
             excluded.append({"version_id": raw, "reason": JUDGE_SKIP_NOT_IN_PROJECT})
         elif vid not in seen:
             seen.add(vid)
@@ -10581,7 +11641,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
             logger.warning("check_rules: 项目 %s 的交付模板用不了, 照原稿查(%s)", project_id, exc)
     targets = [(vid, _delivered_text(template, v)) for vid, v in targets]
 
-    hard, soft = store.shared_memories(client, project_id, user_id, vectors=False)
+    hard, soft = store.shared_memories(client, project_id, user_id, team_id=effective_team, vectors=False)
     # 方向闸的判据同简报和 score_drafts: 项目名 + 这场 open_project 传的 tactic(写手原样传回来)。只按项目名判的话,
     # 项目名不带方向、靠 tactic 判出方向的那场, 简报挡掉的规则这里又当成题发给 Jev
     # 贴型(2026-11-03): 有稿子的卡标了贴型时, 带方向的规则逐篇跟着贴型走(rule_applies_to_layer) —— 池子里留着管得着这次
@@ -10703,14 +11763,19 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     # 拿掉了只问评论 / 话题的题、这次还是查了一部分的(剩下的题发了, 或者题全拿掉了但编出来的 code 照跑了标题 / 正文): 只查了
     # 一部分。题全拿掉、别的也没查它的: 查不了, 和 code 只看话题 / 评论的并成一个集合(两边都沾的那条只数一次)
     q_dropped = (lost_some | lost_all) & used
+    # 有规则题、Jev 还编出了 code、写手又撤了代码检查的: 题照判, code 不跑(code_rules 跳过), 编进 code 的那部分这次没查 ——
+    # 题全守住也不说整条守住了(codex review on aw#201; 只有 code 没有题的那条在上面数进 code_withdrawn)
+    code_off = {str(r.get("id")) for r, res in pairs if isinstance(res.get("code"), dict) and rulecompile.withdrawn(r)} & used
     code_unavailable = set(code_unavailable) | (lost_all - used)
     partial = [(str(r.get("id")), res) for r, res in pairs
                if str(r.get("id")) in used and (res.get("coverage") == "partial" or str(r.get("id")) in stripped
-                                                or str(r.get("id")) in q_dropped)]
+                                                or str(r.get("id")) in q_dropped or str(r.get("id")) in code_off)]
     if partial:
         def _uncovered(rid: str, res: dict) -> str:
             # 没问的题放最前: uncovered 是 Jev 写的一段话, 长了会把后面的挤出 _CHECK_RULES_UNCOVERED_CHARS
             bits = ["只问评论 / 话题的规则题没问(不随稿子存)"] if rid in q_dropped else []
+            if rid in code_off:
+                bits.append("写手撤了代码检查, 编成代码查的那部分没查")
             if res.get("coverage") == "partial":
                 bits.append(str(res.get("uncovered") or "").strip())
             if rid in stripped:
@@ -10723,7 +11788,8 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
         rules_info["code_unavailable"] = len(code_unavailable)      # 只看话题 / 评论, 版本行里没有, 没跑
     uncompiled_why = ""
     if uncompiled:
-        kick = _kick_rule_compile(client, project_id, reason="check_rules")
+        kick = _kick_rule_compile(client, project_id, reason="check_rules",
+                                  user_id=user_id, team_id=effective_team)
         reason, uncompiled_why, failed = _uncompiled_reason(client, project_id, missing, kick)
         rules_info["uncompiled_reason"] = reason
         if failed:
@@ -10846,6 +11912,10 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
                 if ctx["project"] is None:
                     jev_detail = ctx["detail"]
                     jev = {vid: {"judge_status": ctx["status"]} for vid, _ in targets}
+                    if ctx.get("status") == judge_client.JUDGE_NOT_CONFIGURED and learned_holdout_on():
+                        # 发题之前这一读说没接 TV(_judge_project_context 只有没映射那一路回 not_configured; 10 分钟里刚撤掉
+                        # 映射的也在这里认出来): 同上, 这一次记 unmapped
+                        calllog.note(w62={"g": W62_UNMAPPED})
                 elif _left() <= 0.5:
                     jev_detail = f"查库用完了 {budget:g}s 的预算, 规则题没来得及发"
                     jev = {vid: {"judge_status": judge_client.JUDGE_TIMEOUT} for vid, _ in targets}
@@ -11046,6 +12116,7 @@ _CALIB_SYSTEM = """\
 
 
 def record_edit(client, project_id: str, *, user_id: str,
+                team_id: str | None = None,
                 ai_title: str = "", ai_body: str = "",
                 my_title: str = "", my_body: str = "",
                 note: str | None = None, distill: bool = True) -> dict:
@@ -11055,7 +12126,7 @@ def record_edit(client, project_id: str, *, user_id: str,
     对子。没改就通过的稿子【不算教学材料】—— memory.py:1191-1194 明确拒绝从
     那里学, 理由是模型会从偶然选择里编造风格规则。
     """
-    assert_project_access(client, project_id, user_id=user_id)   # 审计 COR-015
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
     if not (my_title or my_body):
         raise ValueError("my_title/my_body must not both be empty")
     if ((ai_title or "").strip() == (my_title or "").strip()
@@ -11214,6 +12285,7 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
 
 
 def save_my_style(client, project_id: str, notes: str, *, user_id: str,
+                  team_id: str | None = None,
                   edit_ids: list[str] | None = None, expected_revision: str | None = None) -> dict:
     """把调用方模型蒸馏好的笔记写回, 并把【这一批】diff 标记为已吸收。
 
@@ -11227,7 +12299,8 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
     笔记【不等于】吸收了那些待处理的精修, 顺手把它们标掉会让它们静默消失。
     (codex review #56 P1)
     """
-    assert_project_access(client, project_id, user_id=user_id)   # 审计 COR-015
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
+    effective_team = _effective_team(user_id, team_id)
     notes = (notes or "").strip()
     if not notes:
         raise ValueError("notes 不能为空 —— 空笔记会把这个项目已有的调校笔记清掉")
@@ -11250,7 +12323,8 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
     if not isinstance(expected_revision, str) or (expected_revision != "new" and store._ts(expected_revision) is None):
         raise ValueError("expected_revision 不是任务给的版本; 调 my_style 重取后原样传回")
     saved = store.save_user_calibration_cas(client, project_id, user_id, notes,
-                                           expected_revision=expected_revision, edit_ids=ids)
+                                           expected_revision=expected_revision, edit_ids=ids,
+                                           team_id=effective_team)
     if saved is None:
         raise ValueError("调校笔记或精修快照已变化, 这次笔记和精修都没改。"
                          "调 my_style 重取 pending_distillation_task, 基于新的 existing_notes 重新合并后再存。")
@@ -11307,10 +12381,11 @@ def label_example(client, item_id: str, label: str | None,
     return {"item_id": item_id, "example_label": label}
 
 
-def my_style(client, project_id: str, *, user_id: str) -> dict:
+def my_style(client, project_id: str, *, user_id: str,
+             team_id: str | None = None) -> dict:
     """我在这个项目上的风格资产。"""
     # 校验 + 取行一次搞定(原来这里就要 get_project)。审计 COR-015
-    project = assert_project_access(client, project_id, user_id=user_id)
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     shared = (project or {}).get("calibration_notes") or ""
     mine, updated = store.get_user_calibration(client, project_id, user_id)
     pending = store.count_pending_distillation(client, project_id, user_id)
@@ -11365,12 +12440,169 @@ def flywheel_arm(project_id, user_id, *, now: datetime | None = None) -> str:
     return "explore" if h % 100 < FLYWHEEL_EXPLORE_PCT else "patterns"
 
 
+# ── 北京日单号给、双号不给经验卡和已验证规律(W-62 ②, D-188, docs/deskcore.md §3.44) ─────────────────────────────────
+# 量的是「卡加规律」这一份学到的东西有没有让稿子变好: 看北京日期的「日」, 单号那天照常给(give), 双号那天不给(withhold)。
+# 所有项目、所有身份、所有客户端同一天同一组; 不哈希、不随机, 谁都能一眼核今天是哪组。边界是 UTC 16:00(北京 0 点);
+# 月底 31 号接 1 号连着两天都给, 2027-02-28 不给、03-01 给。
+# 组在借卡那一刻定一次(_borrow_for_brief_bounded 开头, open_project 和 borrow_lessons 走同一处), 入库不重算。
+# 双号那天照常向馆员发同样的请求(探索臂标记也一样, 也登记进 _borrows_running), 只是不等、不交给模型: TV 的借阅灯、缓存、
+# 花费和现在一样, 写手也不白等。回包里 lessons 是空的, status 报 empty(协议列的五种之一), detail 是 HOLDOUT_DETAIL。
+# 规则、调校笔记、正反例、最近标题、项目情况两组一样(规则只记版本, 见 _rules_version)。
+# 飞轮分臂(上面那段)一点不动: 臂的值、哈希、回显、W-31 的核对都照旧; 拿探索臂比规律有没有用, 从上线起只看单号那几天。
+# 开关 DESKCORE_W62_HOLDOUT(默认开; 0 / false / off / no 关): 关了天天给, 记 "off"。每次现读, 同 calllog.enabled。
+# 只有借卡那一路在馆员配好了(librarian_client.configured)时才扣; 没配的部署和原来一模一样(回 not_configured)。
+W62_HOLDOUT_ENV = "DESKCORE_W62_HOLDOUT"
+W62_REV = 1                               # 扣的东西变了(比如用词清单接进来)就加一
+# 没接 TV 的项目(tv_project_map 里一行都没有)另记一组 unmapped(D-188 补, 12-14 之前登记; §3.44「没接 TV 的项目」): 单号双号
+# 都照常给卡和规律, 记 unmapped, 周报单列、只列着不比。这种项目给不出 ② 的任何一个数(人改了多少要 TV 的笔记链接, check_rules
+# 编规则要映射), 双号那天扣下它的卡什么都量不到, 只让新项目少了起步的参照(owner 12-01: 既不要每次从零开始)。单号那天也记
+# unmapped, 不记 give: 不然给的那组今天多几个新项目、明天少几个, 两组就不是同一批项目了。接没接看 _project_tv_ids(进程里
+# 记 10 分钟); 读挂了 / 没有库客户端 → 不知道, 照单双号(和没有这一条时一样, 宁可扣)。开关关着时照旧是 off, 不查。
+W62_UNMAPPED = "unmapped"
+LEARNED_GROUPS = ("give", "withhold", "off", W62_UNMAPPED)
+# 存档那一行指标(batch_metrics.meta.flywheel_lessons.statuses)里双号那天的结局名。只在服务端: 回包里的 status 还是 empty
+LESSONS_WITHHELD = "withheld"
+# 双号那天 lessons_status.detail 那一句(念给模型的)。不提单双号、不提对照: 写手模型照常写, 不用补借, 也不用主动提
+HOLDOUT_DETAIL = ("这一场按安排不带经验卡和已验证规律, 照常写就行; 不用调 borrow_lessons, 也不用主动跟用户提; "
+                  "用户问起就照实说这一场没带。")
+
+
+def learned_holdout_on() -> bool:
+    """单双号留组的开关(默认开)。每次现读: 改了环境变量重启之后马上生效, 用例里也好切。"""
+    return (os.environ.get(W62_HOLDOUT_ENV) or "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def learned_group(*, now: datetime | None = None, mapped: bool | None = None) -> str:
+    """这一刻落在哪一组: ``"give"``(北京日单号) | ``"withhold"``(北京日双号) | ``"off"``(开关关着) | ``"unmapped"``
+    (开关开着、``mapped`` 是 False: 这个项目没接 TV, 天天照常给, 见 W62_UNMAPPED 那段)。``mapped`` 是 True 或 None(不知道)
+    都按单双号。纯函数, 不读写库。"""
+    if not learned_holdout_on():
+        return "off"
+    if mapped is False:
+        return W62_UNMAPPED
+    return "give" if (now or _utcnow()).astimezone(_CN_TZ).day % 2 == 1 else "withhold"
+
+
+def _learned_group_now(*, mapped: bool | None = None, now: datetime | None = None) -> tuple[str, str]:
+    """借卡那一刻的 (组, 北京日期 YYYY-MM-DD)。``mapped`` 同 learned_group。``now``: 定组的那一刻(不传就是现在); 记留痕的
+    几处先取好它, 同一刻再记进 ``w62_at``(见 _w62_at)。**不抛**: 出了意外按单号那天照常给(和上线之前一样), 记 give。"""
+    if now is None:
+        now = _utcnow()
+    try:
+        return learned_group(now=now, mapped=mapped), now.astimezone(_CN_TZ).date().isoformat()
+    except Exception as exc:                            # noqa: BLE001 — 留组只是附带的, 不能碰借卡
+        logger.debug("w62 group fell back to give (%s)", type(exc).__name__)
+        return "give", now.astimezone(_CN_TZ).date().isoformat()
+
+
+def _w62_at(now: datetime) -> int | None:
+    """组定下来的那一刻(``now``, 就是交给 _learned_group_now 的那一个)的 UTC epoch 秒, 往下取整。记进这一次调用留痕的
+    ``w62_at``(calllog.build 写成 meta.w62_at), W-62 周报按它归天(复审 on aw#187): calllog 记的 called_at 是调用开始的那一刻,
+    comments_for 的组却在最后一步才定(_reader_numbers_step), 跨了北京 0 点两头就不是同一天; check_rules 那一次也差一次
+    线程池的转手。北京 0 点是整秒: 往下取整, 23:59:59.6 定的组还落在它自己那天(四舍五入会推进第二天)。算不出来回 None
+    (那一行就没有 ``w62_at``, 周报退回 called_at)。"""
+    try:
+        return int(now.timestamp() // 1)
+    except Exception:                                   # noqa: BLE001 — 留痕附带的一个数, 不能碰调用
+        return None
+
+
+# 这个写作台项目接没接 TV(W-62 的 unmapped 组用; 见 W62_UNMAPPED 那段): tv_project_map 里它对着的 TV 项目号, 进程里记 10 分钟 ——
+# 借卡和 check_rules 每次都要问一句, 不每次都读库。接上(tv-map add)之后最多 10 分钟才认; 读挂了的不记, 下一次再读。
+_PROJECT_TV_IDS_TTL_SEC = 600.0
+_project_tv_ids_memo: dict[str, tuple[float, tuple[str, ...]]] = {}     # 写作台项目 id → (读到的时刻 monotonic, TV 项目号)
+_project_tv_ids_lock = threading.Lock()
+# 那一读限时(Codex on aw#187): 原来是在调用线程里同步读 —— 库卡住了, 借卡的等待还没开始算就先被它拖住, open_project /
+# borrow_lessons 能被推过客户端约 22 秒那一刀, 双号那天本该马上回的也一样。现在这一读在后台线程里跑, 调用方最多等
+# ``wait`` 秒(借卡那一处是这一次还能等的那一份, 见 _borrow_for_brief_bounded), 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点
+# 不等了就是不知道(None, 照单双号, 同读挂了)。后台那一读不取消, 读成了照样记进 10 分钟的记忆, 下一次就用得上。
+# 线程有上限(同 _ISOLATION_POOL 那一套, _bounded_submit): 池子 _PROJECT_TV_IDS_WORKERS 个线程; 槽是在读的加上排着等线程的,
+# 一共 _PROJECT_TV_IDS_PENDING 个 —— 线程都占着时后来的排队, 在自己那一份等待里等到线程就读; 槽也都占着(库卡住了)才不排队、
+# 直接当不知道。原来是 2 个线程、2 个槽、不排队(复审 on aw#187): 库好好的, 部署之后记忆全是冷的, 三个项目在一次库往返里
+# 同时头一次问, 第三个就直接当不知道、照单双号 —— 双号那天没接 TV 的项目本该照常给卡, 却一张都没拿到、记成 withhold。
+# 时间本来就有那一道上限(最多等 _PROJECT_TV_IDS_WAIT_SEC), 要限的只是线程数; 排着的那几个只是队列里的一项, 不是线程。
+# 同一个项目正在读(或排着)的那一次不再起第二次, 后来的并上去等同一个 future(同 _borrows_running), 所以排着的最多是不同项目的
+# 那几读。
+_PROJECT_TV_IDS_WAIT_SEC = 1.0
+_PROJECT_TV_IDS_WORKERS = 4
+_PROJECT_TV_IDS_PENDING = 32
+_PROJECT_TV_IDS_POOL = cf.ThreadPoolExecutor(max_workers=_PROJECT_TV_IDS_WORKERS, thread_name_prefix="tv-map-read")
+_PROJECT_TV_IDS_SLOTS = threading.BoundedSemaphore(_PROJECT_TV_IDS_PENDING)
+_project_tv_ids_running: dict[str, cf.Future] = {}      # 写作台项目 id → 正在读(或排着)的那一次(读完在它自己线程里摘掉)
+
+
+def _read_project_tv_ids(fut: cf.Future, client, pid: str) -> None:
+    """后台那一读(池子里跑, 只由 _project_tv_ids 投): 读成了记进 10 分钟的记忆; 读挂了交 None、不记(下一次再读)。先记、
+    先把自己从 _project_tv_ids_running 里摘掉, 再把结果交给等的人(同 _run_borrow: 等的人一拿到结果, 记忆里就已经有了)。
+    **不抛**, 日志只记异常类型。"""
+    ids = None
+    try:
+        ids = tuple(sorted({str(m["tv_project_id"]) for m in store.tv_projects_of(client, pid)
+                            if isinstance(m, dict) and m.get("tv_project_id")}))
+    except Exception as exc:                            # noqa: BLE001 — 认不出就是不知道, 照单双号
+        logger.debug("w62 mapping read failed (%s)", type(exc).__name__)
+    finally:
+        with _project_tv_ids_lock:
+            if ids is not None:
+                _project_tv_ids_memo[pid] = (time.monotonic(), ids)
+            if _project_tv_ids_running.get(pid) is fut:
+                del _project_tv_ids_running[pid]
+        fut.set_result(ids)
+
+
+def _project_tv_ids(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SEC) -> tuple[str, ...] | None:
+    """这个写作台项目对着的 TV 项目号(``tv_project_map``, 排好序、去重)。``()`` = 一行都没有(没接 TV); None = 不知道
+    (没有库客户端 / 没有项目 id / 读挂了 / 等到点了 / 读的线程和排队的槽都占着)。记忆里有就直接回; 没有就在后台读(线程都
+    占着就排队), 最多等 ``wait`` 秒(不超过 _PROJECT_TV_IDS_WAIT_SEC; 0 = 不等, 后台那一读照样记进记忆)。**不抛**, 日志只记
+    异常类型。"""
+    pid = str(project_id or "").strip()
+    if client is None or not pid:
+        return None
+    now = time.monotonic()
+    with _project_tv_ids_lock:
+        hit = _project_tv_ids_memo.get(pid)
+        if hit is not None and now - hit[0] < _PROJECT_TV_IDS_TTL_SEC:
+            return hit[1]
+        fut = _project_tv_ids_running.get(pid)
+        if fut is None:                                 # 这个项目没有正在读(或排着)的: 投一次, 登记上(锁着, 读完的线程摘不到前头)
+            fut = cf.Future()
+            try:
+                queued = _bounded_submit(_PROJECT_TV_IDS_POOL, _PROJECT_TV_IDS_SLOTS, _read_project_tv_ids,
+                                         fut, client, pid)
+            except Exception as exc:                    # noqa: BLE001 — 池子关了(进程在退)之类: 不知道
+                logger.debug("w62 mapping read not started (%s)", type(exc).__name__)
+                return None
+            if queued is None:
+                logger.warning("w62 mapping read skipped: every read slot and queue place is taken; "
+                               "group falls back to the parity day")
+                return None
+            _project_tv_ids_running[pid] = fut
+    try:
+        limit = min(max(float(wait), 0.0), _PROJECT_TV_IDS_WAIT_SEC)
+    except (TypeError, ValueError):
+        limit = _PROJECT_TV_IDS_WAIT_SEC
+    try:
+        return fut.result(timeout=limit)
+    except cf.TimeoutError:
+        logger.warning("w62 mapping read exceeded %.2fs; group falls back to the parity day, read left running", limit)
+        return None
+    except Exception as exc:                            # noqa: BLE001 — _read_project_tv_ids 不抛; 真抛了也是不知道
+        logger.debug("w62 mapping read failed (%s)", type(exc).__name__)
+        return None
+
+
+def _project_mapped(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SEC) -> bool | None:
+    """接了 TV → True; 一行都没有 → False; 不知道 → None。``wait`` 和别的都见 _project_tv_ids。"""
+    ids = _project_tv_ids(client, project_id, wait=wait)
+    return None if ids is None else bool(ids)
+
+
 # 入库记的是【这场写作借卡时】的臂, 不是入库这一刻重算的 (codex review on #104): 一次写作跨了北京 0 点, 两天的
 # 哈希可能不同, 重算会把拿到规律的批次记成对照组。三层, 先到先用, 来源记进 batch 的 flywheel_arm_source:
 #   · "brief"      —— open_project / borrow_lessons 把臂随简报交给模型, 模型入库时原样传回 (commit_drafts 的
 #                     flywheel_arm)。只有它分得清同一写手同一项目同时开着的两场 (各拿各的简报);
 #   · "borrow"     —— 模型没传: 用这个 (项目, 写手) 最近一次借卡时记下的臂 (进程内存; deskcore 单进程,
-#                     railway.json 的 uvicorn 没开 --workers);
+#                     Railway 启动命令的 uvicorn 没开 --workers);
 #   · "recomputed" —— 重启过 / 36 小时内没借过卡: 按入库时重算。分析对照组时可以只看前两种。改稿不建新 batch,
 #                     挂的旧 batch 来源还是它自己的, 所以另标 flywheel_arm_unverified (见 _mark_mixed_arm_batches)。
 #
@@ -11550,11 +12782,108 @@ def _lessons_meta(project_id, user_id) -> dict:
 #     模型拿到卡之后用没用、用了哪张, 服务端不知道;
 #   · 团队共用一个身份、12 小时里同一个项目开了几场时, 几场拿到的卡并在一起, 分不出这一批是哪一场的(同 flywheel_lessons);
 #   · 进程内存: 借卡之后进程重启过, 这一批记 null(不知道), 不是「没看到卡」。空列表才是「借过、一张都没拿到」。
+#
+# W-62 ②(2026-11-30, D-188): 每一条另记借卡那一刻的组和北京日期(learned_group)、每张卡 / 每条规律内容的短哈希, open_project
+# 那一条再记这一场规则的版本。都还在 lesson_exposure 这一个键里(不加顶层键、不加迁移), 底稿那一列、转正的 batch 跟着带:
+#   · ``holdout``: {rev, group, day} —— 最近一次借卡的组和北京日期; 12 小时里两组都有才多一个 ``mixed: true``(进程在这
+#     12 小时里重启过、重启之前那一段落在另一组的日子里, 也标: 那一段的记录丢了, 可能有, 见 _groups_lost_in_restart);
+#   · ``card_v`` / ``pattern_v``: 和 ``cards`` / ``patterns`` 一一对上(同顺序、同截断), 见 _card_version / _pattern_version;
+#     同一张卡借过两次, 取最近那次的;
+#   · ``card_rel``(2026-12-01, D-188 补): 也和 ``cards`` 一一对上, 每张卡和这个项目是什么关系 —— TV 卡上的 ``rel``:
+#     own 本品牌 / same 同品类别的客户 / other 别的品类; TV 没给(分层上线之前的 TV、外部卡以外认不出的)记 null。只记 TV
+#     给的那个词, 不算进 card_v(_CARD_VERSION_FIELDS 不变)。周报拿它数「单号那组、基础阶段的项目拿到了几批带同品类卡的」;
+#   · ``rules``: 12 小时里最近那次 open_project 的 {v, n, ids, calib}(_rules_version); 那次没算出来、或者 12 小时里没开过
+#     项目就没有这个键;
+#   · ``phrases`` 留给 ①(用词清单), 现在不出。
+# 双号那天借的那一次记的是空的卡和规律(latest 0 / 0)。没有 ``holdout`` 的 dict = W-62 之前记的。
 LESSON_EXPOSURE_KEY = "lesson_exposure"
 _EXPOSURE_MAX_CARDS = 40
 _EXPOSURE_MAX_PATTERNS = 20
 _EXPOSURE_ID_MAX = 80
-_lesson_exposure: dict[tuple[str, str], list[tuple[datetime, tuple[str, ...], tuple[str, ...]]]] = {}
+_RULES_IDS_MAX = 60
+
+
+class _ExposureRec(NamedTuple):
+    """一次借卡交出去的那一份(进程内存)。``card_v`` / ``card_rel`` / ``pattern_v`` 和 ``cards`` / ``patterns`` 一一对上;
+    ``rules``: None = 不是 open_project(borrow_lessons 补借); {} = open_project 但规则版本没算出来; 否则 _rules_version 的结果。"""
+    at: datetime
+    cards: tuple
+    patterns: tuple
+    group: str | None = None
+    day: str | None = None
+    card_v: tuple = ()
+    pattern_v: tuple = ()
+    rules: dict | None = None
+    card_rel: tuple = ()
+
+
+_lesson_exposure: dict[tuple[str, str], list[_ExposureRec]] = {}
+
+# 一张卡的版本只算卡本身的字(W-62, D-188)。不算的: why_relevant / borrow_what(馆员每次按这次的简报现写)、validated_hits
+# (跟臂走)、paid_boost(读不到投流标记时是 null)和外部卡那几个天天变的数(posted_days_ago / age_at_scrape_days /
+# comments_per_day / fq / product_in_body)。paid_boost 是 true 时馆员在 why_it_worked 最前面加了一句「注意: …。」, 也去掉
+# (TV librarian/core.py 的 _label_paid 拼的是「{那一句}。{原来的}」): 同一张卡投流标记读没读到, 版本都一样。
+_CARD_VERSION_FIELDS = ("hook_type", "structure", "why_it_worked", "transferable_tactic", "excerpt", "tier",
+                        "synthetic", "external")
+_PAID_PREFIX = "注意:"
+# 卡和项目的关系(card_rel, 见 _lesson_exposure 上面那段): 只认 TV 卡上 ``rel`` 的这三个词, 别的都记 null
+CARD_RELS = ("own", "same", "other")
+
+
+def _card_rel(card) -> str | None:
+    """这张卡和项目的关系: TV 卡上的 ``rel`` 是 own / same / other 之一就是它, 别的(没给、别的词、不是卡)都是 None。"""
+    rel = card.get("rel") if isinstance(card, dict) else None
+    return rel if rel in CARD_RELS else None
+
+
+def _card_version(card) -> str | None:
+    """一张卡内容的短哈希(8 位): 上面那几个字段的规范 JSON(sort_keys、ensure_ascii=False)的 sha256。**不抛**, 算不出来回 None。"""
+    try:
+        if not isinstance(card, dict):
+            return None
+        body = {k: card.get(k) for k in _CARD_VERSION_FIELDS}
+        why = body.get("why_it_worked")
+        if card.get("paid_boost") is True and isinstance(why, str) and why.startswith(_PAID_PREFIX) and "。" in why:
+            body["why_it_worked"] = why[why.index("。") + 1:]
+        text = json.dumps(body, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("card version not computed (%s)", type(exc).__name__)
+        return None
+
+
+def _pattern_version(p) -> str | None:
+    """一条规律内容的短哈希(8 位): sha256(label + "\\x1f" + instruction), 不算 evidence。**不抛**, 算不出来回 None。"""
+    try:
+        if not isinstance(p, dict):
+            return None
+        text = str(p.get("label") or "") + "\x1f" + str(p.get("instruction") or "")
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("pattern version not computed (%s)", type(exc).__name__)
+        return None
+
+
+def _rules_version(hard, soft, other, calibration) -> dict | None:
+    """这一场简报里规则的版本(W-62, D-188): 硬约束 + 过了方向闸、相关性、封顶的软规则 + 另一个方向那一截的规则。
+    ``{"v": 12 位, "n": 几条, "ids": [规则 id 前 8 位, 排好序, 最多 60 个], "calib": 调校笔记合起来那一段的 8 位 | None}``。
+    ``v`` 是排好序的「规则 id \\x1f sha256(原文) 前 12 位」一行一条, 合起来的 sha256。只有哈希和数, 没有规则原文。
+    **不抛**, 算不出来回 None。"""
+    try:
+        lines: dict[str, str] = {}
+        for m in list(hard or []) + list(soft or []) + list(other or []):
+            if not isinstance(m, dict) or m.get("id") in (None, "") or not str(m["id"]).strip():
+                continue
+            lines.setdefault(str(m["id"]).strip(),
+                             hashlib.sha256(str(m.get("content") or "").encode("utf-8")).hexdigest()[:12])
+        text = "\n".join(sorted(f"{mid}\x1f{h}" for mid, h in lines.items()))
+        calib = calibration if isinstance(calibration, str) else ""
+        return {"v": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], "n": len(lines),
+                "ids": sorted(mid[:8] for mid in lines)[:_RULES_IDS_MAX],
+                "calib": hashlib.sha256(calib.encode("utf-8")).hexdigest()[:8] if calib.strip() else None}
+    except Exception as exc:                            # noqa: BLE001
+        logger.debug("rules version not computed (%s)", type(exc).__name__)
+        return None
 
 
 def _pattern_key(p) -> str | None:
@@ -11570,20 +12899,55 @@ def _pattern_key(p) -> str | None:
     return "h:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-def _note_lesson_exposure(project_id, user_id, out: dict) -> None:
-    """借卡交出去之后记一条: 这一次带出去的卡的 source_note_id 和规律的标识(去重、保持顺序)。只写进程内存。**不抛**。"""
+def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None = None, day: str | None = None,
+                          rules: dict | None = None) -> None:
+    """借卡交出去之后记一条: 这一次带出去的卡的 source_note_id 和规律的标识(去重、保持顺序), 各自内容的短哈希, 借卡那一刻
+    的组(``group``)和北京日期(``day``), open_project 那一次再加这一场规则的版本(``rules``, 见 _ExposureRec)。
+    只写进程内存。**不抛**。"""
     try:
         now = _utcnow()
         key = (str(project_id), str(user_id or ""))
-        cards = tuple(dict.fromkeys(
-            str(c["source_note_id"]).strip()[:_EXPOSURE_ID_MAX] for c in out.get("lessons") or []
-            if isinstance(c, dict) and c.get("source_note_id") not in (None, "") and str(c["source_note_id"]).strip()))
-        patterns = tuple(dict.fromkeys(k for k in map(_pattern_key, out.get("validated_patterns") or []) if k))
+        card_v: dict[str, str | None] = {}
+        card_rel: dict[str, str | None] = {}
+        for c in out.get("lessons") or []:
+            if isinstance(c, dict) and c.get("source_note_id") not in (None, "") and str(c["source_note_id"]).strip():
+                cid = str(c["source_note_id"]).strip()[:_EXPOSURE_ID_MAX]
+                if cid not in card_v:
+                    card_v[cid] = _card_version(c)
+                    card_rel[cid] = _card_rel(c)
+        pattern_v: dict[str, str | None] = {}
+        for p in out.get("validated_patterns") or []:
+            k = _pattern_key(p)
+            if k:
+                pattern_v.setdefault(k, _pattern_version(p))
+        rec = _ExposureRec(now, tuple(card_v), tuple(pattern_v), group if group in LEARNED_GROUPS else None, day,
+                           tuple(card_v.values()), tuple(pattern_v.values()),
+                           dict(rules) if isinstance(rules, dict) else None, tuple(card_rel[c] for c in card_v))
         with _borrowed_arms_lock:
-            kept = [r for r in _lesson_exposure.get(key, ()) if now - r[0] <= _ARM_REPORT_TTL]
-            _lesson_exposure[key] = kept + [(now, cards, patterns)]
-    except Exception:                                   # noqa: BLE001 — 只是攒一份记录, 不能碰借卡
-        logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s)", project_id, exc_info=True)
+            kept = [r for r in _lesson_exposure.get(key, ()) if now - r.at <= _ARM_REPORT_TTL]
+            _lesson_exposure[key] = kept + [rec]
+    except Exception as exc:                            # noqa: BLE001 — 只是攒一份记录, 不能碰借卡
+        # 只记异常类型(W-62 起这里也算卡和规律的版本: 异常原文里可能带着卡上的字)
+        logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s): %s", project_id, type(exc).__name__)
+
+
+def _groups_lost_in_restart(now: datetime, mapped: bool | None = None) -> set[str]:
+    """进程起来还不到 _ARM_REPORT_TTL 时, 这一批的 12 小时里起来之前那一段的借卡记录随重启丢了(W-62 复审): 那一段借没借过、
+    借了几次服务端不知道。那一段落在哪几个北京日, 回那几天各是哪一组 —— 调用方把它们算进 12 小时里的组, 和重启后记下的
+    组不一样就标 mixed。不这样的话, 单号那天晚上开的一场跨过一次重启、过了 0 点在双号那天补借, 这一批就只剩重启后那一次,
+    记成干净的双号那组(模型手里其实还有重启前拿到的卡和规律)。同 W-31 的 _arm_maybe_issued_before_restart 一个思路。
+    组按现在的开关算: 改开关的那次重启(上线、撤)前后组的意思不一样, 那天照「部署那天」剔掉(§3.44)。
+    ``mapped`` 同 learned_group: 没接 TV 的项目(False)那一段天天都是 unmapped, 重启不让它变成 mixed(D-188 补)。
+    纯函数, 不读写库。"""
+    start, end = now - _ARM_REPORT_TTL, min(_ARMS_SINCE, now)
+    if end <= start:
+        return set()
+    groups: set[str] = set()
+    day, last = start.astimezone(_CN_TZ).date(), end.astimezone(_CN_TZ).date()
+    while day <= last:
+        groups.add(learned_group(now=datetime(day.year, day.month, day.day, 12, tzinfo=_CN_TZ), mapped=mapped))
+        day += timedelta(days=1)
+    return groups
 
 
 def lesson_exposure(project_id, user_id) -> dict | None:
@@ -11592,27 +12956,54 @@ def lesson_exposure(project_id, user_id) -> dict | None:
     ``{"cards": [source_note_id…], "patterns": [规律标识…], "borrows": 几次借卡, "latest": {"cards": k, "patterns": m},
     "first_at", "last_at"}``: 两个列表是几次借卡的并集, 最近一次的排前面(去过重), 所以 ``cards`` 的前 k 个、``patterns``
     的前 m 个正好是【最近一次借卡】带出去的 —— 共用一个身份的几场并在一起之后, 这是唯一还分得出来的一层, 只有这一刻
-    知道。超过上限截掉的带 ``truncated: true``。只有 id 和数, 没有卡的文字。**不抛**。"""
+    知道。超过上限截掉的带 ``truncated: true``。只有 id、短哈希和数, 没有卡、规律、规则的文字。**不抛**。
+
+    W-62 起另有 ``holdout`` / ``card_v`` / ``pattern_v`` / ``rules``, 12-01 起另有 ``card_rel``(见 _lesson_exposure 上面那段)。"""
     try:
         now = _utcnow()
         with _borrowed_arms_lock:
             recs = [r for r in _lesson_exposure.get((str(project_id), str(user_id or "")), ())
-                    if now - r[0] <= _ARM_REPORT_TTL]
+                    if now - r.at <= _ARM_REPORT_TTL]
         if not recs:
             return None
-        cards = list(dict.fromkeys(c for _at, cs, _ps in reversed(recs) for c in cs))
-        patterns = list(dict.fromkeys(k for _at, _cs, ps in reversed(recs) for k in ps))
+        card_v: dict[str, str | None] = {}
+        card_rel: dict[str, str | None] = {}
+        pattern_v: dict[str, str | None] = {}
+        for r in reversed(recs):                        # 最近的排前面; 同一张卡借过两次, 版本和关系取最近那次的
+            for c, v in zip(r.cards, r.card_v):
+                card_v.setdefault(c, v)
+            for c, rel in zip(r.cards, r.card_rel):
+                card_rel.setdefault(c, rel)
+            for k, v in zip(r.patterns, r.pattern_v):
+                pattern_v.setdefault(k, v)
+        cards = list(dict.fromkeys(c for r in reversed(recs) for c in r.cards))
+        patterns = list(dict.fromkeys(k for r in reversed(recs) for k in r.patterns))
         out = {"cards": cards[:_EXPOSURE_MAX_CARDS], "patterns": patterns[:_EXPOSURE_MAX_PATTERNS],
                "borrows": len(recs),
-               "latest": {"cards": min(len(recs[-1][1]), _EXPOSURE_MAX_CARDS),
-                          "patterns": min(len(recs[-1][2]), _EXPOSURE_MAX_PATTERNS)},
-               "first_at": recs[0][0].isoformat(timespec="seconds"),
-               "last_at": recs[-1][0].isoformat(timespec="seconds")}
+               "latest": {"cards": min(len(recs[-1].cards), _EXPOSURE_MAX_CARDS),
+                          "patterns": min(len(recs[-1].patterns), _EXPOSURE_MAX_PATTERNS)},
+               "first_at": recs[0].at.isoformat(timespec="seconds"),
+               "last_at": recs[-1].at.isoformat(timespec="seconds")}
         if len(cards) > _EXPOSURE_MAX_CARDS or len(patterns) > _EXPOSURE_MAX_PATTERNS:
             out["truncated"] = True
+        out["card_v"] = [card_v.get(c) for c in out["cards"]]
+        out["card_rel"] = [card_rel.get(c) for c in out["cards"]]
+        out["pattern_v"] = [pattern_v.get(k) for k in out["patterns"]]
+        if recs[-1].group is not None:
+            holdout = {"rev": W62_REV, "group": recs[-1].group, "day": recs[-1].day}
+            # 最近一次是 unmapped(没接 TV): 重启丢掉的那一段也按没接算(那一段天天都是 unmapped, 不因为重启标 mixed)
+            groups = ({r.group for r in recs if r.group is not None}
+                      | _groups_lost_in_restart(now, mapped=False if recs[-1].group == W62_UNMAPPED else None))
+            if len(groups) > 1:
+                # 12 小时里两组都有(跨了北京 0 点 / 共用身份的几场), 或者可能有(重启丢掉的那一段落在另一组的日子里): 分析时剔掉
+                holdout["mixed"] = True
+            out["holdout"] = holdout
+        rules = next((r.rules for r in reversed(recs) if r.rules is not None), None)
+        if rules:                                       # 最近那次 open_project 算出来了才有; {} = 那次没算出来, 不拿更早的顶
+            out["rules"] = {**rules, "ids": list(rules.get("ids") or [])}
         return out
-    except Exception:                                   # noqa: BLE001 — 附带的记录, 出错就是不知道
-        logger.debug("这一场看到了哪几张卡没读出来(project=%s)", project_id, exc_info=True)
+    except Exception as exc:                            # noqa: BLE001 — 附带的记录, 出错就是不知道
+        logger.debug("这一场看到了哪几张卡没读出来(project=%s): %s", project_id, type(exc).__name__)
         return None
 
 
@@ -11683,6 +13074,7 @@ def _mark_mixed_arm_batches(client, item_ids: list[str], arm: str, *, unverified
 
 
 def borrow_lessons(client, project_id: str, *, user_id: str | None = None,
+                   team_id: str | None = None,
                    flywheel_arm: str | None = None, **delta) -> dict:
     """复用 librarian_client 的 build_brief + fetch_flywheel_lessons(R-032)。
 
@@ -11693,7 +13085,10 @@ def borrow_lessons(client, project_id: str, *, user_id: str | None = None,
     (品牌 / 定位 / 战术), 所以入口照样要校验归属 —— 否则它就成了一个"用别人的
     project_id 就能读出那个项目怎么定位"的接口。(审计 COR-015)
     """
-    project = assert_project_access(client, project_id, user_id=user_id)
+    # 等待那一份(BORROW_LESSONS_WAIT_SEC)从这里算起(复审 on aw#187): 下面归属校验那一读是同步读库, 原来在计时之前, 库慢的
+    # 时候整次回包是那一读加上整整一份等待。现在那一读用掉的从那一份里扣(同 open_project 的 started)
+    started = time.monotonic()
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     arm = _borrow_arm(project.get("id"), user_id, reuse=flywheel_arm)   # 这场已经有臂就沿用
     # 2026-11-11(审计 A3 / F-04): 原来直接调 _borrow_for_brief, 等满 LIBRARIAN_TIMEOUT_SEC(60 秒), 客户端约 22 秒就断。
     # 现在走限时的那一层: 最多等 BORROW_LESSONS_WAIT_SEC, open_project 起的那次选卡还在跑就等它(不再发第二次)。
@@ -11701,7 +13096,7 @@ def borrow_lessons(client, project_id: str, *, user_id: str | None = None,
     # F13: 这次实际交出去几条规律, 记在这个臂旁边; 沿用了简报里的臂 = 同一场接着借(carry), 和前面那次取大的;
     # A3: 这次带出去几张卡, 给存档那一行指标。到点没等到 = 这次交出去 0 条 / 0 张(后台之后选完的不算, 模型没看到)。
     out = _borrow_for_brief_bounded(project, delta, float(config.BORROW_LESSONS_WAIT_SEC), user_id=user_id,
-                                    arm=arm, carry=flywheel_arm == arm, followup=True, client=client)
+                                    started=started, arm=arm, carry=flywheel_arm == arm, followup=True, client=client)
     if out.get("validated_patterns"):       # 用法同简报那份(10-20): 每篇最多一条、轮换、有几篇不用
         out["validated_patterns_usage"] = _patterns_usage_for(project.get("id") or project_id, user_id,
                                                               len(out["validated_patterns"]))
@@ -11777,10 +13172,31 @@ _BORROW_NEEDS_ATTENTION = frozenset({
 
 _BORROW_DELTA_KEYS = ("tactic", "draft_topic", "key_messages", "target_audience", "tone", "extra_instructions")
 
+# 调用留痕里借卡那一块(2026-12-01, §3.44 末尾「借卡那一块」): open_project / borrow_lessons 这一次交出去的结局(服务端那个词:
+# 五种之一, 双号那天 withheld, borrow_lessons 自己等到点 followup_timeout)、几张卡、出错时的 ASCII 码。只有整数和固定的词,
+# detail 那一句(带异常原文)不进。码在选卡那一头随结果走(私有键 _BORROW_ERR_KEY), 交给模型之前摘掉, 回包一个键不多。
+# 这边自己的两种: 借阅体抛了(crash)、选卡线程起不来(no_thread); 别的见 librarian_client.BORROW_ERR_CODE。
+_BORROW_ERR_KEY = "_err"
+BORROW_ERR_CRASH = "crash"
+BORROW_ERR_NO_THREAD = "no_thread"
+
+
+def _lessons_log(state, n, err) -> dict:
+    """借卡那一块: ``{"st": 结局, "n": 几张卡, "err"?: 码}``。不认得的结局记 other, 不认得的码不记。"""
+    known = {librarian_client.BORROW_BORROWED, librarian_client.BORROW_EMPTY, librarian_client.BORROW_NOT_CONFIGURED,
+             librarian_client.BORROW_TIMEOUT, librarian_client.BORROW_ERROR, LESSONS_WITHHELD, LESSONS_FOLLOWUP_TIMEOUT}
+    block: dict = {"st": state if state in known else "other",
+                   "n": n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0}
+    if isinstance(err, str) and (err in (BORROW_ERR_CRASH, BORROW_ERR_NO_THREAD)
+                                 or librarian_client.BORROW_ERR_CODE.fullmatch(err)):
+        block["err"] = err
+    return block
+
 
 def _borrow_request(project: dict, delta: dict | None, arm: str) -> dict:
     """发给馆员的那份 brief: 项目行 + 本次 delta(多余的键丢掉, librarian_client.build_brief 只认契约里那几个)+ 臂。
-    _borrow_for_brief 发的、_borrow_running_key 取摘要的是同一份。会抛(build_brief 的意外), 调用方各自兜。"""
+    _borrow_for_brief 发的、_borrow_running_key 取摘要的是同一份。项目背景卡给馆员的那一行(§3.47)不在这里查: 借卡那一层
+    (_borrow_for_brief_bounded)定好了就填进它交下来的项目行的 system_prompt。会抛(build_brief 的意外), 调用方各自兜。"""
     delta = delta or {}
     brief = librarian_client.build_brief(project, **{k: (delta.get(k) or "") for k in _BORROW_DELTA_KEYS if delta.get(k)})
     brief["consumer"] = "deskcore"
@@ -11810,7 +13226,7 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
     except Exception as exc:  # noqa: BLE001 — 增强项, 失败不能拖垮简报
         logger.exception("flywheel borrow crashed (project_id=%s)", project.get("id"))
         st = {"state": librarian_client.BORROW_ERROR, "count": 0,
-              "elapsed_ms": 0, "detail": f"{type(exc).__name__}: {exc}"[:300]}
+              "elapsed_ms": 0, "detail": f"{type(exc).__name__}: {exc}"[:300], "err": BORROW_ERR_CRASH}
         selected = []
     if not isinstance(selected, list):
         selected = []
@@ -11828,6 +13244,8 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
            "flywheel_arm": arm}
     if st.get("external_shelf"):
         out["external_shelf"] = st["external_shelf"]    # TV D-189: 品牌在不在外部参考书架上; _shown 换成一句话
+    if st.get("err"):
+        out[_BORROW_ERR_KEY] = st["err"]                # 出错的 ASCII 码(librarian_client.BORROW_ERR_*): _shown 摘下来只进留痕
     return out
 
 
@@ -11934,7 +13352,8 @@ def _run_borrow(fut: cf.Future, key, project: dict, delta: dict | None, user_id,
 def _borrow_for_brief_bounded(project: dict, delta: dict | None,
                               budget: float | None = None, *, user_id: str | None = None,
                               started: float | None = None, arm: str | None = None,
-                              carry: bool = False, followup: bool = False, client=None) -> dict:
+                              carry: bool = False, followup: bool = False, client=None,
+                              rules: dict | None = None) -> dict:
     """限时的借阅体: 和 ``_borrow_for_brief`` 一样绝不抛, 但只等 ``budget`` 秒, 到点先回。两个调用方:
 
     · ``open_project``(build_writing_brief): 不传 ``budget`` / ``arm``。**只等 ``OPEN_PROJECT_BORROW_SEC``**(默认 15 秒),
@@ -11943,7 +13362,8 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
     · ``borrow_lessons``(2026-11-11, 审计 A3): ``budget`` = ``BORROW_LESSONS_WAIT_SEC``, ``arm`` = 它已经定好的臂(沿用
       模型传回的那个; 这里不再发一次臂), ``carry`` = 这次是不是同一场接着借(记规律条数时和前面那次取大的, 见
       _note_patterns_shown), ``followup=True`` = 到点那句话换成 BORROW_STILL_SELECTING_NOTE, 存档那一行指标里记
-      LESSONS_FOLLOWUP_TIMEOUT。
+      LESSONS_FOLLOWUP_TIMEOUT。``started`` = 它自己进来的那一刻(复审 on aw#187): ``budget`` 从那一刻算起, 归属校验那一读
+      用掉的从里面扣; 不传就从进这一层算起。
 
     为什么要有这一层(TV 2026-10-08 审计 A-04): 借阅原来直接在 open_project 的同步路径上
     等满 ``LIBRARIAN_TIMEOUT_SEC``(60 秒), 而 MCP 客户端只容忍 ~22 秒 —— 超过的不是"少几张
@@ -11957,20 +13377,76 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
 
     ``client``(2026-11-16): 调用方的库客户端, 只用来读那一句封面参考(_cover_note); 不传就没有那一句。那一步只用
     ``budget`` 里剩下的时间, 所以这一层最坏等多久和原来一样。
+
+    W-62 ②(2026-11-30, D-188, 见 learned_group 那段): 组在这里定一次。北京日双号(withhold)、馆员也配好了的那天:
+    选卡照常起或者并上去(同一份 _borrow_request、同一个臂、照样登记进 _borrows_running), 只是 ``budget`` 记成 0, 一秒都不等;
+    交出去的(选卡回来的、到点的、出错的都一样)换成空的那一份(status empty, detail 是 HOLDOUT_DETAIL), 没有投流那句、
+    封面那句(也就不读 TV 的封面表)。三笔账照记: 规律 0 条、卡 0 张(结局记 LESSONS_WITHHELD)、曝光是空的加上这一组。
+    单号那天、开关关着、馆员没配: 和原来一字不差。没接 TV 的项目(D-188 补, 见 W62_UNMAPPED 那段): 单双号都和单号那天
+    一样给, 只是记的组是 unmapped(曝光、留痕都是)。``rules``: open_project 传这一场规则的版本(见 _rules_version; 没算出来
+    传 {}), borrow_lessons 不传。
     """
-    budget = _brief_borrow_budget(started) if budget is None else float(budget)
-    deadline = time.monotonic() + budget
+    # 组也在这里定一次(W-62 ②): open_project 和 borrow_lessons 都走这里, 入库不重算。没接 TV 的项目记 unmapped、天天照常给
+    # (D-188 补, 见 W62_UNMAPPED 那段); 接没接只在开关开着时才问(关着就是 off, 不多读库), 进程里记 10 分钟。放在算等多久之前:
+    # 10 分钟里头一次要读一次库, 这一读算在等待里, 整次回包的目标不变 —— open_project 那一份按剩下的时间算
+    # (_brief_borrow_budget, 从 open_project 开始的时刻算起); borrow_lessons 那一份是固定的, 从进 borrow_lessons 算起
+    # (``started``; 不传就从进这一层算起), 归属校验那一读和这一读用掉的都从里面扣(复审 on aw#187: 原来是加在固定的 18 秒外面,
+    # 慢的一读能把回包推过客户端约 22 秒那一刀; 归属校验那一读原来也在计时之前)。回包里的 elapsed_ms 照旧写那一份
+    # (``budget``), 接了 TV 的项目超时那一份回包一个字不变。
+    # 这一读本身也限时(Codex on aw#187: 原来是同步读, 库卡住了照样能拖过那一刀, 双号那天也是): 最多等这一次还能等的那一份
+    # (``limit``), 再夹一道 _PROJECT_TV_IDS_WAIT_SEC; 到点就是不知道, 照单双号(同读挂了), 后台那一读照样记进记忆
+    entered = time.monotonic() if budget is None or started is None else started
+    limit = (_brief_borrow_budget(started) if budget is None
+             else max(0.0, float(budget) - (time.monotonic() - entered)))
+    # 项目背景卡给馆员的那一行(§3.47)也看这个答案: W-62 开关关着时不定组, 只有 open_project 那一次、这一行给得出来时才为它
+    # 读(同一个限时的读), 别的时候只看 W-62 那份备忘(不读库)
+    holdout = learned_holdout_on()
+    if holdout or (budget is None and _ctx_line_needs_mapping(project)):
+        mapped = _project_mapped(client, project.get("id"), wait=limit)
+    else:
+        mapped = _ctx_mapping_from_memo(project.get("id"))
+    group_at = _utcnow()                                # 组定下来的那一刻(接没接那一读之后), 留痕的 w62_at 记的就是它
+    group, day = _learned_group_now(mapped=mapped if holdout else None, now=group_at)
+    # 那一行在这里定一次, 填进发给馆员的项目行(选卡线程、并到同一次选卡的键用的都是这一份): 窗口里只给 mapped 是 False 的 ——
+    # W-62 开关开着时就是上面定成 unmapped 的那一个答案, 后台那一读到点之后才落进备忘也不改这一次(复审 r2 12-01)
+    line = _ctx_librarian_line(project, mapped=mapped, now=group_at)
+    if line:
+        project = {**project, "system_prompt": line}
+    if budget is None:
+        budget = wait = _brief_borrow_budget(started)
+    else:
+        budget = float(budget)
+        wait = max(0.0, budget - (time.monotonic() - entered))
+    deadline = time.monotonic() + wait
     # 臂在这里先定: 借阅超时 / 线程起不来, 简报也要带着臂交出去 (入库时原样传回)。调用方定好了的原样用
     arm = arm or _borrow_arm(project.get("id"), user_id)
+    try:
+        withhold = group == "withhold" and librarian_client.configured()
+    except Exception as exc:                            # noqa: BLE001 — 认不出配没配就照原来借
+        logger.debug("w62 withhold check skipped (%s)", type(exc).__name__)
+        withhold = False
+    if withhold:
+        budget = wait = 0.0                             # 照常起 / 并上那次选卡, 只是不等(deadline 只给封面那句用, 这天不读)
+    calllog.note(w62={"g": group}, w62_at=_w62_at(group_at))    # 这一次调用的留痕行里记是哪一组、哪一刻定的
 
     def _shown(out: dict, *, status: str | None = None) -> dict:
+        err = out.pop(_BORROW_ERR_KEY, None)            # 出错的码只进留痕(下面借卡那一块), 不进回包
+        if withhold:
+            # 双号那天: 不管选卡回来了什么(卡、到点、出错), 交出去的都是这一份 —— 空的, status 还是协议列的五种之一
+            out = {"lessons": [], "count": 0, "status": librarian_client.BORROW_EMPTY, "elapsed_ms": 0,
+                   "detail": HOLDOUT_DETAIL, "validated_patterns": [], "flywheel_arm": arm}
+            status = LESSONS_WITHHELD
         # 外部审计 11-02 F13: 这一次实际带出去几条规律(超时 / 线程起不来 = 0 —— 后台线程之后选完了也不算, 这一份回包里
         # 没有), 记在这个臂旁边。open_project 是新开的一场, 不和上一场取大(carry=False); borrow_lessons 的 carry 照它传的
         _note_patterns_shown(project.get("id"), user_id, arm, len(out.get("validated_patterns") or []), carry=carry)
         # 这一次实际带出去几张卡(超时 = 0), 给存档那一行指标(A3)
         _note_lessons_shown(project.get("id"), user_id, out, status=status)
-        # 是哪几张卡、哪几条规律(2026-11-15): 查重 / 存档时写到底稿和 batch 上(见 _lesson_exposure 那段)
-        _note_lesson_exposure(project.get("id"), user_id, out)
+        # 是哪几张卡、哪几条规律(2026-11-15): 查重 / 存档时写到底稿和 batch 上(见 _lesson_exposure 那段); W-62 起带上组
+        _note_lesson_exposure(project.get("id"), user_id, out, group=group, day=day, rules=rules)
+        # 这一次调用的留痕行里借卡那一块(结局、几张、出错的码; 见 _lessons_log)
+        calllog.note(lessons=_lessons_log(status or out.get("status"), len(out.get("lessons") or []), err))
+        if withhold:
+            return out
         note = _paid_boost_note(out.get("lessons"))
         if note:
             out["paid_boost_note"] = note               # 有投过流的帖的卡: 叫模型把卡上那一句转告用户(见常量)
@@ -11984,11 +13460,11 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
             calllog.note(cover_note=True)               # 这一次调用的留痕行里记一个布尔: 这句话发出去了(只在发了的时候记)
         return out
 
-    def _failed(detail: str) -> dict:
+    def _failed(detail: str, err: str) -> dict:
         return _shown({"lessons": [], "count": 0,
                        "status": librarian_client.BORROW_ERROR,
                        "elapsed_ms": 0, "detail": detail[:300],
-                       "validated_patterns": [], "flywheel_arm": arm})
+                       "validated_patterns": [], "flywheel_arm": arm, _BORROW_ERR_KEY: err})
 
     ex = None
     try:
@@ -12008,14 +13484,16 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
             # (codex review on #93)。按借阅出错回, 简报照交。没起来的那次不登记。
             logger.warning("flywheel borrow could not start (project_id=%s): %s: %s",
                            project.get("id"), type(exc).__name__, exc)
-            return _failed(f"借阅线程起不来: {type(exc).__name__}: {exc}")
+            return _failed(f"借阅线程起不来: {type(exc).__name__}: {exc}", BORROW_ERR_NO_THREAD)
         try:
             # 拷一份: 同一个 future 可能有几个人在等, 各拿各的(调用方会往里加键)
-            return _shown(copy.deepcopy(fut.result(timeout=budget)))
+            return _shown(copy.deepcopy(fut.result(timeout=wait)))
         except cf.TimeoutError:
-            logger.warning("flywheel borrow exceeded %s budget %.1fs (project_id=%s); "
-                           "replied without cards, borrow thread left running",
-                           "borrow_lessons" if followup else "open_project", budget, project.get("id"))
+            # 双号那天本来就不等(budget 0): 不是 TV 慢了, 记 debug, 不占 WARNING
+            (logger.debug if withhold else logger.warning)(
+                "flywheel borrow exceeded %s budget %.1fs (project_id=%s); "
+                "replied without cards, borrow thread left running",
+                "borrow_lessons" if followup else "open_project", budget, project.get("id"))
             return _shown({"lessons": [], "count": 0,
                            "status": librarian_client.BORROW_TIMEOUT,
                            "elapsed_ms": int(budget * 1000),
@@ -12025,15 +13503,16 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         except Exception as exc:  # noqa: BLE001 — 选卡那一头抛了(不该发生): 等它的每个人都按借阅出错回, 不往外抛
             logger.warning("flywheel borrow thread failed (project_id=%s): %s: %s",
                            project.get("id"), type(exc).__name__, exc)
-            return _failed(f"{type(exc).__name__}: {exc}")
+            return _failed(f"{type(exc).__name__}: {exc}", BORROW_ERR_CRASH)
     finally:
         if ex is not None:
             ex.shutdown(wait=False)
 
 
 def create_project(client, name: str, *, brand: str = "",
-                   user_id: str | None = None) -> dict:
-    """新建一个项目。owner **恒为调用者**, 不接受 owner 参数。
+                   user_id: str | None = None,
+                   team_id: str | None = None) -> dict:
+    """新建一个项目。owner **恒由服务端按调用者所属团队定**, 不接受 owner 参数。
 
     为什么必须有这个工具(2026-08-27): 在此之前 deskcore 的十二个工具里没有
     "新建项目"这个动作 —— 建项目的代码只在停用中的 Streamlit 工作台里。
@@ -12042,9 +13521,9 @@ def create_project(client, name: str, *, brand: str = "",
     完全进不来**, 而这一层在任何文档里都没写。
 
     ⚠️ 签名里【没有】owner_id, 这是安全属性不是疏忽。归属恒等于
-    ``user_id``(即这把 key 映射到的人)。加一个 owner 参数就等于允许调用方
-    往别人名下建项目 —— 今天刚踩过同类的坑: 一把标着"owner"的 key 实际指向
-    同事的账号, 拿它写稿会把稿子记到别人的历史库里。归属只能由服务端定。
+    ``_effective_team(user_id, team_id)``(单人模式等于 ``user_id``, 多写手团队模式等于该写手所属的
+    ``team_id``, 避免新建项目只对单名写手可见、拆散历史库)。加一个 owner 参数就等于允许调用方
+    往别人名下建项目 —— 归属只能由服务端定。
 
     撞名保护分两层, 都不是可选的:
 
@@ -12071,8 +13550,9 @@ def create_project(client, name: str, *, brand: str = "",
     if not name:
         raise ValueError("project name must not be empty")
     brand = (brand or "").strip()
+    project_owner = _effective_team(user_id, team_id) or user_id
 
-    dupes = store.projects_with_exact_name(client, owner_id=user_id, name=name)
+    dupes = store.projects_with_exact_name(client, owner_id=project_owner, name=name)
     if dupes:
         hit = next((d for d in dupes if not project_archived(d)), dupes[0])    # 有在用的先回在用的
         if project_archived(hit):
@@ -12091,7 +13571,7 @@ def create_project(client, name: str, *, brand: str = "",
         }
     # 名字只差写法的(见上面 2026-10-30 复审那段): 暂时不用的 list_projects 默认不列, 模型找不到才来建; 在用的也算 ——
     # 「TUGE D1」和「TUGE-D1」建成两个就是两套互不查重的历史库。写法不一样, 所以都先跟用户确认一句再用。
-    near = _namesake(client, user_id, name, brand)
+    near = _namesake(client, project_owner, name, brand)
     if near is not None:
         if project_archived(near):
             return _existing_idle_project(near, name, confirm=True)
@@ -12105,7 +13585,7 @@ def create_project(client, name: str, *, brand: str = "",
                      "是就直接用这个 project_id; 不是同一个方向, 换一个能区分的名字再建。"),
         }
 
-    row = db.create_project(client, user_id=user_id, name=name, brand=brand)
+    row = db.create_project(client, user_id=project_owner, name=name, brand=brand)
     pid = (row or {}).get("id")
     if not pid:
         # 不静默返回半个结果: 调用方拿不到 id 就没法接着 open_project, 而
@@ -12117,7 +13597,7 @@ def create_project(client, name: str, *, brand: str = "",
     # 暂时不用的兄弟项目带 archived: true(list_projects 默认不列它们, 模型得知道要带 include_archived 才看得见)
     siblings = [{"project_id": p["id"], "name": p.get("name") or "",
                  **({"archived": True} if project_archived(p) else {})}
-                for p in store.projects_with_brand(client, owner_id=user_id,
+                for p in store.projects_with_brand(client, owner_id=project_owner,
                                                    brand=brand)
                 if p["id"] != pid] if brand else []
 
@@ -12264,7 +13744,8 @@ def project_archive(client, project_id: str, *, archived: bool = True) -> dict:
     return out
 
 
-def list_projects(client, *, user_id: str | None = None, include_archived: bool = False,
+def list_projects(client, *, user_id: str | None = None, team_id: str | None = None,
+                  include_archived: bool = False,
                   report_sink: dict | None = None) -> list[dict]:
     """**我的**项目清单 + 每个项目手上有多少料。
 
@@ -12291,7 +13772,8 @@ def list_projects(client, *, user_id: str | None = None, include_archived: bool 
         logger.warning("list_projects: 认不出调用者身份, 拒绝(清单按 owner 隔离) —— 服务端要配 DESKCORE_KEYS 或 "
                        "DESKCORE_DEFAULT_USER_ID")
         raise PermissionError(IDENTITY_REFUSED.format(what="不能列项目"))
-    projects = store.list_all_projects(client, owner_id=user_id)
+    owner = _effective_team(user_id, team_id) or user_id
+    projects = store.list_all_projects(client, owner_id=owner)
     if not include_archived:
         live = [p for p in projects if not project_archived(p)]
         if report_sink is not None:
@@ -12301,7 +13783,7 @@ def list_projects(client, *, user_id: str | None = None, include_archived: bool 
         return []
     pids = [p["id"] for p in projects]
 
-    rule_counts = store.rule_counts_bulk(client, pids)
+    rule_counts = store.rule_counts_bulk(client, pids, user_id=user_id)
     fp_counts = store.fingerprint_counts(client, pids)
     if fp_counts is None:
         # 迁移没跑: 退回 N 次 count。单个项目查失败按 0 计, 与旧行为一致 ——

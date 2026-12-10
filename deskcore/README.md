@@ -9,6 +9,8 @@
 > **库里各表的实时行数不要照抄本文件或 runbook 的快照**——那些是写下那天的点位，会漂。要当前状态就跑
 > `python -m deskcore.cli doctor [--project <uuid>]` 查库。上线 / 回填 / 对接步骤看 runbook §2。
 
+> **2026-12-01 · 项目背景卡（D-193）**：新建项目时模型问一次有没有这个项目的 brief / 产品资料 / 策略方向，有就原样交给新工具 **`project_context`**（存进 `project_context` 表，`migrations/024`）；三省六部的 worker 在后台整理成这个项目的背景卡，以后打开项目 `stable` 里就带着它（项目规则 ≥ 10 条、或者 `open_project` 回包放了全版就太长时用精简版），发给馆员的只多一行品类和人群的词表词（2027-02-08 之前只给没接 TV 的项目；`DESKCORE_CONTEXT_LIBRARIAN` **默认关**，TV 的成熟度 #4（别的客户的卡只给结构，D-191）上线后设 =1）。写作台仍然一次模型都不调；协议没动。卡进简报的开关 `DESKCORE_CONTEXT_CARD` **默认关**（影子试跑过目之后设 =1；关着时资料照存）。见 `docs/deskcore.md` §3.47。
+
 > **2026-10-19 · D-120 写手侧改版**（写作台工具面以这一段为准，下面表格里的旧行保留作历史）：
 > - 写完过 `check_drafts` 就调 **`score_drafts`**：存档（指纹、销角度、底稿）+ Jev 参考分（满分 100，每篇最多 3 条修改建议），**不拦交付**。`commit_drafts` 是它的旧名，过渡期保留。2026-11-10 起同一批里的重复说法和正文里混进来的版式残留带 `draft_checks`（先改再交）、开头一样的带 `batch_hints`（只提示），见 `docs/deskcore.md` §3.21。
 > - **`review_drafts` / `export_drafts` 两个工具撤了**：定稿由写手贴进飞书，发布后 `tv-sync` 按内容对回来（core 里的函数保留，不再暴露给模型）。
@@ -73,6 +75,7 @@ deskcore/
 ├── rulecheck.py    带 check 的规则逐篇代码查(纯函数, 2026-10-20, 见 docs/deskcore.md §3.10)
 ├── rulecompile.py  Jev 编译规则的结果: sha / 发给 Jev 的形状 / 拼题库 / 读答案(纯函数, 2026-10-20, D-121, 见 docs/deskcore.md §3.11)
 ├── structure.py    简报里的 recent_structure: 问哪几题、怎么算扎堆(纯函数, 2026-10-20, 见 docs/deskcore.md §3.1)
+├── context.py      项目背景卡 ctx_card_v1: 校验 / 渲染(full ≤1200, compact ≤500) / 给馆员的那一行(纯函数, 2026-12-01, §3.47)
 ├── vocab.py        闭集: essence 来自 vendor JSON, surface 引用 generator.py
 ├── identity.py     API key → user_id, 「个人风格私有」的前提
 ├── tools.py        MCP 工具面, docstring 是给模型看的
@@ -81,7 +84,7 @@ deskcore/
 ├── cli.py          本地 adapter, 含【不连库不联网】的 selftest
 ├── vendor/         从 truth-vault 原样复制的词表 + sha256(见 vendor/README.md)
 ├── requirements.txt 相对主 lockfile 的增量依赖: fastapi / uvicorn / mcp
-└── railway.json    Railway service 配置(startCommand / healthcheckPath=/health)
+                   (Railway 设置不在仓里: 在 Railway 服务设置里改, 抄本 docs/railway-service-settings.json)
 ```
 
 > ⚠️ 这里的 `app.py` 是 deskcore 的 FastAPI 服务，**不是**仓库根目录那个 Streamlit 工作台的 `app.py`。同名，两回事。
@@ -125,6 +128,7 @@ n-gram bottom-k 截断的内容稳定性、正例多样性上限、`angle_key` �
 | `lesson-exposure --days 90 [--project <uuid>] [--json]` | **只读。** 经验卡的曝光读数（2026-11-15）：每张卡、每条已验证规律被几批稿子看到过，那几批里发出去几篇、几篇起量；只有 id 和计数。是曝光不是归因，各行不能相加（`docs/deskcore.md` §3.33） |
 | `draw-report --days 28 [--project <uuid>] [--json]` | **只读。** 发牌的读数：来源 × 项目 × 周的写了 / 发了 / 留着 / 撞车、试新牌对比和健康度；2026-11-11 起多三项「牌面对不对得上」（牌面的内容形式、情绪杠杆对发出去那篇的 TV 标签，牌面的标题句式对 Jev 答的「标题是不是问句」），每个比例旁边带碰巧一样的比例（`docs/deskcore.md` §3.28）。只有计数和比率，不取标题和正文 |
 | `compile-rules (--project <uuid> \| --all) [--force] [--dry-run]` | 把规则池里还没编的规则交给 Jev 编成写后检查（`check_rules` 用），结果缓存进 `rule_compiles`；已编过的（规则 id + 原文 sha 都没变）不再发；`--all` 一次运行里 owner 的 global 规则只发一次（`--force` 也是）。先 `--dry-run` 看要编几条（和真编同一个结局：没接 tv-map / 没配 `JUDGE_*` 照样报 ✗）。后台也会自己补编，这个命令是上线时补一遍（先关 `RULE_COMPILE_AUTO`，见 runbook §1.11）、或 Jev 改了编译之后 `--force` 用。一个项目一行计数，有项目没编成退出码 1；一批读超时就不再发后面几批，`--all` 也不再试后面的项目（列出来），Jev 恢复后再跑（2026-10-20，D-121）。没编出来的规则当场拆成每次 ≤ 3 条各重发一次，重发还失败的才算失败（2026-11-11） |
+| `context-submit --project <uuid> --file 资料.txt [--direction-file 方向.txt]` / `context-show` / `context-list` / `context-retire --version N` | 项目背景卡（2026-12-01，`migrations/024`）：负责人存一份资料等三省六部整理、看卡、看各版状态、退掉一版。资料文件**不许在任何 git 工作树里**（本仓和 TV 都是公开仓）；`context-submit` 只打印段数和字数，`context-show` 只打到屏幕上，`context-list` 只有状态、版本、建议的品类和计数（`docs/deskcore.md` §3.47、runbook §1.20） |
 | `sync-skill [--check]` | **不连库。** 改了 `protocol.md` 之后跑，把正文接进 `skills/…/SKILL.md`；`--check` 只比对，给 CI 用。两边不一致时 `test_protocol_tool.py` 会红 |
 
 另有 `health` / `projects` / `open` / `draw` / `check` 几个只读的手动验证入口。完整参数与验收判据见 runbook §2。

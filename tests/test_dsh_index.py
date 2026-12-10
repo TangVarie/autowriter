@@ -138,7 +138,7 @@ def test_a_theme_entry_named_like_the_desk_plugin_never_replaces_it(monkeypatch)
 
 
 def test_the_desk_index_ships_with_the_service():
-    # 部署根是仓库根 (deskcore/railway.json), 索引文件随部署走
+    # 部署根是仓库根 (Railway 服务设置, 抄本 docs/railway-service-settings.json), 索引文件随部署走
     assert dshindex.DESK_INDEX_PATH.is_file()
     assert [p["name"] for p in _desk_doc()["plugins"]] == ["bywood-writing-desk-dsh"]
 

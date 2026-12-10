@@ -240,7 +240,8 @@ OPEN_PROJECT_RESPONSE_BUDGET_SEC: float = 20.0
 # 它原来等满 LIBRARIAN_TIMEOUT_SEC(60 秒), 客户端约 22 秒就断: 冷选卡慢的那几场(11-05 起 5 次超过 22 秒, 最长 60 秒),
 # 模型照简报里那句话来补借, 等到的是一次被掐断的调用, 不是「卡还没好」。现在最多等这么久, 到点回 status=timeout 和一句
 # 「卡还在选, 这次照常写, 不用再调」(core.BORROW_STILL_SELECTING_NOTE); 选卡那一头不取消, 选完照样进 TV 的缓存。
-# 18 = 22 留出进门的归属校验(1 次库往返)和回包; 同 JUDGE_DRAFT_TOOL_TIMEOUT_SEC 的取法, 上限夹 20。
+# 18 = 22 留出进门的归属校验(1 次库往返)和回包; 同 JUDGE_DRAFT_TOOL_TIMEOUT_SEC 的取法, 上限夹 20。W-62 问一句接没接 TV
+# 的那一读(10 分钟里头一次)算在这 18 秒里面, 从里面扣, 不另加(core._borrow_for_brief_bounded)。
 # 馆员那次请求自己的超时还是 LIBRARIAN_TIMEOUT_SEC —— 后台那次选卡要跑得完, 那个数不能跟着改小。
 BORROW_LESSONS_WAIT_SEC: float = _bounded_number("BORROW_LESSONS_WAIT_SEC", 18.0, 1.0, 20.0)
 # 一次 commit 里最多同时发几篇。judge 那边 /judge_draft 一篇一请求、由 uvicorn 线程池并发;

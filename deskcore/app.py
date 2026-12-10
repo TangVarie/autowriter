@@ -43,7 +43,7 @@
              附上 —— 没有 CSRF 面。见 CORS 那段。
           ⚠️ 【不需要】ANTHROPIC_API_KEY / DESKCORE_MODEL —— deskcore 不调 LLM,
              推理全部归调用方模型。见 core.py 里"故意没有 resolve_model"那段。
-  见 deskcore/railway.json。
+  部署设置见 Railway 服务设置(抄本 docs/railway-service-settings.json)。
 
 ⚠️ import 顺序: 本模块通过包 __init__ 先设 AW_DISABLE_ST_CACHE=1 再 import db
 (R-042; 同 worker.py 顶部)。别在 __init__ 之前 import db。
@@ -74,7 +74,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from logger_utils import SecretMaskingFormatter
 
-from . import calllog, clientmark, core, dshindex, feishuexport, identity, skillcheck, tools, viewpage, vocab
+from . import (calllog, clientmark, core, dshindex, feishuexport, identity,
+               skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -203,19 +204,28 @@ def _extract_key(request: Request) -> str | None:
     return None
 
 
-# 服务端注入、调用方不许自己传的参数。_caller_name(2026-11-11): 钥匙在 DESKCORE_KEYS 里的备注名, 只给签名里要它的工具
-# (set_comment_mix / set_delivery_tags 留痕用); 它不是身份 —— 归属校验只认 _user_id。
-_INJECTED_PARAMS = ("_user_id", "_caller_name")
+# 服务端注入、调用方不许自己传的参数。
+# · _caller_name(2026-11-11): 钥匙在 DESKCORE_KEYS 里的备注名(留痕 / 导出撰稿人用), 不是身份;
+# · _team_id / _team_rule_admin / _caller_key_fp(2026-12-09, W-76): 团队归属、团队规则管理权限与钥匙短指纹,
+#   只从服务端鉴权结果注入, 绝不信任调用方入参。
+_INJECTED_PARAMS = ("_user_id", "_caller_name", "_team_id", "_team_rule_admin", "_caller_key_fp")
 
 
 def _inject_caller(fn, kwargs: dict, needs_user: bool) -> dict:
     for k in _INJECTED_PARAMS:
-        kwargs.pop(k, None)               # 不允许调用方伪造身份 / 署名
+        kwargs.pop(k, None)               # 不允许调用方伪造身份 / 团队 / 权限 / 署名
     caller = _caller.get()
+    params = inspect.signature(fn).parameters
     if needs_user:
         kwargs["_user_id"] = caller.user_id
-    if "_caller_name" in inspect.signature(fn).parameters:
-        kwargs["_caller_name"] = caller.name
+    if "_caller_name" in params:
+        kwargs["_caller_name"] = getattr(caller, "name", "")
+    if "_team_id" in params:
+        kwargs["_team_id"] = getattr(caller, "team_id", None) or getattr(caller, "user_id", None)
+    if "_team_rule_admin" in params:
+        kwargs["_team_rule_admin"] = getattr(caller, "team_rule_admin", None)
+    if "_caller_key_fp" in params:
+        kwargs["_caller_key_fp"] = getattr(caller, "key_fp", None)
     return kwargs
 
 
@@ -750,6 +760,38 @@ def _leak_cached() -> dict:
         _leak_inflight.release()
 
 
+# 项目背景卡的计数(migrations/024, §3.47): 各状态几版、几个项目有整理好的卡。只有数 —— /health 不鉴权, 不回项目、
+# 不回卡上的任何字。和漏斗同一套护栏: 成功缓存 60 秒、失败 30 秒, 同一时刻只扫一次。不进顶层 ok(表没建只是没有卡)。
+_context_health_cache: dict = {"at": 0.0, "value": None}
+_context_health_inflight = __import__("threading").Lock()
+
+
+def _context_health_cached() -> dict:
+    import time
+    from . import store
+    now = time.monotonic()
+    cached = _context_health_cache["value"]
+    if cached is not None and now - _context_health_cache["at"] < cached.get("_ttl", _LEAK_TTL_SEC):
+        return {k: v for k, v in cached.items() if k != "_ttl"}
+    if not _context_health_inflight.acquire(blocking=False):
+        return ({k: v for k, v in cached.items() if k != "_ttl"} if cached is not None
+                else {"ok": None, "note": "上一次计数还没回来, 本次不重复读"})
+    try:
+        try:
+            value = {"ok": True, **store.context_counts(_health_probe_client()), "_ttl": _LEAK_TTL_SEC}
+        except Exception as exc:  # noqa: BLE001
+            missing = store.context_table_missing(exc)
+            if not missing:
+                logger.warning("context counts probe failed: %s", type(exc).__name__)
+            value = {"ok": None, "_ttl": _LEAK_FAIL_TTL_SEC,
+                     "note": ("表还没建(migrations/024 没跑), 没有项目背景卡" if missing
+                              else f"读不到({type(exc).__name__}), {_LEAK_FAIL_TTL_SEC:g}s 内不再重试")}
+        _context_health_cache.update(at=time.monotonic(), value=value)
+        return {k: v for k, v in value.items() if k != "_ttl"}
+    finally:
+        _context_health_inflight.release()
+
+
 async def _collect_health() -> dict:
     """算出那份健康回显。``/health`` 与 ``/ready`` **共用这一份**。
 
@@ -768,7 +810,7 @@ async def _collect_health() -> dict:
     # 它一度被删掉过: round-5 把 model 那行改成走 core.resolve_model() 之后, 我用
     # `grep "config\."` 判定 config 没人用了 —— 那个模式匹配不到 getattr(config, ...)
     # (config 后面没有点), 于是删了 import, /health 每次请求都 NameError 500。
-    # 而 railway.json 把 /health 配成健康检查路径, 服务永远不会 healthy。
+    # 而 Railway 服务设置把 /health 配成健康检查路径, 服务永远不会 healthy。
     # py_compile 抓不到(NameError 是运行期), CI 的 import 图又刻意不 import app.py。
     # 现在 CI 有一步真的起 TestClient 打 /health, 这类问题才会当场红。
     import config
@@ -811,6 +853,12 @@ async def _collect_health() -> dict:
             f"探不到(超时 >{_HEALTH_PROBE_TIMEOUT:g}s), 见日志"))
     else:
         pipeline = _leak_unavailable("库探测没过, 本次跳过漏斗")
+    # 项目背景卡的计数: 同一条纪律, 库探测没过就不读
+    if db_ok:
+        context_counts = await _probe(_context_health_cached, {
+            "ok": None, "note": f"读不到(超时 >{_HEALTH_PROBE_TIMEOUT:g}s), 见日志"})
+    else:
+        context_counts = {"ok": None, "note": "库探测没过, 本次跳过"}
 
     return {
         "ok": db_ok and vocab_ok and auth_ok,
@@ -827,6 +875,8 @@ async def _collect_health() -> dict:
         "auth_rejections": identity.auth_rejections(),
         # 排好版的页面(viewpage.py)现在发不发得出链接; 发不出时一个固定的原因名。没有钥匙、没有地址、没有任何一批稿子。
         "view_page": viewpage.status(),
+        # 写作台全员更新通知(writernotice.py)的开关状态、id 与受众(绝不回显通知正文)。
+        "writer_notice": writernotice.status(),
         "tools": sorted(tools.TOOLS),
         "config": {
             # deskcore 【不调 LLM】。蒸馏搬给调用方模型之后, 服务端一次
@@ -867,6 +917,8 @@ async def _collect_health() -> dict:
             # 反映 ok 的, 用 ``/ready`` —— 它不 ready 时返 503。
             "auth": {"ok": auth_ok, "note": auth_note},
             "pipeline": pipeline,
+            # 项目背景卡(§3.47): 各状态几版、几个项目有整理好的卡。只有数; 不进顶层 ok
+            "project_context": context_counts,
             "anonymous_allowed": identity.anonymous_allowed(),
             # 这两条口径配错时的表现都是【客户端侧的传输层错误】, 服务端不留
             # 任何痕迹: origin 不在名单 → 浏览器报 fetch failed; host 不在名单
@@ -885,7 +937,7 @@ async def health() -> dict:
     """**liveness** —— 进程还在、路由还通。永远 200。
 
     为什么它不跟着 ``ok`` 变状态码(这是刻意的, 别顺手改):
-    ``deskcore/railway.json`` 把它配成 healthcheckPath, 而 Railway 对健康检查
+    Railway 服务设置把它配成 healthcheckPath, 而 Railway 对健康检查
     失败的反应是**重启容器**。库瞬断、Supabase 连接数打满这类可恢复故障, 重启
     一遍既治不好也救不回来, 只会把一个还能服务一部分请求的实例变成重启风暴。
 
@@ -903,7 +955,7 @@ async def ready():
     ``ok=false`` 却回 200, 平台就会继续把流量送给一个"看着健康、实际残废"的
     实例, 而用户侧只看到一串失败。
 
-    ⚠️ ``railway.json`` 目前仍指向 ``/health``(liveness)。要不要把
+    ⚠️ Railway 服务设置的健康检查目前仍指向 ``/health``(liveness)。要不要把
     healthcheckPath 换成这里, 是**部署行为的变更** —— 换了之后, 部署时如果库
     刚好不通, 这次发布会判失败而不是上线后带病运行。那是个产品决定, 不在这次
     改动范围内。
@@ -993,9 +1045,20 @@ def _view_html(batch_ids: list[str], expires_at: int, nonce: str) -> str:
     return viewpage.render(core.view_page_data(_view_client(), batch_ids, expires_at), nonce)
 
 
-def _rules_html(project_id: str, expires_at: int, nonce: str) -> str:
-    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级的令牌)。"""
-    return viewpage.render_rules(core.rules_page_data(_view_client(), project_id, expires_at), nonce)
+# 「本项目的规定」那一页的「用没用上」那几次读(2026-12-09)最多等到请求开始后这么多秒: 整页 _VIEW_TIMEOUT 里留出拼页面、
+# 线程交接的余量。从请求开始算, 等线程额度(_VIEW_LIMITER)的时间也在里面, 排了队的那一页不会因为后面那几次读变成 503。
+_VIEW_RULES_USE_MARGIN = 1.5
+
+
+def _rules_html(project_id: str, expires_at: int, nonce: str, deadline: float | None = None, *,
+                viewer_user_id: str | None = None, team_rule_admin: bool | None = None) -> str:
+    """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级 / 写手级令牌)。``deadline``(time.monotonic 的时刻)见
+    core.rules_page_data。"""
+    return viewpage.render_rules(
+        core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline,
+                             viewer_user_id=viewer_user_id, team_rule_admin=team_rule_admin),
+        nonce,
+    )
 
 
 def _view_log_ids(batch_ids) -> str:
@@ -1007,9 +1070,10 @@ async def view_page(token: str):
     """一批稿子排好版的页面。令牌不对 / 过期 / 那一批找不到 → 同一张出错页、同一个状态码(不分原因); 读库慢了或者出错 → 503
     那一页。日志里只有 batch id 的前 8 位, 没有令牌。
 
-    2026-12-02 同一条路上多一种页面: 令牌是项目级的那一种(viewpage.open_rules_token)时, 出的是「本项目的规定」(只读)。
+    2026-12-02 同一条路上多一种页面: 令牌是项目级 / 写手级(viewpage.open_rules_viewer_token)时, 出的是「本项目的规定」(只读)。
     两种令牌互相冒充不了(签名的标签和版本号都不同), 所以先按批的验、不是再按项目的验; 两样都不是才是出错页。顺序还是死的:
     验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。"""
+    started = time.monotonic()
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
 
@@ -1018,7 +1082,7 @@ async def view_page(token: str):
 
     key, now = viewpage.signing_key(), time.time()
     opened = viewpage.open_token(token, key, now)
-    rules = viewpage.open_rules_token(token, key, now) if opened is None else None
+    rules = viewpage.open_rules_viewer_token(token, key, now) if opened is None else None
     if opened is not None:
         batch_ids, expires_at = opened
         kind, what = "batch", "batches=" + _view_log_ids(batch_ids)
@@ -1026,10 +1090,15 @@ async def view_page(token: str):
         def build() -> str:
             return _view_html(batch_ids, expires_at, nonce)
     elif rules is not None:
-        kind, what = "project", "project=" + rules[0][:8]
+        kind, what = "project", "project=" + rules["project_id"][:8]
 
         def build() -> str:
-            return _rules_html(rules[0], rules[1], nonce)
+            return _rules_html(
+                rules["project_id"], rules["expires_at"], nonce,
+                deadline=started + _VIEW_TIMEOUT - _VIEW_RULES_USE_MARGIN,
+                viewer_user_id=rules["viewer_user_id"],
+                team_rule_admin=rules["team_rule_admin"],
+            )
     else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
     slot = _ViewSlot.claim()
@@ -1266,7 +1335,9 @@ def _register_mcp():
                                        "每一版要给用户看的笔记稿都先过 check_drafts, 哪一轮都一样: 改稿、接着写、仿写、"
                                        "去 AI 味重写的都算; 仿写一篇参考稿时把参考原文放进 check_drafts 的 reference_text。"
                                        "任何工具的返回里出现 skill_update, 就把它的 message 原样放进开场、"
-                                       "复述项目名之后(同一条只放一次), 这就是升级提醒, 不另说别的。"))
+                                       "复述项目名之后(同一条只放一次), 这就是升级提醒, 不另说别的。"
+                                       "出现 writer_notice 时, 同样把它的 message 原样放进开场转告用户(同一条只放一次), "
+                                       "不要改写要点, 然后照常继续。"))
 
     def _wrap(fn, needs_user: bool, name: str):
         # 把 _user_id 从签名里摘掉再注册 —— 模型不该看到它, 也不该能传它。
