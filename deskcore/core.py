@@ -10154,11 +10154,13 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
 #     天是因为后台补查(_rule_sweep)只查建了不到这么多天的稿子, 写手存档后自己查的是刚存的那几篇: 近 30 天查过的稿子都在里面
 #     (写手特意拿更早的稿子来查的那几次不算, 照实记在 docs)。
 #     题号是这条规则现在这版原文编出来的(rulecompile.sent_questions, 同 check_rules 的筛法), 改过字的从改完那次算起; 一篇
-#     (item)改过几版的按判出了结果的最新一版算(这条的题一道都没判出来的那一版不算, 同 check_rules 的「没判完」); 守住 = 那一版
+#     (item)改过几版的按判出了结果的最新一版算(那一次的题一道都没判出来的那一版不算, 同 check_rules 的「没判完」; 那一版判完了、
+#     只是这条的题没判出来的算查了, 同 check_rules: 那一篇查完了, 这条不说守住); 守住 = 那一版
 #     这条规则的每道题都判成守住(rulecompile.answer_verdict, 同 check_rules 的判法: 拿不准、没判出来都不算守住)。题只是这条的
 #     一部分的(另有代码查的、编译时没全装进题、有只问评论的题)数照出, 带一句只算了哪部分(_rule_check_plan 的 partial):
 #     check_rules 那边也不说它整条守住了。一道题都不发的写「这条查不到」并说是哪种(_rule_check_plan), 不写 0; 项目没接查稿时
-#     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」;
+#     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」(代码那部分照查的写「代码查的」); 生效时编了题、现在
+#     不生效的, 这个月查过的照数, 一篇都没有写「现在不生效」;
 #   · 一共被记过几次: memories.frequency(同一句话再记一次 +1, db.upsert_memory), 台账里本来就读了;
 #   · 读的次数和规则条数、别的项目都无关, 跟着这个项目自己的稿子量走: 池子两路、编译结果、tv_project_map 各一次, 版本翻页,
 #     账本按 100 版一块翻页; 版本、账本行数各有上限(过了当没读到, 不拿截了一半的数充数)。这几次读在一个工作线程里跑, 最多等到
@@ -10210,7 +10212,7 @@ def _rule_check_plan(row: dict, res) -> dict:
     结果不逐条留; ``unchecked``: 另一部分没查(Jev 编译时标了 coverage=partial、有几道只问评论 / 话题的题不发、有几道题形状不对
     或题号重复、编出来的 code 拿掉了话题 / 评论那一处、编出来的 code 只看话题 / 评论整段没跑(check_rules 数进 code_unavailable)、
     编出来的 code 不安全或形状不对没跑(check_rules 数进 code_refused)、写手撤了代码检查、编出来的 code 不跑(check_rules 数进
-    rules.partial)); 两样都有是 ``both``。"""
+    rules.partial)); 两样都有是 ``both``。有题的那条现在不生效(停着、退回试用)时多一个 ``"inactive": True``。"""
     usable = rulecompile.usable(res)
     qids = rulecompile.sent_questions(res)
     code, unavailable = rulecompile.code_rules([(row, res)]) if usable else ([], [])
@@ -10223,7 +10225,12 @@ def _rule_check_plan(row: dict, res) -> dict:
                      or any(c.get("stripped") for c in runnable) or bool(unavailable) or len(runnable) < len(code)
                      or (isinstance(res.get("code"), dict) and rulecompile.withdrawn(row)))
         partial = ("both" if by_code and unchecked else "code" if by_code else "unchecked" if unchecked else None)
-        return {"qids": qids, "partial": partial}
+        plan = {"qids": qids, "partial": partial}
+        if not _rule_active(row):
+            # 生效时编的、现在停着 / 退回试用的(12-09 自查疑点 3): check_rules 不问它。这个月生效那几天查过的照数(那是 check_rules
+            # 当时数的); 一篇都没有的写「现在不生效」, 不写 0
+            plan["inactive"] = True
+        return plan
     if not _rule_active(row):
         return {"none": "inactive"}                     # 试用的、停着的: check_rules 不问, 编译也要等它生效
     if by_code:
@@ -10235,9 +10242,14 @@ def _rule_check_plan(row: dict, res) -> dict:
         return {"none": "not_checkable"}
     if isinstance(res.get("code"), dict) and rulecompile.withdrawn(row):
         return {"none": "withdrawn"}                    # 写手撤了代码检查, 又没有规则题(check_rules: rules.code_withdrawn)
-    if unavailable or rulecompile.unseen_questions(res):
+    unseen = rulecompile.unseen_questions(res)
+    raw = res.get("questions") if res.get("verdict") == "questions" and isinstance(res.get("questions"), list) else []
+    # 标题 / 正文那部分有、只是坏了的不算只看评论(12-09 自查疑点 5): 不是只问评论的题一道都没发(形状不对, check_rules 数进
+    # questions_unchecked), 或者 code 不是只看评论、又没跑(spec_of 不收, 数进 code_refused; kind 不认识)
+    broken_part = len(raw) > len(unseen) or (isinstance(res.get("code"), dict) and not unavailable)
+    if (unavailable or unseen) and not broken_part:
         return {"none": "comments"}                     # 只看评论 / 话题(版本行里没存这两样, 题不发、code 不跑)
-    return {"none": "broken"}                           # 编出来的检查跑不了(spec_of 不收、题形状全不对)
+    return {"none": "broken"}                           # 编出来的检查跑不了(spec_of 不收、题形状不对)
 
 
 def _rules_page_checks(client, project: dict, rows: list[dict], *, since: datetime, stop,
@@ -10293,7 +10305,12 @@ def _rules_page_checks(client, project: dict, rows: list[dict], *, since: dateti
         logger.warning("rules_page_data: tv_project_map 没读到(%s, project=%s)", type(exc).__name__, pid[:8])
         return {**out, **{rid: {"unread": True} for rid in [*plans, *pending]}}
     if not connected:
-        return {**out, **{rid: {"none": "not_connected"} for rid in [*plans, *pending]}}
+        # 规则题一道都不发; 代码那部分照查的(编出来的 code check_rules 不等 Jev 照跑, 人手设的 check 存档时 score_drafts 查)
+        # 同只有代码查的那条写「代码查的」(12-09 自查疑点 4), 现在不生效的同没编过的那条写「现在不生效」
+        return {**out, **{rid: {"none": "inactive" if plan.get("inactive") else
+                                "code" if plan["partial"] in ("code", "both") else "not_connected"}
+                          for rid, plan in plans.items()},
+                **{rid: {"none": "not_connected"} for rid in pending}}
     out.update({rid: {"none": "uncompiled"} for rid in pending})
     if not plans:
         return out
@@ -10316,7 +10333,9 @@ def _rules_page_checks(client, project: dict, rows: list[dict], *, since: dateti
         return {**out, **{rid: {"unread": True} for rid in plans}}
     canon = {str(a.get("subject_id")): str(uuid.UUID(str(a.get("subject_id"))))
              for a in answers if _is_uuid(str(a.get("subject_id")))}
-    out.update(_rules_page_tally(plans, answers, canon, mine))
+    for rid, got in _rules_page_tally(plans, answers, canon, mine).items():
+        # 现在不生效、这个月也一篇没查过的: 「这条查不到(现在不生效)」, 不写 0(见 _rule_check_plan 的 inactive)
+        out[rid] = {"none": "inactive"} if plans[rid].get("inactive") and not got["checked"] else got
     return out
 
 
@@ -10327,31 +10346,37 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
 
     · 同一版同一题有几行(Jev 换过模型重判、题目升过版本)时取最后判的那一行(按 extracted_at, 同 store._latest_answer;
       不按抽取器的名字排);
-    · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 这条规则的题在那一版上一道都没判出来 ——
-      Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版不算, 同 check_rules 的「没判完」, 往前找);
-      一版都没判出来的那篇不算查过;
+    · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 那一版上发过的题(哪条规则的都算)一道都没
+      判出来 —— Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版不算, 同 check_rules 的「没判完」, 往前找);
+      一版都没判出来的那篇不算查过。那一版判完了、只是这条的题没判出来的(线上多是 evidence_not_found)算查了、不算守住:
+      check_rules 那一篇也算查完了, 这条记「没判出来」(12-09 自查疑点 1; 原来按这条自己的题判, 整篇跳过, 查了几篇少数);
     · 守住 = 那一版这条规则每道题都判成守住(rulecompile.answer_verdict, 同 check_rules: 拿不准、没判出来都不算守住; 账本里
       缺了哪道题的答案也不算)。"""
     qid_rule = {qid: rid for rid, plan in plans.items() for qid in plan["qids"]}
     latest: dict[tuple[str, str], tuple] = {}
     for a in answers:
         vid, qid = canon.get(str(a.get("subject_id"))), str(a.get("question_id") or "")
-        if vid not in mine or qid not in qid_rule:
-            continue                                    # 不是这个项目的稿子, 或者不是这几道题(改字之前的、别的规则的)
+        if vid not in mine:
+            continue                                    # 不是这个项目的稿子
         cur = latest.get((vid, qid))
         at = store._ts(a.get("extracted_at")) or datetime.min.replace(tzinfo=timezone.utc)
         if cur is None or at >= cur[0]:
             latest[(vid, qid)] = (at, a)
+    # check_rules 判完了的那几版: 那一版上的题(哪条规则的都算, 页面上不列的也算)有一道判出来了(没判出来跟 pass_if 无关)
+    finished = {vid for (vid, _qid), (_at, a) in latest.items()
+                if rulecompile.answer_verdict(a.get("answer"), a.get("prob"), a.get("invalid_reason"), "否") != "unjudged"}
     verdicts: dict[str, dict[str, dict[str, str]]] = {}     # memory_id → {版本: {题号: 判法}}
     for (vid, qid), (_at, a) in latest.items():
-        rid = qid_rule[qid]
+        rid = qid_rule.get(qid)
+        if rid is None:
+            continue                                    # 不是这几道题(改字之前的、别的规则的)
         verdicts.setdefault(rid, {}).setdefault(vid, {})[qid] = rulecompile.answer_verdict(
             a.get("answer"), a.get("prob"), a.get("invalid_reason"), plans[rid]["qids"][qid])
     out: dict[str, dict] = {}
     for rid, plan in plans.items():
         last: dict[str, tuple] = {}                     # 一篇(item) → 判出了结果的最新一版 (版本时间, 版本 id)
-        for vid, got in verdicts.get(rid, {}).items():
-            if all(v == "unjudged" for v in got.values()):
+        for vid in verdicts.get(rid, {}):
+            if vid not in finished:
                 continue
             key = (store._ts(mine[vid].get("created_at")) or datetime.min.replace(tzinfo=timezone.utc), vid)
             item = mine[vid]["item_id"]
