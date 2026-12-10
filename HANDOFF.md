@@ -31,7 +31,7 @@
 - venv 里装 `pip install -r requirements.lock -r requirements-dev.txt -r deskcore/requirements.txt httpx`（系统 python 没有 supabase，测试起不来）；`python -m pytest -q`。
 - **CI 的 smoke**（`.github/workflows/ci.yml`）是十几段 `python - <<'PY'`，有几段**读源码字符串**（例如第 9 条「soft 规则过了相关性过滤」读 `build_writing_brief` 和 `select_soft_rules` 的源码）：把函数挪地方会红，要跟着改那段检查。本地跑法：把每个 step 的 `run` 抽出来逐段用 venv 的 python 跑。
 - `python -m deskcore.cli selftest`；`python -m deskcore.cli sync-skill --check`。
-- 合并流程见四库交接 §4；避开 00 / 08 / 16 UTC 整点前后。`deskcore/railway.json` 的 Watch Paths 不看文档和本页。
+- 合并流程见四库交接 §4；避开 00 / 08 / 16 UTC 整点前后。写作台的 Watch Paths（Railway 服务设置，抄本 `docs/railway-service-settings.json`）不看文档和本页。
 - 写生产库只能走「本地重放两遍 → 复核 + Codex → 生产只跑一次 → 只读核」，而且要 owner 点过头（四库交接 §3）。
 
 ## 先读什么

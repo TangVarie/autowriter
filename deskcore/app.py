@@ -43,7 +43,7 @@
              附上 —— 没有 CSRF 面。见 CORS 那段。
           ⚠️ 【不需要】ANTHROPIC_API_KEY / DESKCORE_MODEL —— deskcore 不调 LLM,
              推理全部归调用方模型。见 core.py 里"故意没有 resolve_model"那段。
-  见 deskcore/railway.json。
+  部署设置见 Railway 服务设置(抄本 docs/railway-service-settings.json)。
 
 ⚠️ import 顺序: 本模块通过包 __init__ 先设 AW_DISABLE_ST_CACHE=1 再 import db
 (R-042; 同 worker.py 顶部)。别在 __init__ 之前 import db。
@@ -810,7 +810,7 @@ async def _collect_health() -> dict:
     # 它一度被删掉过: round-5 把 model 那行改成走 core.resolve_model() 之后, 我用
     # `grep "config\."` 判定 config 没人用了 —— 那个模式匹配不到 getattr(config, ...)
     # (config 后面没有点), 于是删了 import, /health 每次请求都 NameError 500。
-    # 而 railway.json 把 /health 配成健康检查路径, 服务永远不会 healthy。
+    # 而 Railway 服务设置把 /health 配成健康检查路径, 服务永远不会 healthy。
     # py_compile 抓不到(NameError 是运行期), CI 的 import 图又刻意不 import app.py。
     # 现在 CI 有一步真的起 TestClient 打 /health, 这类问题才会当场红。
     import config
@@ -937,7 +937,7 @@ async def health() -> dict:
     """**liveness** —— 进程还在、路由还通。永远 200。
 
     为什么它不跟着 ``ok`` 变状态码(这是刻意的, 别顺手改):
-    ``deskcore/railway.json`` 把它配成 healthcheckPath, 而 Railway 对健康检查
+    Railway 服务设置把它配成 healthcheckPath, 而 Railway 对健康检查
     失败的反应是**重启容器**。库瞬断、Supabase 连接数打满这类可恢复故障, 重启
     一遍既治不好也救不回来, 只会把一个还能服务一部分请求的实例变成重启风暴。
 
@@ -955,7 +955,7 @@ async def ready():
     ``ok=false`` 却回 200, 平台就会继续把流量送给一个"看着健康、实际残废"的
     实例, 而用户侧只看到一串失败。
 
-    ⚠️ ``railway.json`` 目前仍指向 ``/health``(liveness)。要不要把
+    ⚠️ Railway 服务设置的健康检查目前仍指向 ``/health``(liveness)。要不要把
     healthcheckPath 换成这里, 是**部署行为的变更** —— 换了之后, 部署时如果库
     刚好不通, 这次发布会判失败而不是上线后带病运行。那是个产品决定, 不在这次
     改动范围内。

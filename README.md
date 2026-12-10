@@ -19,7 +19,7 @@ BYWOOD（芭梧文化传媒）小红书种草文案的生成与写作台系统�
 |---|---|---|---|
 | Streamlit 工作台 | 根目录 `app.py` | `Procfile` 的 `web:` | 2026-10-16 已停服（Railway 上停掉；代码和 `Procfile` 留着，不删仓） |
 | 后台 job worker | `worker.py` | `Procfile` 的 `worker:` | 独立 service，需单独配 `SUPABASE_SERVICE_ROLE_KEY`（R-018）。⚠️ Streamlit Cloud 忽略 `Procfile`，那种部署要另起常驻主机跑 `python worker.py` |
-| deskcore MCP 服务 | `deskcore/app.py` | `deskcore/railway.json` | 已上线 Railway，`https://autowriter-production.up.railway.app` |
+| deskcore MCP 服务 | `deskcore/app.py` | Railway 服务设置（抄本 `docs/railway-service-settings.json`） | 已上线 Railway，`https://autowriter-production.up.railway.app` |
 
 ## 代码布局
 

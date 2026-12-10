@@ -83,7 +83,7 @@ def _force_health(monkeypatch, ok: bool):
 def test_health_is_liveness_and_stays_200_even_when_degraded(monkeypatch, client):
     """``/health`` 是 liveness, 残废时也必须 200。
 
-    它是 railway.json 的 healthcheckPath, 而 Railway 对健康检查失败的反应是
+    它是 Railway 服务设置里的 healthcheckPath, 而 Railway 对健康检查失败的反应是
     **重启容器**。库瞬断重启一遍既治不好也救不回来, 只会变成重启风暴。
     这条断言的是**被禁止的形态**（跟着 ok 变码），不是当前写法。
     """
