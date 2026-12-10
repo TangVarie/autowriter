@@ -1173,7 +1173,7 @@ async def view_page(token: str, r: str | None = None):
 #   5. 只看 op / memory_id / seen_status / seen_muted_until 四个字段, 别的(by_name、by_key、via、user_id……)一律不看。
 #   6. 读库改库同 GET 那一套名额、线程额度、墙钟上限; core.rules_page_edit 回一个结果代号。超时 / 出错 → 303 r=busy
 #      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。
-#   7. 303 回 /v/{令牌}?r=<代号>(同源相对地址, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
+#   7. 303 回 ./{令牌}?r=<代号>(相对这一页的地址, 挂在路径前缀下也回得来; 同源, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
 _VIEW_EDIT_BODY_MAX = 2048
 _VIEW_EDIT_MAX_FIELDS = 10
 _VIEW_EDIT_FORM_TYPE = "application/x-www-form-urlencoded"
@@ -1234,8 +1234,11 @@ async def view_page_edit(token: str, request: Request):
         return HTMLResponse(viewpage.error_page(nonce), status_code=viewpage.ERROR_STATUS, headers=heads)
 
     def back(code: str) -> Response:
+        # 相对当前这一页的地址(./令牌?r=…), 不写死 /v/: 服务挂在 DESKCORE_PUBLIC_URL 的路径前缀下(比如 /desk)
+        # 时, 浏览器按 /desk/v/令牌 解出来还是这一页(Codex on aw#206)。走到这里的令牌都已经验过,
+        # 只有 base64url 的字母, 不会被当成别的协议或别的主机。
         return Response(status_code=303, headers={
-            "Location": f"/v/{token}?r={code}",
+            "Location": f"./{token}?r={code}",
             "Cache-Control": "private, no-store",
             "Referrer-Policy": "no-referrer",
             "X-Robots-Tag": "noindex, nofollow",

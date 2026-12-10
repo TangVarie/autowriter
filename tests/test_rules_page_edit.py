@@ -28,6 +28,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin, urlsplit
 from pathlib import Path
 
 import pytest
@@ -574,7 +575,7 @@ def test_a_big_body_or_the_wrong_content_type_is_bad_without_the_database(http, 
                {"files": {"op": ("a", b"mute")}, "data": {"memory_id": R_B}},
                {"content": f"op=mute&memory_id={R_B}"}):
         r = http.post(f"/v/{token}", follow_redirects=False, **kw)
-        assert r.status_code == 303 and r.headers["location"] == f"/v/{token}?r=bad", kw
+        assert r.status_code == 303 and r.headers["location"] == f"./{token}?r=bad", kw
     assert not db.calls and not db.rpc_calls
 
 
@@ -589,19 +590,30 @@ def test_a_big_body_or_the_wrong_content_type_is_bad_without_the_database(http, 
 def test_unknown_ops_and_malformed_fields_are_bad(http, db, form):
     token = _v4()
     r = _post(http, token, **form)
-    assert r.status_code == 303 and r.headers["location"] == f"/v/{token}?r=bad"
+    assert r.status_code == 303 and r.headers["location"] == f"./{token}?r=bad"
     assert not _set_state_calls(db) and not db.calls
 
 
 def test_the_redirect_is_same_origin_and_not_cached(http, db):
     token = _v4()
     r = _post(http, token, op="mute", memory_id=R_B, seen_status="confirmed", seen_muted_until="")
-    assert r.status_code == 303 and r.headers["location"] == f"/v/{token}?r=muted"
+    assert r.status_code == 303 and r.headers["location"] == f"./{token}?r=muted"
     assert r.headers["cache-control"] == "private, no-store" and r.headers["referrer-policy"] == "no-referrer"
     assert r.headers["x-robots-tag"] == "noindex, nofollow" and not r.content
-    follow = http.get(r.headers["location"])
+    follow = http.get(urljoin(f"http://testserver/v/{token}", r.headers["location"]))
     assert viewpage.EDIT_RESULTS["muted"] in follow.text
     assert _forms(follow.text)[R_B]["op"] == "unmute", "停好了, 这条下面换成「恢复」"
+
+
+def test_the_redirect_keeps_a_public_path_prefix(http, db):
+    """服务挂在路径前缀下(DESKCORE_PUBLIC_URL=https://…/desk)时, 303 还回到这一页, 不跳出前缀(Codex on aw#206)。"""
+    token = _v4()
+    loc = _post(http, token, op="mute", memory_id=R_B, seen_status="confirmed", seen_muted_until="").headers["location"]
+    for page in (f"https://example.com/desk/v/{token}", f"https://example.com/v/{token}",
+                 f"https://example.com/a/b/v/{token}"):
+        target = urlsplit(urljoin(page, loc))
+        assert (target.scheme, target.netloc) == ("https", "example.com")
+        assert target.path == urlsplit(page).path and target.query == "r=muted", (page, loc)
 
 
 def test_injected_identity_fields_in_the_form_are_ignored(http, db):
