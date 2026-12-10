@@ -911,6 +911,48 @@ def update_memory_fields(sb, memory_id: str, fields: dict) -> dict | None:
     return rows[0] if rows else memory_row(sb, memory_id)
 
 
+# ── 规定页上停用 / 恢复(2026-12-10, docs/deskcore.md §3.50): 只走 027 的 deskcore_rule_set_state ──────────────────────
+# 页面上的改动**只**经过这个函数: 它在一个事务里锁住那条规则、核归属和分层权限、比对「我看到的是这样」(_expect)、改两个状态
+# 字段、往 rule_edits 记一行。应用自己不 UPDATE memories、不往 rule_edits 插行。没有「函数不在就退回直写」那条路: 函数不在
+# 页面上就是改不了(core 把它报成 off), 不悄悄换成不留痕的写法。
+RULE_EDITS_TABLE = "rule_edits"
+RULE_SET_STATE_FN = "deskcore_rule_set_state"
+# 027 里 deskcore_rule_set_state 的 10 个参数名(tests/test_rules_page_edit.py 对着 027 的 SQL 核)
+RULE_SET_STATE_ARGS = ("_memory_id", "_project_id", "_user_id", "_fields", "_via", "_by_name",
+                       "_expect", "_by_key", "_team_id", "_team_rule_admin")
+
+
+def rule_edits_count_by_key(sb, by_key: str, since_iso: str, cap: int) -> int:
+    """这把钥匙(``by_key`` 指纹)从 ``since_iso`` 起在 rule_edits 里记了几行, 数到 ``cap`` 为止(每把钥匙每小时的限额用)。
+    只取编号: before / after 里是规则原文, 不读。"""
+    res = (sb.table(RULE_EDITS_TABLE).select("id")
+             .eq("by_key", by_key).gte("created_at", since_iso)
+             .limit(int(cap)).execute())
+    return len(getattr(res, "data", None) or [])
+
+
+def rule_set_state(sb, args: dict) -> dict:
+    """调一次 027 的 ``deskcore_rule_set_state``(参数名必须正好是那 10 个)。
+
+    函数回 ``TABLE(edit_id BIGINT, before JSONB, after JSONB)``, 一行: 真改了 ``edit_id`` 是新记的那一行的编号, 没改(本来就是
+    这样)是 NULL。这里只往外交 ``edit_id`` 和 ``after`` 里的两个状态字段 —— before / after 里有规则原文, 不往外带。
+    形状不对抛 RuntimeError; 库里的报错原样上抛(由调用方按错误码和 HINT 分, 不看报错原文)。"""
+    if set(args) != set(RULE_SET_STATE_ARGS):
+        raise ValueError("deskcore_rule_set_state takes exactly its 10 named arguments")
+    data = getattr(sb.rpc(RULE_SET_STATE_FN, dict(args)).execute(), "data", None)
+    row = data[0] if isinstance(data, list) and data else None
+    if not isinstance(row, dict):
+        raise RuntimeError("deskcore_rule_set_state returned an unexpected shape")
+    edit_id = row.get("edit_id")
+    if edit_id is not None and (isinstance(edit_id, bool) or not isinstance(edit_id, int)):
+        raise RuntimeError("deskcore_rule_set_state returned an unexpected edit_id")
+    after = row.get("after")
+    if after is not None and not isinstance(after, dict):
+        raise RuntimeError("deskcore_rule_set_state returned an unexpected after")
+    return {"edit_id": edit_id,
+            "after": {k: (after or {}).get(k) for k in ("status", "muted_until")} if after is not None else None}
+
+
 # ── 正负例(个人层, 带向量) ────────────────────────────────────────────────
 
 def labeled_examples(sb, project_id: str, label: str,

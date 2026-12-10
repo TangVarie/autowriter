@@ -63,6 +63,7 @@ import secrets
 import threading
 import time
 import traceback
+import urllib.parse
 import uuid
 
 import anyio
@@ -70,7 +71,7 @@ import anyio.to_thread
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from logger_utils import SecretMaskingFormatter
 
@@ -465,11 +466,14 @@ _UNAUTHENTICATED_PATHS = frozenset({"/health", "/ready", "", "/dsh/index.json"})
 # 只认得那 1~4 个 batch)。免鉴权的**只有** ``GET /v/<一段>`` 这一种形状: 别的动词、``/v``、``/v/``、``/v/a/b`` 照旧要钥匙。
 # 判的是路由匹配用的同一个 scope["path"]。令牌对不对由路由自己验(验过才碰库)。
 # 2026-12-02 的「本项目的规定」那一页走的也是这一种形状(另一种令牌, 只认得一个项目), 免钥匙的路由没有多出来。
+# 2026-12-10 同一个形状多一个动词 POST(规定页上的停用 / 恢复按钮, docs/deskcore.md §3.50): 路由只认 v4 令牌, 别的令牌
+# (批的、v2、v3)一律出错页, 不读请求体、不碰库。PUT / PATCH / DELETE / HEAD 照旧要钥匙。
 _VIEW_PATH = re.compile(r"/v/[^/]+")
+_VIEW_METHODS = ("GET", "POST")
 
 
 def _is_view_request(request: Request) -> bool:
-    return request.method == "GET" and _VIEW_PATH.fullmatch(request.scope.get("path") or "") is not None
+    return request.method in _VIEW_METHODS and _VIEW_PATH.fullmatch(request.scope.get("path") or "") is not None
 
 
 def _log_path(path: str) -> str:
@@ -1051,14 +1055,27 @@ _VIEW_RULES_USE_MARGIN = 1.5
 
 
 def _rules_html(project_id: str, expires_at: int, nonce: str, deadline: float | None = None, *,
-                viewer_user_id: str | None = None, team_rule_admin: bool | None = None) -> str:
+                viewer_user_id: str | None = None, team_rule_admin: bool | None = None,
+                editor: "identity.Caller | None" = None, result: str | None = None) -> str:
     """在线程里跑: 读库 + 拼「本项目的规定」那一页(2026-12-02, 项目级 / 写手级令牌)。``deadline``(time.monotonic 的时刻)见
-    core.rules_page_data。"""
-    return viewpage.render_rules(
-        core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline,
-                             viewer_user_id=viewer_user_id, team_rule_admin=team_rule_admin),
-        nonce,
-    )
+    core.rules_page_data。``editor`` / ``result``: v4 令牌(2026-12-10)才有, 见 core.rules_page_data。"""
+    if editor is None:
+        data = core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline,
+                                    viewer_user_id=viewer_user_id, team_rule_admin=team_rule_admin)
+    else:
+        data = core.rules_page_data(_view_client(), project_id, expires_at, deadline=deadline,
+                                    viewer_user_id=viewer_user_id, team_rule_admin=team_rule_admin,
+                                    editor=editor, result=result)
+    return viewpage.render_rules(data, nonce)
+
+
+def _rules_editor(rules: dict) -> "identity.Caller | None":
+    """v4 令牌(2026-12-10): 按令牌里的钥匙指纹查**现在的** ``DESKCORE_KEYS``, 还得是令牌里那个人。对不上(钥匙删了、换了人)
+    回 None, 路由出错页 —— 不碰库。名字、团队、是不是团队规则管理员都从这一条拿, 不从令牌、也不从请求拿。"""
+    editor = identity.caller_for_key_fp(rules.get("key_fp"))
+    if editor is None or not editor.user_id or str(editor.user_id) != str(rules.get("viewer_user_id") or ""):
+        return None
+    return editor
 
 
 def _view_log_ids(batch_ids) -> str:
@@ -1066,13 +1083,17 @@ def _view_log_ids(batch_ids) -> str:
 
 
 @app.get("/v/{token}")
-async def view_page(token: str):
+async def view_page(token: str, r: str | None = None):
     """一批稿子排好版的页面。令牌不对 / 过期 / 那一批找不到 → 同一张出错页、同一个状态码(不分原因); 读库慢了或者出错 → 503
     那一页。日志里只有 batch id 的前 8 位, 没有令牌。
 
     2026-12-02 同一条路上多一种页面: 令牌是项目级 / 写手级(viewpage.open_rules_viewer_token)时, 出的是「本项目的规定」(只读)。
     两种令牌互相冒充不了(签名的标签和版本号都不同), 所以先按批的验、不是再按项目的验; 两样都不是才是出错页。顺序还是死的:
-    验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。"""
+    验过才碰库。后面的名额、线程额度、墙钟上限、出错页是同一套; 日志里是项目 id 的前 8 位。
+
+    2026-12-10 v4 令牌(规定页上能停用 / 恢复, docs/deskcore.md §3.50): 先按令牌里的钥匙指纹查现在的钥匙记录, 对不上就出错页,
+    不碰库; 改规则的开关开着时 CSP 的 form-action 是 'self'(按钮的表单提交回这一页), 别的页面照旧 'none'。``r`` 是 POST
+    之后跳回来带的结果代号, 只有 v4 的页面看它, 认识的代号才显示。"""
     started = time.monotonic()
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
@@ -1091,6 +1112,14 @@ async def view_page(token: str):
             return _view_html(batch_ids, expires_at, nonce)
     elif rules is not None:
         kind, what = "project", "project=" + rules["project_id"][:8]
+        editor = None
+        if rules.get("version") == viewpage.RULES_EDIT_TOKEN_VERSION:
+            editor = _rules_editor(rules)
+            if editor is None:
+                logger.info("view page: key behind the link no longer matches (%s)", what)
+                return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
+            if core.rules_page_edit_live():
+                heads = viewpage.headers(nonce, forms=True)
 
         def build() -> str:
             return _rules_html(
@@ -1098,6 +1127,7 @@ async def view_page(token: str):
                 deadline=started + _VIEW_TIMEOUT - _VIEW_RULES_USE_MARGIN,
                 viewer_user_id=rules["viewer_user_id"],
                 team_rule_admin=rules["team_rule_admin"],
+                editor=editor, result=r if editor is not None else None,
             )
     else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
@@ -1129,6 +1159,141 @@ async def view_page(token: str):
         if not slot.started:
             slot.release()                      # 一直在等额度(或者客户端先断了), 线程根本没起: 这里还
     return page(html_text)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 规定页上的停用 / 恢复  POST /v/{令牌}  (2026-12-10, docs/deskcore.md §3.50)
+# ══════════════════════════════════════════════════════════════════════
+# 普通 HTML 表单(没有脚本、没有 cookie), 提交回页面自己的地址。顺序是死的:
+#   1. 验令牌: 不是 v4(批的、v2、v3 一律)或者页面整个关着 → 出错页。请求体不读, 库不碰。
+#   2. 按令牌里的钥匙指纹查现在的钥匙记录, 对不上 → 出错页。
+#   3. 改规则的开关关着 / 指纹没有服务端秘密 → 303 r=off。
+#   4. 只收 application/x-www-form-urlencoded, 请求体最多 _VIEW_EDIT_BODY_MAX 字节(边读边数, 超了就停), 最多 10 个字段;
+#      不对 → 303 r=bad, 不碰库。
+#   5. 只看 op / memory_id / seen_status / seen_muted_until 四个字段, 别的(by_name、by_key、via、user_id……)一律不看。
+#   6. 读库改库同 GET 那一套名额、线程额度、墙钟上限; core.rules_page_edit 回一个结果代号。超时 / 出错 → 303 r=busy
+#      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。
+#   7. 303 回 /v/{令牌}?r=<代号>(同源相对地址, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
+_VIEW_EDIT_BODY_MAX = 2048
+_VIEW_EDIT_MAX_FIELDS = 10
+_VIEW_EDIT_FORM_TYPE = "application/x-www-form-urlencoded"
+_VIEW_EDIT_SEEN_STATUS = ("", "candidate", "confirmed")
+_VIEW_EDIT_SEEN_MUTED = re.compile(r"[0-9TZ:.+\- ]{0,40}")
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_small_body(request: Request, cap: int) -> bytes:
+    """边读边数, 超过 ``cap`` 字节就停(抛 _BodyTooLarge), 不把整个请求体读进来。"""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                raise _BodyTooLarge()
+        except ValueError:
+            raise _BodyTooLarge() from None
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > cap:
+            raise _BodyTooLarge()
+    return bytes(buf)
+
+
+def _edit_form(body: bytes) -> dict | None:
+    """表单 → 四个字段(每个取第一个值); 形状不对回 None。别的字段不看。"""
+    try:
+        fields = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True,
+                                       max_num_fields=_VIEW_EDIT_MAX_FIELDS)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    form = {k: (fields.get(k) or [""])[0] for k in ("op", "memory_id", "seen_status", "seen_muted_until")}
+    if form["op"] not in core.RULES_PAGE_EDIT_OPS:
+        return None
+    try:
+        form["memory_id"] = str(uuid.UUID(form["memory_id"]))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if form["seen_status"] not in _VIEW_EDIT_SEEN_STATUS:
+        return None
+    if not _VIEW_EDIT_SEEN_MUTED.fullmatch(form["seen_muted_until"]):
+        return None
+    return form
+
+
+@app.post("/v/{token}")
+async def view_page_edit(token: str, request: Request):
+    """规定页上点了「停用 90 天」/「恢复」(只有 v4 令牌)。回 303 跳回这一页, 带结果代号; 令牌不对 / 过期 / 不是 v4 / 钥匙对不上
+    / 项目不在了 → 同一张出错页。上面那段是顺序。"""
+    nonce = secrets.token_urlsafe(16)
+    heads = viewpage.headers(nonce)
+
+    def not_found() -> HTMLResponse:
+        return HTMLResponse(viewpage.error_page(nonce), status_code=viewpage.ERROR_STATUS, headers=heads)
+
+    def back(code: str) -> Response:
+        return Response(status_code=303, headers={
+            "Location": f"/v/{token}?r={code}",
+            "Cache-Control": "private, no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
+        })
+
+    key = viewpage.signing_key()
+    rules = viewpage.open_rules_viewer_token(token, key, time.time()) if key is not None else None
+    if rules is None or rules.get("version") != viewpage.RULES_EDIT_TOKEN_VERSION:
+        return not_found()
+    what = "project=" + rules["project_id"][:8]
+    editor = _rules_editor(rules)
+    if editor is None:
+        logger.info("view page edit: key behind the link no longer matches (%s)", what)
+        return not_found()
+    if not core.rules_page_edit_live():
+        return back("off")
+    ctype = (request.headers.get("content-type") or "").strip().lower()
+    if not ctype.startswith(_VIEW_EDIT_FORM_TYPE):
+        return back("bad")
+    try:
+        body = await _read_small_body(request, _VIEW_EDIT_BODY_MAX)
+    except _BodyTooLarge:
+        return back("bad")
+    form = _edit_form(body)
+    if form is None:
+        return back("bad")
+
+    slot = _ViewSlot.claim()
+    if slot is None:
+        logger.warning("view page edit: %d reads still running, not starting another (%s)", _VIEW_MAX_INFLIGHT, what)
+        return back("busy")
+
+    def _run() -> str:
+        slot.started = True
+        try:
+            return core.rules_page_edit(
+                _view_client(), rules["project_id"], viewer_user_id=rules["viewer_user_id"], editor=editor,
+                op=form["op"], memory_id=form["memory_id"],
+                seen={"status": form["seen_status"], "muted_until": form["seen_muted_until"]})
+        finally:
+            slot.release()
+
+    try:
+        with anyio.fail_after(_VIEW_TIMEOUT):
+            code = await anyio.to_thread.run_sync(_run, limiter=_VIEW_LIMITER, abandon_on_cancel=True)
+    except core.ViewNotFound:
+        logger.info("view page edit: project not found or key no longer fits (%s)", what)
+        return not_found()
+    except TimeoutError:
+        logger.warning("view page edit: timed out >%gs (%s)", _VIEW_TIMEOUT, what)
+        return back("busy")
+    except Exception as exc:  # noqa: BLE001 — 异常原文不进日志
+        logger.warning("view page edit: failed: %s (%s)", _exc_label(exc), what)
+        return back("busy")
+    finally:
+        if not slot.started:
+            slot.release()
+    return back(code if code in viewpage.EDIT_RESULTS else "busy")
 
 
 # uvicorn 的访问日志每个请求一行, 带路径 —— /v/ 后面那一串是令牌, 换掉再写。uvicorn 先配好日志再 import 这个模块, 所以

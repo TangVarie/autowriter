@@ -21,6 +21,8 @@
 
 复核时另看到一条以前就有的、没改：处方药项目在 `tv_project_map` 里有行、Jev 不放行的，页面当它接上了（docs §3.46「没做到的」里记着）。
 
+**规定页上直接停用 / 恢复**（W-73 / W-76 PR 2 第一步，本地分支 `awpage-edit`，`docs/deskcore.md` §3.50）：`my_rules` 拿到调用者的钥匙指纹时发 v4 链接，页面上写手能改的本项目规则有「停用 90 天」/「恢复」两个按钮，`POST /v/{令牌}` 只走 027 的 `deskcore_rule_set_state`，每次打开、每次点都查现在的 `DESKCORE_KEYS`；不用跑 SQL，开关 `DESKCORE_RULES_PAGE_EDIT`（可选，默认开）。接下来：PR 2 做页面上的「最近改过的」清单和撤销（`deskcore_rule_undo`）；然后对话里的改动也走这个函数（这样对话里改的也留痕）；改字 / 删除等负责人回答之后再做。
+
 **TangVarie/autowriter#197**（另一个会话）：tv-sync 复查 TV 改指向之前生成的写作台链接，默认 dry，15:00 UTC 以后合。
 
 ## 怎么测、怎么合

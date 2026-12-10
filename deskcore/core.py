@@ -61,7 +61,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import context, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
+from . import context, identity, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -8432,6 +8432,9 @@ _MIGRATION_025_RPC_ARGS = {
                            "_via": None, "_by_name": None},
 }
 _MIGRATION_025_GUARD = "via must be page or chat"
+# 025 / 027 规则改动那几行 doctor 的「缺了会怎样」(2026-12-10 起规定页的停用 / 恢复用它们)
+RULE_EDITS_IMPACT = ("规定页的停用 / 恢复用它; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, "
+                     "写手照旧在对话里改(不留痕)")
 MIGRATION_025_PROBE_SQL = (
     "select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok "
     "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
@@ -8443,6 +8446,12 @@ MIGRATION_STRATEGY_CURRENT = "026_strategy_current.sql"
 # 027 给 memories 加 layer 列(team / personal, W-76 / D-208)并在同一事务里升级 deskcore_save_style_cas(6 参)、
 # deskcore_rule_set_state(10 参)、deskcore_rule_undo(8 参)。列和 6 参 RPC 都探得到(全在同一事务里)。
 MIGRATION_WRITER_LAYERS = "027_writer_layers.sql"
+# 2026-12-10 规定页上停用 / 恢复调的是 10 参的 deskcore_rule_set_state: 另探一次带上 027 才有的几个参数名, 全是 NULL ——
+# 只跑过 025 的库上 PostgREST 找不到这个签名(PGRST202, 报 missing), 跑过 027 的撞上第一句 `_via` 为空(22023), 写不了东西。
+_MIGRATION_027_RULE_SET_STATE_ARGS = {
+    "_memory_id": None, "_project_id": None, "_user_id": None, "_fields": None, "_via": None, "_by_name": None,
+    "_expect": None, "_by_key": None, "_team_id": None, "_team_rule_admin": None,
+}
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
@@ -8914,15 +8923,15 @@ def migration_state(client) -> dict:
          "缺席→查重的结论不变, 但指纹表大了以后计划器会绕开 GIN 索引、逐行比全表(一篇约 3.5 秒), "
          "一批几篇就超过 PostgREST 的 8 秒上限: check_drafts / score_drafts 报 APIError code=57014, 写手交付不了")
 
-    # ── 025: 规则改动留痕(只追加的表)+ 改档位 / 撤销两个函数。今天没有代码用它, 以后规定页用。
+    # ── 025: 规则改动留痕(只追加的表)+ 改档位 / 撤销两个函数。2026-12-10 起规定页的停用 / 恢复用它(调的是 027 升级后的
+    #    10 参 deskcore_rule_set_state, 027 那段另探一次); 撤销是下一步。
     #    表: 只取 id 一行, 同 015 / 018 —— 没授权报 missing 并指回 025(它自己带 GRANT, 不是 007)。
     #    函数: 同 009 / 017 / 021, 有写不了东西的调法就要探(只探表的话, 函数被删了、换了签名, doctor 照样报到位,
     #    规定页到运行时才炸)。参数全是 NULL: 两个函数体的第一句都是 `_via` 为空就报 22023「via must be page or chat」,
     #    在读、锁、写任何东西之前; 只认这一句报错算在。就算以后这一句挪了位置, 后面 NULL 的身份(42501)、NULL 的规则 /
     #    改动编号(一行都对不上)也写不了东西。tests 去 025 的 SQL 里核参数名和第一句。
     #    两个触发器 PostgREST 看不见, 同 021 报 unprobeable 并交出 SQL。
-    rule_edits_impact = ("今天没有代码用它, 缺了不影响任何现有功能(写稿、查重、规则照旧), 写手不用做什么; "
-                         "以后规定页的停用 / 恢复 / 撤销要用它")
+    rule_edits_impact = RULE_EDITS_IMPACT
     state, note = _probe_ok(lambda: client.table(_MIGRATION_025_TABLE)
                             .select(_MIGRATION_025_PROBE_COLUMN).limit(1).execute(),
                             predicate=store.schema_object_missing)
@@ -8941,7 +8950,7 @@ def migration_state(client) -> dict:
         _add(MIGRATION_RULE_EDITS, f"{fn_name}(via 为空的探测, 不写行)", state, note, rule_edits_impact)
     _add(MIGRATION_RULE_EDITS, "rule_edits 只追加的两个触发器(ALWAYS)", "unprobeable",
          "PostgREST 读不到触发器; 用 SQL Editor 跑(两行、tgenabled 都是 A、fn_ok 都是 true): " + MIGRATION_025_PROBE_SQL,
-         "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的、能不能撤就不可信了。今天没有代码写它, 写手不受影响")
+         "触发器不在或没开成 ALWAYS: 留痕能被改、被删, 谁改的就不可信了。规定页的停用 / 恢复照样能用, 写手看不出差别")
 
     # ── 026: 写作台读 TV 的策略当前版(只回摘要) ──
     state, note = _probe_ok(lambda: client.rpc("deskcore_strategy_current", {"_project_id": _PROBE_NIL_UUID}).execute())
@@ -8968,6 +8977,18 @@ def migration_state(client) -> dict:
     state, note = _probe_ok(_style_cas_027)
     _add(MIGRATION_WRITER_LAYERS, "deskcore_save_style_cas(6 参, 含 _team_id)", state, note,
          "单写手模式可降级; 多写手独立身份保存个人调校笔记前必须先跑 027, 否则 021 旧版会按 projects.owner_id 拒绝写入")
+
+    # 规定页的停用 / 恢复(2026-12-10)调的 10 参版: 同 025 那两行, 全是 NULL、只认第一句 `_via` 为空那一个报错算在
+    def _rule_set_state_027():
+        try:
+            client.rpc("deskcore_rule_set_state", dict(_MIGRATION_027_RULE_SET_STATE_ARGS)).execute()
+        except Exception as exc:
+            if getattr(exc, "code", None) == "22023" and _MIGRATION_025_GUARD in str(exc):
+                return
+            raise
+    state, note = _probe_ok(_rule_set_state_027)
+    _add(MIGRATION_WRITER_LAYERS, "deskcore_rule_set_state(10 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)",
+         state, note, RULE_EDITS_IMPACT)
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
@@ -9985,14 +10006,16 @@ def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
 
 
 def my_rules(client, project_id: str, *, user_id: str,
-             team_id: str | None = None, team_rule_admin: bool | None = None) -> dict:
+             team_id: str | None = None, team_rule_admin: bool | None = None,
+             key_fp: str | None = None) -> dict:
     """我这个项目上**全部**规则的台账 —— 含试用档和被我关掉的。
 
     与简报的口径差别是故意的: 简报只给"现在生效的", 台账要给"库里有的",
     否则写手看不见自己还有什么待裁决、什么被自己静音了。
 
     2026-12-02: 回包带 ``page``(「本项目的规定」那一页的链接, 见 rules_page_link)和 ``page_next_step``; 发不出链接时
-    两样都没有, 别的照旧。
+    两样都没有, 别的照旧。2026-12-10: 带了 ``key_fp``(调用这一次的钥匙指纹, 服务端注入)时链接是能在页面上停用 / 恢复的
+    那一种(v4, 见 rules_page_link)。
     """
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     effective_team = _effective_team(user_id, team_id)
@@ -10039,7 +10062,7 @@ def my_rules(client, project_id: str, *, user_id: str,
             "直到归零), 不用找别人。"
             "走 record_rule 新记的规则会在写入时自动算(db.upsert_memory), "
             "所以这个数只会往下走, 不会自己涨。")
-    page = rules_page_link(project, user_id=user_id, team_rule_admin=is_admin)
+    page = rules_page_link(project, user_id=user_id, team_rule_admin=is_admin, key_fp=key_fp)
     if page:
         res["page"] = page
         res["page_next_step"] = RULES_PAGE_NEXT_STEP
@@ -10055,9 +10078,14 @@ def my_rules(client, project_id: str, *, user_id: str,
 #     「所有项目通用」)。别的项目的规则、话题、配比一个字不读。
 #   · 页面本身不写库。每条规则带一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
 #     那一句里的编号是 memory_id 的前 8 位。
-RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(只读: 规则、交付稿的话题、评论的配比、项目总要求都在上面, "
+#   · 2026-12-10(docs/deskcore.md §3.50): my_rules 拿得到调用者的钥匙指纹时发 v4 链接, 那一页上写手能改的本项目规则直接有
+#     「停用 90 天」/「恢复」两个按钮(rules_page_edit, 只走 027 的 deskcore_rule_set_state), 那几条不再带复制回对话的那一句。
+#     读页面(GET)照旧不写库。
+RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(规则、交付稿的话题、评论的配比、项目总要求都在上面, "
                         "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
-                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。页面上每条本项目的规则下面有一句给用户"
+                        "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。page.note 里说能在页面上停用、恢复的, "
+                        "用户自己能改的本项目规则在页面上直接点「停用 90 天」或「恢复」就改好了, 不用再在对话里改一遍。"
+                        "页面上其余本项目的规则下面有一句给用户"
                         "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
                         "在 rules 里找到那一条, 用 set_rule_state 照做。所有项目通用的规则页面上没有这一句, 写的是要改找负责人。")
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
@@ -10067,19 +10095,23 @@ _RULE_COPY_VERBS = {"生效中": "停用这条规则", "方向不符": "停用�
 
 
 def rules_page_link(project: dict, *, user_id: str | None = None,
-                    team_rule_admin: bool | None = None) -> dict | None:
+                    team_rule_admin: bool | None = None, key_fp: str | None = None) -> dict | None:
     """给这个项目发「本项目的规定」那一页的链接: ``{"url", "expires", "note"}``。功能关着、对外地址定不下来、id 不是
     UUID 都回 None。**不抛**: 发不出链接不许连累 my_rules。
 
     收的是**项目行**, 不是一个 id: 项目行只有过了归属闸(assert_project_access)才拿得到 —— 拿到链接就能看这个项目的
-    全部规定, 不给没过闸的 id 签。⚠️ 回来的 ``url`` / ``note`` 只放进回包: 不记日志、不落库(同 view_link)。"""
+    全部规定, 不给没过闸的 id 签。⚠️ 回来的 ``url`` / ``note`` 只放进回包: 不记日志、不落库(同 view_link)。
+
+    2026-12-10: 有 ``user_id`` 和 ``key_fp``、改规则的开关开着(``rules_page_edit_live``)时发 v4(页面上能停用 / 恢复);
+    差一样照旧发 v3。v4 的链接拿到就能改这把钥匙能改的规则, 和钥匙一样别转给别人(页面上也这么写)。"""
     pid = (project or {}).get("id") if isinstance(project, dict) else None
     try:
         if not pid:
             return None
         if user_id:
+            fp_ok = key_fp if (key_fp and rules_page_edit_live()) else None
             return viewpage.mint_rules(pid, viewer_user_id=user_id,
-                                       team_rule_admin=bool(team_rule_admin))
+                                       team_rule_admin=bool(team_rule_admin), key_fp=fp_ok)
         return viewpage.mint_rules(pid)
     except Exception as exc:                            # noqa: BLE001 — 增强项, 绝不冒泡; 日志里没有链接
         logger.warning("rules_page_link: 页面链接没发出来(%s, project=%s)", type(exc).__name__, str(pid)[:8])
@@ -10461,8 +10493,36 @@ def _rules_page_use(client, project: dict, owner: str, rows: list[dict], deadlin
     return out
 
 
+def _editor_fits(editor, viewer_user_id, owner) -> bool:
+    """v4 链接: 现在的钥匙记录(``identity.caller_for_key_fp`` 查到的)还是发链接时那个人、还在这个项目的团队里。"""
+    return (editor is not None and bool(editor.user_id)
+            and str(editor.user_id) == str(viewer_user_id or "")
+            and str(_effective_team(editor.user_id, editor.team_id) or "") == str(owner or ""))
+
+
+def _page_editable(entry: dict, row: dict | None, pid: str, editor) -> str | None:
+    """这条规则在 v4 页面上给哪个按钮: ``mute`` / ``unmute`` / None(不给)。同 D-208 那张表(库里每次还会再核):
+    只有本项目的规则; 自己的个人规则, 或者团队规则且现在的钥匙是团队规则管理员; 所有项目通用的一律没有; 试用的没有
+    (让它生效照旧在对话里)。"""
+    if not isinstance(row, dict) or entry.get("scope") != "project" or str(row.get("project_id") or "") != str(pid):
+        return None
+    layer = entry.get("layer") or "team"
+    if layer == "personal":
+        if str(row.get("user_id") or "") != str(editor.user_id):
+            return None
+    elif not editor.team_rule_admin:
+        return None
+    state = entry.get("state")
+    if state in ("生效中", "方向不符"):
+        return "mute"
+    if state == "已停用":
+        return "unmute"
+    return None
+
+
 def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
-                    viewer_user_id: str | None = None, team_rule_admin: bool | None = None) -> dict:
+                    viewer_user_id: str | None = None, team_rule_admin: bool | None = None,
+                    editor: "identity.Caller | None" = None, result: str | None = None) -> dict:
     """``GET /v/{令牌}`` 读库的那一步(项目级的令牌): 这个项目 → ``viewpage.render_rules`` 吃的那份数据。调用方已经验过令牌。
 
     项目不在了(或者没有 owner: 那样的项目哪个工具也打不开, 发不出过链接)抛 ``ViewNotFound``; 查库出错原样上抛(页面回 503)。
@@ -10473,7 +10533,13 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
 
     2026-12-09 每条规则多一项 ``use``(「用没用上」, 见 _rules_page_use 上面那段): 那几次读挂了不上抛, 只有受影响的那几项
     写「这次没读到」; 最多等到这一步开始后 RULES_PAGE_USE_BUDGET_SEC 秒, 路由给了 ``deadline``(time.monotonic 的时刻, 从请求
-    开始算, 等线程额度的时间也在里面)时取早的那个。团队 global 规则和无管理权限的团队项目规则不带复制回对话的那一句(``copy`` 空着)。"""
+    开始算, 等线程额度的时间也在里面)时取早的那个。团队 global 规则和无管理权限的团队项目规则不带复制回对话的那一句(``copy`` 空着)。
+
+    2026-12-10 v4 链接(docs/deskcore.md §3.50): 路由按令牌里的钥匙指纹查到**现在的**钥匙记录, 作 ``editor`` 传进来。它得还是
+    令牌里那个人、还在这个项目的团队里(读完项目行就核, 不对就 ``ViewNotFound``, 规则一条不读); 是不是团队规则管理员看它,
+    不看令牌。改规则的开关开着时(``rules_page_edit_live``), 能改的那几条多一项 ``edit``(按钮要的 memory_id、op, 和页面上
+    看到的库里原样的 status / muted_until, 点的时候拿去比对), 整页多一项 ``edit``(``result`` 是认识的结果代号才留, 停用
+    到哪天)。**还是只读**: 不读 rule_edits, 不写库。"""
     use_deadline = time.monotonic() + RULES_PAGE_USE_BUDGET_SEC
     if deadline is not None:
         use_deadline = min(use_deadline, deadline)
@@ -10481,7 +10547,13 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     owner = (project or {}).get("owner_id")
     if project is None or not owner:
         raise ViewNotFound("project missing")
-    if viewer_user_id:
+    if editor is not None and not _editor_fits(editor, viewer_user_id, owner):
+        raise ViewNotFound("editor no longer fits")
+    editing = editor is not None and rules_page_edit_live()
+    if editor is not None:
+        rows = store.rules_ledger(client, user_id=str(editor.user_id), project_id=str(project["id"]), team_id=str(owner))
+        can_edit_team = bool(editor.team_rule_admin)
+    elif viewer_user_id:
         rows = store.rules_ledger(client, user_id=str(viewer_user_id), project_id=str(project["id"]), team_id=str(owner))
         can_edit_team = _is_team_rule_admin(viewer_user_id, str(owner), team_rule_admin)
     else:
@@ -10490,6 +10562,7 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         can_edit_team = True if team_rule_admin is None else bool(team_rule_admin)
     entries = _ledger_entries(project, rows)
     use = _rules_page_use(client, project, str(owner), rows, use_deadline, viewer_user_id=viewer_user_id)
+    raw_rows = {str(r.get("id")): r for r in rows} if editing else {}
     rules = []
     for e in entries:
         layer = e.get("layer") or "team"
@@ -10505,6 +10578,13 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         }
         if readonly:
             item["readonly"] = True
+        if editing:
+            raw = raw_rows.get(str(e["memory_id"]))
+            op = _page_editable(e, raw, str(project["id"]), editor)
+            if op:
+                # 库里原样的两个状态字段(点的时候原样交回来, deskcore_rule_set_state 拿它比对「我看到的是这样」)
+                item["edit"] = {"op": op, "memory_id": str(e["memory_id"]),
+                                "status": raw.get("status") or "", "muted_until": raw.get("muted_until") or ""}
         rules.append(item)
     try:
         params = delivery.parse_params(project.get("default_params"))
@@ -10516,10 +10596,166 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     text = str(project.get("system_prompt") or "").strip()
     first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
     head = str(mask_secrets(first))[:RULES_PAGE_BASELINE_CHARS]
-    return {"project": project.get("name") or "", "expires_at": int(expires_at), "rules": rules, "tags": tags,
+    page = {"project": project.get("name") or "", "expires_at": int(expires_at), "rules": rules, "tags": tags,
             "comments": _rules_page_comments(project, tpl),
             "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text},
             "use": {"cap": soft_rule_cap(), "days": RULES_PAGE_USE_DAYS}}
+    if editing:
+        page["edit"] = {"result": result if result in viewpage.EDIT_RESULTS else None,
+                        "mute_until": (datetime.now(timezone.utc)
+                                       + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat(timespec="seconds")}
+    return page
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 规定页上停用 / 恢复(2026-12-10, W-73 / W-76 PR 2 第一步; docs/deskcore.md §3.50)
+# ══════════════════════════════════════════════════════════════════════
+# D-205 #2: 写手自己停用 / 恢复规则; D-208 #2: 自己的个人层随便改, 团队层只有团队规则管理员能改, 对话和规定页同一口径。
+# 025 的文件头定了页面只改 status / muted_until(负责人批的是停用、恢复), 每次改动都留痕。
+#   · 只走 027 的 deskcore_rule_set_state(store.rule_set_state): 锁行、核归属和分层权限、比对页面上看到的、改、记一行
+#     rule_edits, 都在库里一个事务里。这里不 UPDATE memories、不往 rule_edits 插行。对话里的 set_rule_state 这一步不动。
+#   · via 写死 'page'; 名字、by_key、user、团队、是不是管理员都从**现在的**钥匙记录(identity.caller_for_key_fp)拿, 不从请求、
+#     也不从令牌拿。by_key 是 identity.key_fingerprint(带服务端秘密的 HMAC, 16 位十六进制), 同 _caller_key_fp。
+#   · 每把钥匙每小时最多 RULES_PAGE_EDIT_RATE 次: 改之前数 rule_edits 里这把钥匙近一小时记了几行(先数后改, 几个人同时点
+#     会多出去几次, 最多是页面的线程额度那么多)。没改成的(本来就是这样、被拒了)不记行, 不算数。
+#   · 结果是一个代号(viewpage.EDIT_RESULTS 的键): 按错误码和 HINT 分, 从不看库里的报错原文; 页面和日志都不带报错原文。
+#   · 恢复之后这条是生效的: 同对话里 set_rule_state 恢复之后那样, 在后台补编这个项目的规则(_kick_rule_compile, 用 sb(),
+#     不用页面那个带超时的 client; 不等它, 出错也不影响结果)。
+RULES_PAGE_EDIT_ENV = viewpage.EDIT_SWITCH_ENV
+RULE_MUTE_DEFAULT_DAYS = 90                         # 同对话里 set_rule_state 的默认天数
+RULES_PAGE_EDIT_RATE = 30                           # 每把钥匙每小时最多改几次(025 文件头)
+RULES_PAGE_EDIT_WINDOW_SEC = 3600
+RULES_PAGE_EDIT_OPS = ("mute", "unmute")
+# 函数 / 表不在(没跑 025 / 027): PostgREST 找不到函数、PG 说函数或表不存在 → 页面上说这个链接现在不能改
+_RULE_EDIT_MISSING_CODES = frozenset({"PGRST202", "PGRST205", "42883", "42P01"})
+_RULE_EDIT_BUSY_CODES = frozenset({"55P03", "57014", "40P01"})
+
+
+def rules_page_edit_enabled() -> bool:
+    """规定页上改规则的开关(``DESKCORE_RULES_PAGE_EDIT``, 可选, 默认开; 0 / false / no / off 关)。"""
+    return not viewpage.edit_switched_off()
+
+
+def rules_page_edit_live() -> bool:
+    """规定页上现在能不能改规则: 开关开着, 而且钥匙指纹有服务端秘密(identity.key_fp_keyed; 没有时指纹谁都算得出来)。"""
+    return rules_page_edit_enabled() and identity.key_fp_keyed()
+
+
+def _rule_edit_result(exc: BaseException) -> str:
+    """deskcore_rule_set_state(连同改之前数次数那一读)抛的错 → 结果代号。只看错误码和 HINT, 不看报错原文。"""
+    code = str(getattr(exc, "code", "") or "").strip().upper()
+    hint = getattr(exc, "hint", None)
+    if code in _RULE_EDIT_MISSING_CODES:
+        return "off"
+    if code == "PT404":
+        return "not_found"
+    if code == "PT409":
+        return "stale_read" if hint == "stale_read" else "busy"
+    if code == "42501":
+        return "forbidden"
+    if code in ("22023", "0A000"):
+        return "bad"
+    if code in _RULE_EDIT_BUSY_CODES:
+        return "busy"
+    # 没带码的(驱动层的报错文本里才有 PGRST202 / does not exist): 同 doctor 判「对象在不在」那一个判据。这里不是悄悄降级 ——
+    # 页面照实说改不了, 日志记下错误类型和码
+    if store.schema_object_missing(exc):
+        return "off"
+    return "busy"
+
+
+def _edit_exc_label(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    code = str(code)[:16] if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip() else ""
+    return type(exc).__name__ + (f" code={code}" if code else "")
+
+
+def rules_page_edit(client, project_id: str, *, viewer_user_id: str, editor, op: str,
+                    memory_id: str, seen: dict | None = None) -> str:
+    """规定页上点了「停用 90 天」/「恢复」: 改一条规则, 回一个结果代号(``viewpage.EDIT_RESULTS`` 的键)。
+
+    ``client`` 是页面那个带超时的 client(读项目行、数次数、调函数都用它); ``editor`` 是路由按令牌里的指纹查到的**现在的**钥匙
+    记录; ``seen`` 是页面上看到的库里原样的 ``status`` / ``muted_until``(表单原样交回来, 空串当 NULL)。
+    顺序: 开关关着 / 指纹没有服务端秘密 → off(库不碰); 钥匙记录已经不是令牌里那个人 → ``ViewNotFound``(库不碰); 过归属闸
+    (``assert_project_access``, 按现在的钥匙记录的 user / 团队; 项目不在了、不归这个团队 → ``ViewNotFound``, 路由回出错页;
+    读项目行出错原样上抛, 路由回 busy); 然后 ``_rules_page_edit``。
+    日志一行: 项目 id 前 8 位、op、结果代号(出错时加错误类型和码); 没有令牌、完整 id、名字、报错原文。"""
+    pid8 = str(project_id)[:8]
+    shown_op = op if op in RULES_PAGE_EDIT_OPS else "?"          # 日志里只有认识的 op
+    key_fp = getattr(editor, "key_fp", None)
+    if not rules_page_edit_live() or not isinstance(key_fp, str) or not re.fullmatch(r"[0-9a-f]{16}", key_fp):
+        logger.info("rules page edit: project=%s op=%s result=off", pid8, shown_op)
+        return "off"
+    if not getattr(editor, "user_id", None) or str(editor.user_id) != str(viewer_user_id or ""):
+        raise ViewNotFound("editor no longer fits")
+    try:
+        project = assert_project_access(client, str(project_id), user_id=str(editor.user_id), team_id=editor.team_id)
+    except (ProjectNotFound, PermissionError):
+        raise ViewNotFound("project missing or outside the editor's team") from None
+    try:
+        code = _rules_page_edit(client, project, editor=editor, op=op, memory_id=memory_id, seen=seen)
+    except _RuleEditFailed as failed:
+        logger.warning("rules page edit: project=%s op=%s result=%s (%s)", pid8, shown_op, failed.code, failed.label)
+        return failed.code
+    logger.info("rules page edit: project=%s op=%s result=%s", pid8, shown_op, code)
+    return code
+
+
+class _RuleEditFailed(Exception):
+    def __init__(self, code: str, label: str):
+        super().__init__(code)
+        self.code, self.label = code, label
+
+
+def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str, seen: dict | None) -> str:
+    """``rules_page_edit`` 过了闸之后的那一段(``project`` 是闸回来的项目行): 核 op / id → 数次数 → 调函数 → 恢复了就补编。"""
+    if op not in RULES_PAGE_EDIT_OPS:
+        return "bad"
+    try:
+        mid = str(uuid.UUID(str(memory_id)))
+    except (ValueError, TypeError, AttributeError):
+        return "bad"
+    pid = str(project["id"])
+    team = str(_effective_team(editor.user_id, editor.team_id))
+    seen = seen if isinstance(seen, dict) else {}
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(seconds=RULES_PAGE_EDIT_WINDOW_SEC)).isoformat()
+        if store.rule_edits_count_by_key(client, editor.key_fp, since, RULES_PAGE_EDIT_RATE) >= RULES_PAGE_EDIT_RATE:
+            return "rate"
+        if op == "mute":
+            fields = {"muted_until": (datetime.now(timezone.utc)
+                                      + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat()}
+        else:
+            fields = {"muted_until": None}
+        args = {
+            "_memory_id": mid,
+            "_project_id": pid,
+            "_user_id": str(editor.user_id),
+            "_fields": fields,
+            "_via": "page",
+            "_by_name": (str(editor.name or "").strip()[:40] or f"user {str(editor.user_id)[:8]}"),
+            "_expect": {"status": seen.get("status") or None, "muted_until": seen.get("muted_until") or None},
+            "_by_key": editor.key_fp,
+            "_team_id": team,
+            "_team_rule_admin": bool(editor.team_rule_admin),
+        }
+        got = store.rule_set_state(client, args)
+    except Exception as exc:  # noqa: BLE001 — 按错误码分, 报错原文不进页面也不进日志
+        raise _RuleEditFailed(_rule_edit_result(exc), _edit_exc_label(exc)) from None
+    if got["edit_id"] is None:
+        return "noop"
+    if op == "mute":
+        return "muted"
+    after = got.get("after") or {}
+    if str(after.get("status") or "").lower() == "confirmed":
+        # 同对话里 set_rule_state 恢复之后: 这条又生效了, 后台补编这个项目的规则。用 sb()(不用页面那个带超时的 client),
+        # 不等它; _kick_rule_compile 自己不抛, 这里再兜一层
+        try:
+            _kick_rule_compile(sb(), pid, reason="rules_page", bypass_cooldown=True,
+                               user_id=str(editor.user_id), team_id=team)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("rules page edit: compile kick failed: %s (project=%s)", type(exc).__name__, pid[:8])
+    return "unmuted"
 
 
 def reembed_my_rules(client, *, user_id: str, batch: int = 50,

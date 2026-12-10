@@ -28,6 +28,7 @@ import collections
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timezone
 
@@ -55,6 +56,20 @@ def key_fingerprint(raw_key: str | None) -> str | None:
         secret = (os.environ.get("DESKCORE_VIEW_SECRET") or "").strip()
     mac_key = secret.encode("utf-8") if secret else _KEY_FP_LABEL
     return hmac.new(mac_key, _KEY_FP_LABEL + b":" + key.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def key_fp_keyed() -> bool:
+    """``key_fingerprint`` 手上有没有服务端秘密(同它读的那两处: ``SUPABASE_SERVICE_ROLE_KEY``, 再是 ``DESKCORE_VIEW_SECRET``)。
+
+    没有时它退回拿公开的固定标签当 HMAC 钥匙: 那样的指纹只配进程内去重, 谁都算得出来, 不能当规定页上改规则的凭据
+    (规定页的 v4 令牌带它、``rule_edits.by_key`` 记它; 2026-12-10, docs/deskcore.md §3.50)。这时页面上改规则整个关着。"""
+    try:
+        import config
+        if str(getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "") or "").strip():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return bool((os.environ.get("DESKCORE_VIEW_SECRET") or "").strip())
 
 
 class Caller:
@@ -421,39 +436,49 @@ def resolve(provided: str | None) -> Caller:
         matched = next((f for f in forms if f in keys), None)
         if matched is None:
             raise _invalid_key(provided)
-        entry = keys[matched]
-        raw_uid = entry.get("user_id")
-        uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
-        if not uid:
-            # 配置错误不能降级成"共享一切"。user_id 为空时, 下游按 user 过滤的
-            # 查询(正负例/调校笔记)条件会失效 —— open_project 会把【所有人】的
-            # 私有写作样本一起返回。宁可 401 让人当场发现。
-            raise AuthError(
-                f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has no "
-                "user_id; refusing to authenticate (a missing user_id would expose "
-                "every user's private examples). Fix the key map.", reason="misconfigured")
-        team_id: str | None = None
-        if "team_id" in entry and entry["team_id"] is not None:
-            raw_tid = entry["team_id"]
-            if not isinstance(raw_tid, str) or not raw_tid.strip():
-                raise AuthError(
-                    f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has invalid "
-                    "team_id; refusing to authenticate. Fix the key map.", reason="misconfigured")
-            team_id = raw_tid.strip()
-        team_rule_admin: bool | None = None
-        if "team_rule_admin" in entry and entry["team_rule_admin"] is not None:
-            raw_admin = entry["team_rule_admin"]
-            if not isinstance(raw_admin, bool):
-                raise AuthError(
-                    f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has non-boolean "
-                    "team_rule_admin; refusing to authenticate. Fix the key map.", reason="misconfigured")
-            team_rule_admin = raw_admin
-        return Caller(uid, name=entry.get("name") or "", authenticated=True,
-                      team_id=team_id, team_rule_admin=team_rule_admin,
-                      key_fp=key_fingerprint(matched))
+        return _caller_from_entry(matched, keys[matched])
 
     if single not in forms:
         raise _invalid_key(provided)
+    return _single_key_caller(single)
+
+
+def _caller_from_entry(matched: str, entry: dict) -> Caller:
+    """``DESKCORE_KEYS`` 里对上的那一条 → Caller。``resolve`` 和 ``caller_for_key_fp`` 共用这一份校验; 这一条写坏了抛
+    AuthError(``resolve`` 照旧 401, ``caller_for_key_fp`` 当成没对上)。"""
+    raw_uid = entry.get("user_id")
+    uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
+    if not uid:
+        # 配置错误不能降级成"共享一切"。user_id 为空时, 下游按 user 过滤的
+        # 查询(正负例/调校笔记)条件会失效 —— open_project 会把【所有人】的
+        # 私有写作样本一起返回。宁可 401 让人当场发现。
+        raise AuthError(
+            f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has no "
+            "user_id; refusing to authenticate (a missing user_id would expose "
+            "every user's private examples). Fix the key map.", reason="misconfigured")
+    team_id: str | None = None
+    if "team_id" in entry and entry["team_id"] is not None:
+        raw_tid = entry["team_id"]
+        if not isinstance(raw_tid, str) or not raw_tid.strip():
+            raise AuthError(
+                f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has invalid "
+                "team_id; refusing to authenticate. Fix the key map.", reason="misconfigured")
+        team_id = raw_tid.strip()
+    team_rule_admin: bool | None = None
+    if "team_rule_admin" in entry and entry["team_rule_admin"] is not None:
+        raw_admin = entry["team_rule_admin"]
+        if not isinstance(raw_admin, bool):
+            raise AuthError(
+                f"DESKCORE_KEYS entry for {entry.get('name') or 'this key'} has non-boolean "
+                "team_rule_admin; refusing to authenticate. Fix the key map.", reason="misconfigured")
+        team_rule_admin = raw_admin
+    return Caller(uid, name=entry.get("name") or "", authenticated=True,
+                  team_id=team_id, team_rule_admin=team_rule_admin,
+                  key_fp=key_fingerprint(matched))
+
+
+def _single_key_caller(single: str) -> Caller:
+    """单钥匙模式(``DESKCORE_API_KEY``)对上了 → Caller; ``DESKCORE_DEFAULT_USER_ID`` 为空抛 AuthError。"""
     default_uid = (os.environ.get("DESKCORE_DEFAULT_USER_ID") or "").strip()
     if not default_uid:
         raise AuthError(
@@ -462,3 +487,37 @@ def resolve(provided: str | None) -> Caller:
     default_tid = (os.environ.get("DESKCORE_DEFAULT_TEAM_ID") or "").strip() or None
     return Caller(default_uid, name="default", authenticated=True,
                   team_id=default_tid, key_fp=key_fingerprint(single))
+
+
+_KEY_FP_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def caller_for_key_fp(fp) -> Caller | None:
+    """规定页的 v4 令牌里那个钥匙指纹 → **现在** ``DESKCORE_KEYS`` 里的那一条(2026-12-10, docs/deskcore.md §3.50)。
+
+    页面的每次打开、每次点按钮都来这里查一次: 名字、user_id、团队、是不是团队规则管理员一律从这条现在的记录拿, 不信令牌里
+    签进去的东西 —— 负责人把这把钥匙从 ``DESKCORE_KEYS`` 拿掉(下次部署起), 它发出去的规定页链接就打不开、也改不了。
+    对不上、指纹不是 16 位小写十六进制、``DESKCORE_KEYS`` 配坏了、这一条写坏了、单钥匙模式缺默认 user_id、匿名开发模式,
+    一律 None(不分原因)。比对用 ``hmac.compare_digest``。"""
+    if not isinstance(fp, str) or not _KEY_FP_RE.fullmatch(fp):
+        return None
+    try:
+        keys = _key_map()
+    except _MalformedKeyMap:
+        return None
+    try:
+        if keys:
+            for k, entry in keys.items():
+                got = key_fingerprint(k)
+                if got and hmac.compare_digest(got, fp):
+                    return _caller_from_entry(k, entry)
+            return None
+        single = os.environ.get("DESKCORE_API_KEY")
+        if not single:
+            return None                      # 没配钥匙(匿名开发模式): 没有哪把钥匙能对上
+        got = key_fingerprint(single)
+        if not got or not hmac.compare_digest(got, fp):
+            return None
+        return _single_key_caller(single)
+    except AuthError:
+        return None
