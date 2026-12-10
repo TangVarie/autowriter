@@ -823,6 +823,15 @@ def test_doubt1_a_draft_check_rules_finished_counts_as_checked_for_a_rule_whose_
                  ans(2, quiet, None, None, reason="evidence_not_found", at="2026-11-25T00:00:00+00:00")],
                 versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 1, "2026-11-21T00:00:00+00:00")])
     assert uses(back)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 1}, "退回判完了的那一版"
+    # 同一题后来再写一次, extracted_at 跟着改成后来那一次的(Jev upsert 同一主键): 这条停着时重查过新那一版, 别的题判出来
+    # 的那几行改成了更晚的时间, 只有这条没判出来的那一行还是原来那一次的。原来那一次是判完了的(查了、不算守住), 不因为
+    # 别的行被重写就当没判完、退回旧那一版说守住了(复核)
+    restamped = _one(R_QUIET, RES_QUIET,
+                     [ans(1, quiet, "否", at="2026-11-20T01:00:00+00:00"),
+                      ans(2, quiet, None, None, reason="evidence_not_found", at="2026-11-22T00:00:00+00:00"),
+                      ans(2, Q_OLD, "否", at="2026-11-26T00:00:00+00:00")],
+                     versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 1, "2026-11-21T00:00:00+00:00")])
+    assert uses(restamped)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "更晚重写的行也算那一次判完了"
 
 
 def test_doubt2_a_draft_check_rules_timed_out_on_is_counted_from_the_ledger_like_the_sweep(monkeypatch):
