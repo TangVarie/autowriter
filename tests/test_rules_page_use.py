@@ -17,7 +17,8 @@
   4. 读挂了、慢了只有受影响的那几项写「这次没读到」, 页面照出(过路由也是 200), 不等过截止(路由从请求开始算的那个);
      只读这个项目自己的稿子和它们的答案(owner 别的项目的稿子再多也不读、不占行数上限); 读的次数和规则条数无关; 只读;
   5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名;
-  6. 12-09 自查留下的五条疑点: 真跑 check_rules(假 Jev 照 write=true 落账本), 页面数的和 check_rules 自己数的对得上。
+  6. 12-09 自查留下的五条疑点: 真跑 check_rules(假 Jev 照 write=true 落账本), 页面数的和 check_rules 自己数的对得上;
+     疑点 2(check_rules 没等到回包、Jev 照样落了账本)对不上, 页面分不出来, 那一条记成已知没修(xfail, 等 owner 定)。
 规则原文、题目、稿子、编号全是合成的。
 """
 from __future__ import annotations
@@ -756,9 +757,10 @@ def test_sent_questions_drop_the_comment_only_ones_like_check_rules_does():
 # 能真跑的地方真跑 check_rules: 假 Jev 回 /judge_draft, 同时照 write=true 把这次发来的每道题在同一个假库的账本里落一行(同 Jev:
 # 判不出来的那一行 answer 是 NULL、带 invalid_reason; 回包里没有的题记 missing), 再看页面数的和 check_rules 回包说的对不对得上。
 
-def _jev_writes_the_ledger(db, monkeypatch, reply, *, delay: float = 0.0) -> list[str]:
-    """``reply(版本 id, 题号)`` → 回包里这道题的答案(None: 回包里没有这道题)。``delay``: 账本先落好, 过这么久才回包
-    (check_rules 那边到点没等到)。回: 发过 /judge_draft 的版本 id。"""
+def _jev_writes_the_ledger(db, monkeypatch, reply, *, reply_lost: bool = False) -> list[str]:
+    """``reply(版本 id, 题号)`` → 回包里这道题的答案(None: 回包里没有这道题)。``reply_lost``: 账本先落好, 回包没等到
+    (抛 ReadTimeout, judge_client 记 timeout, 同 check_rules 到点没等到; 不真睡, 不留还在跑的线程)。回: 发过 /judge_draft
+    的版本 id。"""
     sent: list[str] = []
 
     def post(url, *, json=None, **_kw):
@@ -775,7 +777,8 @@ def _jev_writes_the_ledger(db, monkeypatch, reply, *, delay: float = 0.0) -> lis
                 "bank_version": json["project_bank"]["bank_version"], "bank_sha256": "0" * 8, "extractor": "jev:example",
                 "run_tag": json["run_tag"], "answer": None if bad else item.get("answer"), "evidence": None,
                 "prob": None if bad else item.get("p"), "invalid_reason": bad, "extracted_at": NOW.isoformat()})
-        time.sleep(delay)
+        if reply_lost:
+            raise requests.ReadTimeout("synthetic: the ledger rows are written, the reply never comes back")
         return _Resp(200, {"subject_id": v, "passed": True, "plan": [], "detail": {"desk_rules": detail},
                            "written": len(json["project_bank"]["questions"]), "write_error": None})
     monkeypatch.setattr(requests, "post", post)
@@ -804,21 +807,29 @@ def test_doubt1_a_draft_check_rules_finished_counts_as_checked_for_a_rule_whose_
     assert got[R_A["content"]]["check"] == {"checked": 1, "held": 1}
     assert got[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "查了(那一篇查完了), 没判出来不算守住"
     assert "拿不准的、没判出来的算查了、不算守住" in words(db), "页面顶上那句说明也说了"
+    # 那一版上判出来的只有页面上不列的题(改字之前的旧题; 删掉的规则、别人的个人规则也一样): 同一次 /judge_draft, check_rules
+    # 那一篇照样算查完了, 这条照样是查了、没守住
+    lone = _one(R_QUIET, RES_QUIET, [ans(1, Q_OLD, "否"), ans(1, quiet, None, None, reason="evidence_not_found")])
+    assert uses(lone)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "页面上不列的题判出来了, 也算那一篇查完了"
 
 
-def test_doubt2_a_draft_check_rules_timed_out_on_counts_from_the_answers_jev_did_write(monkeypatch):
-    """疑点 2(不成立, 钉住现在的做法): check_rules 到点没等到回包, 那一篇记「没判完」、不说守住 —— 它手上没有答案。Jev 照
-    write=true 把这一篇的答案落了账本: 和回包按时回来时 check_rules 读到的是同一次判、同一份答案, 页面照数(全守住就算守住)。
-    后台补查也拿「账本里有这一版的行」当查过了(store.versions_with_answers), 不会再查它; 账本里一行都没有的照旧不算查过。"""
-    monkeypatch.setattr(config, "JUDGE_DRAFT_TOOL_TIMEOUT_SEC", 1.0)
+def test_doubt2_known_gap_a_draft_check_rules_timed_out_on_is_counted_as_held_from_the_ledger(monkeypatch):
+    """疑点 2(成立, 没修, 等 owner 定): check_rules 没等到回包(到点、或回包丢了), 那一篇记「没判完」、不说守住 —— 它手上
+    没有答案。Jev 照 write=true 把这一篇的答案落了账本, 页面照账本数, 全守住就算守住: 和 check_rules 那一次说的对不上。
+    账本行里没有那一次按没按时回来(store.rule_answers_for_versions 读的那几列), 要分得出得另记一样东西(写库), 这一步不做。
+    前面几句是 check_rules 那边的事实, 照常断言; 只有最后页面那一句是已知对不上(xfail): 哪天修好了它照常通过, 不用改这里。"""
     db = client([R_A], compiles=[stored(R_A, RES_A)], versions=[version(1, 1, "2026-11-20T00:00:00+00:00")])
-    sent = _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT, delay=1.3)
+    sent = _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT, reply_lost=True)
     out = core.check_rules(db, PROJ, [vid(1)], user_id=ME)
     (one,) = out["versions"]
     assert sent == [vid(1)] and one["judge_status"] == "timeout" and out["summary"]["not_finished"] == 1
     assert "都守住了" not in out["next_step"], "check_rules 那一次没拿到答案, 不说守住"
+    assert {r["question_id"] for r in db.rows["truth_vault.note_feature_answers"]} == {QA1, QA2}, "账本照样落了"
     assert store.versions_with_answers(db, [vid(1)], run_tag="shadow-rules") == {vid(1)}, "补查当它查过了"
-    assert uses(db)[R_A["content"]]["check"] == {"checked": 1, "held": 1}
+    got = uses(db)[R_A["content"]]["check"]
+    if got == {"checked": 1, "held": 1}:
+        pytest.xfail("疑点 2 已知没修: check_rules 说没判完的那一篇, 页面照账本算守住了(账本里分不出来)")
+    assert got == {"checked": 1, "held": 0}, "check_rules 那一次没说守住, 页面也不该算守住"
 
 
 R_MUTED = rule(51, "规则停：编好了题后来停了", muted_until="2099-01-05T00:00:00+00:00")
@@ -850,29 +861,36 @@ def test_doubt3_a_rule_compiled_while_active_and_now_off_says_it_is_not_sent(mon
 R_MIXED_CODE = rule(54, "规则混：标题不用示例禁词, 正文不写虚构的示例宣称")
 R_HAND_Q = rule(55, "规则手：正文不用人设禁词, 也不写虚构的示例宣称", rule_kind="forbidden_word",
                 rule_payload={"words": ["人设禁词"], "where": ["body"]})
+R_MIXED_ALL = rule(58, "规则全：标题不用示例禁词, 正文不写虚构的示例宣称, 评论里带上示例牌")
 
 
 def test_doubt4_a_project_not_wired_to_checking_still_has_the_code_part_checked(monkeypatch):
     """疑点 4: 项目没接查稿(没有带 TV 项目号的对照行)时, check_rules 一道规则题都不发, 编出来的代码检查照跑(人手设的
-    check 存档时 score_drafts 照查)。题 + 能跑的代码的那条, 页面原来写「这个项目没接查稿」, 像是什么都没查它; 和只有代码查
-    的那条一样写「代码查的, 不留每条的结果」。只有题的那条照旧是「没接查稿」; 编过题、现在停着的同没编过的那条写「现在不生效」。"""
-    res_mixed = {**_questions_result(R_MIXED_CODE["id"], _sha(R_MIXED_CODE), Q_BODY),
-                 "code": {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]}}
+    check 存档时 score_drafts 照查)。题 + 能跑的代码的那条, 页面原来写「这个项目没接查稿」, 像是什么都没查它; 也不能写成只有
+    代码查的那条的「代码查的」(题那部分没人查): 写「代码查的那部分照查、不留每条的结果, 别的部分这个项目没接查稿」。另有一部分
+    本来就不查的(partial = both)也一样。只有题的那条照旧是「没接查稿」; 编过题、现在停着的同没编过的那条写「现在不生效」。"""
+    code = {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]}
+    res_mixed = {**_questions_result(R_MIXED_CODE["id"], _sha(R_MIXED_CODE), Q_BODY), "code": code}
+    res_all = {**_questions_result(R_MIXED_ALL["id"], _sha(R_MIXED_ALL), Q_COMMENT, Q_BODY), "code": code}
     res_hand = _questions_result(R_HAND_Q["id"], _sha(R_HAND_Q), Q_BODY)
-    db = client([R_A, R_MIXED_CODE, R_HAND_Q, R_MUTED], maps=False,
-                compiles=[stored(R_A, RES_A), stored(R_MIXED_CODE, res_mixed), stored(R_HAND_Q, res_hand),
+    assert core._rule_check_plan(R_MIXED_ALL, res_all)["partial"] == "both"
+    db = client([R_A, R_MIXED_CODE, R_MIXED_ALL, R_HAND_Q, R_MUTED], maps=False,
+                compiles=[stored(R_A, RES_A), stored(R_MIXED_CODE, res_mixed), stored(R_MIXED_ALL, res_all),
+                          stored(R_HAND_Q, res_hand),
                           stored(R_MUTED, _questions_result(R_MUTED["id"], _sha(R_MUTED), Q_BODY))],
                 versions=[{**version(1, 1, "2026-11-20T00:00:00+00:00"), "title": "示例禁词也在这个标题里"}])
     sent = _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT)
     out = core.check_rules(db, PROJ, [vid(1)], user_id=ME)
     (one,) = out["versions"]
     assert sent == [] and one["judge_status"] == "not_configured"
-    assert [e["rule_id"] for e in one["violations"]] == [R_MIXED_CODE["id"]], "代码那部分照查"
+    assert {e["rule_id"] for e in one["violations"]} == {R_MIXED_CODE["id"], R_MIXED_ALL["id"]}, "代码那部分照查"
     got = uses(db)
-    assert got[R_MIXED_CODE["content"]]["check"] == got[R_HAND_Q["content"]]["check"] == {"none": "code"}
+    for r in (R_MIXED_CODE, R_MIXED_ALL, R_HAND_Q):
+        assert got[r["content"]]["check"] == {"none": "code_part"}, r["content"]
+        assert use_line(db, r["content"]) == ("下一批会带上; 这条查不到(代码查的那部分照查、不留每条的结果, 别的部分这个项目"
+                                              "没接查稿); 一共被记过 1 次"), r["content"]
     assert got[R_A["content"]]["check"] == {"none": "not_connected"}
     assert got[R_MUTED["content"]]["check"] == {"none": "inactive"}
-    assert "这条查不到(代码查的, 不留每条的结果)" in use_line(db, R_MIXED_CODE["content"])
 
 
 R_CMT_BAD_Q = rule(56, "规则坏题：标题不超过 20 字, 评论里带上示例牌")

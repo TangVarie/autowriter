@@ -10159,8 +10159,10 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
 #     这条规则的每道题都判成守住(rulecompile.answer_verdict, 同 check_rules 的判法: 拿不准、没判出来都不算守住)。题只是这条的
 #     一部分的(另有代码查的、编译时没全装进题、有只问评论的题)数照出, 带一句只算了哪部分(_rule_check_plan 的 partial):
 #     check_rules 那边也不说它整条守住了。一道题都不发的写「这条查不到」并说是哪种(_rule_check_plan), 不写 0; 项目没接查稿时
-#     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」(代码那部分照查的写「代码查的」); 生效时编了题、现在
-#     不生效的, 这个月查过的照数, 一篇都没有写「现在不生效」;
+#     编译那一步就不发, 这种项目自己的规则没有编译结果, 一样写「没接查稿」(另有代码那部分照查的, 说代码那部分照查、别的部分
+#     没接查稿); 生效时编了题、现在不生效的, 这个月查过的照数, 一篇都没有写「现在不生效」。对不上 check_rules 的一处(12-09
+#     自查疑点 2, 没修): check_rules 到点没等到回包(或回包丢了)、Jev 照样落了账本的那一篇, check_rules 那一次说没判完,
+#     页面按账本数(全守住就算守住) —— 账本里分不出这一行是不是按时回来的, 要分得出得另记一样东西(写库), 这一步不做, 等 owner 定;
 #   · 一共被记过几次: memories.frequency(同一句话再记一次 +1, db.upsert_memory), 台账里本来就读了;
 #   · 读的次数和规则条数、别的项目都无关, 跟着这个项目自己的稿子量走: 池子两路、编译结果、tv_project_map 各一次, 版本翻页,
 #     账本按 100 版一块翻页; 版本、账本行数各有上限(过了当没读到, 不拿截了一半的数充数)。这几次读在一个工作线程里跑, 最多等到
@@ -10306,9 +10308,10 @@ def _rules_page_checks(client, project: dict, rows: list[dict], *, since: dateti
         return {**out, **{rid: {"unread": True} for rid in [*plans, *pending]}}
     if not connected:
         # 规则题一道都不发; 代码那部分照查的(编出来的 code check_rules 不等 Jev 照跑, 人手设的 check 存档时 score_drafts 查)
-        # 同只有代码查的那条写「代码查的」(12-09 自查疑点 4), 现在不生效的同没编过的那条写「现在不生效」
+        # 写「代码查的那部分照查, 别的部分没接查稿」(12-09 自查疑点 4: 不说成整条没查, 也不说成整条代码查的 —— 题那部分
+        # 没人查), 现在不生效的同没编过的那条写「现在不生效」
         return {**out, **{rid: {"none": "inactive" if plan.get("inactive") else
-                                "code" if plan["partial"] in ("code", "both") else "not_connected"}
+                                "code_part" if plan["partial"] in ("code", "both") else "not_connected"}
                           for rid, plan in plans.items()},
                 **{rid: {"none": "not_connected"} for rid in pending}}
     out.update({rid: {"none": "uncompiled"} for rid in pending})
@@ -10351,7 +10354,9 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
       一版都没判出来的那篇不算查过。那一版判完了、只是这条的题没判出来的(线上多是 evidence_not_found)算查了、不算守住:
       check_rules 那一篇也算查完了, 这条记「没判出来」(12-09 自查疑点 1; 原来按这条自己的题判, 整篇跳过, 查了几篇少数);
     · 守住 = 那一版这条规则每道题都判成守住(rulecompile.answer_verdict, 同 check_rules: 拿不准、没判出来都不算守住; 账本里
-      缺了哪道题的答案也不算)。"""
+      缺了哪道题的答案也不算)。
+    · 对不上 check_rules 的一处(12-09 自查疑点 2, 没修): check_rules 到点没等到回包、Jev 照样落了账本的那一版, check_rules
+      那一次记「没判完」, 这里照账本数(判出来了就算查了, 全守住就算守住)。账本行里没有那一次按没按时回来, 分不出来。"""
     qid_rule = {qid: rid for rid, plan in plans.items() for qid in plan["qids"]}
     latest: dict[tuple[str, str], tuple] = {}
     for a in answers:

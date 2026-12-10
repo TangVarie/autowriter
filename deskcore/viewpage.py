@@ -658,7 +658,8 @@ USE_NONE_WHY = {"code": "代码查的, 不留每条的结果", "comments": "只�
                 "not_checkable": "稿子本身查不了, 比如流程、交付", "uncompiled": "还没编成查稿的题",
                 "not_connected": "这个项目没接查稿", "inactive": "现在不生效, 不送去查",
                 "not_compilable": "编不了查稿的题, 比如原文太长", "withdrawn": "代码检查撤了, 现在没查",
-                "broken": "编出来的检查用不了, 现在没查"}
+                "broken": "编出来的检查用不了, 现在没查",
+                "code_part": "代码查的那部分照查、不留每条的结果, 别的部分这个项目没接查稿"}
 # 规则题只是这条的一部分时(core._rule_check_plan 的 partial), 「守住几篇」后面跟的那句
 USE_PARTIAL_WHY = {"code": "只算送去查的那部分, 代码查的那部分不留每条的结果",
                    "unchecked": "这条只查了一部分, 没查的不在数里",
