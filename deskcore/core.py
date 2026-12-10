@@ -8432,9 +8432,9 @@ _MIGRATION_025_RPC_ARGS = {
                            "_via": None, "_by_name": None},
 }
 _MIGRATION_025_GUARD = "via must be page or chat"
-# 025 / 027 规则改动那几行 doctor 的「缺了会怎样」(2026-12-10 起规定页的停用 / 恢复用它们)
-RULE_EDITS_IMPACT = ("规定页的停用 / 恢复用它; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, "
-                     "写手照旧在对话里改(不留痕)")
+# 025 / 027 规则改动那几行 doctor 的「缺了会怎样」(2026-12-10 起规定页的停用 / 恢复用它们, 12-11 起「最近改过的」和撤销也用)
+RULE_EDITS_IMPACT = ("规定页的停用 / 恢复和「最近改过的」撤销用它; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, "
+                     "「最近改过的」那一块写「这次没读到」, 写手照旧在对话里改(不留痕)")
 MIGRATION_025_PROBE_SQL = (
     "select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok "
     "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
@@ -8451,6 +8451,12 @@ MIGRATION_WRITER_LAYERS = "027_writer_layers.sql"
 _MIGRATION_027_RULE_SET_STATE_ARGS = {
     "_memory_id": None, "_project_id": None, "_user_id": None, "_fields": None, "_via": None, "_by_name": None,
     "_expect": None, "_by_key": None, "_team_id": None, "_team_rule_admin": None,
+}
+# 2026-12-11 「最近改过的」里的撤销调的是 8 参的 deskcore_rule_undo: 同上, 8 个参数名全带上、全是 NULL(027 函数体第一句同样是
+# `_via` 为空就报 22023, 在读、锁、写之前)
+_MIGRATION_027_RULE_UNDO_ARGS = {
+    "_edit_id": None, "_project_id": None, "_user_id": None, "_via": None, "_by_name": None,
+    "_by_key": None, "_team_id": None, "_team_rule_admin": None,
 }
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
@@ -8924,7 +8930,8 @@ def migration_state(client) -> dict:
          "一批几篇就超过 PostgREST 的 8 秒上限: check_drafts / score_drafts 报 APIError code=57014, 写手交付不了")
 
     # ── 025: 规则改动留痕(只追加的表)+ 改档位 / 撤销两个函数。2026-12-10 起规定页的停用 / 恢复用它(调的是 027 升级后的
-    #    10 参 deskcore_rule_set_state, 027 那段另探一次); 撤销是下一步。
+    #    10 参 deskcore_rule_set_state), 12-11 起「最近改过的」读这张表、撤销调 027 升级后的 8 参 deskcore_rule_undo
+    #    (027 那段各另探一次)。
     #    表: 只取 id 一行, 同 015 / 018 —— 没授权报 missing 并指回 025(它自己带 GRANT, 不是 007)。
     #    函数: 同 009 / 017 / 021, 有写不了东西的调法就要探(只探表的话, 函数被删了、换了签名, doctor 照样报到位,
     #    规定页到运行时才炸)。参数全是 NULL: 两个函数体的第一句都是 `_via` 为空就报 22023「via must be page or chat」,
@@ -8958,7 +8965,8 @@ def migration_state(client) -> dict:
          "可降级: 今天没有调用方(规定页和简报读它是后面的 PR); 缺了只是写作台读不到策略版本")
 
     # ── 027: 多写手分层(memories.layer + 6 参 deskcore_save_style_cas + 10/8 参规则函数, W-76 / D-208) ──
-    # 全部在同一事务里; 用 memories.layer 列和 6 参空笔记探测验证(不写行, 也不重复调 025 的两个规则函数)。
+    # 全部在同一事务里; 用 memories.layer 列和 6 参空笔记探测验证(不写行)。两个规则函数规定页调的是 027 的签名, 下面各
+    # 另探一次(025 那两行探的是不带 _team_id 的调法)。
     state, note = _probe_ok(lambda: client.table("memories").select("id,layer").limit(1).execute(),
                             predicate=store.schema_object_missing)
     _add(MIGRATION_WRITER_LAYERS, "memories 的 layer 列", state, note,
@@ -8978,17 +8986,22 @@ def migration_state(client) -> dict:
     _add(MIGRATION_WRITER_LAYERS, "deskcore_save_style_cas(6 参, 含 _team_id)", state, note,
          "单写手模式可降级; 多写手独立身份保存个人调校笔记前必须先跑 027, 否则 021 旧版会按 projects.owner_id 拒绝写入")
 
-    # 规定页的停用 / 恢复(2026-12-10)调的 10 参版: 同 025 那两行, 全是 NULL、只认第一句 `_via` 为空那一个报错算在
-    def _rule_set_state_027():
-        try:
-            client.rpc("deskcore_rule_set_state", dict(_MIGRATION_027_RULE_SET_STATE_ARGS)).execute()
-        except Exception as exc:
-            if getattr(exc, "code", None) == "22023" and _MIGRATION_025_GUARD in str(exc):
-                return
-            raise
-    state, note = _probe_ok(_rule_set_state_027)
-    _add(MIGRATION_WRITER_LAYERS, "deskcore_rule_set_state(10 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)",
-         state, note, RULE_EDITS_IMPACT)
+    # 规定页的停用 / 恢复(2026-12-10)调的 10 参版、「最近改过的」里的撤销(12-11)调的 8 参版: 同 025 那两行, 全是 NULL、
+    # 只认第一句 `_via` 为空那一个报错算在
+    for fn_name, fn_args, label in (
+            ("deskcore_rule_set_state", _MIGRATION_027_RULE_SET_STATE_ARGS,
+             "deskcore_rule_set_state(10 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)"),
+            ("deskcore_rule_undo", _MIGRATION_027_RULE_UNDO_ARGS,
+             "deskcore_rule_undo(8 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)")):
+        def _rule_fn_027(fn_name=fn_name, fn_args=fn_args):
+            try:
+                client.rpc(fn_name, dict(fn_args)).execute()
+            except Exception as exc:
+                if getattr(exc, "code", None) == "22023" and _MIGRATION_025_GUARD in str(exc):
+                    return
+                raise
+        state, note = _probe_ok(_rule_fn_027)
+        _add(MIGRATION_WRITER_LAYERS, label, state, note, RULE_EDITS_IMPACT)
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
@@ -10500,17 +10513,21 @@ def _editor_fits(editor, viewer_user_id, owner) -> bool:
             and str(_effective_team(editor.user_id, editor.team_id) or "") == str(owner or ""))
 
 
-def _page_editable(entry: dict, row: dict | None, pid: str, editor) -> str | None:
-    """这条规则在 v4 页面上给哪个按钮: ``mute`` / ``unmute`` / None(不给)。同 D-208 那张表(库里每次还会再核):
-    只有本项目的规则; 自己的个人规则, 或者团队规则且现在的钥匙是团队规则管理员; 所有项目通用的一律没有; 试用的没有
-    (让它生效照旧在对话里)。"""
+def _page_may_edit(entry: dict, row: dict | None, pid: str, editor) -> bool:
+    """现在的钥匙记录在页面上能不能动这条规则(不看状态)。同 D-208 那张表(库里每次还会再核): 只有本项目的规则;
+    自己的个人规则, 或者团队规则且现在的钥匙是团队规则管理员; 所有项目通用的一律不能。停用 / 恢复的按钮
+    (``_page_editable``)和「最近改过的」里的撤销按钮都按这一处判。"""
     if not isinstance(row, dict) or entry.get("scope") != "project" or str(row.get("project_id") or "") != str(pid):
-        return None
-    layer = entry.get("layer") or "team"
-    if layer == "personal":
-        if str(row.get("user_id") or "") != str(editor.user_id):
-            return None
-    elif not editor.team_rule_admin:
+        return False
+    if (entry.get("layer") or "team") == "personal":
+        return str(row.get("user_id") or "") == str(editor.user_id)
+    return bool(editor.team_rule_admin)
+
+
+def _page_editable(entry: dict, row: dict | None, pid: str, editor) -> str | None:
+    """这条规则在 v4 页面上给哪个按钮: ``mute`` / ``unmute`` / None(不给)。能不能动看 ``_page_may_edit``; 试用的没有
+    (让它生效照旧在对话里)。"""
+    if not _page_may_edit(entry, row, pid, editor):
         return None
     state = entry.get("state")
     if state in ("生效中", "方向不符"):
@@ -10518,6 +10535,87 @@ def _page_editable(entry: dict, row: dict | None, pid: str, editor) -> str | Non
     if state == "已停用":
         return "unmute"
     return None
+
+
+# 「最近改过的」(2026-12-11, docs/deskcore.md §3.51): 读这个项目最近 60 次, 筛出这一页上的规则的, 列最多 20 次
+RULES_PAGE_RECENT_READ = store.RULE_EDITS_RECENT_LIMIT
+RULES_PAGE_RECENT_SHOWN = 20
+RULES_PAGE_RECENT_HEAD = 30                     # 规则开头列几个字(空白并成一个空格之后)
+# 不是档位改动的那几种(今天还没有, 以后改字、删除之类会记进来): action → 代号(viewpage.RECENT_WHAT 的键)
+_RECENT_ACTION_CODES = {"create": "create", "merge": "merge", "text": "text", "delete": "delete", "restore": "restore"}
+
+
+def _muted_at(muted_until, at: datetime) -> bool:
+    """``muted_until`` 在 ``at`` 那一刻是不是还停着。没有、解析不了算没停(同 db.is_memory_muted_now)。"""
+    mu = db.parse_ts(muted_until)
+    return mu is not None and mu > at
+
+
+def _recent_what(r: dict) -> list[str]:
+    """一次改动改了什么 → 代号(viewpage 照代号出字)。档位改动按 before / after 比; 停没停着按这一次自己的 ``created_at``
+    那一刻算(不按现在: 一年前停到上个月的, 那一次照样是「停用」)。"""
+    action = r.get("action")
+    if action != "state":
+        return [_RECENT_ACTION_CODES.get(str(action or ""), "other")]
+    at = db.parse_ts(r.get("created_at")) or datetime.now(timezone.utc)
+    b_on, a_on = _muted_at(r.get("b_muted"), at), _muted_at(r.get("a_muted"), at)
+    codes = []
+    if a_on and not b_on:
+        codes.append("mute")
+    elif b_on and not a_on:
+        codes.append("unmute")
+    elif b_on and a_on and db.parse_ts(r.get("b_muted")) != db.parse_ts(r.get("a_muted")):
+        codes.append("remute")
+    b_status, a_status = str(r.get("b_status") or "").lower(), str(r.get("a_status") or "").lower()
+    if (b_status, a_status) == ("candidate", "confirmed"):
+        codes.append("promote")
+    elif (b_status, a_status) == ("confirmed", "candidate"):
+        codes.append("demote")
+    if r.get("b_sev") != r.get("a_sev"):
+        codes.append("severity")
+    if r.get("b_app") != r.get("a_app"):
+        codes.append("direction")
+    return codes or ["other"]
+
+
+def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], editor) -> dict:
+    """「最近改过的」那一块的数据: ``{"unread": bool, "rows": [...]}``。只在 v4、改规则的开关开着时调。不抛: 读挂了
+    (表不在、超时、别的)是 unread, 日志一行(错误类型和码, 没有报错原文)。
+
+    只列这一页上的规则(``rows``: 团队规则 + 这个人自己的个人规则)的改动: 别的写手的个人规则的改动一条不给看(D-208)。
+    撤销按钮(``can_undo``)只是省得点了被拒, 库里每次还会再核: 档位改动、不是撤销那一行、窗口里没有撤销它的、是这条规则
+    在窗口里最新的一次、只改了 status / muted_until(027 不许页面撤别的)、现在的钥匙能动这条(``_page_may_edit``, 不看状态)。"""
+    try:
+        window = store.rule_edits_recent(client, pid, RULES_PAGE_RECENT_READ)
+    except Exception as exc:  # noqa: BLE001 — 页面照出, 这一块写「这次没读到」
+        logger.warning("rules_page_data: 读最近改过的失败(%s, project=%s)", _edit_exc_label(exc), pid[:8])
+        return {"unread": True, "rows": []}
+    raw = {str(r.get("id")): r for r in rows}
+    shown = {str(e["memory_id"]): e for e in entries}
+    undone = {r["undoes"] for r in window if r.get("undoes") is not None}
+    newest: dict[str, int] = {}
+    for r in window:
+        mid = str(r.get("memory_id"))
+        newest[mid] = max(newest.get(mid, r["id"]), r["id"])
+    mine = sorted((r for r in window if str(r.get("memory_id")) in raw and str(r.get("memory_id")) in shown),
+                  key=lambda r: r["id"], reverse=True)[:RULES_PAGE_RECENT_SHOWN]
+    out = []
+    for r in mine:
+        mid = str(r["memory_id"])
+        text = " ".join(str(shown[mid].get("content") or "").split())
+        what = _recent_what(r)
+        can_undo = (r.get("target") == "rule" and r.get("action") == "state" and r.get("undoes") is None
+                    and r["id"] not in undone and newest.get(mid) == r["id"]
+                    and r.get("b_sev") == r.get("a_sev") and r.get("b_app") == r.get("a_app")
+                    and _page_may_edit(shown[mid], raw[mid], pid, editor))
+        out.append({
+            "edit_id": r["id"], "when": r.get("created_at"), "by": r.get("by_name"), "via": r.get("via"),
+            "head": text[:RULES_PAGE_RECENT_HEAD], "more": len(text) > RULES_PAGE_RECENT_HEAD, "mid8": mid[:8],
+            "undo_row": r.get("undoes") is not None, "what": what,
+            "mute_to": r.get("a_muted") if {"mute", "remute"} & set(what) else None,
+            "can_undo": bool(can_undo),
+        })
+    return {"unread": False, "rows": out}
 
 
 def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
@@ -10539,7 +10637,11 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     令牌里那个人、还在这个项目的团队里(读完项目行就核, 不对就 ``ViewNotFound``, 规则一条不读); 是不是团队规则管理员看它,
     不看令牌。改规则的开关开着时(``rules_page_edit_live``), 能改的那几条多一项 ``edit``(按钮要的 memory_id、op, 和页面上
     看到的库里原样的 status / muted_until, 点的时候拿去比对), 整页多一项 ``edit``(``result`` 是认识的结果代号才留, 停用
-    到哪天)。**还是只读**: 不读 rule_edits, 不写库。"""
+    到哪天)。
+
+    2026-12-11 同样只在改规则的开关开着的 v4 页面(docs/deskcore.md §3.51): 读完规则之后读一次 rule_edits(同一个 client,
+    只取 JSON 路径上的几个状态字段, 不取 before / after 整列), 整页多一项 ``recent``(「最近改过的」, 见 _rules_page_recent;
+    读挂了是 unread, 页面照出)。v2 / v3 和开关关着的 v4 一次都不读 rule_edits。**还是只读**: 只有 select, 不写库。"""
     use_deadline = time.monotonic() + RULES_PAGE_USE_BUDGET_SEC
     if deadline is not None:
         use_deadline = min(use_deadline, deadline)
@@ -10561,6 +10663,8 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         rows = [r for r in raw_rows if store.row_layer(r) == "team"]
         can_edit_team = True if team_rule_admin is None else bool(team_rule_admin)
     entries = _ledger_entries(project, rows)
+    # 「最近改过的」在「用没用上」之前读: 那几次读自己掐着 use_deadline, 这一次慢了也只是它们少读几样, 整页不会被拖过墙钟
+    recent = _rules_page_recent(client, str(project["id"]), rows, entries, editor) if editing else None
     use = _rules_page_use(client, project, str(owner), rows, use_deadline, viewer_user_id=viewer_user_id)
     raw_rows = {str(r.get("id")): r for r in rows} if editing else {}
     rules = []
@@ -10604,11 +10708,13 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         page["edit"] = {"result": result if result in viewpage.EDIT_RESULTS else None,
                         "mute_until": (datetime.now(timezone.utc)
                                        + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat(timespec="seconds")}
+        page["recent"] = recent
     return page
 
 
 # ══════════════════════════════════════════════════════════════════════
 # 规定页上停用 / 恢复(2026-12-10, W-73 / W-76 PR 2 第一步; docs/deskcore.md §3.50)
+# 和「最近改过的」里的撤销(2026-12-11, PR 2 第二步; §3.51)
 # ══════════════════════════════════════════════════════════════════════
 # D-205 #2: 写手自己停用 / 恢复规则; D-208 #2: 自己的个人层随便改, 团队层只有团队规则管理员能改, 对话和规定页同一口径。
 # 025 的文件头定了页面只改 status / muted_until(负责人批的是停用、恢复), 每次改动都留痕。
@@ -10621,11 +10727,16 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
 #   · 结果是一个代号(viewpage.EDIT_RESULTS 的键): 按错误码和 HINT 分, 从不看库里的报错原文; 页面和日志都不带报错原文。
 #   · 恢复之后这条是生效的: 同对话里 set_rule_state 恢复之后那样, 在后台补编这个项目的规则(_kick_rule_compile, 用 sb(),
 #     不用页面那个带超时的 client; 不等它, 出错也不影响结果)。
+#   · 撤销(op=undo)只走 027 的 deskcore_rule_undo(store.rule_undo), 按编号撤一次档位改动; 闸、名字、限额同上(撤销也记一行,
+#     也算进那 30 次)。撤完这条变成生效的(之前不是)才补编, 同恢复。
 RULES_PAGE_EDIT_ENV = viewpage.EDIT_SWITCH_ENV
 RULE_MUTE_DEFAULT_DAYS = 90                         # 同对话里 set_rule_state 的默认天数
 RULES_PAGE_EDIT_RATE = 30                           # 每把钥匙每小时最多改几次(025 文件头)
 RULES_PAGE_EDIT_WINDOW_SEC = 3600
-RULES_PAGE_EDIT_OPS = ("mute", "unmute")
+RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo")
+_EDIT_ID_MAX = 9223372036854775807                  # rule_edits.id 是 BIGINT
+# 撤销被拒(PT409)时 HINT 是一个固定的词(025 文件头), 照它挑给写手的话; 别的 HINT 当没确认(busy)
+_RULE_EDIT_409_HINTS = frozenset({"stale_read", "changed_again", "outside_log", "already_undone", "moved"})
 # 函数 / 表不在(没跑 025 / 027): PostgREST 找不到函数、PG 说函数或表不存在 → 页面上说这个链接现在不能改
 _RULE_EDIT_MISSING_CODES = frozenset({"PGRST202", "PGRST205", "42883", "42P01"})
 _RULE_EDIT_BUSY_CODES = frozenset({"55P03", "57014", "40P01"})
@@ -10641,8 +10752,9 @@ def rules_page_edit_live() -> bool:
     return rules_page_edit_enabled() and identity.key_fp_keyed()
 
 
-def _rule_edit_result(exc: BaseException) -> str:
-    """deskcore_rule_set_state(连同改之前数次数那一读)抛的错 → 结果代号。只看错误码和 HINT, 不看报错原文。"""
+def _rule_edit_result(exc: BaseException, op: str = "mute") -> str:
+    """deskcore_rule_set_state / deskcore_rule_undo(连同改之前数次数那一读)抛的错 → 结果代号。只看错误码和 HINT,
+    不看报错原文。PT409 按 HINT 分(不认识的 HINT 是 busy); 0A000(这种改动还不支持撤销)只有撤销时是 unsupported。"""
     code = str(getattr(exc, "code", "") or "").strip().upper()
     hint = getattr(exc, "hint", None)
     if code in _RULE_EDIT_MISSING_CODES:
@@ -10650,10 +10762,12 @@ def _rule_edit_result(exc: BaseException) -> str:
     if code == "PT404":
         return "not_found"
     if code == "PT409":
-        return "stale_read" if hint == "stale_read" else "busy"
+        return hint if isinstance(hint, str) and hint in _RULE_EDIT_409_HINTS else "busy"
     if code == "42501":
         return "forbidden"
-    if code in ("22023", "0A000"):
+    if code == "0A000":
+        return "unsupported" if op == "undo" else "bad"
+    if code == "22023":
         return "bad"
     if code in _RULE_EDIT_BUSY_CODES:
         return "busy"
@@ -10671,11 +10785,13 @@ def _edit_exc_label(exc: BaseException) -> str:
 
 
 def rules_page_edit(client, project_id: str, *, viewer_user_id: str, editor, op: str,
-                    memory_id: str, seen: dict | None = None) -> str:
-    """规定页上点了「停用 90 天」/「恢复」: 改一条规则, 回一个结果代号(``viewpage.EDIT_RESULTS`` 的键)。
+                    memory_id: str | None = None, seen: dict | None = None, edit_id: int | None = None) -> str:
+    """规定页上点了「停用 90 天」/「恢复」/「最近改过的」里的「撤销」: 改一条规则, 回一个结果代号(``viewpage.EDIT_RESULTS``
+    的键)。
 
     ``client`` 是页面那个带超时的 client(读项目行、数次数、调函数都用它); ``editor`` 是路由按令牌里的指纹查到的**现在的**钥匙
-    记录; ``seen`` 是页面上看到的库里原样的 ``status`` / ``muted_until``(表单原样交回来, 空串当 NULL)。
+    记录; ``seen`` 是页面上看到的库里原样的 ``status`` / ``muted_until``(表单原样交回来, 空串当 NULL)。撤销(``op="undo"``)
+    只看 ``edit_id``(要撤的那一次的编号), ``memory_id`` / ``seen`` 不看。
     顺序: 开关关着 / 指纹没有服务端秘密 → off(库不碰); 钥匙记录已经不是令牌里那个人 → ``ViewNotFound``(库不碰); 过归属闸
     (``assert_project_access``, 按现在的钥匙记录的 user / 团队; 项目不在了、不归这个团队 → ``ViewNotFound``, 路由回出错页;
     读项目行出错原样上抛, 路由回 busy); 然后 ``_rules_page_edit``。
@@ -10693,7 +10809,7 @@ def rules_page_edit(client, project_id: str, *, viewer_user_id: str, editor, op:
     except (ProjectNotFound, PermissionError):
         raise ViewNotFound("project missing or outside the editor's team") from None
     try:
-        code = _rules_page_edit(client, project, editor=editor, op=op, memory_id=memory_id, seen=seen)
+        code = _rules_page_edit(client, project, editor=editor, op=op, memory_id=memory_id, seen=seen, edit_id=edit_id)
     except _RuleEditFailed as failed:
         logger.warning("rules page edit: project=%s op=%s result=%s (%s)", pid8, shown_op, failed.code, failed.label)
         return failed.code
@@ -10707,14 +10823,41 @@ class _RuleEditFailed(Exception):
         self.code, self.label = code, label
 
 
-def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str, seen: dict | None) -> str:
-    """``rules_page_edit`` 过了闸之后的那一段(``project`` 是闸回来的项目行): 核 op / id → 数次数 → 调函数 → 恢复了就补编。"""
+def _editor_by_name(editor) -> str:
+    """留痕里记的名字: 现在的钥匙记录的备注名(去空白、最多 40 字), 没有就是 user + user_id 前 8 位(库里还会去控制字符、截 40)。"""
+    return str(editor.name or "").strip()[:40] or f"user {str(editor.user_id)[:8]}"
+
+
+def _live_now(state: dict | None) -> bool:
+    """一条规则(只看 ``status`` / ``muted_until``)现在是不是生效的: 生效档、没停着。"""
+    state = state if isinstance(state, dict) else {}
+    return str(state.get("status") or "").lower() == "confirmed" and not db.is_memory_muted_now(state.get("muted_until"))
+
+
+def _kick_after_page_edit(pid: str, editor, team: str) -> None:
+    """同对话里 set_rule_state 恢复之后: 这条又生效了, 后台补编这个项目的规则。用 sb()(不用页面那个带超时的 client),
+    不等它; _kick_rule_compile 自己不抛, 这里再兜一层。"""
+    try:
+        _kick_rule_compile(sb(), pid, reason="rules_page", bypass_cooldown=True,
+                           user_id=str(editor.user_id), team_id=team)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("rules page edit: compile kick failed: %s (project=%s)", type(exc).__name__, pid[:8])
+
+
+def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str | None, seen: dict | None,
+                     edit_id: int | None = None) -> str:
+    """``rules_page_edit`` 过了闸之后的那一段(``project`` 是闸回来的项目行): 核 op / id → 数次数 → 调函数 → 生效了就补编。"""
     if op not in RULES_PAGE_EDIT_OPS:
         return "bad"
-    try:
-        mid = str(uuid.UUID(str(memory_id)))
-    except (ValueError, TypeError, AttributeError):
-        return "bad"
+    mid = None
+    if op == "undo":
+        if not isinstance(edit_id, int) or isinstance(edit_id, bool) or not 1 <= edit_id <= _EDIT_ID_MAX:
+            return "bad"
+    else:
+        try:
+            mid = str(uuid.UUID(str(memory_id)))
+        except (ValueError, TypeError, AttributeError):
+            return "bad"
     pid = str(project["id"])
     team = str(_effective_team(editor.user_id, editor.team_id))
     seen = seen if isinstance(seen, dict) else {}
@@ -10722,39 +10865,51 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str, 
         since = (datetime.now(timezone.utc) - timedelta(seconds=RULES_PAGE_EDIT_WINDOW_SEC)).isoformat()
         if store.rule_edits_count_by_key(client, editor.key_fp, since, RULES_PAGE_EDIT_RATE) >= RULES_PAGE_EDIT_RATE:
             return "rate"
-        if op == "mute":
-            fields = {"muted_until": (datetime.now(timezone.utc)
-                                      + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat()}
+        if op == "undo":
+            got = store.rule_undo(client, {
+                "_edit_id": edit_id,
+                "_project_id": pid,
+                "_user_id": str(editor.user_id),
+                "_via": "page",
+                "_by_name": _editor_by_name(editor),
+                "_by_key": editor.key_fp,
+                "_team_id": team,
+                "_team_rule_admin": bool(editor.team_rule_admin),
+            })
         else:
-            fields = {"muted_until": None}
-        args = {
-            "_memory_id": mid,
-            "_project_id": pid,
-            "_user_id": str(editor.user_id),
-            "_fields": fields,
-            "_via": "page",
-            "_by_name": (str(editor.name or "").strip()[:40] or f"user {str(editor.user_id)[:8]}"),
-            "_expect": {"status": seen.get("status") or None, "muted_until": seen.get("muted_until") or None},
-            "_by_key": editor.key_fp,
-            "_team_id": team,
-            "_team_rule_admin": bool(editor.team_rule_admin),
-        }
-        got = store.rule_set_state(client, args)
+            if op == "mute":
+                fields = {"muted_until": (datetime.now(timezone.utc)
+                                          + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat()}
+            else:
+                fields = {"muted_until": None}
+            got = store.rule_set_state(client, {
+                "_memory_id": mid,
+                "_project_id": pid,
+                "_user_id": str(editor.user_id),
+                "_fields": fields,
+                "_via": "page",
+                "_by_name": _editor_by_name(editor),
+                "_expect": {"status": seen.get("status") or None, "muted_until": seen.get("muted_until") or None},
+                "_by_key": editor.key_fp,
+                "_team_id": team,
+                "_team_rule_admin": bool(editor.team_rule_admin),
+            })
     except Exception as exc:  # noqa: BLE001 — 按错误码分, 报错原文不进页面也不进日志
-        raise _RuleEditFailed(_rule_edit_result(exc), _edit_exc_label(exc)) from None
+        raise _RuleEditFailed(_rule_edit_result(exc, op), _edit_exc_label(exc)) from None
+    if op == "undo":
+        if got["edit_id"] is None:
+            return "busy"                       # 撤销真撤了才回(撤不了的都抛); 万一没有编号, 照实说没确认
+        # 撤完这条变成生效的(撤的是一次停用、或者一次降回试用): 同恢复, 补编。撤完又停上了的不补
+        if _live_now(got.get("after")) and not _live_now(got.get("before")):
+            _kick_after_page_edit(pid, editor, team)
+        return "undone"
     if got["edit_id"] is None:
         return "noop"
     if op == "mute":
         return "muted"
     after = got.get("after") or {}
     if str(after.get("status") or "").lower() == "confirmed":
-        # 同对话里 set_rule_state 恢复之后: 这条又生效了, 后台补编这个项目的规则。用 sb()(不用页面那个带超时的 client),
-        # 不等它; _kick_rule_compile 自己不抛, 这里再兜一层
-        try:
-            _kick_rule_compile(sb(), pid, reason="rules_page", bypass_cooldown=True,
-                               user_id=str(editor.user_id), team_id=team)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("rules page edit: compile kick failed: %s (project=%s)", type(exc).__name__, pid[:8])
+        _kick_after_page_edit(pid, editor, team)
     return "unmuted"
 
 

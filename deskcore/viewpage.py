@@ -723,11 +723,20 @@ PERSONAL_GLOBAL_NOTE = "我的个人跨项目规则，可在写作台对话里�
 # 按钮是普通的 HTML 表单(没有脚本、没有 cookie、没有 action: 交回这一页自己的地址), POST 之后 303 回到这一页、带 ?r=<代号>,
 # 页面顶上照代号出一句(EDIT_RESULTS; 不认识的代号不出)。哪条有按钮由 core.rules_page_data 定(本项目、自己能改、不是试用),
 # 库里还会再核一遍。v2 / v3 的页面一个字不变(rules_page_data 不给 ``edit``)。
+# 2026-12-11(§3.51): 多「最近改过的」那一块和里面的「撤销」, 结果代号多 undone 和撤销被拒的那几种。
 EDIT_RESULTS = {
-    "muted": "停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, 点这条下面的「恢复」。",
-    "unmuted": "恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」。",
+    "muted": ("停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, 点这条下面的「恢复」, "
+              "也可以在下面「最近改过的」里撤销。"),
+    "unmuted": "恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」, 也可以在下面「最近改过的」里撤销。",
+    "undone": "撤销好了, 这条规则回到了那次改动之前的样子。",
     "noop": "这条规则本来就是这样, 没有改。",
     "stale_read": "没改: 你打开这一页之后, 这条规则已经被改过了(可能是同事, 也可能是在对话里改的)。现在显示的是最新的样子, 看一眼再决定。",
+    "changed_again": "撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。",
+    "outside_log": ("撤销不了: 那次之后这条规则在别处被改过(比如在写作台的对话里)。要改, "
+                    "直接在这条规则下面点停用或恢复。"),
+    "already_undone": "这一次已经撤销过了, 不用再点。",
+    "moved": "撤销不了: 这条规则后来换了归属(比如从团队规则变成了个人规则)。要改, 在写作台的对话里说。",
+    "unsupported": "这一次改动在页面上撤销不了。要改, 在写作台的对话里说。",
     "not_found": "没找到这条规则或这次改动, 可能已经不在这个项目里了。刷新页面看看。",
     "forbidden": "这条你改不了: 团队规则只有团队规则管理员能改, 所有项目通用的规则要找负责人。",
     "bad": "这次没改成。刷新页面再点一次; 还不行, 在写作台的对话里说。",
@@ -743,13 +752,30 @@ EDIT_UNMUTE_HINT = "恢复后下一批起照常用"
 EDIT_ALSO_CHAT = "也可以在写作台的对话里改。"
 EDIT_FOOT = "改完刷新这个页面就是最新的。改字、删除、试用转生效、改方向还在写作台的对话里说。"
 _EDIT_LABELS = {"mute": EDIT_MUTE_LABEL, "unmute": EDIT_UNMUTE_LABEL}
+# 「最近改过的」(2026-12-11, §3.51; 只有 v4、改规则的开关开着): 每次改动一行, 能撤的那几行后面一个「撤销」按钮(同上, 不带
+# action 的表单, 隐藏的只有 op 和 edit_id)。哪一行有按钮由 core._rules_page_recent 定, 库里还会再核一遍。
+RECENT_TITLE = "最近改过的"
+RECENT_HINT = ("这里列你在这一页看得到的规则最近 20 次改动(对话里改的现在还不记在这里)。每次改动只能撤销一次; "
+               "那次之后这条规则又改过的, 撤销不了, 直接在规则下面点停用或恢复。")
+RECENT_UNREAD = "这次没读到最近改过的, 刷新页面再看。"
+RECENT_EMPTY = "这个项目还没有在页面上改过规则。"
+RECENT_UNDO_LABEL = "撤销"
+RECENT_UNDO_PREFIX = "撤销 · "
+RECENT_VIA = {"page": "页面", "chat": "对话"}
+# core._recent_what 的代号 → 字(停用到哪天的那两种按北京日期填)
+RECENT_WHAT = {"mute": "停用到 {month} 月 {day} 日", "unmute": "恢复", "remute": "停用改到 {month} 月 {day} 日",
+               "promote": "改成生效", "demote": "降回试用", "severity": "改了软硬", "direction": "改了方向",
+               "other": "改了", "create": "新记", "merge": "合并", "text": "改字", "delete": "删除", "restore": "找回"}
+RECENT_WHAT_NO_DAY = {"mute": "停用", "remute": "改了停用的日子"}   # 停到哪天读不出来时
 _RULES_EDIT_CSS = """
 .result{margin:0 0 18px;padding:12px 16px;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--pill);border-radius:0 8px 8px 0;font-size:15px}
 .act{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:10px 0 4px}
 .act button{padding:3px 14px;border:1px solid var(--btn-line);border-radius:6px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer}
 .act button:hover{border-color:var(--pill);color:var(--pill)}
 .act button:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
-.act span{color:var(--sub);font-size:13px}""".rstrip()
+.act span{color:var(--sub);font-size:13px}
+.log .act{display:inline-flex;margin:0 0 0 10px;vertical-align:middle}
+.log .act button{padding:0 10px;font-size:13px}""".rstrip()
 
 # 「用没用上」那一行(core._rules_page_use 的代号 → 字)
 # 停着的不说「下一批不带」(复审): 停到几点就到几点, 过了点开的那一批照带(简报每次现读), 只说到期之前的不带。
@@ -800,6 +826,47 @@ def _edit_form(edit: dict, mute_until) -> str:
             + "".join(f"<input type=\"hidden\" name=\"{_e(k)}\" value=\"{_e(v)}\">" for k, v in fields)
             + f"<button type=\"submit\">{_e(_EDIT_LABELS[op])}</button><span>{_e(hint)}</span></form>"
             + f"<p class=\"ask\">{_e(EDIT_ALSO_CHAT)}</p>")
+
+
+def _recent_what(code, mute_to) -> str:
+    code = str(code or "")
+    if code in ("mute", "remute"):
+        day = _beijing(mute_to)
+        return RECENT_WHAT[code].format(month=day.month, day=day.day) if day else RECENT_WHAT_NO_DAY[code]
+    return RECENT_WHAT.get(code) or RECENT_WHAT["other"]
+
+
+def _recent_row(r: dict) -> str:
+    """「最近改过的」一行: M 月 D 日 HH:MM · 名字 · 页面/对话 · 「规则开头…」(编号 前 8 位) · 改了什么, 能撤的后面一个按钮。"""
+    when = _beijing(r.get("when"))
+    stamp = f"{when.month} 月 {when.day} 日 {when:%H:%M}" if when else "时间不详"
+    who = str(r.get("by") or "").strip() or "不详"
+    via = RECENT_VIA.get(str(r.get("via") or ""))
+    head = str(r.get("head") or "") + ("…" if r.get("more") else "")
+    codes = r.get("what") if isinstance(r.get("what"), (list, tuple)) else []
+    what = "、".join(_recent_what(c, r.get("mute_to")) for c in codes) or RECENT_WHAT["other"]
+    if r.get("undo_row"):
+        what = RECENT_UNDO_PREFIX + what
+    line = " · ".join([stamp, who] + ([via] if via else []) + [f"「{head}」(编号 {r.get('mid8') or ''})", what])
+    edit_id = r.get("edit_id")
+    form = ""
+    if r.get("can_undo") and isinstance(edit_id, int) and not isinstance(edit_id, bool) and edit_id > 0:
+        form = ("<form method=\"post\" class=\"act\"><input type=\"hidden\" name=\"op\" value=\"undo\">"
+                f"<input type=\"hidden\" name=\"edit_id\" value=\"{_e(edit_id)}\">"
+                f"<button type=\"submit\">{_e(RECENT_UNDO_LABEL)}</button></form>")
+    return f"<li>{_e(line)}{form}</li>"
+
+
+def _recent_block(recent: dict) -> str:
+    rows = [r for r in recent.get("rows") or [] if isinstance(r, dict)]
+    out = [f"<section class=\"sheet blk\"><h2>{_e(RECENT_TITLE)}</h2><p class=\"hint\">{_e(RECENT_HINT)}</p>"]
+    if recent.get("unread"):
+        out.append(f"<p class=\"empty\">{_e(RECENT_UNREAD)}</p>")
+    elif not rows:
+        out.append(f"<p class=\"empty\">{_e(RECENT_EMPTY)}</p>")
+    else:
+        out.append("<ul class=\"log\">" + "".join(_recent_row(r) for r in rows) + "</ul>")
+    return "".join(out) + "</section>"
 
 
 def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=None) -> str:
@@ -899,8 +966,8 @@ def _tags_block(tags) -> str:
 def render_rules(page: dict, nonce: str | None = None) -> str:
     """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。没有脚本。没有 ``edit`` 的(v2 / v3
     令牌)只读: 没有表单、没有按钮, 和 12-10 之前一个字不差。带 ``edit`` 的(v4, 2026-12-10)多: 顶上那一行换成能在这里改、
-    别转给别人, ``edit.result`` 是认识的代号时出一句结果, 能改的那几条下面是停用 / 恢复的表单, 页脚换一句。
-    ``nonce`` 同 ``render``。库里来的字全部转义。"""
+    别转给别人, ``edit.result`` 是认识的代号时出一句结果, 能改的那几条下面是停用 / 恢复的表单, 页脚换一句; 带 ``recent``
+    的(2026-12-11)在软规则后面、话题前面多「最近改过的」一块。``nonce`` 同 ``render``。库里来的字全部转义。"""
     nonce = nonce or secrets.token_urlsafe(16)
     project = str(page.get("project") or "").strip() or "写作台"
     rules = [r for r in page.get("rules") or [] if isinstance(r, dict)]
@@ -927,20 +994,22 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
             + (f"<p class=\"result\" role=\"status\">{_e(result)}</p>" if result else "") + use_hint,
             _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days, editing=editing, mute_until=mute_until),
             _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days,
-                         editing=editing, mute_until=mute_until),
-            _tags_block(page.get("tags")),
-            "<section class=\"sheet blk\"><h2>评论</h2>"
-            + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
-               else "<p class=\"empty\">这个项目没有另外定评论的条数和配比。</p>")
-            + "<p class=\"hint\">要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。</p></section>",
-            "<section class=\"sheet blk\"><h2>项目总要求</h2>"
-            "<p class=\"hint\">负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着; 要改找负责人。</p>"
-            + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
-               f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
-               else "<p class=\"empty\">没有内容。</p>") + "</section>",
-            (f"<p class=\"foot\">{_e(EDIT_FOOT)}</p>" if editing else
-             "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
-            + "</main>"]
+                         editing=editing, mute_until=mute_until)]
+    if editing and isinstance(page.get("recent"), dict):
+        body.append(_recent_block(page["recent"]))
+    body += [_tags_block(page.get("tags")),
+             "<section class=\"sheet blk\"><h2>评论</h2>"
+             + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
+                else "<p class=\"empty\">这个项目没有另外定评论的条数和配比。</p>")
+             + "<p class=\"hint\">要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。</p></section>",
+             "<section class=\"sheet blk\"><h2>项目总要求</h2>"
+             "<p class=\"hint\">负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着; 要改找负责人。</p>"
+             + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
+                f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
+                else "<p class=\"empty\">没有内容。</p>") + "</section>",
+             (f"<p class=\"foot\">{_e(EDIT_FOOT)}</p>" if editing else
+              "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
+             + "</main>"]
     return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
                 css=_RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS)
 

@@ -900,13 +900,15 @@ def test_025_applied_reads_only_ids_and_each_function_once():
     # 表上只有一次读, 只取编号: before / after 里是规则原文, doctor 不读
     assert [(c["op"], c["cols"]) for c in sb.calls if c["table"] == "rule_edits"] == [("select", "id")]
     calls = [n for n, _ in sb.rpc_calls]
-    # set_state 两次: 025 那一行(7 参)、027 那一行(10 参, 2026-12-10 规定页的停用 / 恢复调的就是它)
-    assert calls.count("deskcore_rule_set_state") == 2 and calls.count("deskcore_rule_undo") == 1
+    # 各两次: 025 那一行(不带 _team_id)、027 那一行(set_state 10 参, 2026-12-10 规定页的停用 / 恢复调的就是它;
+    # undo 8 参, 12-11 「最近改过的」里的撤销调的就是它)
+    assert calls.count("deskcore_rule_set_state") == 2 and calls.count("deskcore_rule_undo") == 2
     rows = {c["probe"]: c for c in report["checks"] if c["migration"] == core.MIGRATION_RULE_EDITS}
     assert core.MIGRATION_025_PROBE_SQL in rows[_025_TRIGGERS]["note"]
     impact = rows["表 rule_edits"]["impact"]
     assert impact == core.RULE_EDITS_IMPACT
-    assert "规定页的停用 / 恢复用它" in impact and "这个链接现在不能改规则" in impact and "对话里改" in impact
+    assert "规定页的停用 / 恢复和「最近改过的」撤销用它" in impact and "这个链接现在不能改规则" in impact
+    assert "「最近改过的」那一块写「这次没读到」" in impact and "对话里改" in impact
     assert not any("今天没有代码" in c["impact"] for c in report["checks"]), "12-10 起规定页用它了"
 
 
@@ -928,8 +930,8 @@ def test_025_missing_table_or_function_is_missing_not_error():
         partial = {k: v for k, v in _ALL_RPCS.items() if k != fn}
         report = core.migration_state(FakeClient(rows=_TABLES, rpc_impl=partial))
         assert _states(report)[f"{fn}(via 为空的探测, 不写行)"] == "missing"
-        want = [core.MIGRATION_RULE_EDITS] + ([core.MIGRATION_WRITER_LAYERS] if fn == "deskcore_rule_set_state" else [])
-        assert report["missing"] == want
+        # 027 那一段也各探一次这两个函数(规定页调的签名), 少了哪个 027 也是 missing
+        assert report["missing"] == [core.MIGRATION_RULE_EDITS, core.MIGRATION_WRITER_LAYERS]
 
 
 def test_025_table_without_grant_points_at_025_not_007():
@@ -957,7 +959,8 @@ def test_025_only_the_via_guard_counts_as_present(err):
     report = core.migration_state(FakeClient(rows=_TABLES,
                                              rpc_impl={**_ALL_RPCS, "deskcore_rule_undo": boom}))
     assert _states(report)["deskcore_rule_undo(via 为空的探测, 不写行)"] == "error"
-    assert report["errors"] == [core.MIGRATION_RULE_EDITS]
+    # 027 那一段探 8 参的同一个函数(2026-12-11 撤销调的), 同一个报错, 同样是 error
+    assert report["errors"] == [core.MIGRATION_RULE_EDITS, core.MIGRATION_WRITER_LAYERS]
     assert core.MIGRATION_RULE_EDITS not in report["missing"]
 
 
