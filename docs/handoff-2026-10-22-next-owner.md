@@ -18,7 +18,7 @@
 ## 接着做
 
 1. 用接手人已有身份核Railway web及cron真实service、commit/config/分支/日志；我的环境缺身份不代表你的也缺。用户已明确授权既定生产上线与有备份的数据变更，无需再申请同一授权。
-2. 先确认#121实际部署，再按总交接备份；015必须先于#117部署。四模板只选原包bjs/xiwu/hatherine/tuge.json，不用冲突备选；保留JSON string存储和其它参数，备份/CAS守卫不符就查原因。
+2. 先确认#121实际部署，再按总交接备份；015必须先于#117部署。四模板只选原包BJS/XIWU/HATHERINE/TUGE四个json，不用冲突备选；保留JSON string存储和其它参数，备份/CAS守卫不符就查原因。
 3. #117已经完成改base/同步；核当前最终head门禁、015访问及RULE_COMPILE_AUTO=0后再合并部署。CLI先compile-rules --all --dry-run，再真编，禁止同时开服务自动补编或加--force；回读缓存后恢复自动补编，核真实鉴权接口与skill协议。
 4. 四项目真实delivery.text/problems验收通过后，按W28先插3条退路、备份再降6条旧格式规则；只给ec0b9bd6加手设检查。总交接有脚本映射，客户原文不进仓库。
 5. tv-sync先查10-21日志再补跑正确版本：BJS82/SPX65条真实可比较差异待补；排除ingested和lag<0，并核当前version。相同版本重算保留computed_at，不要求每行时间前进。

@@ -89,7 +89,7 @@ def _angle_debt_until() -> str:
     return (datetime.now(timezone.utc) - ANGLE_DEBT_MIN_AGE).isoformat()
 
 
-# 交付前没存档的牌(W-29, 2026-10-23)。10-20~10-22 途鸽五轮 73 张、百健士一轮 24 张牌全没存档: 每一轮 open_project /
+# 交付前没存档的牌(W-29, 2026-10-23)。10-20~10-22 TUGE五轮 73 张、BJS一轮 24 张牌全没存档: 每一轮 open_project /
 # draw_angles / 1~3 次 check_drafts 都回了 200, 然后调用方就不再调写作台了, score_drafts 一次都没到库。和 W-06 同一个
 # 形状(交付时模型没调存档), D-071 定过不设硬闸(不拦发牌、不拦交付), 所以把"存了档再给用户看"这句放进离交付最近的几个
 # 返回值里: draw_angles / check_drafts / record_rule(见 archive_pending)。简报的 angle_debt 管不到这里: 两轮里
@@ -164,7 +164,7 @@ def _angle_debt_note(days: int, n: int, last_drawn_at, shown: int, more: int) ->
            + "), 按哪个写, 查重时就带上它的 angle_key。" if shown else "")
         + "这段是给你挑坐标用的, 不用转告用户, 也不用问用户怎么处理。")
 
-# 存档带的 angle_key 对不上台账(W-31, 2026-10-27)。10-26 sportsix 一场 20 张牌, 5 批存了 19 篇, 每篇都带了 key, 可没有
+# 存档带的 angle_key 对不上台账(W-31, 2026-10-27)。10-26 SPX 一场 20 张牌, 5 批存了 19 篇, 每篇都带了 key, 可没有
 # 一条在台账里(7~8 位带下划线的编号、53 位的长串), 牌一张没销。score_drafts 的回包现在会说清(angle_key_warning), 但之后
 # draw_angles / check_drafts 的 archive_pending 只会说「还有 N 张牌没存档」—— 模型明明存过了, 只会当提醒
 # 有误。所以存档时对不上的记一笔, archive_pending 一并带上(angle_key_mismatch)。记在进程内存里, 同 _borrowed_arms 的
@@ -1820,7 +1820,7 @@ def render_angles_block(angles: list[dict], status: str | None = None) -> str:
     没有来源参数: 看不到、也不看这张牌是怎么抽出来的。
 
     每篇那一行带上完整的 angle_key(2026-10-30 发布收尾): 模型贴进提示词、照着写的是这个块, 原来块里没有 key, 查重 /
-    存档时它就自己编一个 —— 10-26 sportsix 带上来的 key 长 7 / 8 / 53 位, 一个都销不了账。key 和 angles[].angle_key
+    存档时它就自己编一个 —— 10-26 SPX 带上来的 key 长 7 / 8 / 53 位, 一个都销不了账。key 和 angles[].angle_key
     是同一个, 原样印出来, 不截短。
 
     贴型(2026-11-03): 卡上有 ``layer``(写手点名的「产品贴」等)才在「第i篇」下面加一行 vocab.LAYER_LINE; 没有就一个字不变。
@@ -2313,7 +2313,7 @@ def _mark_replacements(out: dict, replace: dict, bad_ref: dict) -> None:
 
 # ── 查重时记下底稿(W-38, 2026-10-29) ────────────────────────────────────────────
 # 写手没有「存档」这一步(D-120): 稿子写完贴进飞书, 写作台自己按内容把飞书的帖对回来。可写作台的稿只在模型调了
-# score_drafts 时才进库; 10-28 途鸽那轮 10 张牌, 查重查了、score_drafts 没调, 发出去的帖就只能被补录成副本(牌不销、
+# score_drafts 时才进库; 10-28 TUGE那轮 10 张牌, 查重查了、score_drafts 没调, 发出去的帖就只能被补录成副本(牌不销、
 # 没有改稿差异)。check_drafts 是每篇必过的硬闸, 在这里把稿子记下来(draft_snapshots, 不进指纹库 —— 不挡后面的稿子),
 # tv-sync 对不上写作台版本的帖再拿它对一次(_promote_snapshots)。
 # ⚠️ 记底稿绝不能影响查重的判定: 任何错都只记 WARN(018 没跑也是)。
@@ -2401,7 +2401,7 @@ def _gate(client, project_id: str, titles: list[str], bodies: list[str],
     从 check_drafts 里抽出来是为了让 **commit_drafts 也跑同一套**(2026-09-17)。
     在此之前入库只靠 RPC 的两路确定性信号(开头精确 / 四字串), 标题语义
     (TITLE_SIM_HARD)和本批内互比只在 check_drafts 里 —— 于是一个跳过 check
-    直接 commit 的模型能把同题重写的稿子整批灌进库: 途鸽 09-10 一天里四个标题
+    直接 commit 的模型能把同题重写的稿子整批灌进库: TUGE 09-10 一天里四个标题
     各入库两次, 两两 Jaccard 只有 0.33, RPC 全放行。闸不该依赖模型记得先调它。
 
     不做归属校验、不算向量: 两个调用方各自做完再进来, 向量按 ``titles`` 逐位
@@ -2768,7 +2768,7 @@ def _gate_revisions(client, project_id: str, drafts: list[dict], titles: list[st
 
     score_drafts 是先把这一次要替换的旧 item 的指纹全摘了, 再拿整批(新稿也在内)去查; 判了 reject 的改稿存不进去, 它的
     旧版事后放回去(_restore_stash)。原来 check_drafts 只给每篇排除它自己的旧版, 一次改好几篇交付过的稿时, 就拿每篇去比
-    同一次里别的几篇正要换掉的旧版, 比存档那道闸严: 11-30 路觅那场(DSH)5 次 warn 里 3 次是这么来的, 模型白改了 3 轮标题;
+    同一次里别的几篇正要换掉的旧版, 比存档那道闸严: 11-30 LUMI那场(DSH)5 次 warn 里 3 次是这么来的, 模型白改了 3 轮标题;
     像到 TITLE_SIM_HARD 就是 reject。现在:
 
       · 这一次**真会被摘**的旧版(_pulled_replacements), 对这一批每一篇都不算对手 —— 和存档一样;
@@ -3532,7 +3532,7 @@ EMPTY_BODY_FIELDS_MAX = 20
 
 
 def _rejection_meta(drafts: list[dict], rejected: list[dict]) -> dict:
-    """被拒的按原因计数, 给 batch_metrics.meta(W-31, 10-27)。10-26 08:09 sportsix 一次 20 篇全拒(written 0),
+    """被拒的按原因计数, 给 batch_metrics.meta(W-31, 10-27)。10-26 08:09 SPX 一次 20 篇全拒(written 0),
     回包里有 rejected, 可 batch_metrics 只记了个总数, 事后查不出是闸前撞车、本批内互撞还是正文空。
 
     只留数和字段名, 不留标题、正文、撞上的是哪篇:
@@ -3682,7 +3682,7 @@ def _record_commit_metrics(client, project_id: str, user_id, drafts: list[dict],
             **(flywheel or {}),
             # 交付版式与代码查规则(10-20): 拼了没有、几条问题, 查了几条规则、命中几次 —— 只留数, 不留稿子
             **(checks or {}),
-            # 被拒的按原因计数(W-31: 10-26 08:09 sportsix 20 篇全拒、written 0, 事后查不出为什么)
+            # 被拒的按原因计数(W-31: 10-26 08:09 SPX 20 篇全拒、written 0, 事后查不出为什么)
             **_rejection_meta(drafts, out.get("rejected") or []),
             # 2026-11-11: 借卡带出去几张卡、skill 版本构成、规则还有几条没编出来 —— 只留数(见 _commit_side_meta)
             **_commit_side_meta(project_id, user_id, skill_versions),
@@ -4870,7 +4870,7 @@ def _canonical(obj) -> str:
 
 
 # ── 写手在对话里改交付稿的话题(2026-11-28, owner: 模板一个项目一份, 话题那一块写手自己改) ──────────────────────────
-# 11-27 Hatherine痘痘贴: 写手停了旧的话题规则, 记了一条「标签前 4 个跟正文、后 5 个跟痘痘, 不要那 5 个品牌标签」, 交付模板
+# 11-27 HATHERINE痘痘贴: 写手停了旧的话题规则, 记了一条「标签前 4 个跟正文、后 5 个跟痘痘, 不要那 5 个品牌标签」, 交付模板
 # 却照旧每篇拼那 5 个固定话题 —— 规则库和模板互不相通, 10-20 起模板又只有负责人能改, 模型只能叫写手去找负责人。owner 11-28:
 # 模板还是一个项目一份, 话题那一块(每篇写几个 content、固定加哪几个 fixed)写手在对话里改, 同 set_comment_mix 改配比。
 #   · 只换 delivery.tags 的 content / fixed; conditional(按条件加的)和 locked(负责人锁住的固定话题)只有负责人用
@@ -5336,14 +5336,14 @@ def _note_from_link(client, link: str) -> tuple[dict | None, str | None]:
 def _narrow_note_projects(targets: list[dict], mine: list[dict]) -> list[dict]:
     """一条笔记对着调用者好几个写作台项目、夜里又没对上时, 先去掉暂时不用的(project_archived), 再决定问不问(2026-11-03)。
 
-    途鸽的飞书表对着团队 8 个项目, 7 个是早就归档的方向(途鸽D-1…D-7) —— 不去掉的话近 60 天 144 条途鸽链接里 126 条要
+    TUGE的飞书表对着团队 8 个项目, 7 个是早就归档的方向(TUGE D-1…D-7) —— 不去掉的话近 60 天 144 条TUGE链接里 126 条要
     写手在 8 个名字里挑。list_projects 默认也不列它们。
     两条不去的:
       · 这张表自己的补录目标(``ingest_target``)归档了也留着: 它是这张表的本家, 归档的项目照样能写(归档不锁人);
         去掉它可能只剩一个挂在这张表上的别的项目, 不问就定成那个, 规则全是别的品的;
       · 一个在用的都没有就照旧全给, 不替他挑。
     不按「哪张表的本家」替他定(复审 11-03): 成人藻油那张表(BJS_phase2)里 10-07～10-19 的帖是青少年款(D-129 更正:
-    指回 百健士-藻油 的 42 篇里 41 篇; 夜里没对上、只靠 ingested 指回的 25 篇里 24 篇), 按「这张表的帖子写的就是这张表的
+    指回 BJS-藻油 的 42 篇里 41 篇; 夜里没对上、只靠 ingested 指回的 25 篇里 24 篇), 按「这张表的帖子写的就是这张表的
     品」定成成人项目, 评论就丢了青少年款那几条硬规则。几个都在用就照旧问。
     """
     live = [p for p in mine if not project_archived(p)]
@@ -7004,7 +7004,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             # _gate 的说明: 闸不该依赖模型记得先调 check_drafts。这里多一次历史比对
             # (一次 RPC), 换来的是"跳过 check 直接 commit"这条路从此进不了重复的稿子。
             # 出错照样上抛 —— 和 check_drafts 一样, 查重挂了不能当作通过。
-            # 正文空的不存档(W-30, 10-26): 10-21 / 10-22 Hatherine 两批 15 篇只有标题、body 是空的, 照样写了指纹、
+            # 正文空的不存档(W-30, 10-26): 10-21 / 10-22 HATHERINE 两批 15 篇只有标题、body 是空的, 照样写了指纹、
             # 销了角度、建了 versions —— 判定按 empty_body 跳过, 指纹没有开头哈希和四字串, 查重看不见, 发出去也对不回来。
             # 多半是模型把正文放进了别的字段: 拒掉, 说清收到了哪些字段, 让它当场补上重调。替换稿的旧指纹上面就没摘。
             empty_rejected = {i: _empty_body_reason(drafts[i]) for i in sorted(empty_idx)}
@@ -7284,7 +7284,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                                   or (i not in replace and minted_ids.get(i) in (minted.get("versions") or {}))})
             lap = _lap(commit_parts, "snapshots", lap)
 
-            # 带了 key 却没销成的, 分清是不是 key 本身的问题(W-31, 10-26 sportsix: 19 篇带的 key 一条都不在台账里,
+            # 带了 key 却没销成的, 分清是不是 key 本身的问题(W-31, 10-26 SPX: 19 篇带的 key 一条都不在台账里,
             # 回包只说「销账少了」, 写手那边的 AI 不知道 key 是错的, 20 张牌一天后回了池子)。只在有没销成的时候多查一次。
             key_problems, keys_classified = _angle_key_problems(client, project_id, missed_keys, user_id=user_id)
             key_problem_n: dict[str, int] = {}
@@ -7296,7 +7296,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             lap = _lap(commit_parts, "key_check", lap)
 
             # 入了库却没带 angle_key 的: 台账没法给它们销账, 同一个故事下一批还可能被
-            # 抽到 —— 而那种重复(同题重写)指纹闸抓不到。途鸽 09-10 的 66 条里 49 条是
+            # 抽到 —— 而那种重复(同题重写)指纹闸抓不到。TUGE 09-10 的 66 条里 49 条是
             # 这么进来的, 当天四个标题各入库两次。RPC 对空 angle_key 一声不吭地照收,
             # 所以只能在这里数出来说给调用方听。
             unattributed = sum(1 for i in inserted_idx
@@ -7409,7 +7409,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                 # 它只能忽略、或者再抽一批(codex review on #86)。所以把【这个人
                 # 当前还挂着的坐标】一并回去。
                 #
-                # 2026-09-21 实查生产库: Hatherine痘痘贴 9-14/9-15 抽了 24 张牌,
+                # 2026-09-21 实查生产库: HATHERINE痘痘贴 9-14/9-15 抽了 24 张牌,
                 # 9-21 04:01 另一场会话一次 commit 了 7 篇、一个坐标没带 —— 那场
                 # 会话当天【一次 draw_angles 都没调】, 手里根本没有坐标可带。简报
                 # 里的 angle_debt 那会儿已经上线了, 但"看到这个数该怎么办"写在
@@ -7462,7 +7462,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                         "重复查重闸抓不到。成批写的稿子每条都要带 draw_angles 分给它的 "
                         "angle_key。" + ("" if key_problems else tail))
                 if key_problems:
-                    # W-31: 只说「销账少了几个」模型不知道是自己的 key 错了(10-26 sportsix 5 批都这样存下去)。
+                    # W-31: 只说「销账少了几个」模型不知道是自己的 key 错了(10-26 SPX 5 批都这样存下去)。
                     # 说清是哪几篇、错在哪、下一篇怎么带; 已经存了的不用重存(没有改 key 的路, 重存只会多一版)。
                     # 「自己编的、缩写的或抄错了」只对形状不对的说: 形状对的不是编的(W-31 复审)
                     n = key_problem_n
@@ -8037,7 +8037,7 @@ def reembed_fingerprints(client, project_id: str | None, *, chunk: int = 50,
     return out
 
 
-# tv-sync 每晚顺手补标题向量(2026-10-30 发布收尾复审)。sportsix 有一条有标题、没向量的指纹, 之后每一批 check_drafts /
+# tv-sync 每晚顺手补标题向量(2026-10-30 发布收尾复审)。SPX 有一条有标题、没向量的指纹, 之后每一批 check_drafts /
 # score_drafts 都报 semantic_degraded(标题语义没比全); 补它的 reembed 是运维命令, 没有任何东西排着跑。tv-sync 的 cron 本来
 # 就带着 embedding 的 key(tv-sync cron 服务的变量), 同步完顺手补: 有标题、没有当前模型向量的行(三种, 见
 # store.fingerprints_needing_vectors), 每晚最多这么多行(跨所有项目, 不只是 tv_project_map 里的), 缺向量的排在换模型作废的
@@ -9123,7 +9123,7 @@ def _ingest_published_unlocked(client, project_id: str, entries: list[dict], *,
     ``aw_version`` 判一遍是同一篇文字在账本里记两份、两种主体, 而"写前拦一下"对已发布的
     稿子又没有意义。所以入库判定的覆盖面是「走写作台交付的稿」, 在外面写的那部分交给 TV。
     ⚠️ 前提是那条笔记**在 TV 里**: 从飞书表 ``ingest --xlsx`` 补进来、而那张表没接 TV 同步
-    的(Hatherine 就是), 两边都判不到 —— 补救是把表接进 TV, 不是在这里补一刀判定。
+    的(HATHERINE 就是), 两边都判不到 —— 补救是把表接进 TV, 不是在这里补一刀判定。
 
     ``dry_run`` 只数不写(但会查已有指纹, 所以 dry-run 的数字就是真跑会写的数)。
     """
@@ -9177,7 +9177,7 @@ def _ingest_published_unlocked(client, project_id: str, entries: list[dict], *,
         return out
     # 按 INGEST_EMBED_CHUNK 条一批: embed_content 单次最多 100 条, 指纹行带 400 个
     # 四字串 hash + 768 维向量, 几百行一个请求体会顶到网关上限。tv-sync 一次
-    # 补几百条是常态(2026-09-17 dry-run: sportsix 461 / 雷诺考特 357 / 西屋 301)。
+    # 补几百条是常态(2026-09-17 dry-run: SPX 461 / LNKT 357 / XIWU 301)。
     embedded_any = False
     can_embed = dedup.embeddings_available()
     for start in range(0, len(done), INGEST_EMBED_CHUNK):
@@ -9441,7 +9441,7 @@ def _avg(xs) -> int | None:
 
 
 # ── 发出去的帖写作台没接住(desk_gap, 2026-10-19 TV O-04) ────────────────────────
-# 途鸽 9-16 之后写作台一次调用都没收到, 10-12 那周发出去 22 篇全是补录副本; 同一位写手别的项目照常在写作台里写。
+# TUGE 9-16 之后写作台一次调用都没收到, 10-12 那周发出去 22 篇全是补录副本; 同一位写手别的项目照常在写作台里写。
 # owner 10-19 确认 WorkBuddy 的写作台连接是全局的(新开对话就能列项目), 那一波是 skill 没被调起来、没开项目就写了。
 # 漏接的那些对话里写作台没被调用, 在那里提醒不了 —— 所以在调到写作台的对话里(open_project / list_projects)
 # 告诉运营: 你名下哪个项目最近发出去的帖写作台没接住, 下次写它先说「打开它」。口径同 TV 角度台账
@@ -12189,7 +12189,7 @@ _MY_STYLE_NEXT_STEP = (
     "提炼出更新后的完整笔记, 调 save_my_style 写回, "
     "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
 
-# 精修对子里每篇正文最多给模型看多少字(2026-11-30)。原来是 400 字一刀切、不标 —— 11-30 路觅那场(DSH)6 对精修里写手改得最多的
+# 精修对子里每篇正文最多给模型看多少字(2026-11-30)。原来是 400 字一刀切、不标 —— 11-30 LUMI那场(DSH)6 对精修里写手改得最多的
 # 正是结尾(收尾一句、括号里的吐槽、「二编」那一段), 而 300~560 字的稿子被截在 400 字, 交给模型的材料里第 1 篇停在半句、
 # 第 5 篇的括号整段没了。那场的模型对话里还有全文, 笔记没受影响; 换一场对话按 my_style 补学时就只剩前 400 字, 结尾的改法
 # 学不到, 也看不出被截过。现在给到 1000 字(小红书正文的上限; 11-30 生产库 51 对精修最长 558 字, 一对都没到), 还超了就照实
@@ -12606,7 +12606,7 @@ def _project_mapped(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SE
 #   · "recomputed" —— 重启过 / 36 小时内没借过卡: 按入库时重算。分析对照组时可以只看前两种。改稿不建新 batch,
 #                     挂的旧 batch 来源还是它自己的, 所以另标 flywheel_arm_unverified (见 _mark_mixed_arm_batches)。
 #
-# ⚠️ 模型传回的臂要和服务端对得上 (W-31, 2026-10-27)。10-26 sportsix 那场借卡是 explore (TV 缓存键 `:explore`,
+# ⚠️ 模型传回的臂要和服务端对得上 (W-31, 2026-10-27)。10-26 SPX 那场借卡是 explore (TV 缓存键 `:explore`,
 # 没给规律), 5 批里 4 批模型传回的却是 patterns, 照单记成了 patterns —— 对照组被污染, 分析时只能手工剔。所以进程里
 # 记的是这个 (项目, 写手) 近 36 小时【每个臂最后一次】发出去的时刻, 不只最近一次 (_reported_arm_check):
 #   · 进程里什么都没有 (重启后没借过 / 36 小时没借过) → 无从核对, 照旧采用传回的, 来源 brief;
@@ -13280,9 +13280,9 @@ BORROW_STILL_SELECTING_NOTE = "卡还在选, 这次没等到。照常写就行, 
 
 
 # 借到的卡里为什么没有外部参考卡(念给模型的; 2026-11-30, TV D-189)。外部参考卡只给在 TV 书架上登记了品类的品牌
-# (TV prompts/external_shelf_v1.json; 这边发牌照抄的那张是 priors.EXT_CATEGORY_BY_PROJECT)。11-30 路觅那场(DSH, 品牌没登记)
+# (TV prompts/external_shelf_v1.json; 这边发牌照抄的那张是 priors.EXT_CATEGORY_BY_PROJECT)。11-30 LUMI那场(DSH, 品牌没登记)
 # 借了两次都只有公司自己的卡, 写手问「库里有外采的爆款经验卡吗」, 模型答「目前库里没有外采的参考卡」—— 回包里没有任何
-# 一句说为什么, 它就自己下了结论; 写手追问途鸽, 它改去途鸽的项目下借才看到外部卡。现在 TV 回包说品牌在不在书架上
+# 一句说为什么, 它就自己下了结论; 写手追问TUGE, 它改去TUGE的项目下借才看到外部卡。现在 TV 回包说品牌在不在书架上
 # (librarian_client.EXTERNAL_SHELF_*), 这边照它补一句。只在没登记(unregistered)和书架这次读不了(off)时说; 登记了
 # (registered)、老 TV 没说、借卡超时都不说 —— 那几种没有外部卡就是这次没挑到, 和以前一样。不是要转告的话: 用户问起才说。
 EXTERNAL_SHELF_NOTES = {
@@ -13530,8 +13530,8 @@ def create_project(client, name: str, *, brand: str = "",
     · **同名 → 不建**, 把已有项目的 id 还回去(``created=False``)。建重了的
       代价不是多一行: 两个同名项目 = 两套互不可见的历史库, 查重从此对这个
       方向失效, 而且**不报错**。宁可返回已有的。
-    · **同品牌 → 照建, 但把兄弟项目列出来**(``siblings``)。"途鸽"已经有
-      D-1..D-7 七个子项目, 再建一个叫"途鸽"的顶层项目多半是误操作, 但也可能
+    · **同品牌 → 照建, 但把兄弟项目列出来**(``siblings``)。"TUGE"已经有
+      D-1..D-7 七个子项目, 再建一个叫"TUGE"的顶层项目多半是误操作, 但也可能
       是真的要开新方向 —— 这个只有人能判断, 所以给信息不拦。
 
     ── 2026-10-30 复审: 认得标成暂时不用的项目 ──────────────────────────────
@@ -13570,7 +13570,7 @@ def create_project(client, name: str, *, brand: str = "",
                      "确实要另开方向的话, 换一个能区分的名字。"),
         }
     # 名字只差写法的(见上面 2026-10-30 复审那段): 暂时不用的 list_projects 默认不列, 模型找不到才来建; 在用的也算 ——
-    # 「途鸽 D1」和「途鸽-D1」建成两个就是两套互不查重的历史库。写法不一样, 所以都先跟用户确认一句再用。
+    # 「TUGE D1」和「TUGE-D1」建成两个就是两套互不查重的历史库。写法不一样, 所以都先跟用户确认一句再用。
     near = _namesake(client, project_owner, name, brand)
     if near is not None:
         if project_archived(near):
@@ -13630,7 +13630,7 @@ def projects_missing_judge(client, *, days: int = MISSING_JUDGE_DAYS, now: datet
             if p["id"] not in mapped and not project_archived(p)]
 
 
-# 项目名里只当分隔用的符号: 去掉它们之后「途鸽-D8」「途鸽 D8」「途鸽·D8」是一个名字。不用 fingerprint.normalize(复审
+# 项目名里只当分隔用的符号: 去掉它们之后「TUGE-D8」「TUGE D8」「TUGE·D8」是一个名字。不用 fingerprint.normalize(复审
 # 2026-10-30): 它把所有标点和符号都去掉, 「D1-2」和「D12」、「2.0」和「20」、「¥99套餐」和「99套餐」会撞成一个键。
 # 夹在两个数字中间的分隔符也留着(「D1-2」≠「D12」)。
 _NAME_SEPARATORS = frozenset("-_‐‑‒–—―·・‧•/\\|、，,")
@@ -13638,7 +13638,7 @@ _NAME_SEPARATORS = frozenset("-_‐‑‒–—―·・‧•/\\|、，,")
 
 def _project_name_key(text: str) -> str:
     """项目名 / 品牌名比对用的键: 全半角统一(NFKC)、不分大小写、去掉空白和不夹在数字中间的分隔符(_NAME_SEPARATORS)。
-    「途鸽-D8」「途鸽 D8」「途鸽－Ｄ８」是同一个键;「D1-2」和「D12」不是。只给 create_project 找写法不同的同名项目用。"""
+    「TUGE-D8」「TUGE D8」「TUGE－Ｄ８」是同一个键;「D1-2」和「D12」不是。只给 create_project 找写法不同的同名项目用。"""
     t = unicodedata.normalize("NFKC", text or "").casefold().strip()
     out = []
     for i, ch in enumerate(t):
@@ -13652,7 +13652,7 @@ def _project_name_key(text: str) -> str:
 
 def _namesake(client, user_id: str, name: str, brand: str) -> dict | None:
     """调用者名下名字(给了品牌时还有品牌)按 _project_name_key 一样的项目, 没有回 None。**在用的优先**(复审 2026-10-30:
-    原来只找暂时不用的, 在用的「途鸽 D1」和暂时不用的「途鸽-D1」同时在时会回后者, 稿子写进不用的那套历史库)。只看自己
+    原来只找暂时不用的, 在用的「TUGE D1」和暂时不用的「TUGE-D1」同时在时会回后者, 稿子写进不用的那套历史库)。只看自己
     名下的(store.list_all_projects 按 owner 过滤), 别人的项目叫什么跟这次建不建没关系。键是空串(名字全是分隔符)不比。"""
     want = _project_name_key(name)
     if not want:
@@ -13859,7 +13859,7 @@ def tv_resolve(client, note_id: str, *, ingest: bool) -> dict:
     """人看过一条 ``ambiguous`` 之后的判定: 目前只有一种 —— "对不上, 按正文补录"。
 
     tv_sync 判不出的留 candidates 给人看、不硬猜(两版同标题的稿子, 正文都和笔记
-    不像 —— 2026-09-18 途鸽那条, 两版都是评论稿, 真正的正文写作台里没有)。人看完
+    不像 —— 2026-09-18 TUGE那条, 两版都是评论稿, 真正的正文写作台里没有)。人看完
     说"对不上", 就该和 unmatched 一样把正文补进指纹库, 否则这篇发出去的稿子查重
     永远看不见它。判定结果写回 tv_note_links: match_kind → ingested, 带 version_id;
     原来的 candidates 保留, 前面加一条"人工判定"。之后每天的 tv_sync 把它当已对上
@@ -15345,7 +15345,7 @@ def tv_sync(client, tv_project_id: str, *, dry_run: bool = False,
         # 外部审计 11-02 F04(2026-11-02): 以前按标题连上(title_exact)、正文其实不像的(tvlink.title_without_body: 两边正文都够
         # 长、包含度不到 EDITED_FLOOR), 现在的 match_note 不会再这样连; 已经连上的, 字没变也不跳过, 按内容重对 —— 走 W-34
         # 整篇换了的那条路(每晚上限、先撤回 TV 里我们写的旧血缘、差异降回旧口径)。重对多半是 ambiguous(内容也对不上): 那时候
-        # 原来那版只作为"只有标题一样"的候选列着(WEAK_TITLE_KEY), 不算还对回原来那版。生产库 11-02 是 2 条(SPX、途鸽)。
+        # 原来那版只作为"只有标题一样"的候选列着(WEAK_TITLE_KEY), 不算还对回原来那版。生产库 11-02 是 2 条(SPX、TUGE)。
         # 只有标题的稿(HATHERINE)、正文太短的笔记不算: 正文没得比。那一版不在对照索引里(不是 best 了)就不核, 同 W-34。
         weak = (prev.get("match_kind") == "title_exact" and old_v is not None and bool(n.body)
                 and tvlink.title_without_body(n, old_v))

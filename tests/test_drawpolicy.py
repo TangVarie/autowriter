@@ -1,7 +1,7 @@
 """发牌 v2 的策略(deskcore/drawpolicy.py, angle cards v2 §2.4–§2.9 / §5.1 / §6 Tests)。
 
 数据全是合成的: Profile 从 priors.uniform_profile 改 π 表; 台账行手写; 外部参考 / 起量帖的 ref 是 ext:fx* / note:fx*,
-没有任何标题或正文。西屋形状的模拟用 vendored 快照里的聚合数(drawsim.fixture_profile)。
+没有任何标题或正文。XIWU形状的模拟用 vendored 快照里的聚合数(drawsim.fixture_profile)。
 
 反证(证明别的用例真能失败):
   · v1 在 84/16 配额上抽出配额外的形式(fit 用例对它不成立);
@@ -642,7 +642,7 @@ def test_fit_score_is_zero_for_uniform_and_higher_for_the_projects_main_card():
 
 @pytest.mark.slow
 def test_sim_gates_pass_at_five_per_day_on_a_xiwu_like_profile():
-    """§5.6 的上线闸: 西屋形状的聚合 Profile(vendored 快照), 28 天 × 5 张/天, 5 个 seed 平均。"""
+    """§5.6 的上线闸: XIWU形状的聚合 Profile(vendored 快照), 28 天 × 5 张/天, 5 个 seed 平均。"""
     prof = ds.fixture_profile("XIWU_phase2")
     assert prof["stage"] == "run" and prof["pi"][F]["提问求助"] > 0.8
     rep = ds.run(prof, days=28, per_day=5, seeds=range(5))

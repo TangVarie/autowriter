@@ -192,15 +192,15 @@ def projects_with_exact_name(sb, *, owner_id: str, name: str) -> list[dict]:
     全库项目名暴露给调用方正是审计 COR-015 堵掉的那个洞。
 
     ⚠️ 判据从服务端的 ``.eq("name", name)`` 挪到了这里, 因为那个写法**漏得很
-    安静**: PG 的 ``=`` 对文本大小写敏感, 于是先建 ``"Sportsix"`` 再建
-    ``"sportsix"`` 会判成两个不同的项目, ``created=True``, 库里两行, 不报错。
+    安静**: PG 的 ``=`` 对文本大小写敏感, 于是先建 ``"Spx"`` 再建
+    ``"spx"`` 会判成两个不同的项目, ``created=True``, 库里两行, 不报错。
     两个同名项目 = 两套互不可见的历史库, ``check_drafts`` 按 project_id 比,
     从此对这个方向永久失效。库里也没有唯一索引兜底(见下)。
 
     为什么把比对放 Python 而不是用 ``.ilike``:
       · ``ilike`` 要自己转义 ``% _ \\``, 转义写错的表现是"匹配不到"——又是一个
         安静的漏法, 而它正是本函数要堵的那类。
-      · 首尾空格 ``ilike`` 也管不了(库里存着 ``"途鸽 "`` 时), 还是要 Python 复核,
+      · 首尾空格 ``ilike`` 也管不了(库里存着 ``"TUGE "`` 时), 还是要 Python 复核,
         那就只保留一处判据。
       · 单个 owner 的项目是**几十条**量级(现网最多 29), 全取回来的代价可以忽略。
         真长到几百上千再回头做服务端过滤 —— 那时 ``_paged`` 已经在了。
@@ -1313,7 +1313,7 @@ def angle_key_states(sb, project_id: str, keys) -> dict[str, str] | None:
     """这几个 angle_key 在本项目台账里是什么状态: ``{key: unknown | used | open}``(W-31, 2026-10-27)。
 
     只在 ``consume_angle`` 没销成的那几条上调, 一次查询。``consume_angle`` 找不到行只回 False + 一行 warning,
-    分不清是 key 写错了还是被并发抢先 —— 10-26 sportsix 19 篇带的 key 一条都不在台账里(7~8 位带下划线的编号、
+    分不清是 key 写错了还是被并发抢先 —— 10-26 SPX 19 篇带的 key 一条都不在台账里(7~8 位带下划线的编号、
     53 位的长串), 回包只说「销账少了几个」, 写手那边的 AI 不知道自己的 key 是错的。
 
     查询失败回 None(调用方当作分不清, 照旧笼统地报); 不抛。"""
@@ -4746,7 +4746,7 @@ def _ts(v) -> datetime | None:
 def tv_edit_diffs_since(sb, project_id: str, since: str | None, *, min_rev: int = 0,
                         limit: int = EDIT_DIGEST_ROWS) -> dict:
     """这个写作台项目 ``since`` 之后算出来的差异: ``{"rows": 改过的那些(旧的在前), "pairs": 全部对数, "more": 还有没有}``。
-    按写作台项目读, 不分 TV 项目: 这个项目挂在几个 TV 项目下(百健士-藻油同时在 BJS_phase1 / BJS_phase2 下), 几边的都读到(W-39)。
+    按写作台项目读, 不分 TV 项目: 这个项目挂在几个 TV 项目下(BJS-藻油同时在 BJS_phase1 / BJS_phase2 下), 几边的都读到(W-39)。
 
     只取 ``changed`` 的、**从旧往新**取, 最多 ``limit`` 行(codex review on aw#107): 摘要的 through 就是取到的最后
     一行, 看完之后从那儿接着往后 —— 新的在前取的话, 一次超过 limit 行时更早那些会被 through 一下跨过去、再也

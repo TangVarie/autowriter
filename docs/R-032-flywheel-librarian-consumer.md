@@ -164,7 +164,7 @@ curl -s "$LIBRARIAN_URL/health"            # 期望 {"ok":true,...}
 curl -s -X POST "$LIBRARIAN_URL/librarian" \
   -H "X-Librarian-Key: $LIBRARIAN_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"consumer":"autowriter","project_id":"x","brand":"waytogo",
+  -d '{"consumer":"autowriter","project_id":"x","brand":"WTG",
        "tactic":"经期场景","target_audience":"经期人群"}'
 # 期望 {"selected":[]}(空库)
 

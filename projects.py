@@ -109,7 +109,7 @@ def _render_new_project_form(client: Client, user_id: str) -> None:
             "<div class='nav-heading' style='margin:0 0 0.5rem'>▸ NEW PROJECT</div>",
             unsafe_allow_html=True,
         )
-        name = st.text_input("项目名称 *", placeholder="例：RIO轻享 Q2")
+        name = st.text_input("项目名称 *", placeholder="例：RIO Q2")
         brand = st.text_input("品牌名称", placeholder="例：RIO")
         submitted = st.form_submit_button("创建", use_container_width=True)
     if submitted:

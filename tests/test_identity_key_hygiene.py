@@ -21,7 +21,7 @@ def test_full_keys_are_ok(monkeypatch):
 
 
 def test_elided_keys_turn_health_red_by_position_only(monkeypatch):
-    _set(monkeypatch, {"k-ziao-…": {"user_id": UID, "name": "Ziao"},
+    _set(monkeypatch, {"k-demo-…": {"user_id": UID, "name": "Demo"},
                        "k-b-...": {"user_id": UID, "name": "B"},
                        "k-c-0123456789abcdefABCDEF": {"user_id": UID, "name": "C"},
                        "k-d with space": {"user_id": UID, "name": "D"}})
@@ -29,14 +29,14 @@ def test_elided_keys_turn_health_red_by_position_only(monkeypatch):
     assert not ok
     assert "[1, 2, 4]" in note
     # /health 不带鉴权: 不回显 key 本身, 也不回显名字
-    for leaked in ("k-ziao", "k-b-", "Ziao", "k-d with"):
+    for leaked in ("k-demo", "k-b-", "Demo", "k-d with"):
         assert leaked not in note
 
 
 def test_elided_key_never_authenticates(monkeypatch):
-    _set(monkeypatch, {"k-ziao-…": {"user_id": UID, "name": "Ziao"}})
+    _set(monkeypatch, {"k-demo-…": {"user_id": UID, "name": "Demo"}})
     try:
-        identity.resolve("k-ziao-fullvalue0123456789")
+        identity.resolve("k-demo-fullvalue0123456789")
     except identity.AuthError:
         pass
     else:  # pragma: no cover

@@ -364,7 +364,7 @@ def test_an_emptied_tv_body_leaves_the_link_alone(rematch):
 
 
 def _weak_title_legacy(*, fp: bool = False) -> tuple[list[dict], FakeClient]:
-    """10-27 生产库途鸽那条的样子: title_exact、当初就只有 0.076 的包含度, 回填进了 TV, 有一条按当前口径算的改动差异。"""
+    """10-27 生产库TUGE那条的样子: title_exact、当初就只有 0.076 的包含度, 回填进了 TV, 有一条按当前口径算的改动差异。"""
     notes = [_note("n1", "秋招投了六十份", BODY_TENNIS,
                    source_autowriter_version_id="v1", source_autowriter_item_id="i1")]
     legacy = {"note_id": "n1", "tv_project_id": TV, "project_id": P1, "version_id": "v1", "item_id": "i1",

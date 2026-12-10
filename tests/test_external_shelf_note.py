@@ -1,6 +1,6 @@
 """借卡回包说清为什么没有外部参考卡(2026-11-30, TV D-189)。
 
-11-30 路觅那场(DSH): 品牌没登记进 TV 外部参考书架的品类, 借了两次都只有公司自己的卡。写手问「库里有外采的爆款经验卡
+11-30 LUMI那场(DSH): 品牌没登记进 TV 外部参考书架的品类, 借了两次都只有公司自己的卡。写手问「库里有外采的爆款经验卡
 吗」, 模型答「目前库里没有外采的参考卡」—— 回包里没有一句说为什么, 它就自己下了结论。现在 TV 的 /librarian 回包带
 ``external_shelf``(registered / unregistered / off), librarian_client 透传, open_project / borrow_lessons 照它补一句:
 

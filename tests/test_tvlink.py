@@ -1,8 +1,8 @@
 """写作台 ↔ TV 的稿子对照 —— 匹配逻辑(deskcore/tvlink.py), 不碰库。
 
 2026-09-17: TV 5966 条笔记里带写作台 lineage 的是 0 条; 让运营抄六个 ID 列进
-飞书三周零匹配。按内容对的口径来自那天的库: 百健士 143 篇里 115 篇逐字相同、
-其余多了话题标签; 发布−入库中位 1~3 天, 也有先发后补录的负值; 途鸽发之前
+飞书三周零匹配。按内容对的口径来自那天的库: BJS 143 篇里 115 篇逐字相同、
+其余多了话题标签; 发布−入库中位 1~3 天, 也有先发后补录的负值; TUGE发之前
 改得很狠(305 字 vs 527 字)。这里每条用例对应一种真实形态。
 """
 
@@ -36,7 +36,7 @@ def test_parse_raw_reads_tv_markers_and_falls_back_to_body_only():
         ("这笔学费花值了", "谁懂文科生找工作的痛！\n第二行")
     assert L.parse_raw("没有标记的一段") == ("", "没有标记的一段")
     assert L.parse_raw("【标题】只有标题") == ("只有标题", "")
-    # 途鸽 127 条里 7 条是这种: 有【标题】没【正文】, 标题后空一行就是正文
+    # TUGE 127 条里 7 条是这种: 有【标题】没【正文】, 标题后空一行就是正文
     assert L.parse_raw("【标题】是求职机构让我完成了社会化\n\n想说的都在图上了。\n第二段 #tag") == \
         ("是求职机构让我完成了社会化", "想说的都在图上了。\n第二段 #tag")
     assert L.parse_raw("【标题】 前面有空格的标题\n正文紧跟着") == ("前面有空格的标题", "正文紧跟着")
@@ -44,7 +44,7 @@ def test_parse_raw_reads_tv_markers_and_falls_back_to_body_only():
 
 
 def test_strip_hashtags_removes_xhs_topics_but_keeps_prose():
-    raw = "正文第一句。\n第二句 #秋招 #留学生求职#上岸 #途鸽求职[话题]# \n\n#尾巴\n"
+    raw = "正文第一句。\n第二句 #秋招 #留学生求职#上岸 #TUGE求职[话题]# \n\n#尾巴\n"
     assert L.strip_hashtags(raw) == "正文第一句。\n第二句"
     # 剥完之后同项目的稿子不再共享一串标签四字串
     assert "秋招" not in L.strip_hashtags(raw)
@@ -71,7 +71,7 @@ def test_identical_body_matches_even_with_tags_and_punctuation_changes():
 
 
 def test_published_before_committed_still_matches_by_body():
-    """百健士: 101 篇先发后补录, 发布时间早于入库 4~20 天。开头相同就认, 窗口只
+    """BJS: 101 篇先发后补录, 发布时间早于入库 4~20 天。开头相同就认, 窗口只
     用来分歧义。"""
     idx = L.VersionIndex([_v("v1", "t", BODY_A, days=0)])
     m = L.match_note(_n("n1", "t", BODY_A, days=-15), idx)
@@ -79,7 +79,7 @@ def test_published_before_committed_still_matches_by_body():
 
 
 def test_same_title_different_bodies_is_resolved_by_containment():
-    """途鸽 09-10: 同一个标题各入库两次(同题重写)。发布稿是从其中一版改出来的,
+    """TUGE 09-10: 同一个标题各入库两次(同题重写)。发布稿是从其中一版改出来的,
     按四字串包含度分。"""
     idx = L.VersionIndex([_v("v1", "被外企群面刷掉三次", BODY_A),
                           _v("v2", "被外企群面刷掉三次", BODY_B)])
@@ -101,7 +101,7 @@ def test_same_title_and_indistinguishable_bodies_is_ambiguous_not_guessed():
 
 # ── 标题一样、正文不像(外部审计 11-02 F04, 2026-11-02) ─────────────────────────────────────────
 # 标题档原来一个候选就认 title_exact、不看正文: 同一个标题、正文毫不相干的两篇被连上, 包含度 0.0, lag 0。连上之后 TV 血缘、
-# 发布原文指纹、改动差异、接住率都认它(生产库 SPX 0.063、途鸽 0.076 两条)。
+# 发布原文指纹、改动差异、接住率都认它(生产库 SPX 0.063、TUGE 0.076 两条)。
 
 BODY_TEA = "今天聊聊奶茶的甜度选择，三分糖最适合控糖人群，配料表里看清植脂末，奶茶店的小料热量很高要注意。另外珍珠椰果都是碳水。"
 BODY_CAMP = "周末带娃去公园露营，帐篷搭在湖边草地上，孩子追着鸽子跑了一下午，晚上烤了玉米和红薯，星空特别好看，下次还来。"
@@ -217,7 +217,7 @@ def test_tie_is_broken_by_the_closest_version_inside_the_window():
 # ── 模糊 ──────────────────────────────────────────────────────────────
 
 def test_heavily_edited_publication_matches_by_containment_inside_the_window():
-    """途鸽: 发布稿 305 字、原稿 527 字 —— 发布稿的四字串大多来自原稿。"""
+    """TUGE: 发布稿 305 字、原稿 527 字 —— 发布稿的四字串大多来自原稿。"""
     idx = L.VersionIndex([_v("v1", "原标题", BODY_A + BODY_B), _v("v2", "另一篇", BODY_B[::-1])])
     published = "改了个新标题以后, " + BODY_A[10:] + " 结尾也换了一句。"
     m = L.match_note(_n("n1", "换了标题", published, days=3), idx)

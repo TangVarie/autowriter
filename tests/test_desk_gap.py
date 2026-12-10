@@ -1,12 +1,12 @@
 """desk_gap (TV O-04, 2026-10-19): 你名下哪个项目最近发出去的帖写作台没接住, 在调到写作台的对话里告诉运营。
 
-途鸽 9-16 之后写作台一次调用都没收到, 10-12 那周 22 篇全是补录副本, 同一位写手别的项目照常在写作台里写
+TUGE 9-16 之后写作台一次调用都没收到, 10-12 那周 22 篇全是补录副本, 同一位写手别的项目照常在写作台里写
 (owner 确认写作台连接是全局的, 那一波是 skill 没被调起来)。漏接的那些对话里写作台没被调用, 只能在下一场说。
 
-  1. 途鸽形状(7 天内发出去 22 篇全是补录、60 天内发过牌) → 报; 发布时间不在窗口里的不算
+  1. TUGE形状(7 天内发出去 22 篇全是补录、60 天内发过牌) → 报; 发布时间不在窗口里的不算
   2. 窗口按【发布时间】, 不按对照写进去的时间: 新接一张表 / tv-sync 补跑, 旧笔记同时拿到新 matched_at 也不报;
      排期还没发的(publish_time 在未来)也不算
-  3. 下限: 补录差一篇、对上多一篇都不报; sportsix 那种"一部分在外面写"(12 / 18)不报;
+  3. 下限: 补录差一篇、对上多一篇都不报; SPX 那种"一部分在外面写"(12 / 18)不报;
      写作台那版晚于发布的对上(lag_days < 0, 抄回去的)不算接住
   4. 从没在写作台里写过的项目不唠叨; 用过的不管断了多久都照说(不设 60 天期限)
   5. 只数对到调用者自己项目上的对照: TV 项目映射到别人的项目也不算、不泄露
@@ -35,10 +35,10 @@ def _ago(**kw) -> str:
 
 def _client(*, ing=22, caught=0, drew_days=30, owner=ME, stale_links=0, other_owner_links=0,
             late_copies=0, never_drew=False):
-    projects = [{"id": "p-tuge", "name": "途鸽", "brand": "途鸽", "owner_id": owner},
-                {"id": "p-tuge-d1", "name": "途鸽D-1", "brand": "途鸽", "owner_id": owner},
-                {"id": "p-tuge-x", "name": "途鸽求职", "brand": "途鸽", "owner_id": OTHER},
-                {"id": "p-spx", "name": "sportsix", "brand": "sportsix", "owner_id": ME}]
+    projects = [{"id": "p-tuge", "name": "TUGE主项目", "brand": "TUGE", "owner_id": owner},
+                {"id": "p-tuge-d1", "name": "TUGE D-1", "brand": "TUGE", "owner_id": owner},
+                {"id": "p-tuge-x", "name": "TUGE求职", "brand": "TUGE", "owner_id": OTHER},
+                {"id": "p-spx", "name": "SPX主项目", "brand": "SPX", "owner_id": ME}]
     tvmap = [{"tv_project_id": "TUGE", "project_id": "p-tuge-d1", "ingest_target": False, "note": ""},
              {"tv_project_id": "TUGE", "project_id": "p-tuge", "ingest_target": True, "note": ""},
              {"tv_project_id": "TUGE", "project_id": "p-tuge-x", "ingest_target": False, "note": ""},
@@ -90,10 +90,10 @@ def _gap(c, user=ME, **kw):
 
 def test_the_tuge_shape_is_reported():
     gap = _gap(_client())
-    assert [p["tv_project_id"] for p in gap["projects"]] == ["TUGE"], "sportsix 12 / 18 不该报"
+    assert [p["tv_project_id"] for p in gap["projects"]] == ["TUGE"], "SPX 12 / 18 不该报"
     (p,) = gap["projects"]
-    assert (p["project"], p["published"], p["caught"]) == ("途鸽", 22, 0), "ambiguous / 排期未发的不算"
-    assert "「途鸽」最近 7 天发出去 22 篇" in gap["message"] and "打开途鸽" in gap["message"]
+    assert (p["project"], p["published"], p["caught"]) == ("TUGE主项目", 22, 0), "ambiguous / 排期未发的不算"
+    assert "「TUGE主项目」最近 7 天发出去 22 篇" in gap["message"] and "打开TUGE主项目" in gap["message"]
     # W-38(10-29, owner): 写手没有「存档」这一步 —— 提醒只叫写手在连着写作台的对话里写, 不叫打分 / 存档
     assert "连着写作台的对话里写" in gap["message"] and "写作台会自己对回来" in gap["message"]
     assert "存档" not in gap["message"] and "打分" not in gap["message"], gap["message"]
@@ -122,7 +122,7 @@ def test_floors():
 
 
 def test_copies_made_after_publication_are_not_catches():
-    """Hatherine 这周唯一一篇"对上"是发了之后才进写作台的那版(lag_days < 0): 那是抄回去的, 不算接住。"""
+    """HATHERINE 这周唯一一篇"对上"是发了之后才进写作台的那版(lag_days < 0): 那是抄回去的, 不算接住。"""
     g = _gap(_client(ing=10, late_copies=5))
     assert g is not None and g["projects"][0]["caught"] == 0
 
@@ -135,16 +135,16 @@ def test_never_used_is_left_alone_but_a_long_outage_keeps_being_reported():
 def test_only_links_on_my_own_projects_count():
     assert _gap(_client(owner=OTHER)) is None
     assert _gap(_client(), user=None) is None
-    # 别人(OTHER 名下的途鸽求职)那边补录了 15 篇: 我这边 9 篇不够门槛, 不能借别人的数凑够
+    # 别人(OTHER 名下的TUGE求职)那边补录了 15 篇: 我这边 9 篇不够门槛, 不能借别人的数凑够
     assert _gap(_client(ing=9, other_owner_links=15)) is None
-    # OTHER 自己: 映射里有他的途鸽求职、60 天内发过牌, 但对到他项目上的只有他那 15 篇 → 报他自己的数
+    # OTHER 自己: 映射里有他的TUGE求职、60 天内发过牌, 但对到他项目上的只有他那 15 篇 → 报他自己的数
     g = _gap(_client(ing=22, other_owner_links=15), user=OTHER)
-    assert [(p["project"], p["published"]) for p in g["projects"]] == [("途鸽求职", 15)], g
+    assert [(p["project"], p["published"]) for p in g["projects"]] == [("TUGE求职", 15)], g
 
 
 def test_the_project_being_opened_gets_the_write_and_score_wording():
     gap = _gap(_client(), current_project_id="p-tuge-d1")
-    assert "这次就在写作台里写" in gap["message"] and "打开途鸽" not in gap["message"]
+    assert "这次就在写作台里写" in gap["message"] and "打开TUGE主项目" not in gap["message"]
 
 
 def test_cached_per_user_and_expired_entries_are_pruned(monkeypatch):
@@ -169,7 +169,7 @@ def test_open_project_and_list_projects_no_longer_carry_it(monkeypatch):
 
     def fake_gaps(*a, **k):
         called.append(k)
-        return {"projects": [{"project": "途鸽"}], "message": "写作台提醒:\n…", "task": "x"}
+        return {"projects": [{"project": "TUGE主项目"}], "message": "写作台提醒:\n…", "task": "x"}
 
     monkeypatch.setattr(core, "desk_gaps", fake_gaps)
     out = tools.open_project("p-tuge", _user_id=ME)

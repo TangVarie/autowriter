@@ -118,7 +118,7 @@ def _after_the_commit_lookup(real, then):
 
 def _client(*, maps=None, tv_projects=None, cls=None) -> _TVClient:
     c = (cls or _TVClient)(
-        rows={"projects": [{"id": PROJ, "name": "途鸽", "brand": "途鸽", "owner_id": ME,
+        rows={"projects": [{"id": PROJ, "name": "TUGE", "brand": "TUGE", "owner_id": ME,
                             "calibration_notes": "", "tactics": "[]", "custom_roles": []}],
               "tv_project_map": list(maps if maps is not None else [
                   {"tv_project_id": "TUGE_phase1", "project_id": PROJ, "ingest_target": True}])},
@@ -286,7 +286,7 @@ def test_identity_error_drafts_are_skipped_not_judged(judge_on, monkeypatch):
 def test_identity_failure_does_not_self_match_in_project_isolation(monkeypatch):
     c = _client()
     other = "other-project"
-    c.rows["projects"].append({"id": other, "name": "西屋", "brand": "西屋", "owner_id": ME})
+    c.rows["projects"].append({"id": other, "name": "XIWU", "brand": "XIWU", "owner_id": ME})
     model = core.dedup.EMBEDDING_MODEL
     c.rows["draft_fingerprints"] = [
         {"id": "old", "project_id": PROJ, "version_id": "old", "title_embedding": [1., 0.], "embedding_model": model},

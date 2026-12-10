@@ -204,13 +204,13 @@ RPC：读 `truth_vault.notes`、把对照写回 TV 的两列（只填 NULL 的�
 跑法（合并部署之后）：
 
 ```bash
-python -m deskcore.cli tv-map add --tv-project SPX_phase1   --project 0d6f50df-eae5-4fc5-af99-7cf4643ce77c --ingest-target
-python -m deskcore.cli tv-map add --tv-project TUGE_phase1  --project a14f15a4-4b7d-4d69-8f69-52828bf6225a --ingest-target
-python -m deskcore.cli tv-map add --tv-project LNKT_phase1  --project e130534a-525b-4ba2-b122-67508e857356 --ingest-target
-python -m deskcore.cli tv-map add --tv-project XIWU_phase1  --project 775ac8dc-93c0-4b26-ae2a-1488526e6a57 --ingest-target
-python -m deskcore.cli tv-map add --tv-project ANSHEN_phase1 --project 3af42e58-968b-4500-b913-925dd8ef54ed --ingest-target
-python -m deskcore.cli tv-map add --tv-project BJS_phase1   --project efe112d3-7736-4346-8894-db5e75904248 --ingest-target
-# 途鸽还有 8 个子项目(途鸽求职 / 途鸽D-1..D-7, 08-19 建的)有版本: 各加一行**不带** --ingest-target,
+python -m deskcore.cli tv-map add --tv-project SPX_phase1   --project 5ca1ab1e-0000-4000-8000-000000000003 --ingest-target
+python -m deskcore.cli tv-map add --tv-project TUGE_phase1  --project 5ca1ab1e-0000-4000-8000-000000000004 --ingest-target
+python -m deskcore.cli tv-map add --tv-project LNKT_phase1  --project 5ca1ab1e-0000-4000-8000-000000000005 --ingest-target
+python -m deskcore.cli tv-map add --tv-project XIWU_phase1  --project 5ca1ab1e-0000-4000-8000-000000000006 --ingest-target
+python -m deskcore.cli tv-map add --tv-project ANSHEN_phase1 --project 5ca1ab1e-0000-4000-8000-000000000007 --ingest-target
+python -m deskcore.cli tv-map add --tv-project BJS_phase1   --project 5ca1ab1e-0000-4000-8000-000000000008 --ingest-target
+# TUGE还有 8 个子项目(TUGE求职 / TUGE D-1..D-7, 08-19 建的)有版本: 各加一行**不带** --ingest-target,
 # 它们的版本也参与对照, 但对不上的只补录进上面那个目标项目。id 用 `projects --user <owner>` 查。
 python -m deskcore.cli tv-sync --all --dry-run     # 先看数: 对上多少、分不出多少、会补录多少
 python -m deskcore.cli tv-sync --all               # 写对照 + 补录指纹, 不碰 TV
@@ -273,12 +273,12 @@ TV 那边 RPC 只填 NULL、不覆盖 TV 自己的值；TV 的夜跑 upsert 不�
 验收：`select count(*) from truth_vault.notes where source_autowriter_version_id is not null`
 从 0 变成非 0；`doctor` 里 `009` 三条探测 applied；`tv-sync` 报表里 `ambiguous` 的
 那几条要人看一眼（它列出候选，不硬猜）。看完是「对不上」就 `tv-resolve --note <note_id> --ingest`：
-TV 的正文补进指纹库，对照改成 `ingested`（2026-09-18 途鸽 `TUGE_phase1_recvsfuucYAZZr` 就是这样处理的：
+TV 的正文补进指纹库，对照改成 `ingested`（2026-09-18 TUGE `TUGE_phase1_recZZZZZZZZZZZ` 就是这样处理的：
 两版同标题的稿子都是评论稿，真正的正文写作台里没有）。
 
 > ⚠️ 第 3.5 步（飞书建六列）**作废**。`export_drafts` 仍然带那六列，粘了不坏，但对照不再依赖它。
-> 09-17 写这段时 Hatherine 在 TV 里一条都没有（那张飞书表没接进 TV 同步，接进去之后加一行 `tv-map` 即可）。现在它已接进 TV，
-> 写作台的 Hatherine 项目 9 个里 8 个在 `tv_project_map` 里（2026-11-04 只读核过，同 §1.7 第 4 步）。
+> 09-17 写这段时 HATHERINE 在 TV 里一条都没有（那张飞书表没接进 TV 同步，接进去之后加一行 `tv-map` 即可）。现在它已接进 TV，
+> 写作台的 HATHERINE 项目 9 个里 8 个在 `tv_project_map` 里（2026-11-04 只读核过，同 §1.7 第 4 步）。
 
 ### 1.6 `010_tv_links_rls` —— 009 那三张表开 RLS（2026-09-18）
 
@@ -302,8 +302,8 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
    `JUDGE_TIMEOUT_SEC` 先不设（默认 8）。改变量不用发版（config 在进程启动时读，Railway 改变量会自动重新部署）。
 3. `curl -s $DESKCORE_URL/health | jq .config.judge` → `configured: true`。
 4. 确认要判的项目都在 `tv_project_map` 里（`python -m deskcore.cli tv-map`）：**没接 tv-map 的项目一篇都不会
-   发**（出境口径要 TV 项目号，见 §3.8），返回里是 `not_configured` + 补救命令。（09-24 写这段时 Hatherine 不在 TV 里、稿子不判；现在它已接进 TV，
-   写作台的 Hatherine 项目 9 个里 8 个映射上了，2026-11-04 只读核过；没映射的那个照旧不判。）
+   发**（出境口径要 TV 项目号，见 §3.8），返回里是 `not_configured` + 补救命令。（09-24 写这段时 HATHERINE 不在 TV 里、稿子不判；现在它已接进 TV，
+   写作台的 HATHERINE 项目 9 个里 8 个映射上了，2026-11-04 只读核过；没映射的那个照旧不判。）
 5. 端到端：随手 commit 一篇，返回里 `judge.summary` 是 `{"ok": 1}`；TV 里
    `select count(*) from truth_vault.note_feature_answers where subject_type = 'aw_version'` 从 0 变非 0。
 6. 一两周后按 `docs/deskcore.md` §3.8 那两句 SQL 从 `batch_metrics` 取分位数，重定 `JUDGE_TIMEOUT_SEC`。
@@ -654,7 +654,7 @@ select r.idx, r.best_j
 ### 1.14 `018_draft_snapshots` —— 查重时记下底稿，tv-sync 拿飞书的帖来对（2026-10-29，W-38）
 
 写手没有「存档」这一步（D-120）：稿子写完贴进飞书，写作台自己按内容对回来。可写作台的稿只在模型调了 `score_drafts`
-时才进库；没调的那几轮（10-28 途鸽一轮 10 张牌），发出去的帖只能被补录成副本——牌不销、没有改稿差异，TV 的角度台账灯
+时才进库；没调的那几轮（10-28 TUGE一轮 10 张牌），发出去的帖只能被补录成副本——牌不销、没有改稿差异，TV 的角度台账灯
 还把它算成「发了牌没写」。018 建 `draft_snapshots`：`check_drafts`（每篇必过的硬闸）每查一篇记一行，不进指纹库；
 tv-sync 对不上写作台版本的帖先拿底稿对，对上了转成真的版本（规则见 `docs/deskcore.md` §3.7「查重底稿」）。
 
@@ -747,7 +747,7 @@ select note_id, match_kind, version_id, candidates->0->>'note' from autowriter.t
 `tv_lineage`（TV 自己带的来源）正文整篇换了：不挪、只在日志里报（不改退出码），差异隔离，要人看。
 
 **外部审计 11-02 F04（2026-11-02）：只有标题一样的旧对照。** 标题档以前不看正文，生产库 124 条 `title_exact` 里 2 条是标题一样、
-正文不像的（SPX_phase1 那条 0.063、TUGE_phase1 那条 0.076，写作台那版都有完整正文；都回填进了 TV，途鸽那条的改动差异是
+正文不像的（SPX_phase1 那条 0.063、TUGE_phase1 那条 0.076，写作台那版都有完整正文；都回填进了 TV，TUGE那条的改动差异是
 2697 → 188 字）。不用单独跑什么：tv-sync 每晚把存着的包含度不到 0.30 的 `title_exact` 再核一遍（连着的那一版不是 best 了也去库里
 取），正文确实不像的走 W-34 挪对照那条路——要 `--write-tv`（cron 带着）、受 `TV_SYNC_RELINK_MAX` 上限，日志「正文核对」那行多一个
 「只有标题一样、正文不像 N」，样本行的原因是「只有标题一样、正文不像(F04), 已按内容重对」。挪完记 `ambiguous`、等人看 7 天
@@ -755,7 +755,7 @@ select note_id, match_kind, version_id, candidates->0->>'note' from autowriter.t
 记 `unmatched`——文字还在指纹库里，查重照样看得见）。部署后第一晚验收（SQL Editor）：
 
 ```sql
--- 标题档连着、包含度不到 0.30、写作台那版有正文的(只有标题的稿不算): SPX / 途鸽那两条不该再在里面; 剩下的只该是笔记正文
+-- 标题档连着、包含度不到 0.30、写作台那版有正文的(只有标题的稿不算): SPX / TUGE那两条不该再在里面; 剩下的只该是笔记正文
 -- 太短的(不到 15 个四字串, 只有标题 / 一两句) —— 那种正文没得比, 照旧认标题
 select l.tv_project_id, l.note_id, l.score from autowriter.tv_note_links l
   join autowriter.versions v on v.id = l.version_id
@@ -814,13 +814,13 @@ select count(*) from autowriter.deskcore_tv_notes('BJS_phase1', null, null, 1000
 016 之后那 14 条 unmatched 不再被读，无害。
 
 **新表那一边（BJS_phase2）** 是数据，不是迁移（本仓的 `tv_project_map` 从来不在迁移里种，一律 `tv-map add` 或 SQL Editor）：
-成人藻油的写作台项目 `89d3e7aa-ec89-4e70-b28f-89abfefcbb9d` 当补录目标；10-21 之前的成人稿写在 `efe112d3`，所以它也挂一行、
+成人藻油的写作台项目 `5ca1ab1e-0000-4000-8000-000000000009` 当补录目标；10-21 之前的成人稿写在 `5ca1ab1e-0000-4000-8000-000000000008`，所以它也挂一行、
 **不带** `--ingest-target`，只参与对照。`465c66dd` 不挂（79 篇一篇都没对上它）。TV 先接上 BJS_phase2（映射合并、`truth_vault.projects`
 有一行、首次同步），tv-sync 下一晚才有东西对。
 
 ```bash
-python -m deskcore.cli tv-map add --tv-project BJS_phase2 --project efe112d3-7736-4346-8894-db5e75904248
-python -m deskcore.cli tv-map add --tv-project BJS_phase2 --project 89d3e7aa-ec89-4e70-b28f-89abfefcbb9d --ingest-target
+python -m deskcore.cli tv-map add --tv-project BJS_phase2 --project 5ca1ab1e-0000-4000-8000-000000000008
+python -m deskcore.cli tv-map add --tv-project BJS_phase2 --project 5ca1ab1e-0000-4000-8000-000000000009 --ingest-target
 python -m deskcore.cli tv-sync --tv-project BJS_phase2 --dry-run     # 先看数: 最多 40 篇对上 efe112d3 里的原稿, 其余有正文的补录进 89d3e7aa
 ```
 
@@ -1044,12 +1044,12 @@ python -m deskcore.cli doctor        # 只读; 逐个探测缺哪个、缺了会
 
 | 项目 | project_id | owner_id | backfill 应有 |
 |---|---|---|---|
-| WTG-No.3产品直给体验型 | `e4171a1f-f66f-4f6f-84f8-ab4782e67fed` | `85f5f888…` | 385 |
-| WTG-No.1佳琦背书直给型 | `ff28bf9e-696f-499b-8273-9d1d4e847d22` | `85f5f888…` | 375 |
-| WTG-No.2佳琦关键词占位型 | `8c3d654e-bb4d-4445-9258-fec17f515d2e` | `85f5f888…` | 359 |
-| WTG-No.4贴全棉时代 | `5caa74c8-62e1-4dd2-960a-f5d269489470` | `85f5f888…` | 315 |
-| 唐小轻成分党 | `bcc3d155-201d-4920-9fde-64933a8948dc` | `b907ec9d…` | 229 |
-| RIO便利店调酒 | `b3ac2a5f-320b-49e5-9f11-15d6e517ec41` | `b907ec9d…` | 104 |
+| WTG-No.3产品直给体验型 | `5ca1ab1e-0000-4000-8000-00000000000a` | `85f5f888…` | 385 |
+| WTG-No.1某主播背书直给型 | `5ca1ab1e-0000-4000-8000-00000000000b` | `85f5f888…` | 375 |
+| WTG-No.2某主播关键词占位型 | `5ca1ab1e-0000-4000-8000-00000000000c` | `85f5f888…` | 359 |
+| WTG-No.4贴竞品P | `5ca1ab1e-0000-4000-8000-00000000000d` | `85f5f888…` | 315 |
+| TXQ成分党 | `5ca1ab1e-0000-4000-8000-00000000000e` | `b907ec9d…` | 229 |
+| RIO便利店调酒 | `5ca1ab1e-0000-4000-8000-00000000000f` | `b907ec9d…` | 104 |
 
 owner 分布（只列前 8 位：本仓公开，完整 UUID 不进仓。配 `DESKCORE_KEYS` 时 `user_id` 一律填团队身份 —— 第一行 `85f5f888…`（在用的那几个项目都归它；按项目数认会认错，表是 08-28 的数），完整值从 Railway 现有那几行抄或用 `select distinct owner_id from autowriter.projects` 查，**别新造**）：
 
@@ -1167,8 +1167,8 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 `DESKCORE_KEYS` 格式（**钥匙一人一把，`user_id` 全填团队身份那一个**，2026-11-02 D-136 起）：
 
 ```json
-{"k-ziao-xxxx": {"user_id": "<团队身份的 user_id>", "name": "ziao"},
- "k-xiaoyu-yyy": {"user_id": "<团队身份的 user_id>", "name": "小鱼"}}
+{"k-owner-xxxx": {"user_id": "<团队身份的 user_id>", "name": "owner"},
+ "k-writer-yyy": {"user_id": "<团队身份的 user_id>", "name": "示例写手"}}
 ```
 
 > **钥匙按人发，身份只有一个。**
@@ -1180,8 +1180,8 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 >   D-136 就是这么定的，不再按人分身份（08-22 定的「个人风格私有」从这天起不按人分）。
 > - **加一个写手 = 在 `DESKCORE_KEYS` 里加一行**（`user_id` 填团队身份），不建项目、不改 `owner_id`。步骤见下面「加一个写手」。
 > - ❌ 给新人一个全新 UUID：他**一个项目都打不开**，`list_projects` 回空列表、**不报错**，写手只会觉得写作台是空的。
-> - 团队身份的 UUID **不写进本仓**（公开仓）：从 Railway 上现有那几行抄，认前 8 位 `85f5f888…`。要从库里查，带上项目名：
->   `select owner_id, string_agg(name, '、') from autowriter.projects where name in ('途鸽', 'sportsix', '百健士成人藻油') group by 1 having count(*) = 3;`（三个名字都在的那一个；别的 owner 名下也有叫「途鸽」的旧项目）
+> - 团队身份的 UUID **不写进本仓**（公开仓）：从 Railway 上现有那几行抄，认前 8 位 `85f5f888…`。要从库里查，按这前 8 位：
+>   `select owner_id, count(*), string_agg(name, '、') from autowriter.projects where owner_id::text like '85f5f888%' group by 1;`（应只回一行；名下是现在在写的那几个项目）
 >   ⚠️ 别按「项目最多」认：另一个 owner 名下有 30 个旧项目，填成它 `list_projects` 不是空的、而是一堆旧项目，下面「回空列表 = 填错了」那条就不灵了。
 >
 > 口径与"改成团队共享要改哪儿"见 `docs/deskcore.md` §2.2.1。
@@ -1245,7 +1245,7 @@ EOF
 替换的瞬间就失效了，不需要额外撤销动作。
 
 ⚠️ **`name` 字段只是给人看的备注，不参与鉴权**。2026-08-27 踩过一次：一把叫
-`k-ziao-…` 的 key，`user_id` 指向的其实是同事的账号 —— 拿它写稿会把稿子记进
+`k-owner-…` 的 key，`user_id` 指向的其实是同事的账号 —— 拿它写稿会把稿子记进
 **别人**的历史库。D-136 之后判据简单了：**每一行的 `user_id` 都该是团队身份那一个**，轮换时逐行核，
 有一行不是就是配错了。
 
@@ -1466,7 +1466,7 @@ quarantine，那条笔记连正文带指标一起进不了库。`export_drafts` 
 
 ### 第 4 步 · 端到端验一轮
 
-挑一个真实项目（建议 `RIO便利店调酒` / `b3ac2a5f-320b-49e5-9f11-15d6e517ec41`，
+挑一个真实项目（建议 `RIO便利店调酒` / `5ca1ab1e-0000-4000-8000-00000000000f`，
 104 条，体量适中；owner 是 `b907ec9d…`，`DESKCORE_KEYS` 里要有这把 key），完整跑：
 
 ```
@@ -1638,7 +1638,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | 0 | ~~补齐迁移 `002`–`006`~~ | ✅ **2026-08-26 已完成**（见 §1.3）。六个全跑进生产，逐条验过；`003` 的快照表 `versions_num_backup_20260826` 还留着，确认无误后可 drop | — |
 | 1 | ~~部署 deskcore service~~ | ✅ **2026-08-26 已完成**。Railway，`/health` 每项 ok、13 个工具都在 | — |
 | 2 | ~~回填指纹~~ | ✅ **2026-08-26 已完成**（§1.5）：3,678 行 / 44 个项目。⚠️ **只覆盖 `85f5f888` 和 `afbaf84e`**——见下一行 | — |
-| 2b | ⚠️ **重新启用休眠项目之前**先回填它 | **2026-09-20 实查收窄了这一条**：9 月还在出稿的项目（途鸽 / Hatherine / sportsix / 百健士-藻油 …）指纹覆盖是 **100%**，一条不差。一条指纹都没有的是 **9 个休眠项目**、共 718 条历史稿，末次出稿在 2026-03 ~ 08-19：唐小轻成分党 356、RIO便利店调酒 119、RIO破圈 96、唐小轻直出 93、途鸽求职 29，其余四个 ≤ 10。**它们不在跑，就不构成风险**；谁要重新启用其中一个，先给那个项目 `backfill` | `doctor --project <uuid>` 的「还差」归零；且 `backfill` 返回的 `missing_embeddings` = 0。⚠️ **不能**拿全局 `count(*) > 0` 或「`empty_history_warning` 消失了」当验收——两个都会在主力项目还差几百条时报绿 |
+| 2b | ⚠️ **重新启用休眠项目之前**先回填它 | **2026-09-20 实查收窄了这一条**：9 月还在出稿的项目（TUGE / HATHERINE / SPX / BJS-藻油 …）指纹覆盖是 **100%**，一条不差。一条指纹都没有的是 **9 个休眠项目**、共 718 条历史稿，末次出稿在 2026-03 ~ 08-19：TXQ成分党 356、RIO便利店调酒 119、RIO破圈 96、TXQ直出 93、TUGE求职 29，其余四个 ≤ 10。**它们不在跑，就不构成风险**；谁要重新启用其中一个，先给那个项目 `backfill` | `doctor --project <uuid>` 的「还差」归零；且 `backfill` 返回的 `missing_embeddings` = 0。⚠️ **不能**拿全局 `count(*) > 0` 或「`empty_history_warning` 消失了」当验收——两个都会在主力项目还差几百条时报绿 |
 | 3 | 验 WorkBuddy 的鉴权头 | 不通就要换形态 | MCP 握手成功、错 key 返 401 |
 
 ### P1 · 上线后第一周
@@ -1654,7 +1654,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | ~~7c~~ | ~~打通 lineage 回程~~ ✅ 不再靠六列 | 2026-09-17 起 `tv-sync` 按内容把发出去的笔记对回写作台（`009`，§1.5、`docs/deskcore.md` §3.7），飞书表不用加列，写手也没有导出这一步。2026-11-04 只读：`tv_note_links` 3,454 行，TV `notes.source_autowriter_version_id` 非空 528 条 |
 | ~~7e~~ | ~~接上入库判定并攒样本（§1.7 ①）~~ ✅ 已接上，样本也取过 | env 早已配上：`batch_metrics`（`meta.mode='deskcore_commit'`）里第一批判出 `ok` 的在 2026-10-12，到 11-02 有 37 批（2026-11-04 只读）。10-16 J-08 拿 10-12～10-15 的样本（9 批 / 84 篇，判定段最长 4.3 秒）把判定的截止改成只拿整次回包剩下的时间，`JUDGE_TIMEOUT_SEC` 仍是默认 8（`docs/deskcore.md` §3.8）。之后照 §3.8 那几句 SQL 看 `commit` / `delivery_rules` / `judge` / `total` 的 p95 就行；`timeout` 占比高先看是不是并发不够（`JUDGE_MAX_WORKERS`），别先加截止 |
 | 7f | 覆盖面决定回写 truth-vault `DECISIONS.md` | 跨仓决策归 TV 记。本仓定的是「入库判定只挂 `commit_drafts`，补录的已发布笔记由 TV 事后抽取（docs/31 位置 ①）覆盖」（设计审查 2026-09-23 §4 #1 纠正了 D-071 的读法），写在 `docs/deskcore.md` §3.8；TV 那边要补一条引用它，并确认 ① 的抽取确实覆盖补录进来的那些项目 |
-| ~~7g~~ | ~~跑 `011` 并给 `tv_project_map` 补齐映射~~ ✅ 已跑、已补 | 2026-11-04 只读：`011` 的视图 `v_angle_outcomes` 在生产库；Hatherine 已接进 TV，写作台的 Hatherine 项目 9 个里 8 个在 `tv_project_map` 里，没映射的那个照旧不判（§1.7 第 4 步）。入库判定按 TV 项目号走出境口径，以后新接的项目没映射照样一篇都不发，`tv-map add` 补上，tv-sync 也跟着覆盖到它 |
+| ~~7g~~ | ~~跑 `011` 并给 `tv_project_map` 补齐映射~~ ✅ 已跑、已补 | 2026-11-04 只读：`011` 的视图 `v_angle_outcomes` 在生产库；HATHERINE 已接进 TV，写作台的 HATHERINE 项目 9 个里 8 个在 `tv_project_map` 里，没映射的那个照旧不判（§1.7 第 4 步）。入库判定按 TV 项目号走出境口径，以后新接的项目没映射照样一篇都不发，`tv-map add` 补上，tv-sync 也跟着覆盖到它 |
 | 7h | W-31 部署后看头几场存档（2026-10-27，纯代码、不用迁移） | `score_drafts` 现在把「带了 key、台账却对不上」单独数（`unknown_angle_keys` / `used_angle_keys`，`batch_metrics.counters` 同名），key 对不上的再按 `meta.angle_key_mismatch[].problem` 分 `unknown`（编的）/ `other_project`（别的项目的牌）/ `not_in_ledger`（台账没写进去）/ `used`，模型传回的臂对不上服务端发的时以服务端为准（`meta.flywheel_arm_reported` 记传回的那个；部署重启后核对不了的另标 `meta.flywheel_arm_unverified`，分析对照组时剔掉），被拒的按原因记进 `meta.rejected_by` / `rejected_signals` / `rejected_scope` / `empty_body_fields`。看：① 有 key 对不上的批次，之后同一场的批次 `unknown_angle_keys` 回到 0（写手那边的 AI 看到回包改了）；② TV 夜跑角度台账判据 A 不再因为 key 对不上点名整轮；③ 全拒（written 0）的批次 `rejected_by` 有值；④ `not_in_ledger` 多起来就去查发牌那一步 `record_draw` 的失败日志，不是写手的问题。SQL 在 `docs/deskcore.md` §3.12。`archive_pending.angle_key_mismatch` 记在进程内存里，部署重启后清空，属正常 |
 | ~~7i~~ | ~~回流闸 v1：负责人跑 `020`，看三晚的结论分布，再打开读的一方（2026-11-12）~~ ✅ **2026-11-23 关掉**：负责人 11-13 跑了 `020`；11-13～11-15 三晚的分布对得上，11-16 aw#163 把 `RETURN_GATE_ENFORCE_DEFAULT` 改成 `"1"`，写作台读的一方默认开，紧急关是 `RETURN_GATE_ENFORCE=0`（§1.16）。11-23 只读：3,830 行对照行行有结论（判于 11-13～11-22）。TV 馆员那个开关看 TV 那边。右边是当时的说明，保留作背景 | 结论从跑完 `020` 的当晚起每晚记；读的一方（working 标题、起量帖参照、兄弟项目的标题）在 `config.RETURN_GATE_ENFORCE` 后面，代码默认关。三晚的分布和预期对得上（§1.16 里那句 SQL 和范围）就提一行 PR 把 `RETURN_GATE_ENFORCE_DEFAULT` 改成 `"1"`，TV 馆员的开关同时开。没跑 `020` 之前、开关没开之前，简报和发牌同今天一字不差 |
 
@@ -1670,7 +1670,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | 13 | `projects` 加 `UNIQUE (owner_id, lower(btrim(name)))` | `create_project` 的撞名保护是**应用层 check-then-insert**，两次并发调用会各自查空、各自建成。判据（大小写与首尾空格都不算差异）已经和这个索引对齐，加索引就是把它下推给数据库——与 `docs/deskcore.md` §2.3-D「并发正确性交给数据库」同一口径。**做之前要先处理存量可能已有的重名行**，所以单独一次迁移。现网并发建项目的概率极低，不阻塞 |
 | 14 | `store.recent_angle_keys` 也走 `_paged` | 它读 `angle_ledger` 仍是裸 `.execute()`，同 COR-005/006/008 那一族的静默截断。台账被钳短的后果是**已经用过的角度组合会被当成没用过再抽一次**，跨批次去重悄悄退化。现网台账还很小，等它长起来之前做掉 |
 | 15 | `/health` 回显注入封顶 | **纯便利, 不是唯一手段** —— `open_project` 的返回里已经有 `counts.soft_rules_cap_per_scope`(`deskcore/core.py:330`, 直接取自 `MAX_INJECTED_MEMORIES_PER_SCOPE`), 拿一把 key 和一个 project_id 就能确认线上生效值。放进 `/health` 的好处是**不需要 key、不需要 project_id**, 改完 env 立刻能验。(初稿把这条写成「线上无法验证」—— 错的, codex review 指出, 已改) |
-| ~~16~~ | ~~`memories.embedding` 回填~~ | ✅ **2026-08-28 两个入口都就位**：① MCP 工具 `reembed_my_rules` —— 写手/运维在 WorkBuddy 里一句话触发, 一次 50 条, 只补调用者自己名下的, `remaining` 归零为止；② CLI `python -m deskcore.cli reembed-rules --user <uuid>`。⚠️ **只管存量, 不是给「新规则没向量」兜底** —— 新规则本来就有向量：`db.upsert_memory` 在写入时就算(`db.py:1748`)。缺向量的 174 条来自：① 2026-08-28 用**裸 SQL** 灌的 66 条技艺库种子(绕过了 upsert_memory, 见 §4.5)；② 更早那批建于这段代码之前、或当时没配 GOOGLE_API_KEY 的。按人分布：623346512 → 111 条、1796631194 → 44 条、tangziao1997 → 18 条、738443677 → 1 条(无孤儿行)。`my_rules` 的 counts 里会显示「缺向量：N」提醒。
+| ~~16~~ | ~~`memories.embedding` 回填~~ | ✅ **2026-08-28 两个入口都就位**：① MCP 工具 `reembed_my_rules` —— 写手/运维在 WorkBuddy 里一句话触发, 一次 50 条, 只补调用者自己名下的, `remaining` 归零为止；② CLI `python -m deskcore.cli reembed-rules --user <uuid>`。⚠️ **只管存量, 不是给「新规则没向量」兜底** —— 新规则本来就有向量：`db.upsert_memory` 在写入时就算(`db.py:1748`)。缺向量的 174 条来自：① 2026-08-28 用**裸 SQL** 灌的 66 条技艺库种子(绕过了 upsert_memory, 见 §4.5)；② 更早那批建于这段代码之前、或当时没配 GOOGLE_API_KEY 的。按人分布：写手A → 111 条、写手B → 44 条、owner → 18 条、写手C → 1 条(无孤儿行)。`my_rules` 的 counts 里会显示「缺向量：N」提醒。
 **2026-09-20 复查：这一条实际只剩 1 条。** 现在全库缺向量的有 196 行，但其中 **195 行是 `memory_type='session'`**（`scope='project'`，最新一条停在 2026-08-19）——而所有召回路径都带 `memory_type.is.null,memory_type.eq.rule` 这道过滤（`store.py` 四处 + `db.py:1983`），**session 记忆从来不参与语义召回，缺不缺向量都一样**。真正缺向量的规则只有 **1 条**（global / confirmed / soft，2026-03-11 建的）。上面那个「174 条」把 session 一起算了进去，照着它去回填是在修一个不存在的问题 |
 | 17 | 发牌按结果加权 | `v_angle_outcomes`（`011`）让「哪些坐标出了爆文」查得出来，但 `draw_angles` 仍均匀随机。触发条件：闸二有了验证过的特征、且每个主维度取值下已对上笔记的样本够分出高低；保留 15% 纯随机（D-065 续），只筛「写不出」、不筛「不够爆」（docs/31 位置 ④） |
 | 18 | 入库判定出影子期 | 闸二之后把「落在历史最低 20%」「平台题库硬命中」标成 `revise`，**仍然不拦**（docs/31 §5.1）；到那时再定修改单要不要回给写手（现在刻意不回，见 `docs/deskcore.md` §3.8） |
@@ -1707,16 +1707,16 @@ B 档没有直接设成 `confirmed`，是因为每条都带一票保留意见—
 
 | 人 | 种子 | 其中生效 | 其中试用 | 她原有 | global 合计 |
 |---|---|---|---|---|---|
-| 623346512（圈圈） | 31 | 9 | 22 | 18 | 49 |
-| 1796631194（佳怡） | 22 | 8 | 14 | 0 | 22 |
-| tangziao1997 | 13 | 7 | 6 | 1 | 14 |
+| 写手A（策略） | 31 | 9 | 22 | 18 | 49 |
+| 写手B（执行） | 22 | 8 | 14 | 0 | 22 |
+| owner | 13 | 7 | 6 | 1 | 14 |
 
 另有 2 簇的记录人是 `other`（匹配不上花名册），**没写**。
 
 ### 4.5.1 灌之前必须先调 cap —— 差点造成的一次事故
 
 `db._rank_memories_for_injection` 对 **7 天内新建的规则一律优先**，然后砍到
-`MAX_INJECTED_MEMORIES_PER_SCOPE`。圈圈有 18 条自己设了几个月的 global 规则，
+`MAX_INJECTED_MEMORIES_PER_SCOPE`。策略（写手A）有 18 条自己设了几个月的 global 规则，
 cap 当时是 12：
 
 | 灌入量 | 她的旧规则还剩几条进简报 |
@@ -1929,7 +1929,7 @@ httpx 默认）。跨源时这一跳是独立的失败路径：预检是针对 `
 
 ### 5.8 新品牌根本进不来，而任何一份文档都没写（2026-08-27，已修）
 
-团队第一次真用起来就撞上了。要给六个新品（sportsix / 西屋 / 雷诺考特 / 百健士藻油 / 岸深冲牙器 / 途鸽）开项目，模型如实回答：
+团队第一次真用起来就撞上了。要给六个新品（SPX / XIWU / LNKT / BJS藻油 / ANSHEN / TUGE）开项目，模型如实回答：
 
 > 这六个我这边都建不了——不是没努力，是 deskcore 这套工具里压根没有「新建项目」这个动作。
 
