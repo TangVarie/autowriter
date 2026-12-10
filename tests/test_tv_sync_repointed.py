@@ -534,6 +534,40 @@ def test_a_dry_night_does_not_fill_lag_on_a_selected_link_so_apply_still_finds_i
     assert D._link(c2, "n1")["lag_days"] is not None
 
 
+def _saved_after_publication(c, vid, days=5):
+    """把 ``vid`` 那一版的保存时间挪到发布之后(_note 默认 T0+2 发布): lag 算出来是负的, 是发了以后抄回来的那版。"""
+    for v in c.rows["versions"]:
+        if v["id"] == vid:
+            v["created_at"] = T._iso(days)
+    for it in c.rows["items"]:
+        for v in it.get("versions") or ():
+            if v["id"] == vid:
+                v["created_at"] = T._iso(days)
+
+
+@pytest.mark.parametrize("mode", [None, "dry"])
+def test_a_held_link_still_counts_its_lag_when_deciding_whether_to_write_an_edit_diff(mode):
+    """dry 那晚挑出来、没定下来的不往库里补 lag(见上一条), 但算差异时照样按现在算出的 lag 判(codex review on aw#197):
+    连着的那版是发布之后才存的(lag < 0), 不该当「人在发布前改了什么」写一条差异 —— 和不开的晚上一样。"""
+    rows = {}
+    for m in (mode, None):
+        c, notes = _content_fixture()
+        D._link(c, "n1").update(lag_days=None, synced_to_tv_at=None)
+        notes[0].update(source_autowriter_version_id=None, source_autowriter_item_id=None)
+        _saved_after_publication(c, "v2")
+        core.tv_sync(c, TV, recheck_repointed=m) if m else core.tv_sync(c, TV)
+        rows[m] = (D._diff(c, "n1"), dict(D._link(c, "n1")))
+    diff, link = rows[mode]
+    # 固件头一晚按 lag 2 写过一条差异; 这晚算出 lag < 0, 要降回旧口径(diff_rev 0), 不能按当前口径留着 / 重写
+    assert diff is None or int(diff.get("diff_rev") or 0) < tvlink.DIFF_REV, "发布之后才存的那版不算差异"
+    key = lambda d: None if d is None else (d.get("version_id"), int(d.get("diff_rev") or 0))
+    assert key(rows[mode][0]) == key(rows[None][0]), "和不开的晚上一样"
+    if mode == "dry":
+        assert link["lag_days"] is None and link["updated_at"] == OLD_UPD, "没定下来的照旧不往库里补 lag"
+    else:
+        assert link["lag_days"] is not None and link["lag_days"] < 0
+
+
 def test_an_apply_night_fills_lag_on_a_link_it_rechecked_and_kept():
     """apply 重对过、还对回原来那版(定了不挪)的: 照常补 lag, 补了以后就不再挑它。"""
     notes = [T._note("n1", "秋招投了六十份简历没回音", T.BODY_A)]

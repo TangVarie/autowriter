@@ -14288,17 +14288,18 @@ def _tv_edit_diffs(client, tv_project_id: str, links: list[dict], existing: dict
     # W-38 复审(10-29): lag 以前按 UTC 日期减, 而 TV 的 publish_time 是北京那天的 0 点 —— 北京当天写、当天发的记成了 −1
     # (当成发了之后才存的, 不算差异、不算接住)。tvlink.lag_days 改成北京日历日之后, 存着 < 0、按现在的算法 ≥ 0 的也改回来;
     # 别的(差一天但同号的)不动, 判据只看正负。
+    # 改指重对还没定下来的(hold_lag, 见 tv_sync): 这晚不往库里补(补了推 updated_at, 明晚挑不出来), 但照样按算出的 lag
+    # 判算不算差异、降不降 —— 不然 lag 空着, _diffable 当「不知道、放行」, 发布后才存的那版就写进差异(codex review on aw#197)
     lag_fill: dict[str, int] = {}
     for nid, l in current.items():
-        if nid in hold_lag:
-            continue                                # 改指重对还没定下来的(见 tv_sync): 这晚不补
         stored = l.get("lag_days")
         if (stored is None or stored < 0) and l.get("version_id") and l.get("match_kind") in _TV_BACKFILL_KINDS:
             n, v = notes_by_id.get(nid), known.get(str(l["version_id"]))
             lag = tvlink.lag_days(n, v) if n is not None and v is not None else None
             if lag is not None and (stored is None or lag >= 0):
-                lag_fill[nid] = lag
                 current[nid] = dict(l, lag_days=lag)
+                if nid not in hold_lag:
+                    lag_fill[nid] = lag
     # 要(重)算的: 还没有差异行、口径过时、或差异行记的那版和现在的对照不是同一版(重对之后那晚写差异失败了)
     stale = {nid for nid, d in diffed.items()
              if d["rev"] < tvlink.DIFF_REV or (nid in current and current[nid].get("version_id")
