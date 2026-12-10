@@ -18,7 +18,7 @@
      只读这个项目自己的稿子和它们的答案(owner 别的项目的稿子再多也不读、不占行数上限); 读的次数和规则条数无关; 只读;
   5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名;
   6. 12-09 自查留下的五条疑点: 真跑 check_rules(假 Jev 照 write=true 落账本), 页面数的和 check_rules 自己数的对得上;
-     疑点 2(check_rules 没等到回包、Jev 照样落了账本)对不上, 页面分不出来, 那一条记成已知没修(xfail, 等 owner 定)。
+     疑点 2(check_rules 没等到回包、Jev 后来照样判完落了账本)页面照账本数, 同后台补查(当它查过了、不再查)。
 规则原文、题目、稿子、编号全是合成的。
 """
 from __future__ import annotations
@@ -813,11 +813,10 @@ def test_doubt1_a_draft_check_rules_finished_counts_as_checked_for_a_rule_whose_
     assert uses(lone)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "页面上不列的题判出来了, 也算那一篇查完了"
 
 
-def test_doubt2_known_gap_a_draft_check_rules_timed_out_on_is_counted_as_held_from_the_ledger(monkeypatch):
-    """疑点 2(成立, 没修, 等 owner 定): check_rules 没等到回包(到点、或回包丢了), 那一篇记「没判完」、不说守住 —— 它手上
-    没有答案。Jev 照 write=true 把这一篇的答案落了账本, 页面照账本数, 全守住就算守住: 和 check_rules 那一次说的对不上。
-    账本行里没有那一次按没按时回来(store.rule_answers_for_versions 读的那几列), 要分得出得另记一样东西(写库), 这一步不做。
-    前面几句是 check_rules 那边的事实, 照常断言; 只有最后页面那一句是已知对不上(xfail): 哪天修好了它照常通过, 不用改这里。"""
+def test_doubt2_a_draft_check_rules_timed_out_on_is_counted_from_the_ledger_like_the_sweep(monkeypatch):
+    """疑点 2(12-10 定成照账本数): check_rules 没等到回包(到点、或回包丢了), 那一次记「没判完」、不说守住 —— 它手上
+    没有答案。Jev 照 write=true 把这一篇判完、答案落了账本: 那一篇确实判完了, 后台补查也当它查过了、不会再查。页面照账本数
+    (判出来了算查了, 全守住算守住); 不照账本数的话这一篇哪儿都不算进去, 查了几篇又少数(同疑点 1)。"""
     db = client([R_A], compiles=[stored(R_A, RES_A)], versions=[version(1, 1, "2026-11-20T00:00:00+00:00")])
     sent = _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT, reply_lost=True)
     out = core.check_rules(db, PROJ, [vid(1)], user_id=ME)
@@ -826,10 +825,7 @@ def test_doubt2_known_gap_a_draft_check_rules_timed_out_on_is_counted_as_held_fr
     assert "都守住了" not in out["next_step"], "check_rules 那一次没拿到答案, 不说守住"
     assert {r["question_id"] for r in db.rows["truth_vault.note_feature_answers"]} == {QA1, QA2}, "账本照样落了"
     assert store.versions_with_answers(db, [vid(1)], run_tag="shadow-rules") == {vid(1)}, "补查当它查过了"
-    got = uses(db)[R_A["content"]]["check"]
-    if got == {"checked": 1, "held": 1}:
-        pytest.xfail("疑点 2 已知没修: check_rules 说没判完的那一篇, 页面照账本算守住了(账本里分不出来)")
-    assert got == {"checked": 1, "held": 0}, "check_rules 那一次没说守住, 页面也不该算守住"
+    assert uses(db)[R_A["content"]]["check"] == {"checked": 1, "held": 1}, "Jev 判完了、全守住: 照账本算查了、守住了"
 
 
 R_MUTED = rule(51, "规则停：编好了题后来停了", muted_until="2099-01-05T00:00:00+00:00")
