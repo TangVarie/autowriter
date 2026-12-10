@@ -775,7 +775,7 @@ select l.note_id, l.match_kind, l.version_id, l.candidates->0->>'note' note, d.d
 （「改指」，D-173 第 1 条：同一次 UPDATE 同时改了 `publish_url` 和 `account_id`，链接去掉首尾空白之后前后都不空、不一样），
 `note_id` 不变。改指之前配上的对照是按旧帖的文字配的，平时的同步重对不了：补录的（`ingested`）是终态，字没变的按内容的对照每晚只记
 `already_linked`。12-01 生产库只读数：这样的对照 12 条，和 D-173 第 7 条记的一样（补录的 10 条：HATHERINE 3、SPX 1、TUGE 4、
-XIWU_phase2 2；按内容的 2 条：SPX `body_exact` 1、TUGE `title_exact` 1）。途鸽那条 `title_exact` 的 `updated_at` 晚于改指 5 个多小时，
+XIWU_phase2 2；按内容的 2 条：SPX `body_exact` 1、TUGE `title_exact` 1）。TUGE 那条 `title_exact` 的 `updated_at` 晚于改指 5 个多小时，
 但那不是重对：那一晚补 lag 那一步（`store.tv_links_set_lag`，只改 `lag_days`，也推 `updated_at`）写的，回填标记
 `synced_to_tv_at` 还早于改指 1,000 多小时（tv-sync 每次重写对照都会把它清空、当晚回填时再标），所以照样挑。
 

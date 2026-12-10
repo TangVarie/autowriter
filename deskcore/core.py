@@ -14048,7 +14048,7 @@ def _repoint_selection(client, existing: dict, notes_by_id: dict) -> dict:
     """这个 TV 项目里要重对的对照: 有版本、是按内容的四种或补录的、不是人定的、这晚读到了笔记, 而且这篇最后一次改指
     (tvlink.repoint_times)之后对照没重写过: 对照最后一次写(updated_at)早于改指; 或者是按内容的、回填标记(synced_to_tv_at)
     早于改指 —— 补 lag 那一步(store.tv_links_set_lag)只改 lag_days 也推 updated_at, 不重对; tv_sync 每次重写对照都把
-    synced_to_tv_at 清空、cron 的 --write-tv 当晚再标成「现在」, 所以它早于改指就是改指之后没重写过(12-01 途鸽那条 title_exact
+    synced_to_tv_at 清空、cron 的 --write-tv 当晚再标成「现在」, 所以它早于改指就是改指之后没重写过(12-01 TUGE 那条 title_exact
     就是这样: 改指之后 5 个多小时补了 lag, updated_at 晚于改指, synced_to_tv_at 早 1,000 多小时)。补录的不回填、也不补 lag,
     只看 updated_at。回 ``{"selected": frozenset, "by_synced": frozenset, "error": str | None}``(by_synced: 只靠回填标记
     挑出来的, updated_at 不早于改指 —— 挪对照那一步不先把它们标成没回填, 见 tv_sync 撤回那段); audit_log 或对照的 updated_at

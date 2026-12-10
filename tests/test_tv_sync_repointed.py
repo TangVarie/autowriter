@@ -444,7 +444,7 @@ def test_an_unknown_mode_is_refused():
 # ── 审稿那一轮补的(12-01): 挡住写错的那几道闸, 每条都有一个变异只有它抓得到 ──────────────────────────────────────
 
 def test_a_lag_fill_after_the_repoint_does_not_hide_a_content_link():
-    """补 lag(store.tv_links_set_lag)只改 lag_days 也推 updated_at, 不重对。12-01 途鸽那条 title_exact 就是这样: 改指之后
+    """补 lag(store.tv_links_set_lag)只改 lag_days 也推 updated_at, 不重对。12-01 TUGE 那条 title_exact 就是这样: 改指之后
     5 个多小时补了 lag, 光看 updated_at 就挑不出来了。回填标记 synced_to_tv_at 还早于改指 = 改指之后没重写过, 照样挑。"""
     c, notes = _content_fixture()
     D._link(c, "n1")["lag_days"] = None
