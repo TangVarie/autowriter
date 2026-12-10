@@ -59,7 +59,7 @@ def test_the_whole_protocol_end_to_end(env):
     assert r["up_to_date"] is None and r["protocol"]
 
     # ── 1. 建项目 → 打开 ────────────────────────────────────────────────
-    r = call("create_project", name="e2e-途鸽-D9", brand="途鸽")
+    r = call("create_project", name="e2e-TUGE-D9", brand="TUGE")
     assert r["created"] is True
     pid = r["project_id"]
     brief = call("open_project", project_id=pid)
@@ -99,12 +99,12 @@ def test_the_whole_protocol_end_to_end(env):
     r = call("ingest_published", project_id=pid, drafts=published, dry_run=True)
     assert r["to_write"] == 2 and r["skipped_already_committed"] == 1 and r["minted"] == 0
     assert len(fake.rows["draft_fingerprints"]) == 3, "dry-run 不写"
-    r = call("ingest_published", project_id=pid, drafts=published, source="途鸽-9月.xlsx")
+    r = call("ingest_published", project_id=pid, drafts=published, source="TUGE-9月.xlsx")
     assert (r["minted"], r["fingerprinted"], r["skipped_already_committed"]) == (2, 2, 1), r
     assert len(fake.rows["draft_fingerprints"]) == 5
     assert r["batch_id"] != batch_id
     prov = next(b for b in fake.rows["batches"] if b["id"] == r["batch_id"])["params"]
-    assert prov["source"] == "ingest" and prov["file"] == "途鸽-9月.xlsx"
+    assert prov["source"] == "ingest" and prov["file"] == "TUGE-9月.xlsx"
     r = call("ingest_published", project_id=pid, drafts=published)
     assert r["minted"] == 0 and r["skipped_already_fingerprinted"] == 2, "重复调不翻倍"
     assert len(fake.rows["draft_fingerprints"]) == 5
@@ -124,7 +124,7 @@ def test_the_whole_protocol_end_to_end(env):
     h = client.get("/health").json()
     pipe = h["config"]["pipeline"]
     assert pipe["ok"] is True and pipe["drawn"] == 3 and pipe["consumed"] == 3, pipe
-    assert "projects" not in pipe and "e2e-途鸽-D9" not in client.get("/health").text, \
+    assert "projects" not in pipe and "e2e-TUGE-D9" not in client.get("/health").text, \
         "/health 不鉴权, 项目名单不许出现在里面"
     assert "pipeline" not in h or h["ok"] == (h["config"]["supabase"]["ok"]
                                              and h["config"]["vendored_vocab"]["ok"]

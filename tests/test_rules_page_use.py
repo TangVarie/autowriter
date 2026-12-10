@@ -7,7 +7,8 @@
      硬约束每批都带; 试用的「现在不生效」, 停着的只说到期之前的批次不带; 页面顶上说一次「按这批写什么还会再筛一道, 这里没算」
      (还说清筛了会怎样: 不相干的拿掉、挤不进去的可能补上、打法定了方向的分到另一截); 「生效中」那句说明不再说每次都带着;
   2. 近 30 天(北京日)查了几篇、守住几篇: 读 TV 账本里 check_rules 写下的规则题答案; 一篇改过几版的按判出了结果的最新一版算
-     (一道题都没判出来的那一版不算查过, 同 check_rules 的「没判完」); 拿不准的算查了、不算守住; 查了但一篇都没守住的写 0;
+     (Jev 一道题都没判出来的那一版不算查过, 同 check_rules 的「没判完」; 那一版判完了、只是这条的题没判出来的算查了、不算守住);
+     拿不准的算查了、不算守住; 查了但一篇都没守住的写 0;
      30 天以前的、别的项目的、原文改过之前那些题的答案不算; 同一题有几行时最后判的那一行算, 不看抽取器的名字怎么排;
      规则题只是这条的一部分(另有代码查的、编译时没全装进题、有只问评论的题)时守住几篇后面说只算了哪部分;
      代码查的(编出来的 code、人手设的 check)、只问评论 / 话题的、查不了的、还没编出题的、编不了的、撤了代码检查的、编出来
@@ -15,7 +16,9 @@
   3. 一共被记过几次: memories.frequency;
   4. 读挂了、慢了只有受影响的那几项写「这次没读到」, 页面照出(过路由也是 200), 不等过截止(路由从请求开始算的那个);
      只读这个项目自己的稿子和它们的答案(owner 别的项目的稿子再多也不读、不占行数上限); 读的次数和规则条数无关; 只读;
-  5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名。
+  5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名;
+  6. 12-09 自查留下的五条疑点: 真跑 check_rules(假 Jev 照 write=true 落账本), 页面数的和 check_rules 自己数的对得上;
+     疑点 2(check_rules 没等到回包、Jev 后来照样判完落了账本)页面照账本数, 同后台补查(当它查过了、不再查)。
 规则原文、题目、稿子、编号全是合成的。
 """
 from __future__ import annotations
@@ -25,11 +28,13 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import requests
 
 import config
 from deskcore import core, rulecompile, store, viewpage
 from tests.fakes import FakeClient
-from tests.test_rule_compile import Q_BODY, Q_COMMENT, Q_COMMENT_2, _questions_result, code_result, jev_sha, mid, stored
+from tests.test_rule_compile import (Q_BODY, Q_COMMENT, Q_COMMENT_2, _questions_result, _Resp, code_result, jev_sha, mid,
+                                     stored)
 from tests.test_rules_page import GOOD, _rules_token, db, http, linked  # noqa: F401 — 路由那几个夹具
 from tests.test_viewpage import _Doc
 
@@ -271,7 +276,8 @@ ANSWERS = [
     ans(5, QA1, "否", at="2026-11-02T00:00:00+00:00"), ans(5, QA2, "否", at="2026-11-02T00:00:00+00:00"),  # 30 天以前
     ans(6, QA1, "否", at=EDGE), ans(6, QA2, "否", at=EDGE),                      # 正好北京 11-10 零点: 算
     ans(7, QA1, "否", at=(SINCE - timedelta(seconds=1)).isoformat()),            # 差一秒: 不算
-    # 规则乙(pass_if 是): 第 1 篇没守住; 第 2 篇两版都只有没判出来的答案, 不算查过
+    # 规则乙(pass_if 是): 第 1 篇没守住; 第 2 篇两版上规则甲的题判出来了(check_rules 那两版查完了), 规则乙的题没判出来:
+    # 按改过的那一版算查了、不算守住
     ans(1, QB, "否"), ans(2, QB, None, None, reason="evidence_not_found"), ans(3, QB, None, None, reason="missing"),
     # 规则庚: 改字之前那几道题的答案, 不算现在这条
     ans(1, Q_OLD, "否"),
@@ -289,7 +295,7 @@ def checks_client(**kw) -> FakeClient:
 def test_checked_and_held_come_from_the_rule_question_answers():
     got = {c: u["check"] for c, u in uses(checks_client()).items()}
     assert got[R_A["content"]] == {"checked": 4, "held": 3}, "第 1、2(改过的那版)、5 篇守住, 第 3 篇拿不准"
-    assert got[R_B["content"]] == {"checked": 1, "held": 0}, "查了、一篇都没守住: 写 0; 一道都没判出来的那篇不算查过"
+    assert got[R_B["content"]] == {"checked": 2, "held": 0}, "查了、一篇都没守住: 写 0; 那篇查完了、这条没判出来的算查了"
     assert got[R_GLOBAL["content"]] == {"checked": 1, "held": 1}, "通用规则只数这个项目的稿子"
     assert got[R_QUIET["content"]] == {"checked": 0, "held": 0}, "接了查稿、这一个月真没查过: 0 是真的 0"
     assert got[R_CODE["content"]] == got[R_HAND["content"]] == {"none": "code"}
@@ -301,7 +307,7 @@ def test_checked_and_held_come_from_the_rule_question_answers():
 def test_the_counts_in_words():
     db = checks_client()
     assert use_line(db, R_A["content"]) == "下一批会带上; 近 30 天查了 4 篇、守住 3 篇; 一共被记过 1 次"
-    assert use_line(db, R_B["content"]) == "下一批会带上; 近 30 天查了 1 篇、守住 0 篇; 一共被记过 1 次"
+    assert use_line(db, R_B["content"]) == "下一批会带上; 近 30 天查了 2 篇、守住 0 篇; 一共被记过 1 次"
     assert use_line(db, R_GLOBAL["content"]) == "下一批会带上; 近 30 天查了 1 篇、守住 1 篇; 一共被记过 3 次"
     assert use_line(db, R_CODE["content"]).endswith("; 这条查不到(代码查的, 不留每条的结果); 一共被记过 1 次")
     assert "这条查不到(代码查的, 不留每条的结果)" in use_line(db, R_HAND["content"])
@@ -745,3 +751,187 @@ def test_sent_questions_drop_the_comment_only_ones_like_check_rules_does():
     assert rulecompile.sent_questions(res) == {res["questions"][1]["qid"]: "否"}
     assert rulecompile.sent_questions(_questions_result(mid(1), "0" * 12, Q_COMMENT, Q_COMMENT_2)) == {}
     assert rulecompile.sent_questions(None) == {} and rulecompile.sent_questions({"verdict": "code"}) == {}
+
+
+# ── 5. 和 check_rules 自己数的对得上(12-09 自查留下的五条疑点) ─────────────────────────────────────────
+# 能真跑的地方真跑 check_rules: 假 Jev 回 /judge_draft, 同时照 write=true 把这次发来的每道题在同一个假库的账本里落一行(同 Jev:
+# 判不出来的那一行 answer 是 NULL、带 invalid_reason; 回包里没有的题记 missing), 再看页面数的和 check_rules 回包说的对不对得上。
+
+def _jev_writes_the_ledger(db, monkeypatch, reply, *, reply_lost: bool = False) -> list[str]:
+    """``reply(版本 id, 题号)`` → 回包里这道题的答案(None: 回包里没有这道题)。``reply_lost``: 账本先落好, 回包没等到
+    (抛 ReadTimeout, judge_client 记 timeout, 同 check_rules 到点没等到; 不真睡, 不留还在跑的线程)。回: 发过 /judge_draft
+    的版本 id。"""
+    sent: list[str] = []
+
+    def post(url, *, json=None, **_kw):
+        assert url.endswith("/judge_draft") and json["write"] is True and json["run_tag"] == "shadow-rules"
+        v, detail = json["subject_id"], {}
+        sent.append(v)
+        for q in json["project_bank"]["questions"]:
+            item = reply(v, q["id"])
+            if item is not None:
+                detail[q["id"]] = item
+            bad = (item or {}).get("invalid_reason") or (None if item else "missing")
+            db.rows["truth_vault.note_feature_answers"].append({
+                "subject_type": json["subject_type"], "subject_id": v, "question_id": q["id"], "question_version": 1,
+                "bank_version": json["project_bank"]["bank_version"], "bank_sha256": "0" * 8, "extractor": "jev:example",
+                "run_tag": json["run_tag"], "answer": None if bad else item.get("answer"), "evidence": None,
+                "prob": None if bad else item.get("p"), "invalid_reason": bad, "extracted_at": NOW.isoformat()})
+        if reply_lost:
+            raise requests.ReadTimeout("synthetic: the ledger rows are written, the reply never comes back")
+        return _Resp(200, {"subject_id": v, "passed": True, "plan": [], "detail": {"desk_rules": detail},
+                           "written": len(json["project_bank"]["questions"]), "write_error": None})
+    monkeypatch.setattr(requests, "post", post)
+    return sent
+
+
+KEPT = {"answer": "否", "p": 0.92, "ambiguous": False}                    # 这几道题 pass_if 都是「否」
+
+
+def test_doubt1_a_draft_check_rules_finished_counts_as_checked_for_a_rule_whose_question_was_not_judged(monkeypatch):
+    """疑点 1(复审用真的 check_rules 复现过): 同一次 /judge_draft 里别的规则的题判出来了, 只有这条的题没判出来(线上最多的
+    是 evidence_not_found)。check_rules 那一篇算查完了(不是「没判完」), 这条记「没判出来」、不说守住 —— 页面原来整篇跳过,
+    这条的「查了几篇」少数了。Jev 一道都没判出来的那一篇(check_rules 的「没判完」)照旧不算查过。"""
+    db = client([R_A, R_QUIET], compiles=[stored(R_A, RES_A), stored(R_QUIET, RES_QUIET)],
+                versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 2, "2026-11-21T00:00:00+00:00")])
+    quiet = RES_QUIET["questions"][0]["qid"]
+    _jev_writes_the_ledger(db, monkeypatch, lambda v, q: (
+        None if v == vid(2) else
+        {"answer": "是", "p": 0.88, "ambiguous": False, "evidence": None, "invalid_reason": "evidence_not_found"}
+        if q == quiet else KEPT))
+    out = core.check_rules(db, PROJ, [vid(1), vid(2)], user_id=ME)
+    one, two = out["versions"]
+    assert one["judge_status"] == "ok" and one["counts"]["unjudged"] == 1, "第 1 篇查完了, 这条那道题没判出来"
+    assert two["judge_status"] == "not_judged" and out["summary"]["not_finished"] == 1, "第 2 篇一道都没判出来"
+    got = uses(db)
+    assert got[R_A["content"]]["check"] == {"checked": 1, "held": 1}
+    assert got[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "查了(那一篇查完了), 没判出来不算守住"
+    assert "拿不准的、没判出来的算查了、不算守住" in words(db), "页面顶上那句说明也说了"
+    # 那一版上判出来的只有页面上不列的题(改字之前的旧题; 删掉的规则、别人的个人规则也一样): 同一次 /judge_draft, check_rules
+    # 那一篇照样算查完了, 这条照样是查了、没守住
+    lone = _one(R_QUIET, RES_QUIET, [ans(1, Q_OLD, "否"), ans(1, quiet, None, None, reason="evidence_not_found")])
+    assert uses(lone)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "页面上不列的题判出来了, 也算那一篇查完了"
+    # 判没判完只看落这条答案的那一次(Jev 一次写账本的行 extracted_at 一样): 同一版以前那一次(改字之前的旧题)判出来的,
+    # 不算后来那一次判完了 —— 后来那一次这条的题全没判出来, check_rules 那一次是「没判完」(Codex 复审)
+    stale = _one(R_QUIET, RES_QUIET, [ans(1, Q_OLD, "否", at="2026-11-20T01:00:00+00:00"),
+                                     ans(1, quiet, None, None, reason="evidence_not_found", at="2026-11-25T00:00:00+00:00")])
+    assert uses(stale)[R_QUIET["content"]]["check"] == {"checked": 0, "held": 0}, "以前那一次判出来的不算这一次判完了"
+    # 同一篇: 新那一版只有以前那一次的旧答案判出来了、这一次全没判出来 → 不算; 退回去数判完了的旧那一版(守住)
+    back = _one(R_QUIET, RES_QUIET,
+                [ans(1, quiet, "否", at="2026-11-20T01:00:00+00:00"),
+                 ans(2, Q_OLD, "否", at="2026-11-21T01:00:00+00:00"),
+                 ans(2, quiet, None, None, reason="evidence_not_found", at="2026-11-25T00:00:00+00:00")],
+                versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 1, "2026-11-21T00:00:00+00:00")])
+    assert uses(back)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 1}, "退回判完了的那一版"
+    # 同一题后来再写一次, extracted_at 跟着改成后来那一次的(Jev upsert 同一主键): 这条停着时重查过新那一版, 别的题判出来
+    # 的那几行改成了更晚的时间, 只有这条没判出来的那一行还是原来那一次的。原来那一次是判完了的(查了、不算守住), 不因为
+    # 别的行被重写就当没判完、退回旧那一版说守住了(复核)
+    restamped = _one(R_QUIET, RES_QUIET,
+                     [ans(1, quiet, "否", at="2026-11-20T01:00:00+00:00"),
+                      ans(2, quiet, None, None, reason="evidence_not_found", at="2026-11-22T00:00:00+00:00"),
+                      ans(2, Q_OLD, "否", at="2026-11-26T00:00:00+00:00")],
+                     versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 1, "2026-11-21T00:00:00+00:00")])
+    assert uses(restamped)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "更晚重写的行也算那一次判完了"
+
+
+def test_doubt2_a_draft_check_rules_timed_out_on_is_counted_from_the_ledger_like_the_sweep(monkeypatch):
+    """疑点 2(12-10 定成照账本数): check_rules 没等到回包(到点、或回包丢了), 那一次记「没判完」、不说守住 —— 它手上
+    没有答案。Jev 照 write=true 把这一篇判完、答案落了账本: 那一篇确实判完了, 后台补查也当它查过了、不会再查。页面照账本数
+    (判出来了算查了, 全守住算守住); 不照账本数的话这一篇哪儿都不算进去, 查了几篇又少数(同疑点 1)。"""
+    db = client([R_A], compiles=[stored(R_A, RES_A)], versions=[version(1, 1, "2026-11-20T00:00:00+00:00")])
+    sent = _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT, reply_lost=True)
+    out = core.check_rules(db, PROJ, [vid(1)], user_id=ME)
+    (one,) = out["versions"]
+    assert sent == [vid(1)] and one["judge_status"] == "timeout" and out["summary"]["not_finished"] == 1
+    assert "都守住了" not in out["next_step"], "check_rules 那一次没拿到答案, 不说守住"
+    assert {r["question_id"] for r in db.rows["truth_vault.note_feature_answers"]} == {QA1, QA2}, "账本照样落了"
+    assert store.versions_with_answers(db, [vid(1)], run_tag="shadow-rules") == {vid(1)}, "补查当它查过了"
+    assert uses(db)[R_A["content"]]["check"] == {"checked": 1, "held": 1}, "Jev 判完了、全守住: 照账本算查了、守住了"
+
+
+R_MUTED = rule(51, "规则停：编好了题后来停了", muted_until="2099-01-05T00:00:00+00:00")
+R_RETIRED = rule(52, "规则退：编好了题后来退回试用", status="candidate")
+R_MUTED_USED = rule(53, "规则停用前：这个月前半段还在用", muted_until="2099-01-05T00:00:00+00:00")
+
+
+def test_doubt3_a_rule_compiled_while_active_and_now_off_says_it_is_not_sent(monkeypatch):
+    """疑点 3: 停着的、退回试用的规则, 编译结果还在(生效时编的)。check_rules 不问它们(池子里没有), 页面原来照数, 写成
+    「近 30 天查了 0 篇」—— 查不到的不写 0, 改写「这条查不到(现在不生效, 不送去查)」。这个月生效那几天真查过的照数
+    (那是 check_rules 当时数的), 不藏。"""
+    rules_ = [R_A, R_MUTED, R_RETIRED, R_MUTED_USED]
+    res = {r["id"]: _questions_result(r["id"], _sha(r), Q_BODY) for r in rules_[1:]}
+    db = client(rules_, compiles=[stored(R_A, RES_A), *(stored(r, res[r["id"]]) for r in rules_[1:])],
+                versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 2, "2026-11-21T00:00:00+00:00")],
+                answers=[ans(1, res[R_MUTED_USED["id"]]["questions"][0]["qid"], "否")])    # 停之前查过的那一篇
+    _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT)
+    out = core.check_rules(db, PROJ, [vid(2)], user_id=ME)
+    sent = {r["question_id"] for r in db.rows["truth_vault.note_feature_answers"] if r["subject_id"] == vid(2)}
+    assert out["versions"][0]["judge_status"] == "ok" and sent == {QA1, QA2}, "check_rules 只问生效的那条"
+    got = uses(db)
+    assert got[R_A["content"]]["check"] == {"checked": 1, "held": 1}
+    assert got[R_MUTED["content"]]["check"] == got[R_RETIRED["content"]]["check"] == {"none": "inactive"}
+    assert got[R_MUTED_USED["content"]]["check"] == {"checked": 1, "held": 1}, "停之前查过的照数"
+    for r in (R_MUTED, R_RETIRED):
+        assert "这条查不到(现在不生效, 不送去查)" in use_line(db, r["content"]) and "查了 0 篇" not in use_line(db, r["content"])
+
+
+R_MIXED_CODE = rule(54, "规则混：标题不用示例禁词, 正文不写虚构的示例宣称")
+R_HAND_Q = rule(55, "规则手：正文不用人设禁词, 也不写虚构的示例宣称", rule_kind="forbidden_word",
+                rule_payload={"words": ["人设禁词"], "where": ["body"]})
+R_MIXED_ALL = rule(58, "规则全：标题不用示例禁词, 正文不写虚构的示例宣称, 评论里带上示例牌")
+
+
+def test_doubt4_a_project_not_wired_to_checking_still_has_the_code_part_checked(monkeypatch):
+    """疑点 4: 项目没接查稿(没有带 TV 项目号的对照行)时, check_rules 一道规则题都不发, 编出来的代码检查照跑(人手设的
+    check 存档时 score_drafts 照查)。题 + 能跑的代码的那条, 页面原来写「这个项目没接查稿」, 像是什么都没查它; 也不能写成只有
+    代码查的那条的「代码查的」(题那部分没人查): 写「代码查的那部分照查、不留每条的结果, 别的部分这个项目没接查稿」。另有一部分
+    本来就不查的(partial = both)也一样。只有题的那条照旧是「没接查稿」; 编过题、现在停着的同没编过的那条写「现在不生效」。"""
+    code = {"kind": "forbidden_word", "words": ["示例禁词"], "where": ["title"]}
+    res_mixed = {**_questions_result(R_MIXED_CODE["id"], _sha(R_MIXED_CODE), Q_BODY), "code": code}
+    res_all = {**_questions_result(R_MIXED_ALL["id"], _sha(R_MIXED_ALL), Q_COMMENT, Q_BODY), "code": code}
+    res_hand = _questions_result(R_HAND_Q["id"], _sha(R_HAND_Q), Q_BODY)
+    assert core._rule_check_plan(R_MIXED_ALL, res_all)["partial"] == "both"
+    db = client([R_A, R_MIXED_CODE, R_MIXED_ALL, R_HAND_Q, R_MUTED], maps=False,
+                compiles=[stored(R_A, RES_A), stored(R_MIXED_CODE, res_mixed), stored(R_MIXED_ALL, res_all),
+                          stored(R_HAND_Q, res_hand),
+                          stored(R_MUTED, _questions_result(R_MUTED["id"], _sha(R_MUTED), Q_BODY))],
+                versions=[{**version(1, 1, "2026-11-20T00:00:00+00:00"), "title": "示例禁词也在这个标题里"}])
+    sent = _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT)
+    out = core.check_rules(db, PROJ, [vid(1)], user_id=ME)
+    (one,) = out["versions"]
+    assert sent == [] and one["judge_status"] == "not_configured"
+    assert {e["rule_id"] for e in one["violations"]} == {R_MIXED_CODE["id"], R_MIXED_ALL["id"]}, "代码那部分照查"
+    got = uses(db)
+    for r in (R_MIXED_CODE, R_MIXED_ALL, R_HAND_Q):
+        assert got[r["content"]]["check"] == {"none": "code_part"}, r["content"]
+        assert use_line(db, r["content"]) == ("下一批会带上; 这条查不到(代码查的那部分照查、不留每条的结果, 别的部分这个项目"
+                                              "没接查稿); 一共被记过 1 次"), r["content"]
+    assert got[R_A["content"]]["check"] == {"none": "not_connected"}
+    assert got[R_MUTED["content"]]["check"] == {"none": "inactive"}
+
+
+R_CMT_BAD_Q = rule(56, "规则坏题：标题不超过 20 字, 评论里带上示例牌")
+R_CMT_BAD_CODE = rule(57, "规则坏码：标题不用空着的禁词, 评论里带上示例牌")
+
+
+def test_doubt5_a_broken_title_or_body_part_is_not_called_comments_only(monkeypatch):
+    """疑点 5: 一道只问评论的题(不发) + 标题 / 正文那部分坏了(题的形状不对; 编出来的代码 rulecheck 不收)。check_rules 把
+    前一条数进「缓存题目形状不对」(questions_unchecked)、不数进 code_unavailable, 后一条数进 code_refused —— 不是只看
+    评论或话题。页面原来写「只看评论或话题」, 改写「编出来的检查用不了」。"""
+    bad_q = _questions_result(R_CMT_BAD_Q["id"], _sha(R_CMT_BAD_Q), Q_COMMENT, Q_TITLE)
+    bad_q["questions"][1] = {**bad_q["questions"][1], "pass_if": "也许"}
+    bad_code = {**_questions_result(R_CMT_BAD_CODE["id"], _sha(R_CMT_BAD_CODE), Q_COMMENT),
+                "code": {"kind": "forbidden_word", "words": [], "where": ["title"]}}
+    db = client([R_A, R_CMT_BAD_Q, R_CMT_BAD_CODE], compiles=[stored(R_A, RES_A), stored(R_CMT_BAD_Q, bad_q),
+                                                             stored(R_CMT_BAD_CODE, bad_code)],
+                versions=[version(1, 1, "2026-11-20T00:00:00+00:00")])
+    _jev_writes_the_ledger(db, monkeypatch, lambda v, q: KEPT)
+    out = core.check_rules(db, PROJ, [vid(1)], user_id=ME)
+    assert out["rules"]["questions_unchecked_rules"] == [R_CMT_BAD_Q["id"]] and out["rules"]["code_refused"] == 1
+    assert out["rules"].get("code_unavailable") == 1, "只有坏码那条的题全是问评论的"
+    got = uses(db)
+    assert got[R_CMT_BAD_Q["content"]]["check"] == got[R_CMT_BAD_CODE["content"]]["check"] == {"none": "broken"}
+    assert "这条查不到(编出来的检查用不了, 现在没查)" in use_line(db, R_CMT_BAD_Q["content"])
+    assert uses(client([R_COMMENT], compiles=[stored(R_COMMENT, _questions_result(
+        R_COMMENT["id"], _sha(R_COMMENT), Q_COMMENT, Q_COMMENT_2))]))[R_COMMENT["content"]]["check"] == \
+        {"none": "comments"}, "题全是问评论的、别的什么都没有的照旧是「只看评论或话题」"

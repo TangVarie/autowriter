@@ -145,7 +145,7 @@ def test_the_catch_up_sweep_leaves_no_tool_call_row_and_no_metrics_row(log, inli
     收数的字典还装着)。补查调的 check_rules 这里换成会往调用留痕里记数的录音机 —— 记的数进不了任何一行。"""
     seen: list[dict] = []
 
-    def recording_check_rules(client, project_id, version_ids, *, user_id=None, tactic=""):
+    def recording_check_rules(client, project_id, version_ids, *, user_id=None, team_id=None, tactic=""):
         seen.append({"version_ids": list(version_ids), "collecting": calllog.active()})
         calllog.note(swept=len(version_ids), post8="deadbeef")
         return {"status": "checked", "versions": [{"version_id": v, "judge_status": "ok"} for v in version_ids],

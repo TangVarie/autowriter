@@ -1,6 +1,6 @@
 """angle cards v2 §2.2 / §2.3 / §4 / §6 item 3: deskcore/priors.py(先验、缓存、外部参考池)和 priors_backtest.py(回测闸)。
 
-数据全是合成的。西屋的金标准用例按 spec §2.2 算例里的生产聚合数(问句 3/137、非问句 8/66, 上一期 8/101 vs 1/142,
+数据全是合成的。XIWU的金标准用例按 spec §2.2 算例里的生产聚合数(问句 3/137、非问句 8/66, 上一期 8/101 vs 1/142,
 近 60 天 144 问句 / 70 非问句)造行, 没有一条真标题、真笔记 id。
 """
 
@@ -55,7 +55,7 @@ def note(pid, *, age_days, fmt="提问求助", lever="共鸣释放", arcs=("健�
 
 
 def xiwu_fixture(*, with_brand=True):
-    """西屋两期(spec §2.2 的算例口径): 本期有评论数, 上一期只有 tier。全是同一种内容形式(算例没有按形式拆)。"""
+    """XIWU两期(spec §2.2 的算例口径): 本期有评论数, 上一期只有 tier。全是同一种内容形式(算例没有按形式拆)。"""
     rows, answers = [], {}
 
     def add(r, ans=None):
@@ -104,7 +104,7 @@ def xiwu_profile(*, with_brand=True):
     return priors.compose(gt, proj, None, project_id="desk-xiwu", now=NOW), gt, proj
 
 
-# ── §2.2 金标准: 西屋 P(疑问句) ─────────────────────────────────────────────
+# ── §2.2 金标准: XIWU P(疑问句) ─────────────────────────────────────────────
 
 def test_xiwu_golden_question_share_is_060():
     prof, gt, _ = xiwu_profile()
@@ -461,13 +461,13 @@ def test_external_category_mirrors_the_tv_brand_table():
         "戒烟": ("力克雷", "nicorette"), "鼻炎": ("雷诺考特",), "运动补给": ("sportsix",),
         "术后营养": ("大象集团", "nucare"), "求职留学": ("途鸽", "路觅"),
         "家居家电": ("西屋",), "个护": ("hatherine",), "藻油": ("百健士",)}
-    assert priors.external_category({"brand": "西屋", "name": "西屋911gt"}) == "家居家电"
+    assert priors.external_category({"brand": "西屋", "name": "XIWU型号B"}) == "家居家电"
     assert priors.external_category({"brand": "", "name": "Hatherine痘痘贴"}) == "个护"
-    assert priors.external_category({"brand": "百健士", "name": "百健士成人藻油"}) == "藻油"
+    assert priors.external_category({"brand": "百健士", "name": "BJS成人藻油"}) == "藻油"
     assert priors.external_category({"brand": "SportSix", "name": "x"}) == "运动补给"
     assert priors.external_category({"brand": "", "name": "途鸽留学 11 月"}) == "求职留学"
-    assert priors.external_category({"brand": "路觅", "name": "路觅-澳洲申诉"}) == "求职留学"   # 12-01 owner 定(TV D-189 补)
-    assert "路觅" in priors.registered_brands(), "求职留学的外部帖点到路觅的不当参考(多半是我们自己铺的)"
+    assert priors.external_category({"brand": "路觅", "name": "LUMI-澳洲申诉"}) == "求职留学"   # 12-01 owner 定(TV D-189 补)
+    assert "路觅" in priors.registered_brands(), "求职留学的外部帖点到LUMI的不当参考(多半是我们自己铺的)"
     assert priors.external_category({"brand": "某家电", "name": "x"}) is None
     assert priors.external_category(None) is None
     assert "sportsix" in priors.registered_brands()

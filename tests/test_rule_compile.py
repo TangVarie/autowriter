@@ -671,7 +671,7 @@ def test_activating_or_retargeting_a_rule_starts_compiling_immediately(monkeypat
         rule["muted_until"] = "2999-01-01T00:00:00+00:00"
     client = make_client([rule])
     core.set_rule_state(client, rule["id"], action, direction=direction, user_id=ME)
-    assert kicks == [(PROJ, {"reason": "set_rule_state", "bypass_cooldown": True})]
+    assert kicks == [(PROJ, {"reason": "set_rule_state", "bypass_cooldown": True, "user_id": ME, "team_id": ME})]
 
 
 def test_worker_survives_a_crashing_compile(monkeypatch, blocking_compile):

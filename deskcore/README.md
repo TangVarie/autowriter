@@ -45,7 +45,7 @@
 | 经验卡是可选工具，模型 95% 的对话不调（2026-09-01~16：71 批成稿、3 次借阅），通道 2 一直黑着 | `open_project` 随简报自动借（`lessons` / `lessons_status`），借阅不再取决于模型想不想多调一个工具；三种失败结局各记一条 WARN |
 | 借阅失败和"这次没匹配"长得一模一样，用不上经验也没人知道 | `borrow_lessons` 回 `status`：`borrowed` / `empty` / `not_configured` / `timeout` / `error` 五种结局分开，带耗时 |
 | `open_project` 等 15 秒先交简报、叫模型补借一次；补借却等满 60 秒（客户端约 22 秒就断），还向馆员再发一次选卡 | `borrow_lessons` 最多等 18 秒（`BORROW_LESSONS_WAIT_SEC`），`open_project` 起的那次选卡还在跑就等它、不发第二次；到点回一句「卡还在选，照常写，不用再调」（`docs/deskcore.md` §3.26） |
-| 模型跳过 `check_drafts` 直接 `commit_drafts`，同题重写的稿子整批进库（途鸽 09-10 四个标题各入库两次，两两 Jaccard 只有 0.33） | **入库自带闸**：`commit_drafts` 先跑和 `check_drafts` 同一套判定（标题语义、开头、四字串、本批内互比），判 reject 的不进 RPC；没带 `angle_key` 的数出来（`unattributed`），台账销不了账的角度下一批会再被抽到 |
+| 模型跳过 `check_drafts` 直接 `commit_drafts`，同题重写的稿子整批进库（TUGE 09-10 四个标题各入库两次，两两 Jaccard 只有 0.33） | **入库自带闸**：`commit_drafts` 先跑和 `check_drafts` 同一套判定（标题语义、开头、四字串、本批内互比），判 reject 的不进 RPC；没带 `angle_key` 的数出来（`unattributed`），台账销不了账的角度下一批会再被抽到 |
 | 协议让 `commit_drafts` 等「用户确认定稿」再调，运营拿了稿子就走，近一周 214 个角度只有 20 条走到入库；改稿时新稿又撞上自己旧版的指纹 | 协议改成**交付即入库**（待审，不代表定稿；定稿与否由飞书 → TV 的 `tv-sync` 对照回来），改稿用 `replaces_version_id` 原地升版：先摘旧指纹再过闸，成功同一个 item 加一版，被拒或异常把指纹放回（2026-09-18） |
 | 09-11 起 78% 的角度发出去了、稿子没入库，指纹库不知道它们，下一批查重看不见——而 `/health` 一直 ok | `doctor` 和 `/health` 的 `config.pipeline` 报近 7 天「发了角度没入库」的比例，超过 50% 标红（不进顶层 `ok`：那是流程在漏，不是服务坏了） |
 | 已经发出去、没走 commit 的稿子永远补不回指纹库 | 工具 `ingest_published`（运营在 WorkBuddy 里把表粘给模型，≤ 50 条一次，重复调安全）或 `python -m deskcore.cli ingest --xlsx 飞书表` 从导出格式或「标题/正文」两列读回来，建身份（出处记在 `batches.params`，**不碰** `items.external_source`——那列是 TV 同步的标记）+ 写指纹，**不过闸**——已发生的事实拦它没有意义 |
@@ -84,7 +84,7 @@ deskcore/
 ├── cli.py          本地 adapter, 含【不连库不联网】的 selftest
 ├── vendor/         从 truth-vault 原样复制的词表 + sha256(见 vendor/README.md)
 ├── requirements.txt 相对主 lockfile 的增量依赖: fastapi / uvicorn / mcp
-└── railway.json    Railway service 配置(startCommand / healthcheckPath=/health)
+                   (Railway 设置不在仓里: 在 Railway 服务设置里改, 抄本 docs/railway-service-settings.json)
 ```
 
 > ⚠️ 这里的 `app.py` 是 deskcore 的 FastAPI 服务，**不是**仓库根目录那个 Streamlit 工作台的 `app.py`。同名，两回事。

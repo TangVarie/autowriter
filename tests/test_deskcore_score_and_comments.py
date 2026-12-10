@@ -20,10 +20,10 @@ from deskcore import core, tools, tvlink
 from tests.test_deskcore_commit_judge import ME, OTHER_PROJ, PROJ, _client
 from tests.test_deskcore_judge_tools import _Resp, wired  # noqa: F401 — fixture
 
-LINK = "https://www.xiaohongshu.com/explore/690873f30000000007030eb7?xsec_token=abc&xsource=pc"
+LINK = "https://www.xiaohongshu.com/explore/690873f30000000000000007?xsec_token=abc&xsource=pc"
 NOTE = {"note_id": "TUGE_phase1_recA", "project_id": "TUGE_phase1", "title": "秋招投了六十份简历",
         "body": "投到第六十份的时候我开始怀疑是不是邮箱坏了。" * 3, "raw_content": "",
-        "publish_url": "https://www.xiaohongshu.com/explore/690873f30000000007030eb7?xsec_token=zzz",
+        "publish_url": "https://www.xiaohongshu.com/explore/690873f30000000000000007?xsec_token=zzz",
         "publish_time": "2026-10-10T08:00:00", "comments_count": 2, "tier": "爆"}
 
 
@@ -110,11 +110,11 @@ def test_result_shape_always_has_the_plan_fields():
 # ── 3. 发布链接 → 键 ───────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("url, key", [
-    (LINK, "xhs:690873f30000000007030eb7"),
-    ("https://www.xiaohongshu.com/discovery/item/690873F30000000007030EB7", "xhs:690873f30000000007030eb7"),
-    ("http://xhslink.com/o/A7x75NfzArL", "xhslink:A7x75NfzArL"),
-    ("78 【标题】 http://xhslink.cn/A7x75NfzArL 复制后打开", "xhslink:A7x75NfzArL"),
-    ("https://v.douyin.com/_1SZJuxIEqU/", "dy:_1SZJuxIEqU"),
+    (LINK, "xhs:690873f30000000000000007"),
+    ("https://www.xiaohongshu.com/discovery/item/690873F30000000000000007", "xhs:690873f30000000000000007"),
+    ("http://xhslink.com/o/ExAmPlE2Abc", "xhslink:ExAmPlE2Abc"),
+    ("78 【标题】 http://xhslink.cn/ExAmPlE2Abc 复制后打开", "xhslink:ExAmPlE2Abc"),
+    ("https://v.douyin.com/_ExAmPlE3Ab/", "dy:_ExAmPlE3Ab"),
     ("https://www.douyin.com/video/7412345678901234567", "dyv:7412345678901234567"),
     ("http://t.cn/A6abcd", "tcn:A6abcd"),
 ])
@@ -143,7 +143,7 @@ def _tv_client(*, notes=None, comments=None, rules=None, **kw):
          "content": "那后来怎么改的", "parent_comment_id": None, "is_pinned": False}])
     c.rows["memories"] = list(rules if rules is not None else [
         {"id": "m1", "project_id": PROJ, "scope": "project", "status": "confirmed", "severity": "soft",
-         "content": "评论区：提到途鸽时不用代称", "memory_type": "rule", "created_at": "2026-10-01"},
+         "content": "评论区：提到TUGE时不用代称", "memory_type": "rule", "created_at": "2026-10-01"},
         {"id": "m2", "project_id": PROJ, "scope": "project", "status": "confirmed", "severity": "hard",
          "content": "不能承诺包过", "memory_type": "rule", "created_at": "2026-10-01"},
         {"id": "m3", "project_id": PROJ, "scope": "project", "status": "confirmed", "severity": "soft",
@@ -158,7 +158,7 @@ def test_a_link_brings_back_the_post_its_comments_rules_and_slots():
     assert out["post"]["title"] == NOTE["title"] and out["post"]["body"] == NOTE["body"]
     assert [x["text"] for x in out["existing_comments"]] == ["那后来怎么改的", "可以看看简历第一行"], "按评论顺序"
     assert out["existing_comments"][1]["is_reply"] is True
-    assert out["comment_rules"] == ["评论区：提到途鸽时不用代称"]
+    assert out["comment_rules"] == ["评论区：提到TUGE时不用代称"]
     assert out["hard_rules"] == ["不能承诺包过"], "合规硬约束对评论一样管用; 正文偏好不带"
     assert [s["id"] for s in out["slots"]] == ["q1", "q2", "exp", "reply"]
     slots = {s["id"]: s for s in out["slots"]}
@@ -286,8 +286,8 @@ def test_comment_brand_limit_is_optional_and_explicit_limits_are_forwarded(wired
     calls, reply = wired
     reply["fn"] = lambda m, u, kw: _Resp(200, dict(THREAD_OK))
     monkeypatch.setattr(core, "sb", lambda: _tv_client())
-    tools.score_comments([{"slot": "q1", "text": "途鸽的简历课有这一部分吗"},
-                          {"slot": "reply", "text": "途鸽这部分可以分开了解"}], link=LINK, _user_id=ME, **kwargs)
+    tools.score_comments([{"slot": "q1", "text": "TUGE的简历课有这一部分吗"},
+                          {"slot": "reply", "text": "TUGE这部分可以分开了解"}], link=LINK, _user_id=ME, **kwargs)
     (_m, _url, _h, body, _t), = calls
     assert body["max_named"] == expected, "不传不加配额, 显式的 0 和整数仍交给 Jev 检查"
     assert all(c["slot"]["may_name_brand"] for c in body["comments"])
@@ -384,8 +384,8 @@ def test_a_tv_note_without_body_asks_for_the_text():
 
 
 def test_hostnames_are_case_insensitive_but_ids_keep_their_case():
-    assert tvlink.link_key("HTTPS://WWW.XIAOHONGSHU.COM/explore/690873F30000000007030EB7")[0] == \
-        "xhs:690873f30000000007030eb7"
+    assert tvlink.link_key("HTTPS://WWW.XIAOHONGSHU.COM/explore/690873F30000000000000007")[0] == \
+        "xhs:690873f30000000000000007"
     assert tvlink.link_key("http://XHSLINK.COM/o/AbCdEf")[0] == "xhslink:AbCdEf"
 
 
@@ -465,7 +465,7 @@ THIRD_PROJ = "cccccccc-0000-0000-0000-000000000003"
 def _two_direction_client(link_to=None):
     c = _tv_client(maps=[{"tv_project_id": "TUGE_phase1", "project_id": PROJ, "ingest_target": True},
                          {"tv_project_id": "TUGE_phase1", "project_id": THIRD_PROJ, "ingest_target": False}])
-    c.rows["projects"].append({"id": THIRD_PROJ, "name": "途鸽·留学方向", "brand": "途鸽", "owner_id": ME,
+    c.rows["projects"].append({"id": THIRD_PROJ, "name": "TUGE·留学方向", "brand": "TUGE", "owner_id": ME,
                                "calibration_notes": "", "tactics": "[]", "custom_roles": []})
     if link_to:
         c.rows["tv_note_links"] = [{"note_id": NOTE["note_id"], "tv_project_id": "TUGE_phase1",
@@ -500,12 +500,12 @@ FOURTH_PROJ = "dddddddd-0000-0000-0000-000000000004"
 
 
 def _archived_siblings_client(*, home_archived=False):
-    """途鸽的形状: 本家(补录目标) + 两个早就归档的方向, 都归调用者。"""
+    """TUGE的形状: 本家(补录目标) + 两个早就归档的方向, 都归调用者。"""
     c = _tv_client(maps=[{"tv_project_id": "TUGE_phase1", "project_id": PROJ, "ingest_target": True},
                          {"tv_project_id": "TUGE_phase1", "project_id": THIRD_PROJ, "ingest_target": False},
                          {"tv_project_id": "TUGE_phase1", "project_id": FOURTH_PROJ, "ingest_target": False}])
-    for pid, name in ((THIRD_PROJ, "途鸽D-1"), (FOURTH_PROJ, "途鸽D-2")):
-        c.rows["projects"].append({"id": pid, "name": name, "brand": "途鸽", "owner_id": ME, "calibration_notes": "",
+    for pid, name in ((THIRD_PROJ, "TUGE D-1"), (FOURTH_PROJ, "TUGE D-2")):
+        c.rows["projects"].append({"id": pid, "name": name, "brand": "TUGE", "owner_id": ME, "calibration_notes": "",
                                    "tactics": "[]", "custom_roles": [], "default_params": ARCHIVED_PARAMS})
     if home_archived:
         next(p for p in c.rows["projects"] if p["id"] == PROJ)["default_params"] = ARCHIVED_PARAMS
@@ -537,7 +537,7 @@ def _two_tables_client(*, home_archived=False, link=None):
         {"tv_project_id": "BJS_phase2", "project_id": PROJ, "ingest_target": True},
         {"tv_project_id": "BJS_phase2", "project_id": THIRD_PROJ, "ingest_target": False},
         {"tv_project_id": "BJS_phase1", "project_id": THIRD_PROJ, "ingest_target": True}])
-    c.rows["projects"].append({"id": THIRD_PROJ, "name": "儿童藻油", "brand": "百健士", "owner_id": ME,
+    c.rows["projects"].append({"id": THIRD_PROJ, "name": "儿童藻油", "brand": "BJS", "owner_id": ME,
                                "calibration_notes": "", "tactics": "[]", "custom_roles": []})
     if home_archived:
         next(p for p in c.rows["projects"] if p["id"] == PROJ)["default_params"] = ARCHIVED_PARAMS
@@ -574,7 +574,7 @@ def test_the_night_link_still_wins():
 # ── 挪表之后同一条链接两行: 已删的那行让位给活的那行(2026-10-26, I-22) ─────────────────────────────
 # 运营把成人藻油从 BJS_phase1 的飞书表挪去新表(TV 记为 BJS_phase2): 旧行进 truth_vault.v_notes_vanished, 新行同链接、
 # 同发布时间(两张表同一套列)。排序只剩 note_id, BJS_phase1_… 排在前面 —— 不让位的话写手给成人项目也会 403。
-ADULT_LINK = "https://www.xiaohongshu.com/explore/6900aaaa0000000007030eb7"
+ADULT_LINK = "https://www.xiaohongshu.com/explore/6a5b4c3d2e1f0a9b8c7d6e5f"
 CHILD_TV, ADULT_TV = "BJS_phase1", "BJS_phase2"
 
 
@@ -585,7 +585,7 @@ def _moved_client(*, twin=True, maps=None):
     c = _tv_client(notes=notes, comments=[], maps=maps if maps is not None else [
         {"tv_project_id": CHILD_TV, "project_id": THIRD_PROJ, "ingest_target": False},
         {"tv_project_id": ADULT_TV, "project_id": PROJ, "ingest_target": True}])
-    c.rows["projects"].append({"id": THIRD_PROJ, "name": "儿童藻油", "brand": "百健士", "owner_id": ME,
+    c.rows["projects"].append({"id": THIRD_PROJ, "name": "儿童藻油", "brand": "BJS", "owner_id": ME,
                                "calibration_notes": "", "tactics": "[]", "custom_roles": []})
     c._tv.rows["v_notes_vanished"] = [{"note_id": old["note_id"], "project_id": CHILD_TV}]
     return c
@@ -661,7 +661,7 @@ def test_score_comments_says_when_the_post_is_an_old_row(wired):
 
 # ── 评论的写法底线(2026-11-03): 句号、方言语气词、像要联系方式的 v / vx / 加微, 代码查, 所有项目都管 ──────────────
 @pytest.mark.parametrize("text, expect", [
-    ("双非投出去回音比之前多些，v。", ["句号", "「v」"]),          # 11-03 途鸽那批原样
+    ("双非投出去回音比之前多些，v。", ["句号", "「v」"]),          # 11-03 TUGE那批原样
     ("同款28岁英硕，有啥方法伐？", ["「伐」"]),
     ("澳硕计算机回去好进吗，伐", ["「伐」"]),
     ("侬晓得伐", ["「侬」「伐」"]),
@@ -683,10 +683,10 @@ def test_style_issues_are_found(text, expect):
 
 
 @pytest.mark.parametrize("text", [
-    "V计划和途鸽哪个好", "步伐太快了", "砍伐", "我也是...", "涨了3.5个点", "问下 HC 多不多", "vlog做得好",
+    "V计划和TUGE哪个好", "步伐太快了", "砍伐", "我也是...", "涨了3.5个点", "问下 HC 多不多", "vlog做得好",
     "阿拉伯语专业能投吗", "真滴有用吗", "简历第一行写的什么呀", "",
     "还需要额外添加微量元素吗", "这个会不会影响老师的威信", "增加微调的空间",   # codex review on aw#143: 常用词不算
-    "迪卡侬那款也行", "吴侬软语", "阿拉巴马", "阿拉比卡豆", "Liquid I.V.好喝吗",   # 复审 aw#143: 品牌 / 地名 / 缩写不算
+    "卡侬那款也行", "吴侬软语", "阿拉巴马", "阿拉比卡豆", "Liquid I.V.好喝吗",   # 复审 aw#143: 品牌 / 地名 / 缩写不算
 ])
 def test_style_leaves_ordinary_text_alone(text):
     assert core.comment_style_issues(text) == []

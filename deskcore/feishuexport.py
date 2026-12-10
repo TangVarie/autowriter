@@ -369,7 +369,7 @@ def _uuid(value) -> str | None:
 
 def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: str | None = None,
                      version_ids: list[str] | None = None, dry_run: bool = False, by: str = "",
-                     at: str | None = None) -> dict:
+                     at: str | None = None, team_id: str | None = None) -> dict:
     """把这个项目里存过档的几版稿子导进它的飞书表: 一版一行, 正文列写交付稿的笔记那一格, 六个 lineage 列写稿件 ID。
 
     ``batch_id``: 导这一批里每篇现在的那一版; ``version_ids``: 只导点名的这几版(两个都给时以点名的为准, 不再按 batch_id 筛:
@@ -377,7 +377,7 @@ def export_to_feishu(client, project_id: str, *, user_id: str | None, batch_id: 
     读表、算要建几行, 什么都不写(不建列、不建行、不记台账)。``by`` / ``at``: 台账里记的调用者备注名和时刻(UTC ISO),
     工具层传进来; ``by`` 同时是「撰稿人」那一格写的名字(表里没有这一列就先建一列文本列再写; 这一列不是文本、是正文列、
     钥匙没有备注名时不写, §3.49)。归属校验不过照抛; 之后的失败都回 ``{"ok": false, "status", "message", …}``, 不抛。"""
-    project = core.assert_project_access(client, project_id, user_id=user_id)
+    project = core.assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
     target = None
     want_batch = want_versions = None

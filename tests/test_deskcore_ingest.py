@@ -118,7 +118,7 @@ PROJ = "aaaaaaaa-0000-0000-0000-000000000001"
 
 def _client(owner=ME) -> FakeClient:
     return FakeClient(rows={"projects": [
-        {"id": PROJ, "name": "途鸽", "brand": "途鸽", "owner_id": owner,
+        {"id": PROJ, "name": "TUGE", "brand": "TUGE", "owner_id": owner,
          "calibration_notes": "", "tactics": "[]", "custom_roles": []}]})
 
 
@@ -133,7 +133,7 @@ def test_ingest_mints_identity_with_provenance_and_writes_fingerprints():
         {"title": "发出去的一", "body": "第一篇的正文, 已经在小红书上了。" * 5},
         {"title": "发出去的二", "body": "第二篇的正文, 也已经发了。" * 5},
         {"title": "", "body": ""},                    # 空行, 不写
-    ], user_id=ME, source="途鸽-9月.xlsx")
+    ], user_id=ME, source="TUGE-9月.xlsx")
     assert (out["received"], out["to_write"], out["minted"], out["fingerprinted"]) == (3, 2, 2, 2)
     assert out["identity_error"] is None and out["batch_id"]
 
@@ -150,7 +150,7 @@ def test_ingest_mints_identity_with_provenance_and_writes_fingerprints():
     assert all(f["angle_key"] is None for f in fps)
     assert all(f["opening_hash"] and f["ngram_hashes"] for f in fps)
     # client_mark(2026-11-17, deskcore/clientmark.py): 直接调 core, 没有 HTTP 调用方也不是 CLI → unknown
-    assert c.rows["batches"][0]["params"] == {"source": "ingest", "file": "途鸽-9月.xlsx",
+    assert c.rows["batches"][0]["params"] == {"source": "ingest", "file": "TUGE-9月.xlsx",
                                               "client_mark": {"app": "unknown", "basis": "none"}}, \
         "出处记在 batch 上, 以后分得清这批不是写作台当场写的"
 
@@ -270,7 +270,7 @@ def test_fingerprint_write_failure_is_reported_not_raised(monkeypatch):
 
 
 def test_large_ingest_embeds_and_writes_fingerprints_in_chunks(monkeypatch):
-    """真数据 dry-run: sportsix 一次要补 461 条。embed_content 单次最多 100 条,
+    """真数据 dry-run: SPX 一次要补 461 条。embed_content 单次最多 100 条,
     几百行指纹一个请求体会顶到网关上限 —— 必须分批, 且分批之后计数仍是总数。"""
     c = _client()
     calls = {"embed": [], "write": []}

@@ -217,7 +217,7 @@ def _fixed_verdict(monkeypatch, rows):
     for r in rows:
         verdict["summary"][r["status"]] += 1
     monkeypatch.setattr(core, "check_drafts",
-                        lambda client, pid, ds, *, user_id=None, record_snapshot=False: verdict)
+                        lambda client, pid, ds, *, user_id=None, team_id=None, record_snapshot=False: verdict)
     monkeypatch.setattr(core, "sb", lambda: None)
     return verdict
 

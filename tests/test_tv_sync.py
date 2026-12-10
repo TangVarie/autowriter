@@ -30,7 +30,7 @@ def _iso(days):
 
 def _client(notes, *, with_target=True, links=None):
     c = FakeClient(rows={
-        "projects": [{"id": P1, "name": "sportsix", "brand": "sportsix", "owner_id": ME,
+        "projects": [{"id": P1, "name": "SPX", "brand": "SPX", "owner_id": ME,
                       "calibration_notes": "", "tactics": "[]", "custom_roles": []}],
         "tv_project_map": [{"tv_project_id": TV, "project_id": P1,
                             "ingest_target": with_target, "note": ""}],
@@ -270,7 +270,7 @@ def test_ambiguous_keeps_candidates_and_does_not_guess():
 def test_tv_resolve_ingest_turns_an_ambiguous_note_into_an_ingested_link(capsys, monkeypatch):
     """人看完「分不出」说"对不上": 正文补进指纹库, 对照改成 ingested 带 version_id,
     原 candidates 保留并加一条人工判定; 第二天 tv_sync 把它当已对上跳过; 已对上的
-    / 不存在的 / 没正文的都不判。2026-09-18 途鸽那条(两版同标题的评论稿)的出口。"""
+    / 不存在的 / 没正文的都不判。2026-09-18 TUGE那条(两版同标题的评论稿)的出口。"""
     c = _client([_note("n9", "同一个标题两版", "跟两版都不像的正文, 只有标题对得上, 凑够二十个字。")])
     c.rows["items"].append({"id": "i2", "batch_id": "b1", "best_version_id": "v2",
                             "created_at": _iso(0), "user_id": ME, "status": "pending",
@@ -358,7 +358,7 @@ def test_cli_tv_sync_points_to_backfill_when_fingerprints_fail(fake, capsys, mon
 
 def test_cli_tv_map_add_and_list(fake, capsys):
     assert cli.main(["tv-map", "add", "--tv-project", "LNKT_phase1", "--project", P1,
-                     "--note", "雷诺考特"]) == 0
+                     "--note", "LNKT"]) == 0
     out = capsys.readouterr().out
     assert "LNKT_phase1" in out and "SPX_phase1" in out and "补录目标" in out
     assert cli.main(["tv-map", "add"]) == 2
@@ -424,7 +424,7 @@ def test_cli_orders_recovery_when_both_ingest_stages_fail(fake, capsys, monkeypa
 
 
 def test_hundreds_of_unmatched_notes_are_ingested_in_chunks_with_one_lock_each(monkeypatch):
-    """sportsix 一次要补 461 条: 分几次调 ingest_published(每次各拿一次锁), 报表合并,
+    """SPX 一次要补 461 条: 分几次调 ingest_published(每次各拿一次锁), 报表合并,
     written 的下标换算回整体, 每条笔记都拿到自己的 version_id。"""
     notes = [_note(f"n{i:03d}", f"第 {i} 篇", f"第 {i} 篇没入库的正文各不相同, 长度都够二十个字以上。" * 3)
              for i in range(250)]

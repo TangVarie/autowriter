@@ -46,7 +46,7 @@ class _LockTable:
 
 def _client(with_lock=True):
     c = FakeClient(rows={"projects": [
-        {"id": PROJ, "name": "途鸽", "brand": "途鸽", "owner_id": ME,
+        {"id": PROJ, "name": "TUGE", "brand": "TUGE", "owner_id": ME,
          "calibration_notes": "", "tactics": "[]", "custom_roles": []}]})
     lt = _LockTable()
     if with_lock:

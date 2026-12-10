@@ -55,7 +55,7 @@ def _ledger(project, drawn_days_ago, consumed=False, n=1):
 
 def test_angle_leak_counts_per_project_inside_the_window_and_names_them():
     c = FakeClient(rows={
-        "projects": [{"id": A, "name": "途鸽"}, {"id": B, "name": "sportsix"}],
+        "projects": [{"id": A, "name": "TUGE"}, {"id": B, "name": "SPX"}],
         "angle_ledger": (
             _ledger(A, 1, consumed=True, n=2) + _ledger(A, 2, n=3)     # 5 发 2 销
             + _ledger(B, 3, n=4)                                       # 4 发 0 销
@@ -64,9 +64,9 @@ def test_angle_leak_counts_per_project_inside_the_window_and_names_them():
     })
     out = store.angle_leak(c, days=7)
     by = {p["name"]: p for p in out}
-    assert by["途鸽"] == {"project_id": A, "name": "途鸽", "drawn": 5, "consumed": 2}
-    assert by["sportsix"] == {"project_id": B, "name": "sportsix", "drawn": 4, "consumed": 0}
-    assert [p["name"] for p in out] == ["sportsix", "途鸽"], "漏得最多的排前面"
+    assert by["TUGE"] == {"project_id": A, "name": "TUGE", "drawn": 5, "consumed": 2}
+    assert by["SPX"] == {"project_id": B, "name": "SPX", "drawn": 4, "consumed": 0}
+    assert [p["name"] for p in out] == ["SPX", "TUGE"], "漏得最多的排前面"
 
 
 def test_angle_leak_is_empty_when_nothing_was_drawn():
@@ -119,7 +119,7 @@ def test_health_carries_the_pipeline_block_but_the_top_level_ok_ignores_it(monke
     monkeypatch.setattr(core, "pipeline_leak", lambda sb, days=7: {
         "ok": False, "window_days": 7, "drawn": 104, "consumed": 12,
         "leak_pct": 88, "projects_over_threshold": 1,
-        "projects": [{"project_id": A, "name": "途鸽", "drawn": 104, "consumed": 12,
+        "projects": [{"project_id": A, "name": "示例项目A", "drawn": 104, "consumed": 12,
                       "leak_pct": 88, "ok": False}],
         "note": "漏了"})
     client = testclient.TestClient(A_.app, raise_server_exceptions=False)
@@ -128,7 +128,7 @@ def test_health_carries_the_pipeline_block_but_the_top_level_ok_ignores_it(monke
     assert pipe["ok"] is False and pipe["leak_pct"] == 88
     # ⚠️ /health 不鉴权 —— 项目名单不许出现在里面(codex review P1)
     assert "projects" not in pipe
-    assert "途鸽" not in client.get("/health").text
+    assert "示例项目A" not in client.get("/health").text
     cfg = body["config"]
     assert body["ok"] == (cfg["supabase"]["ok"] and cfg["vendored_vocab"]["ok"]
                           and cfg["auth"]["ok"]), "漏斗不许进顶层 ok"
@@ -294,25 +294,25 @@ def test_health_shows_the_count_but_still_no_project_names(monkeypatch):
     monkeypatch.setenv("DESKCORE_KEYS",
                        '{"k-test": {"user_id": "22222222-2222-2222-2222-222222222222", "name": "t"}}')
     monkeypatch.setattr(A_, "_health_probe_client", _live_probe_client)
-    monkeypatch.setattr(core.store, "angle_leak", lambda sb, days: [_over("途鸽")])
+    monkeypatch.setattr(core.store, "angle_leak", lambda sb, days: [_over("示例项目A")])
     monkeypatch.setattr(core.store, "ingest_copy_counts", lambda sb, ids, since=None, strict=False: {A: 5})
     client = testclient.TestClient(A_.app, raise_server_exceptions=False)
     pipe = client.get("/health").json()["config"]["pipeline"]
     assert pipe["ok"] is False and pipe["projects_delivered_without_commit"] == 1
-    assert "途鸽" not in client.get("/health").text
+    assert "示例项目A" not in client.get("/health").text
 
 
 def test_doctor_names_the_cause_per_project(monkeypatch, capsys):
     """/health 只给总数; 哪个项目是哪种原因只在鉴权过的 doctor 里看得到(codex review on #103)。"""
     from deskcore import cli
     monkeypatch.setattr(core.store, "angle_leak", lambda sb, days: [
-        _over("百健士", A), _over("西屋", B)])
+        _over("BJS", A), _over("XIWU", B)])
     monkeypatch.setattr(core.store, "ingest_copy_counts",
                         lambda sb, ids, since=None, strict=False: {A: 12, B: 0})
     cli._print_leak(core, object())
     out = capsys.readouterr().out
-    line_a = next(l for l in out.splitlines() if "百健士" in l)
-    line_b = next(l for l in out.splitlines() if "西屋" in l)
+    line_a = next(l for l in out.splitlines() if "BJS" in l)
+    line_b = next(l for l in out.splitlines() if "XIWU" in l)
     assert "补录副本" in line_a and "12" in line_a
     assert "也没同步回来" in line_b
     # W-38: 牌没销不是写手的事, 也别叫人手动补录(补成副本就再也认不回写作台的稿)

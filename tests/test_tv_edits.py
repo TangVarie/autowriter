@@ -144,7 +144,7 @@ def _digest_client(n_changed=3, ack=None, owner=ME):
              "removed_count": 2, "added_count": 1, "removed_sentences": ["删掉的一句", "又删一句", "再删", "第四句"],
              "added_sentences": ["加的一句"], "brand_draft": 3, "brand_published": 1, "diff_rev": tvlink.DIFF_REV,
              "computed_at": (NOW - timedelta(days=1, minutes=i)).isoformat()} for i in range(5)]
-    c = FakeClient(rows={"projects": [{"id": P1, "name": "sportsix", "brand": "sportsix", "owner_id": owner}],
+    c = FakeClient(rows={"projects": [{"id": P1, "name": "SPX", "brand": "SPX", "owner_id": owner}],
                          "tv_edit_diffs": rows, "tv_edit_digest_acks": [ack] if ack else []})
     return c
 
@@ -389,7 +389,7 @@ def test_a_through_from_another_projects_digest_is_refused(monkeypatch):
     """复审(on aw#137): 一场对话开了两个项目, 交付时把 P2 的 through 抄给了 P1。收下的话 P1 的水位跳到 P2 的时间,
     水位只往前走, P1 那之前没人看过的差异再也进不了摘要。只认这个项目自己给出去的那个 through。"""
     c = _digest_client()
-    c.rows["projects"].append({"id": P2, "name": "match-only", "brand": "sportsix", "owner_id": ME})
+    c.rows["projects"].append({"id": P2, "name": "match-only", "brand": "SPX", "owner_id": ME})
     c.rows["tv_edit_diffs"].extend(
         dict(r, note_id=f"p2-{r['note_id']}", project_id=P2, computed_at=(NOW - timedelta(hours=1, minutes=i)).isoformat())
         for i, r in enumerate(list(c.rows["tv_edit_diffs"])))
@@ -415,13 +415,13 @@ def test_migration_013_adds_the_new_columns_to_an_existing_table():
 
 # ── 6. 话题标签不算正文 + 口径版本 ───────────────────────────────────────────────────────────
 
-TAGS = "#儿童叶黄素[话题]# #开学备货 #挑食宝宝 #百健士"
+TAGS = "#儿童叶黄素[话题]# #开学备货 #挑食宝宝 #BJS"
 
 
 def test_a_trailing_hashtag_line_is_not_an_edit():
     """10-20 首晚 440 条差异里 125 条只差这一行: 稿子带话题, TV 里发出去的正文不带。"""
     body = _body(6, 0)
-    d = tvlink.edit_diff("标题", body + "\n" + TAGS, "标题", body, brand="百健士")
+    d = tvlink.edit_diff("标题", body + "\n" + TAGS, "标题", body, brand="BJS")
     assert not d["changed"] and d["removed_count"] == 0
     assert d["brand_draft"] == d["brand_published"] == 0, "品牌只数正文里提的"
     joined = "#a#b#c " + body
@@ -724,7 +724,7 @@ P2 = "aaaaaaaa-0000-0000-0000-000000000002"
 
 
 def _two_desk_projects(notes, *, p2_versions):
-    """TV 项目对着两个写作台项目: P1 是补录目标, P2 只用来对照(同 BJS_phase2 → 成人藻油 / 百健士-藻油)。"""
+    """TV 项目对着两个写作台项目: P1 是补录目标, P2 只用来对照(同 BJS_phase2 → 成人藻油 / BJS-藻油)。"""
     c = _client(notes)
     c.rows["projects"].append({"id": P2, "name": "match-only", "brand": "", "owner_id": ME,
                                "calibration_notes": "", "tactics": "[]", "custom_roles": []})

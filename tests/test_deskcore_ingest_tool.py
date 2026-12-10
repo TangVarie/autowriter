@@ -24,7 +24,7 @@ PROJ = "aaaaaaaa-0000-0000-0000-000000000001"
 @pytest.fixture
 def fake(monkeypatch):
     c = FakeClient(rows={"projects": [
-        {"id": PROJ, "name": "途鸽", "brand": "途鸽", "owner_id": ME,
+        {"id": PROJ, "name": "TUGE", "brand": "TUGE", "owner_id": ME,
          "calibration_notes": "", "tactics": "[]", "custom_roles": []}]})
     monkeypatch.setattr(core, "sb", lambda: c)
     monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
@@ -236,7 +236,7 @@ def test_bad_input_is_a_400_over_rest_not_a_500(monkeypatch):
     testclient = pytest.importorskip("fastapi.testclient")
     import deskcore.app as A_
     monkeypatch.setenv("DESKCORE_KEYS", '{"k": {"user_id": "%s", "name": "t"}}' % ME)
-    c = FakeClient(rows={"projects": [{"id": PROJ, "name": "途鸽", "owner_id": ME,
+    c = FakeClient(rows={"projects": [{"id": PROJ, "name": "TUGE", "owner_id": ME,
                                        "calibration_notes": "", "tactics": "[]", "custom_roles": []}]})
     monkeypatch.setattr(core, "sb", lambda: c)
     client = testclient.TestClient(A_.app, raise_server_exceptions=False)

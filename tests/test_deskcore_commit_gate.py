@@ -1,6 +1,6 @@
 """入库自带闸 + angle_key 记账(2026-09-17)。
 
-途鸽 09-10 那天 66 条入库稿子里, 四个标题各入库了两次, 两两四字串 Jaccard 只有
+TUGE 09-10 那天 66 条入库稿子里, 四个标题各入库了两次, 两两四字串 Jaccard 只有
 0.33、开头也不同 —— 是**同一个故事重写了一遍**, 不是抄句子。它们进得了库, 是
 因为入库那一步只靠 RPC 的两路确定性信号(开头精确 / 四字串), 标题语义和本批内
 互比只在 ``check_drafts`` 里; 模型一旦跳过 check 直接 commit, 那两路就没人跑。
@@ -108,7 +108,7 @@ def test_commit_rejects_the_second_copy_within_the_batch():
 
 
 def test_commit_rejects_a_same_title_when_the_embeddings_say_so(monkeypatch):
-    """途鸽那四对同标题稿子就是从这条缝进来的: 标题语义(TITLE_SIM_HARD)只在
+    """TUGE那四对同标题稿子就是从这条缝进来的: 标题语义(TITLE_SIM_HARD)只在
     check_drafts 里判, RPC 不看向量。"""
     def _vec(title: str) -> list[float]:
         # 同标题 → 同向量(余弦 1.0); 不同标题 → 正交(余弦 0)。

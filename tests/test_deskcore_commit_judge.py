@@ -91,16 +91,16 @@ class _TVClient(FakeClient):
         return self._tv
 
 
-def _seed_version(c, vid: str, project_id: str) -> None:
+def _seed_version(c, vid: str, project_id: str, *, user_id: str = ME) -> None:
     """库里本来就有的一版(UI 生成的稿): batches → items → versions。假库没有真 join,
     ``items_for_versions`` 的 ``items!inner → batches!inner`` 靠这里把嵌套摆好。"""
     bid, iid = f"batch-{vid[:8]}", f"item-{vid[:8]}"
-    c.rows.setdefault("batches", []).append({"id": bid, "project_id": project_id})
-    c.rows.setdefault("items", []).append({"id": iid, "batch_id": bid, "status": "pending",
+    c.rows.setdefault("batches", []).append({"id": bid, "project_id": project_id, "user_id": user_id})
+    c.rows.setdefault("items", []).append({"id": iid, "batch_id": bid, "user_id": user_id, "status": "pending",
                                            "decision_source": None})
     c.rows.setdefault("versions", []).append({
         "id": vid, "item_id": iid, "version_num": 1, "title": "UI 生成的那版", "body": "",
-        "items": {"id": iid, "status": "pending", "decision_source": None, "batch_id": bid,
+        "items": {"id": iid, "user_id": user_id, "status": "pending", "decision_source": None, "batch_id": bid,
                   "batches": {"project_id": project_id}}})
 
 
@@ -118,7 +118,7 @@ def _after_the_commit_lookup(real, then):
 
 def _client(*, maps=None, tv_projects=None, cls=None) -> _TVClient:
     c = (cls or _TVClient)(
-        rows={"projects": [{"id": PROJ, "name": "途鸽", "brand": "途鸽", "owner_id": ME,
+        rows={"projects": [{"id": PROJ, "name": "TUGE", "brand": "TUGE", "owner_id": ME,
                             "calibration_notes": "", "tactics": "[]", "custom_roles": []}],
               "tv_project_map": list(maps if maps is not None else [
                   {"tv_project_id": "TUGE_phase1", "project_id": PROJ, "ingest_target": True}])},
@@ -155,7 +155,7 @@ def _embed(c):
     for v in c.rows.get("versions", []):
         it = items.get(v.get("item_id"))
         if it:
-            v["items"] = {"id": it["id"], "status": it.get("status"),
+            v["items"] = {"id": it["id"], "user_id": it.get("user_id"), "status": it.get("status"),
                           "decision_source": it.get("decision_source"),
                           "batch_id": it.get("batch_id"),
                           "batches": {"project_id": (batches.get(it.get("batch_id")) or {}).get("project_id", PROJ)}}
@@ -286,7 +286,7 @@ def test_identity_error_drafts_are_skipped_not_judged(judge_on, monkeypatch):
 def test_identity_failure_does_not_self_match_in_project_isolation(monkeypatch):
     c = _client()
     other = "other-project"
-    c.rows["projects"].append({"id": other, "name": "西屋", "brand": "西屋", "owner_id": ME})
+    c.rows["projects"].append({"id": other, "name": "XIWU", "brand": "XIWU", "owner_id": ME})
     model = core.dedup.EMBEDDING_MODEL
     c.rows["draft_fingerprints"] = [
         {"id": "old", "project_id": PROJ, "version_id": "old", "title_embedding": [1., 0.], "embedding_model": model},

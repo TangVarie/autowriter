@@ -266,6 +266,30 @@ ALTER TABLE memories ADD COLUMN IF NOT EXISTS
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS rule_payload JSONB NULL;
 CREATE INDEX IF NOT EXISTS memories_rule_kind_idx
     ON memories(user_id, rule_kind) WHERE rule_kind IS NOT NULL;
+-- 2026-12-09 (027_writer_layers.sql): 团队共享层('team') vs 写手个人层('personal')
+ALTER TABLE memories
+    ADD COLUMN IF NOT EXISTS layer TEXT NOT NULL DEFAULT 'team';
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = 'autowriter'
+           AND t.relname = 'memories'
+           AND c.conname = 'memories_layer_ck'
+    ) THEN
+        ALTER TABLE autowriter.memories
+            ADD CONSTRAINT memories_layer_ck CHECK (layer IN ('team', 'personal'));
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS memories_team_project_layer_idx
+    ON autowriter.memories (project_id, layer)
+    WHERE scope = 'project' AND memory_type = 'rule';
+CREATE INDEX IF NOT EXISTS memories_personal_user_layer_idx
+    ON autowriter.memories (user_id, scope, project_id)
+    WHERE layer = 'personal' AND memory_type = 'rule';
 
 -- 调教笔记审计：每次写入都留底（before / append_lines / after），方便
 -- 排查"为什么这条观察突然出现/消失了"。RLS 按 project_id 关联到用户。
@@ -1885,12 +1909,15 @@ CREATE TRIGGER deskcore_user_calib_updated_at
 REVOKE ALL ON FUNCTION autowriter.deskcore_style_revision() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_style_revision() TO service_role;
 
+DROP FUNCTION IF EXISTS autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]);
+
 CREATE OR REPLACE FUNCTION autowriter.deskcore_save_style_cas(
     _project_id UUID,
     _user_id UUID,
     _notes TEXT,
     _expected_updated_at TIMESTAMPTZ,
-    _edit_ids UUID[]
+    _edit_ids UUID[],
+    _team_id UUID DEFAULT NULL
 )
 RETURNS TABLE(revision TIMESTAMPTZ, edits_absorbed INT)
 LANGUAGE plpgsql
@@ -1898,6 +1925,7 @@ SECURITY INVOKER
 SET search_path = pg_catalog, autowriter
 AS $$
 DECLARE
+    effective_team UUID := COALESCE(_team_id, _user_id);
     current_revision TIMESTAMPTZ;
     note_exists BOOLEAN;
     wanted INT;
@@ -1920,7 +1948,7 @@ BEGIN
         RETURN;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM autowriter.projects p
-                    WHERE p.id = _project_id AND p.owner_id = _user_id) THEN
+                    WHERE p.id = _project_id AND p.owner_id = effective_team) THEN
         RAISE EXCEPTION 'project access denied' USING ERRCODE = '42501';
     END IF;
     SELECT count(DISTINCT e) INTO wanted FROM unnest(COALESCE(_edit_ids, ARRAY[]::UUID[])) e;
@@ -1957,10 +1985,10 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) FROM anon;
-REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) FROM authenticated;
-GRANT EXECUTE ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]) TO service_role;
+REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[], UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[], UUID) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[], UUID) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_save_style_cas(UUID, UUID, TEXT, TIMESTAMPTZ, UUID[], UUID) TO service_role;
 
 -- ══════════════════════════════════════════════════════════════════════
 -- 规则改动留痕 (migrations/025_rule_edits.sql, 2026-12-08)
@@ -2052,15 +2080,19 @@ ALTER TABLE autowriter.rule_edits ENABLE ALWAYS TRIGGER rule_edits_no_truncate;
 REVOKE ALL ON FUNCTION autowriter.deskcore_rule_edits_append_only() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_edits_append_only() TO service_role;
 
+DROP FUNCTION IF EXISTS autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT);
+
 CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_set_state(
-    _memory_id  UUID,
-    _project_id UUID,
-    _user_id    UUID,
-    _fields     JSONB,
-    _via        TEXT,
-    _by_name    TEXT,
-    _expect     JSONB DEFAULT NULL,
-    _by_key     TEXT DEFAULT NULL
+    _memory_id       UUID,
+    _project_id      UUID,
+    _user_id         UUID,
+    _fields          JSONB,
+    _via             TEXT,
+    _by_name         TEXT,
+    _expect          JSONB   DEFAULT NULL,
+    _by_key          TEXT    DEFAULT NULL,
+    _team_id         UUID    DEFAULT NULL,
+    _team_rule_admin BOOLEAN DEFAULT NULL
 )
 RETURNS TABLE(edit_id BIGINT, before JSONB, after JSONB)
 LANGUAGE plpgsql
@@ -2069,16 +2101,18 @@ SET search_path = pg_catalog
 AS $$
 DECLARE
     -- 对话能改的档位字段; 页面只能停用 / 恢复
-    allowed      CONSTANT TEXT[] := ARRAY['status', 'muted_until', 'severity', 'applicability'];
-    page_allowed CONSTANT TEXT[] := ARRAY['status', 'muted_until'];
-    who     TEXT := btrim(left(btrim(regexp_replace(coalesce(_by_name, ''), '[[:cntrl:]]', ' ', 'g')), 40));
-    bad     TEXT;
-    pid     UUID;
-    cur     autowriter.memories;
-    want    autowriter.memories;
-    seen    autowriter.memories;
-    saved   autowriter.memories;
-    new_id  BIGINT;
+    allowed        CONSTANT TEXT[] := ARRAY['status', 'muted_until', 'severity', 'applicability'];
+    page_allowed   CONSTANT TEXT[] := ARRAY['status', 'muted_until'];
+    who            TEXT := btrim(left(btrim(regexp_replace(coalesce(_by_name, ''), '[[:cntrl:]]', ' ', 'g')), 40));
+    effective_team UUID;
+    is_admin       BOOLEAN;
+    bad            TEXT;
+    pid            UUID;
+    cur            autowriter.memories;
+    want           autowriter.memories;
+    seen           autowriter.memories;
+    saved          autowriter.memories;
+    new_id         BIGINT;
 BEGIN
     IF _via IS NULL OR _via NOT IN ('page', 'chat') THEN
         RAISE EXCEPTION 'via must be page or chat' USING ERRCODE = '22023';
@@ -2095,6 +2129,9 @@ BEGIN
     IF _user_id IS NULL THEN
         RAISE EXCEPTION 'no caller identity' USING ERRCODE = '42501';
     END IF;
+    effective_team := COALESCE(_team_id, _user_id);
+    is_admin := COALESCE(_team_rule_admin, (_team_id IS NULL OR _team_id = _user_id));
+
     IF _fields IS NULL OR jsonb_typeof(_fields) <> 'object' OR _fields = '{}'::jsonb THEN
         RAISE EXCEPTION 'fields must be a non-empty object' USING ERRCODE = '22023';
     END IF;
@@ -2121,16 +2158,36 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
     END IF;
-    -- 先核归属再看类型: 别的项目里的条目是什么, 一个字都不回
+    -- 先核归属和分层权限再看类型: 别的项目 / 别人的条目是什么, 一个字都不回
     IF cur.scope = 'global' THEN
         IF _via = 'page' THEN
             RAISE EXCEPTION 'global rule: not editable on the page' USING ERRCODE = '42501';
         END IF;
-        IF cur.user_id IS DISTINCT FROM _user_id THEN
-            RAISE EXCEPTION 'global rule of another identity' USING ERRCODE = '42501';
+        IF cur.layer = 'personal' THEN
+            IF cur.user_id IS DISTINCT FROM _user_id THEN
+                RAISE EXCEPTION 'personal rule of another identity' USING ERRCODE = '42501';
+            END IF;
+        ELSE
+            IF cur.user_id IS DISTINCT FROM effective_team THEN
+                RAISE EXCEPTION 'global rule of another identity' USING ERRCODE = '42501';
+            END IF;
+            IF NOT is_admin THEN
+                RAISE EXCEPTION 'team rule requires team_rule_admin' USING ERRCODE = '42501';
+            END IF;
         END IF;
     ELSIF _project_id IS NULL OR cur.project_id IS DISTINCT FROM _project_id THEN
         RAISE EXCEPTION 'rule outside this project' USING ERRCODE = '42501';
+    ELSIF NOT EXISTS (SELECT 1 FROM autowriter.projects p
+                       WHERE p.id = cur.project_id AND p.owner_id = effective_team) THEN
+        RAISE EXCEPTION 'rule outside this team' USING ERRCODE = '42501';
+    ELSIF cur.layer = 'personal' THEN
+        IF cur.user_id IS DISTINCT FROM _user_id THEN
+            RAISE EXCEPTION 'personal rule of another identity' USING ERRCODE = '42501';
+        END IF;
+    ELSE
+        IF NOT is_admin THEN
+            RAISE EXCEPTION 'team rule requires team_rule_admin' USING ERRCODE = '42501';
+        END IF;
     END IF;
     IF cur.memory_type IS DISTINCT FROM 'rule' THEN
         RAISE EXCEPTION 'not a writing rule' USING ERRCODE = '22023';
@@ -2183,18 +2240,22 @@ BEGIN
     RETURN QUERY SELECT new_id, to_jsonb(cur) - 'embedding', to_jsonb(saved) - 'embedding';
 END;
 $$;
-REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) FROM anon;
-REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) FROM authenticated;
-GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT) TO service_role;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT, UUID, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT, UUID, BOOLEAN) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT, UUID, BOOLEAN) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT, UUID, BOOLEAN) TO service_role;
+
+DROP FUNCTION IF EXISTS autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT);
 
 CREATE OR REPLACE FUNCTION autowriter.deskcore_rule_undo(
-    _edit_id    BIGINT,
-    _project_id UUID,
-    _user_id    UUID,
-    _via        TEXT,
-    _by_name    TEXT,
-    _by_key     TEXT DEFAULT NULL
+    _edit_id         BIGINT,
+    _project_id      UUID,
+    _user_id         UUID,
+    _via             TEXT,
+    _by_name         TEXT,
+    _by_key          TEXT    DEFAULT NULL,
+    _team_id         UUID    DEFAULT NULL,
+    _team_rule_admin BOOLEAN DEFAULT NULL
 )
 RETURNS TABLE(edit_id BIGINT, before JSONB, after JSONB)
 LANGUAGE plpgsql
@@ -2202,18 +2263,22 @@ SECURITY INVOKER
 SET search_path = pg_catalog
 AS $$
 DECLARE
-    allowed      CONSTANT TEXT[] := ARRAY['status', 'muted_until', 'severity', 'applicability'];
-    page_allowed CONSTANT TEXT[] := ARRAY['status', 'muted_until'];
-    who     TEXT := btrim(left(btrim(regexp_replace(coalesce(_by_name, ''), '[[:cntrl:]]', ' ', 'g')), 40));
-    ed      autowriter.rule_edits;
-    pid     UUID;
-    back_to JSONB;
-    was     JSONB;
-    cur     autowriter.memories;
-    seen    autowriter.memories;
-    want    autowriter.memories;
-    saved   autowriter.memories;
-    new_id  BIGINT;
+    allowed        CONSTANT TEXT[] := ARRAY['status', 'muted_until', 'severity', 'applicability'];
+    page_allowed   CONSTANT TEXT[] := ARRAY['status', 'muted_until'];
+    who            TEXT := btrim(left(btrim(regexp_replace(coalesce(_by_name, ''), '[[:cntrl:]]', ' ', 'g')), 40));
+    effective_team UUID;
+    is_admin       BOOLEAN;
+    ed             autowriter.rule_edits;
+    ed_snap        JSONB;
+    ed_layer       TEXT;
+    pid            UUID;
+    back_to        JSONB;
+    was            JSONB;
+    cur            autowriter.memories;
+    seen           autowriter.memories;
+    want           autowriter.memories;
+    saved          autowriter.memories;
+    new_id         BIGINT;
 BEGIN
     IF _via IS NULL OR _via NOT IN ('page', 'chat') THEN
         RAISE EXCEPTION 'via must be page or chat' USING ERRCODE = '22023';
@@ -2230,14 +2295,22 @@ BEGIN
     IF _user_id IS NULL THEN
         RAISE EXCEPTION 'no caller identity' USING ERRCODE = '42501';
     END IF;
+    effective_team := COALESCE(_team_id, _user_id);
+    is_admin := COALESCE(_team_rule_admin, (_team_id IS NULL OR _team_id = _user_id));
 
-    -- 编号是连号的: 不是这个项目的改动(全局的: 不是这个身份的、或从页面来)一律当没有,
-    -- 不让人挨个试出别的项目改过什么, 也不去锁别的项目的规则
+    -- 编号是连号的: 不是这个项目的改动(个人规则: 不是本人; 全局的: 不是对应身份或从页面来)一律当没有,
+    -- 不让人挨个试出别的项目/别人改过什么, 也不去锁别的项目的规则
     SELECT e.* INTO ed FROM autowriter.rule_edits e WHERE e.id = _edit_id;
+    ed_snap := coalesce(ed.after, ed.before);
+    ed_layer := coalesce(ed_snap ->> 'layer', 'team');
     IF NOT FOUND
        OR (ed.project_id IS NOT NULL AND ed.project_id IS DISTINCT FROM _project_id)
+       OR (ed.project_id IS NOT NULL AND ed_layer = 'personal'
+           AND ed_snap ->> 'user_id' IS DISTINCT FROM _user_id::TEXT)
        OR (ed.project_id IS NULL
-           AND (_via = 'page' OR coalesce(ed.after, ed.before) ->> 'user_id' IS DISTINCT FROM _user_id::TEXT)) THEN
+           AND (_via = 'page'
+                OR (ed_layer = 'personal' AND ed_snap ->> 'user_id' IS DISTINCT FROM _user_id::TEXT)
+                OR (ed_layer <> 'personal' AND ed_snap ->> 'user_id' IS DISTINCT FROM effective_team::TEXT))) THEN
         RAISE EXCEPTION 'edit not found' USING ERRCODE = 'PT404';
     END IF;
     IF ed.target <> 'rule' OR ed.action <> 'state' THEN
@@ -2260,19 +2333,41 @@ BEGIN
         RAISE EXCEPTION 'rule not found' USING ERRCODE = 'PT404';
     END IF;
     pid := CASE WHEN cur.scope = 'global' THEN NULL ELSE cur.project_id END;
-    -- 规则换过项目或范围: 撤销那一行和被撤的那一行不在同一个项目, 那个项目以后就删不掉了(undoes 的外键)
-    IF cur.scope IS DISTINCT FROM ed.after ->> 'scope' OR pid IS DISTINCT FROM ed.project_id THEN
+    -- 规则换过项目、范围或层级: 撤销那一行和被撤的那一行不在同一个口径/项目
+    IF cur.scope IS DISTINCT FROM ed.after ->> 'scope'
+       OR pid IS DISTINCT FROM ed.project_id
+       OR cur.layer IS DISTINCT FROM coalesce(ed.after ->> 'layer', 'team') THEN
         RAISE EXCEPTION 'rule moved since this edit' USING ERRCODE = 'PT409', HINT = 'moved';
     END IF;
     IF cur.scope = 'global' THEN
         IF _via = 'page' THEN
             RAISE EXCEPTION 'global rule: not editable on the page' USING ERRCODE = '42501';
         END IF;
-        IF cur.user_id IS DISTINCT FROM _user_id THEN
-            RAISE EXCEPTION 'global rule of another identity' USING ERRCODE = '42501';
+        IF cur.layer = 'personal' THEN
+            IF cur.user_id IS DISTINCT FROM _user_id THEN
+                RAISE EXCEPTION 'personal rule of another identity' USING ERRCODE = '42501';
+            END IF;
+        ELSE
+            IF cur.user_id IS DISTINCT FROM effective_team THEN
+                RAISE EXCEPTION 'global rule of another identity' USING ERRCODE = '42501';
+            END IF;
+            IF NOT is_admin THEN
+                RAISE EXCEPTION 'team rule requires team_rule_admin' USING ERRCODE = '42501';
+            END IF;
         END IF;
     ELSIF _project_id IS NULL OR cur.project_id IS DISTINCT FROM _project_id THEN
         RAISE EXCEPTION 'rule outside this project' USING ERRCODE = '42501';
+    ELSIF NOT EXISTS (SELECT 1 FROM autowriter.projects p
+                       WHERE p.id = cur.project_id AND p.owner_id = effective_team) THEN
+        RAISE EXCEPTION 'rule outside this team' USING ERRCODE = '42501';
+    ELSIF cur.layer = 'personal' THEN
+        IF cur.user_id IS DISTINCT FROM _user_id THEN
+            RAISE EXCEPTION 'personal rule of another identity' USING ERRCODE = '42501';
+        END IF;
+    ELSE
+        IF NOT is_admin THEN
+            RAISE EXCEPTION 'team rule requires team_rule_admin' USING ERRCODE = '42501';
+        END IF;
     END IF;
 
     -- 下面三条都在规则的行锁下判: 同一条规则上的改动和撤销排着队来
@@ -2313,10 +2408,10 @@ BEGIN
     RETURN QUERY SELECT new_id, to_jsonb(cur) - 'embedding', to_jsonb(saved) - 'embedding';
 END;
 $$;
-REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM anon;
-REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) FROM authenticated;
-GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT) TO service_role;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT, UUID, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT, UUID, BOOLEAN) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT, UUID, BOOLEAN) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT, UUID, BOOLEAN) TO service_role;
 
 -- ══════════════════════════════════════════════════════════════════════
 -- 写作台读 TV 策略当前版 (migrations/026_strategy_current.sql, 2026-12-08): 只回摘要, 不回原文和文档链接。

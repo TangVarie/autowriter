@@ -1622,6 +1622,8 @@ def upsert_memory(
     applicability: Optional[str] = None,
     rule_kind: Optional[str] = None,
     rule_payload: Optional[dict] = None,
+    layer: str = "team",
+    strict_layer: bool = False,
 ) -> dict:
     """
     Insert a new memory candidate or increment frequency of an existing one.
@@ -1643,12 +1645,19 @@ def upsert_memory(
     （``forbidden_word`` / ``required_phrase`` / ``max_len`` / ``forbidden_regex``）。
     迁移未跑的老部署 insert 失败后会自动 strip 这两列重试，保持向后兼容。
 
+    W-76 (2026-12-09) 新增：``layer``（``'team'`` | ``'personal'``，默认 ``'team'``）
+    与 ``strict_layer``（多写手个人层写库时为 True：若 027 迁移未跑导致缺少 ``layer`` 列，
+    fail-closed 拒绝降级，绝不把个人规则静默混入团队共享层）。
+
     并发安全（2026-05）：
-      - 进程内 keyed lock 串行化同一 (user, scope, content, project_id) 的并发调用
+      - 进程内 keyed lock 串行化同一 (user, layer, scope, content, project_id) 的并发调用
       - UPDATE 路径用 CAS（match old frequency），冲突时重读重试最多 3 次
     """
+    norm_layer = (layer or "team").strip().lower()
+    if norm_layer not in ("team", "personal"):
+        raise ValueError(f"invalid memory layer: {layer!r} (expected 'team' or 'personal')")
     lock_key = hashlib.sha256(
-        f"{user_id}|{scope}|{project_id or ''}|{content}".encode("utf-8")
+        f"{user_id}|{norm_layer}|{scope}|{project_id or ''}|{content}".encode("utf-8")
     ).hexdigest()
     with _memory_upsert_lock(lock_key):
         return _upsert_memory_locked(
@@ -1661,6 +1670,8 @@ def upsert_memory(
             applicability=applicability,
             rule_kind=rule_kind,
             rule_payload=rule_payload,
+            layer=norm_layer,
+            strict_layer=strict_layer,
         )
 
 
@@ -1678,11 +1689,14 @@ def _upsert_memory_locked(
     applicability: Optional[str] = None,
     rule_kind: Optional[str] = None,
     rule_payload: Optional[dict] = None,
+    layer: str = "team",
+    strict_layer: bool = False,
 ) -> dict:
     # Try to find an existing memory with the same content
     # scope 隔离很重要：``project_id=None`` 的 global 反馈必须只匹配 project_id IS NULL
     # 的行——之前漏了 IS NULL 过滤，导致 global 反馈会去匹配并 +1 某个项目级同
     # 文本规则的 frequency，scope 边界被打穿。
+    # layer 隔离同理：只在同 layer 内合并（老行或未跑 027 的库缺 layer 列时按 'team' 视之）。
     def _read_existing() -> Optional[dict]:
         q = (
             client.table("memories")
@@ -1695,7 +1709,10 @@ def _upsert_memory_locked(
             q = q.eq("project_id", project_id)
         else:
             q = q.is_("project_id", "null")
-        rows = q.execute().data or []
+        rows = [
+            r for r in (q.execute().data or [])
+            if ((r.get("layer") or "team").strip().lower() == layer)
+        ]
         return rows[0] if rows else None
 
     # CAS UPDATE 循环：每轮读最新 frequency，写时用 .eq("frequency", old) 兜底。
@@ -1766,6 +1783,7 @@ def _upsert_memory_locked(
         "user_id": user_id,
         "frequency": 1,
         "status": "confirmed" if force_confirmed else "candidate",
+        "layer": layer,
     }
     if project_id:
         data["project_id"] = project_id
@@ -1805,24 +1823,49 @@ def _upsert_memory_locked(
             error=str(exc)[:200],
         )
 
-    try:
-        res = client.table("memories").insert(data).execute()
-    except Exception as exc:
-        # 仅在错误明确指向"新列缺失"（未跑迁移）时才剥列重试；其它错误
-        # 抛回去让调用方/UI 看见。之前裸 except 会把 RLS 拒绝、唯一冲突、
-        # 网络中断都当成"老部署"，导致 rule_kind / rule_payload 静默丢失。
-        msg = str(exc)
-        new_cols = ("severity", "applicability", "embedding",
-                    "rule_kind", "rule_payload")
-        if not any(col in msg for col in new_cols):
-            raise
-        telemetry.log_event(
-            "upsert_memory_schema_fallback",
-            error=msg[:200],
+    def _is_layer_missing(exc: Exception) -> bool:
+        low = str(exc).lower()
+        return (
+            "layer" in low
+            and any(tok in low for tok in ("does not exist", "pgrst204", "42703", "could not find"))
         )
-        for col in new_cols:
-            data.pop(col, None)
-        res = client.table("memories").insert(data).execute()
+
+    new_cols = ("severity", "applicability", "embedding", "rule_kind", "rule_payload")
+    stripped_new_cols = False
+    stripped_layer = False
+    while True:
+        try:
+            res = client.table("memories").insert(data).execute()
+            break
+        except Exception as exc:
+            # 仅在错误明确指向"新列缺失"（未跑迁移）时才剥列重试；其它错误
+            # 抛回去让调用方/UI 看见。之前裸 except 会把 RLS 拒绝、唯一冲突、
+            # 网络中断都当成"老部署"，导致 rule_kind / rule_payload 静默丢失。
+            # 剥离无关历史列(new_cols)时保留 layer，若重试后发现 layer 自身也缺失再走 strict_layer 判定。
+            msg = str(exc)
+            if not stripped_layer and "layer" in data and _is_layer_missing(exc):
+                if strict_layer:
+                    telemetry.log_event(
+                        "upsert_memory_layer_missing_refused",
+                        error=msg[:200],
+                    )
+                    raise RuntimeError(
+                        "服务端尚未完成团队/个人规则分层升级，暂时无法保存个人层规则；请告知负责人完成升级后再试。"
+                    ) from exc
+                telemetry.log_event("upsert_memory_layer_fallback", error=msg[:200])
+                data.pop("layer", None)
+                stripped_layer = True
+                continue
+            if not stripped_new_cols and any(col in msg for col in new_cols):
+                telemetry.log_event(
+                    "upsert_memory_schema_fallback",
+                    error=msg[:200],
+                )
+                for col in new_cols:
+                    data.pop(col, None)
+                stripped_new_cols = True
+                continue
+            raise
     _invalidate_memory_caches()
     return _first_row(res, "写入记忆", scope=scope, content=content[:60])
 

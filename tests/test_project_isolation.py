@@ -9,8 +9,9 @@ from deskcore import core, isolation, store, tools
 from tests.fakes import FakeClient
 
 ME = "11111111-1111-1111-1111-111111111111"
-TARGET = {"id": "west", "name": "西屋911gt", "brand": "西屋", "owner_id": ME}
-OTHER = {"id": "patch", "name": "Hatherine痘痘贴", "brand": "Hatherine", "owner_id": ME,
+TARGET = {"id": "west", "name": "XIWU型号B", "brand": "XIWU", "owner_id": ME}
+# 品牌大小写混写、规则里写全大写: 守的是 isolation.normalize 里的 casefold
+OTHER = {"id": "patch", "name": "DemoBrand痘痘贴", "brand": "DemoBrand", "owner_id": ME,
          "default_params": '{"isolation_terms":["祛痘","76片"]}'}
 
 
@@ -21,11 +22,11 @@ def client():
 def test_rule_contamination_is_refused_before_any_write(monkeypatch):
     c = client()
     monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
-    for text in ["禁止说祛痘", "只能说HATHERINE", "痘痘贴有76片"]:
+    for text in ["禁止说祛痘", "只能说DEMOBRAND", "痘痘贴有76片"]:
         with pytest.raises(ValueError, match="未写入"):
             core.record_rule(c, "west", text, user_id=ME)
     assert c.rows["memories"] == []
-    out = core.record_rule(c, "west", "西屋标题控制在20字", user_id=ME)
+    out = core.record_rule(c, "west", "XIWU标题控制在20字", user_id=ME)
     assert out["memory_id"] and len(c.rows["memories"]) == 1
 
 
@@ -42,7 +43,7 @@ def test_other_owner_and_same_brand_are_not_false_conflicts():
 def test_global_rule_cannot_spread_current_project_markers(monkeypatch):
     c = client()
     with pytest.raises(ValueError, match="全局规则"):
-        core.record_rule(c, "west", "西屋的规则全局使用", scope="global", user_id=ME)
+        core.record_rule(c, "west", "XIWU的规则全局使用", scope="global", user_id=ME)
     assert c.rows["memories"] == []
 
 
@@ -136,7 +137,7 @@ def test_markers_survive_when_the_vector_half_times_out(monkeypatch):
     monkeypatch.setattr(core, "_ISOLATION_TIMEOUT_SEC", 0.3)
     monkeypatch.setattr(core, "_ISOLATION_COMPARE_RESERVE_SEC", 0)
     monkeypatch.setattr(store, "isolation_fingerprints", lambda *a: (release.wait(4), [])[1])   # 拉样本卡住
-    drafts = [{"title": "西屋好用", "body": ""}, {"title": "痘痘贴76片", "body": ""}]
+    drafts = [{"title": "XIWU好用", "body": ""}, {"title": "痘痘贴76片", "body": ""}]
     try:
         out = core._cross_project_shadow_bounded(c, "west", ME, drafts, [[1., 0.], [0., 1.]], set())
     finally:

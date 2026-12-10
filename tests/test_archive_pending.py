@@ -1,6 +1,6 @@
 """W-29: 发牌 / 查重的返回里带上"这些牌还没存档, 下一步是什么"。
 
-2026-10-20~10-22 途鸽五轮 73 张牌、百健士一轮 24 张, 一轮都没存档。生产日志里每一轮 open_project、draw_angles、
+2026-10-20~10-22 TUGE五轮 73 张牌、BJS一轮 24 张, 一轮都没存档。生产日志里每一轮 open_project、draw_angles、
 1~3 次 check_drafts 都回了 200, 然后调用方就不再调写作台了: score_drafts 一次都没到库。和 W-06 同一个形状,
 D-071 定过不设硬闸, 所以只在离交付最近的几个返回值里提醒, 不拦任何东西。
 
@@ -299,7 +299,7 @@ def no_embeddings(monkeypatch):
 
 
 def test_next_check_says_the_cards_were_archived_under_keys_the_ledger_does_not_have(use, no_embeddings):
-    """10-26 sportsix 的形状: 牌发了, 稿子也存了, key 却是模型自己编的 —— 牌一张没销。"""
+    """10-26 SPX 的形状: 牌发了, 稿子也存了, key 却是模型自己编的 —— 牌一张没销。"""
     c = use(_client([_card(1, hours_ago=2), _card(2, hours_ago=2)]))
     out = _archive(c, [{"title": "甲", "body": BODY_1, "angle_key": "A_01"},
                        {"title": "乙", "body": BODY_2, "angle_key": "A_02"}])

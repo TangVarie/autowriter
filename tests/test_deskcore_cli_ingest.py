@@ -21,7 +21,7 @@ PROJ = "aaaaaaaa-0000-0000-0000-000000000001"
 @pytest.fixture
 def fake(monkeypatch):
     c = FakeClient(rows={"projects": [
-        {"id": PROJ, "name": "途鸽", "brand": "途鸽", "owner_id": ME,
+        {"id": PROJ, "name": "TUGE", "brand": "TUGE", "owner_id": ME,
          "calibration_notes": "", "tactics": "[]", "custom_roles": []}]})
     monkeypatch.setattr(core, "sb", lambda: c)
     monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
@@ -35,7 +35,7 @@ def _sheet(tmp_path):
     ws.append(["标题：已入库的\n\n正文：有 version_id", "dddd0000-0000-0000-0000-00000000000a"])
     ws.append(["标题：没入库的一\n\n正文：" + "正文一。" * 10, None])
     ws.append(["标题：没入库的二\n\n正文：" + "正文二。" * 10, ""])
-    p = tmp_path / "途鸽-9月.xlsx"
+    p = tmp_path / "TUGE-9月.xlsx"
     wb.save(p)
     return p
 
@@ -57,7 +57,7 @@ def test_ingest_writes_identity_and_fingerprints_with_the_file_as_source(fake, t
     assert rc == 0, out
     assert "建身份 2/2" in out and "写指纹 2" in out
     # client_mark(2026-11-17, deskcore/clientmark.py): 命令行起的 → server_job
-    assert fake.rows["batches"][0]["params"] == {"source": "ingest", "file": "途鸽-9月.xlsx",
+    assert fake.rows["batches"][0]["params"] == {"source": "ingest", "file": "TUGE-9月.xlsx",
                                                  "client_mark": {"app": "server_job", "basis": "process"}}
     assert all("external_source" not in i for i in fake.rows["items"])
     assert len(fake.rows["draft_fingerprints"]) == 2
@@ -66,8 +66,8 @@ def test_ingest_writes_identity_and_fingerprints_with_the_file_as_source(fake, t
 def test_ingest_source_flag_overrides_the_filename(fake, tmp_path):
     p = _sheet(tmp_path)
     cli.main(["ingest", "--project", PROJ, "--user", ME, "--xlsx", str(p),
-              "--source", "飞书·途鸽·第 3 周"])
-    assert fake.rows["batches"][0]["params"]["file"] == "飞书·途鸽·第 3 周"
+              "--source", "飞书·TUGE·第 3 周"])
+    assert fake.rows["batches"][0]["params"]["file"] == "飞书·TUGE·第 3 周"
 
 
 def test_sync_skill_check_passes_on_a_synced_tree(capsys):

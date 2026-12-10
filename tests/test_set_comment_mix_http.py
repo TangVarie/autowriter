@@ -45,11 +45,14 @@ def test_rest_call_changes_the_mix_and_signs_the_log_with_the_key_name_not_the_k
 
 
 def test_a_caller_supplied_signature_is_dropped_for_every_tool(http):
-    """``_caller_name`` 和 ``_user_id`` 一样是服务端注入的: 调用方自己带的一律先摘掉, 不要它的工具也不会因为多了个参数炸成 500。"""
+    """``_INJECTED_PARAMS`` 全部由服务端注入: 调用方自己带的一律先摘掉, 不要它的工具也不会因为多了个参数炸成 500。"""
     client, _c = http
-    r = client.post("/tool/get_protocol", headers=H, json={"_caller_name": "冒名", "_user_id": "冒名"})
+    r = client.post("/tool/get_protocol", headers=H, json={
+        "_caller_name": "冒名", "_user_id": "冒名", "_team_id": "冒名",
+        "_team_rule_admin": True, "_caller_key_fp": "冒名",
+    })
     assert r.status_code == 200, r.text[:200]
-    assert A._INJECTED_PARAMS == ("_user_id", "_caller_name")
+    assert A._INJECTED_PARAMS == ("_user_id", "_caller_name", "_team_id", "_team_rule_admin", "_caller_key_fp")
 
 
 @pytest.mark.parametrize("body, status, part", [

@@ -233,7 +233,7 @@ test('拦截、催存档、压缩提醒都按会话算', async () => {
   assert.equal(reached, false)
 
   await f.emit('session/event', desk.session, { type: 'turn/start', data: { turn: 1 } })
-  await f.emit('tools/result', exec(t('open_project'), { project_id: 'p1' }), ok({ project_name: '途鸽' }))
+  await f.emit('tools/result', exec(t('open_project'), { project_id: 'p1' }), ok({ project_name: 'TUGE' }))
   assert.equal((await f.emit('tools/pre-execute', exec(t('check_drafts'), { project_id: 'p1' }), allow)).kind, 'allow')
 
   await f.emit('tools/result', exec(t('check_drafts'), { project_id: 'p1' }), ok({}))

@@ -697,6 +697,7 @@ def main() -> int:
     bad += _check_style_distillation_cas()
     bad += _check_rule_edits(None, "完整链条(含第二遍)", lock_case=True)
     bad += _check_rule_edits_prod_shape()
+    bad += _check_writer_layers()
     bad += _check_dedup_no_seqscan(None, "完整链条(含第二遍)")
     bad += _check_no_stale_overloads(files[0])
 
@@ -1275,7 +1276,7 @@ def _check_style_distillation_cas() -> int:
     assert sql(call("clock rollback safe","2099-01-01T00:00:00Z",[])) == "1"
     assert sql(f"SELECT updated_at > '2099-01-01T00:00:00Z'::timestamptz "
                f"FROM autowriter.user_calibration_notes WHERE project_id='{pid}';") == "t"
-    sig = "autowriter.deskcore_save_style_cas(uuid,uuid,text,timestamptz,uuid[])"
+    sig = "autowriter.deskcore_save_style_cas(uuid,uuid,text,timestamptz,uuid[],uuid)"
     for role, expected in [("anon","f"),("authenticated","f"),("service_role","t")]:
         assert sql(f"SELECT has_function_privilege('{role}','{sig}','EXECUTE');") == expected
     sql(f"DELETE FROM autowriter.projects WHERE id='{pid}';")
@@ -1300,8 +1301,8 @@ RE_IDS = {
 RE_KEY = "a1b2c3d4e5f60718"
 RULE_EDITS_FUNCS = {
     "deskcore_rule_edits_append_only": "",
-    "deskcore_rule_set_state": "uuid, uuid, uuid, jsonb, text, text, jsonb, text",
-    "deskcore_rule_undo": "bigint, uuid, uuid, text, text, text",
+    "deskcore_rule_set_state": "uuid, uuid, uuid, jsonb, text, text, jsonb, text, uuid, boolean",
+    "deskcore_rule_undo": "bigint, uuid, uuid, text, text, text, uuid, boolean",
 }
 
 # 025 文件头「跑完核」用的就是这一句: 生产库跑完 025 后的输出要和本地 harness 的逐字相同。只读, 只碰目录。
@@ -1966,11 +1967,11 @@ def _same_rule_edits_catalog(db, label: str) -> int:
 
 
 def _check_rule_edits_prod_shape() -> int:
-    """025 在生产库上走的那条路: 库里还没有 rule_edits, 只跑 025(两遍)。
+    """025→027 在生产库上走的那条路: 库里还没有 rule_edits, 先跑 025(两遍)再跑 027(两遍)。
 
     完整链条验不到它: 链条先跑 000, 表已经建好了, 025 的 CREATE TABLE IF NOT EXISTS 连 CHECK 都不解析就跳过,
-    索引同名也跳过 —— 025 里那份建表语句写错了, 链条照样绿。这里另起一个库跑完整套, 把 025 建的东西拿掉,
-    再只跑 025: 行为照样验一遍, 目录形状要和完整链条逐行相同。
+    索引同名也跳过 —— 025 里那份建表语句写错了, 链条照样绿。这里另起一个库跑完整套, 把 025/027 的东西拿掉,
+    再按生产顺序跑 025 + 027: 行为照样验一遍, 目录形状要和完整链条逐行相同。
     """
     db = "parity_025_prod_shape"
     sql(f"DROP DATABASE IF EXISTS {db};", db="postgres")
@@ -1981,16 +1982,209 @@ def _check_rule_edits_prod_shape() -> int:
     run_sql_text("""
         DROP TABLE autowriter.rule_edits;
         DROP FUNCTION autowriter.deskcore_rule_edits_append_only();
-        DROP FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT);
-        DROP FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT);
-    """, "拿掉 025 建的东西(回到生产库跑 025 之前的样子)", db=db)
+        DROP FUNCTION autowriter.deskcore_rule_set_state(UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT, UUID, BOOLEAN);
+        DROP FUNCTION autowriter.deskcore_rule_undo(BIGINT, UUID, UUID, TEXT, TEXT, TEXT, UUID, BOOLEAN);
+    """, "拿掉 025/027 建的东西(回到生产库跑 025 之前的样子)", db=db)
     m025 = _shim((REPO / "migrations" / "025_rule_edits.sql").read_text(encoding="utf-8"))
+    m027 = _shim((REPO / "migrations" / "027_writer_layers.sql").read_text(encoding="utf-8"))
     run_sql_text(m025, "025(生产形状库, 第一遍)", db=db)
     run_sql_text(m025, "025(生产形状库, 第二遍)", db=db)
-    bad = _check_rule_edits(db, "只跑 025 的库(生产形状)")
-    bad += _same_rule_edits_catalog(db, "只跑 025 的库(生产形状)")
+    run_sql_text(m027, "027(生产形状库, 第一遍)", db=db)
+    run_sql_text(m027, "027(生产形状库, 第二遍)", db=db)
+    bad = _check_rule_edits(db, "025+027 升级路径(生产形状)")
+    bad += _same_rule_edits_catalog(db, "025+027 升级路径(生产形状)")
     sql(f"DROP DATABASE {db};", db="postgres")
     return bad
+
+
+def _check_writer_layers() -> int:
+    """027: 多写手团队层 / 个人层隔离(memories.layer + 6 参 save_style_cas + 10/8 参 rule_edits RPC)。"""
+    marker = "writer-layers-ok"
+    script = r"""
+\set VERBOSITY verbose
+BEGIN;
+ALTER ROLE service_role BYPASSRLS;
+GRANT USAGE ON SCHEMA autowriter TO service_role;
+""" + _rule_edits_helpers() + r"""
+DO $t027$
+DECLARE
+    t_id    UUID := '00000000-0000-0000-0000-000000002700';
+    t_other UUID := '00000000-0000-0000-0000-000000002799';
+    w1      UUID := '00000000-0000-0000-0000-000000002701';
+    w2      UUID := '00000000-0000-0000-0000-000000002702';
+    w_adm   UUID := '00000000-0000-0000-0000-000000002703';
+    pid     UUID := '00000000-0000-0000-0000-0000000027a1';
+    r_team  UUID := '00000000-0000-0000-0000-0000000027c1';
+    r_gteam UUID := '00000000-0000-0000-0000-0000000027c2';
+    r_p1    UUID := '00000000-0000-0000-0000-0000000027c3';
+    r_p2    UUID := '00000000-0000-0000-0000-0000000027c4';
+    r_gp1   UUID := '00000000-0000-0000-0000-0000000027c5';
+    e_w1    UUID := '00000000-0000-0000-0000-0000000027e1';
+    e_w2    UUID := '00000000-0000-0000-0000-0000000027e2';
+    rev1    TIMESTAMPTZ;
+    rev2    TIMESTAMPTZ;
+    abs1    INT;
+    ed_id   BIGINT;
+    ed_adm  BIGINT;
+    ed_leg  BIGINT;
+    got_st  TEXT;
+BEGIN
+    INSERT INTO autowriter.projects (id, owner_id, name) VALUES (pid, t_id, 'w76-team-project');
+    -- 默认 layer = 'team'
+    INSERT INTO autowriter.memories (id, scope, project_id, content, user_id, status, severity, memory_type)
+    VALUES (r_team, 'project', pid, 'team project rule', t_id, 'confirmed', 'hard', 'rule'),
+           (r_gteam, 'global', NULL, 'team global rule', t_id, 'confirmed', 'soft', 'rule');
+    PERFORM pg_temp.ok((SELECT layer = 'team' FROM autowriter.memories WHERE id = r_team), 'default layer is team');
+    -- 非法 layer 拒
+    BEGIN
+        INSERT INTO autowriter.memories (scope, project_id, content, user_id, layer)
+        VALUES ('project', pid, 'bad', w1, 'bogus');
+        RAISE EXCEPTION 'expected check violation on layer';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    -- 个人层规则
+    INSERT INTO autowriter.memories (id, scope, project_id, content, user_id, status, severity, memory_type, layer)
+    VALUES (r_p1, 'project', pid, 'w1 personal rule', w1, 'confirmed', 'soft', 'rule', 'personal'),
+           (r_p2, 'project', pid, 'w2 personal rule', w2, 'confirmed', 'soft', 'rule', 'personal'),
+           (r_gp1, 'global', NULL, 'w1 global personal rule', w1, 'confirmed', 'soft', 'rule', 'personal');
+
+    -- style_edits 分别归 w1 / w2
+    INSERT INTO autowriter.style_edits (id, project_id, user_id, ai_body, my_body)
+    VALUES (e_w1, pid, w1, 'ai1', 'my1'), (e_w2, pid, w2, 'ai2', 'my2');
+
+    SET LOCAL ROLE service_role;
+
+    -- 1. deskcore_save_style_cas: w1 和 w2 在同一个团队项目下独立保存个人笔记、互不干扰
+    SELECT revision, edits_absorbed INTO rev1, abs1
+      FROM autowriter.deskcore_save_style_cas(pid, w1, 'w1 style v1', NULL, ARRAY[e_w1], t_id);
+    PERFORM pg_temp.ok(rev1 IS NOT NULL AND abs1 = 1, 'w1 saves personal calibration notes on team project');
+
+    SELECT revision, edits_absorbed INTO rev2, abs1
+      FROM autowriter.deskcore_save_style_cas(pid, w2, 'w2 style v1', NULL, ARRAY[e_w2], t_id);
+    PERFORM pg_temp.ok(rev2 IS NOT NULL AND abs1 = 1, 'w2 saves independent personal calibration notes');
+
+    -- w1 不能用错误 team_id 写
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_save_style_cas(pid, w1, 'wrong team', rev1, ARRAY[]::uuid[], t_other);
+        RAISE EXCEPTION 'expected 42501 for wrong team';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+
+    -- 2. 普通写手 w1 不能改团队项目规则 / 团队全局规则 / w2 的个人规则
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_set_state(r_team, pid, w1, '{"status":"candidate"}'::jsonb,
+            'chat', 'writer1', NULL, NULL, t_id, false);
+        RAISE EXCEPTION 'ordinary writer edited team rule';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_set_state(r_gteam, pid, w1, '{"status":"candidate"}'::jsonb,
+            'chat', 'writer1', NULL, NULL, t_id, false);
+        RAISE EXCEPTION 'ordinary writer edited team global rule';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_set_state(r_p2, pid, w1, '{"status":"candidate"}'::jsonb,
+            'chat', 'writer1', NULL, NULL, t_id, false);
+        RAISE EXCEPTION 'w1 edited w2 personal rule';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+
+    -- 普通写手 w1 可以改 & 撤自己的个人项目规则和个人全局规则(对话)
+    SELECT edit_id INTO ed_id FROM autowriter.deskcore_rule_set_state(
+        r_p1, pid, w1, '{"status":"candidate"}'::jsonb, 'page', 'writer1', NULL, 'a1b2c3d4e5f60718', t_id, false);
+    PERFORM pg_temp.ok(ed_id IS NOT NULL, 'w1 edits own personal project rule on page');
+
+    -- w2(甚至管理员 w_adm) 都不能撤销 w1 的个人规则改动(PT404)
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_undo(ed_id, pid, w2, 'page', 'writer2', 'a1b2c3d4e5f60718', t_id, false);
+        RAISE EXCEPTION 'w2 undid w1 personal edit';
+    EXCEPTION WHEN SQLSTATE 'PT404' THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_undo(ed_id, pid, w_adm, 'page', 'admin', 'a1b2c3d4e5f60718', t_id, true);
+        RAISE EXCEPTION 'admin undid w1 personal edit';
+    EXCEPTION WHEN SQLSTATE 'PT404' THEN NULL;
+    END;
+
+    -- w1 自己撤销成功
+    PERFORM * FROM autowriter.deskcore_rule_undo(ed_id, pid, w1, 'page', 'writer1', 'a1b2c3d4e5f60718', t_id, false);
+    PERFORM pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = r_p1), 'w1 undid own personal rule');
+
+    -- w1 改自己的个人全局规则(对话可、页面不可)
+    SELECT edit_id INTO ed_id FROM autowriter.deskcore_rule_set_state(
+        r_gp1, pid, w1, '{"status":"candidate"}'::jsonb, 'chat', 'writer1', NULL, NULL, t_id, false);
+    PERFORM pg_temp.ok(ed_id IS NOT NULL, 'w1 edits own personal global rule in chat');
+    PERFORM * FROM autowriter.deskcore_rule_undo(ed_id, pid, w1, 'chat', 'writer1', NULL, t_id, false);
+    PERFORM pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = r_gp1), 'w1 undid own personal global rule');
+
+    -- 3. 团队规则管理员 w_adm 可以改 & 撤团队项目规则(页面+对话)和团队全局规则(仅对话), 但依然不能碰 w2 的个人规则
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_set_state(r_p2, pid, w_adm, '{"status":"candidate"}'::jsonb,
+            'chat', 'admin', NULL, NULL, t_id, true);
+        RAISE EXCEPTION 'admin edited w2 personal rule';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+
+    SELECT edit_id INTO ed_adm FROM autowriter.deskcore_rule_set_state(
+        r_team, pid, w_adm, '{"status":"candidate"}'::jsonb, 'page', 'admin', NULL, 'a1b2c3d4e5f60718', t_id, true);
+    PERFORM pg_temp.ok(ed_adm IS NOT NULL, 'team_rule_admin edits team project rule');
+
+    -- 普通写手 w1 不能撤管理员的团队规则改动(42501)
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_undo(ed_adm, pid, w1, 'page', 'writer1', 'a1b2c3d4e5f60718', t_id, false);
+        RAISE EXCEPTION 'ordinary writer undid team rule edit';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+
+    -- 管理员撤销团队项目规则改动成功
+    PERFORM * FROM autowriter.deskcore_rule_undo(ed_adm, pid, w_adm, 'page', 'admin', 'a1b2c3d4e5f60718', t_id, true);
+    PERFORM pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = r_team), 'admin undid team rule');
+
+    -- 管理员改 & 撤团队全局规则(仅对话)
+    SELECT edit_id INTO ed_adm FROM autowriter.deskcore_rule_set_state(
+        r_gteam, pid, w_adm, '{"status":"candidate"}'::jsonb, 'chat', 'admin', NULL, NULL, t_id, true);
+    PERFORM pg_temp.ok(ed_adm IS NOT NULL, 'admin edits team global rule in chat');
+    PERFORM * FROM autowriter.deskcore_rule_undo(ed_adm, pid, w_adm, 'chat', 'admin', NULL, t_id, true);
+    PERFORM pg_temp.ok((SELECT status = 'confirmed' FROM autowriter.memories WHERE id = r_gteam), 'admin undid team global rule');
+
+    -- 4. 规则改了 layer 后撤销旧改动应拒 PT409 (moved)
+    SELECT edit_id INTO ed_id FROM autowriter.deskcore_rule_set_state(
+        r_p1, pid, w1, '{"status":"candidate"}'::jsonb, 'chat', 'writer1', NULL, NULL, t_id, false);
+    RESET ROLE;
+    UPDATE autowriter.memories SET layer = 'team', user_id = t_id WHERE id = r_p1;
+    SET LOCAL ROLE service_role;
+    BEGIN
+        PERFORM * FROM autowriter.deskcore_rule_undo(ed_id, pid, w1, 'chat', 'writer1', NULL, t_id, false);
+        RAISE EXCEPTION 'expected PT409 moved when layer changed';
+    EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL;
+    END;
+
+    -- 5. 兼容 025 遗留留痕(after JSON 里没有 layer 键): 对 team 规则仍可正常撤销
+    RESET ROLE;
+    UPDATE autowriter.memories SET status = 'candidate' WHERE id = r_team;
+    INSERT INTO autowriter.rule_edits (project_id, memory_id, target, action, before, after, via, by_name)
+    SELECT pid, m.id, 'rule', 'state',
+           (to_jsonb(m) - 'embedding' - 'layer') || '{"status": "confirmed"}'::jsonb,
+           (to_jsonb(m) - 'embedding' - 'layer'),
+           'chat', 'legacy'
+      FROM autowriter.memories m WHERE m.id = r_team
+    RETURNING id INTO ed_leg;
+    SET LOCAL ROLE service_role;
+    PERFORM * FROM autowriter.deskcore_rule_undo(ed_leg, pid, w_adm, 'chat', 'admin', NULL, t_id, true);
+    SELECT status INTO got_st FROM autowriter.memories WHERE id = r_team;
+    PERFORM pg_temp.ok(got_st = 'confirmed', 'pre-027 rule_edits row without layer key still undoes cleanly');
+END $t027$;
+SELECT '""" + marker + r"""';
+ROLLBACK;
+"""
+    r = subprocess.run(_psql(), input=script, capture_output=True, text=True)
+    if r.returncode or marker not in r.stdout:
+        print(f"  [FAIL] 027 · writer layers: rc={r.returncode}\n{r.stderr[-2000:]}")
+        return 1
+    print("  ✓ 027: memories.layer 默认 team + CHECK; 6 参 save_style_cas 多写手按 team_id 核项目、按 user_id 独立存笔记; "
+          "10/8 参 rule_set_state/undo 个人层仅本人可改、团队层仅 team_rule_admin 可改、层级迁移报 PT409、兼容 025 历史留痕")
+    return 0
 
 
 # 历史上出现过、又不在当前基线里的函数签名。基线必须能把它们清干净。
@@ -2000,6 +2194,12 @@ LEGACY_SIGNATURES = [
      "2026-09-16 之前的 000_baseline.sql; 链条上由 005 删掉"),
     ("deskcore_commit_fingerprints", "UUID, JSONB, UUID, NUMERIC",
      "migrations/001_deskcore.sql; 链条上由 005 删掉"),
+    ("deskcore_save_style_cas", "UUID, UUID, TEXT, TIMESTAMPTZ, UUID[]",
+     "migrations/021_style_distillation_cas.sql; 链条上由 027 删掉"),
+    ("deskcore_rule_set_state", "UUID, UUID, UUID, JSONB, TEXT, TEXT, JSONB, TEXT",
+     "migrations/025_rule_edits.sql; 链条上由 027 删掉"),
+    ("deskcore_rule_undo", "BIGINT, UUID, UUID, TEXT, TEXT, TEXT",
+     "migrations/025_rule_edits.sql; 链条上由 027 删掉"),
 ]
 
 

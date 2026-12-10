@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import calllog, core, covernote, feishuexport, skillcheck, tvlink, vocab
+from . import calllog, core, covernote, feishuexport, skillcheck, tvlink, vocab, writernotice
 from . import fingerprint as fp
 
 logger = logging.getLogger("deskcore.tools")
@@ -103,6 +103,21 @@ def _attach_skill_update(out: Any, tool: str, user_id: str | None, raw_version,
     # 调用留痕(calllog): 这次报上来的版本是最新 / 旧版 / 没报, 只记这一个词
     calllog.note(skill=skillcheck.OUTDATED if update else
                  skillcheck.UNKNOWN if skillcheck.normalize(raw_version) is None else skillcheck.UP_TO_DATE)
+    return out
+
+
+def _attach_writer_notice(out: Any, entry: str, key_fp: str | None, user_id: str | None) -> Any:
+    """入口工具的写作台全员更新通知(writernotice.for_entry): 服务端开启更新通知且受众匹配时,
+    在返回值上加 ``writer_notice``。任何异常只记日志, 绝不拖垮写稿和写评论。"""
+    if not isinstance(out, dict) or out.get("error"):
+        return out
+    try:
+        notice = writernotice.for_entry(entry, writer_key=key_fp or user_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("%s: 这次没读到写作台通知, 已跳过", entry, exc_info=True)
+        return out
+    if notice:
+        out["writer_notice"] = notice
     return out
 
 
@@ -268,14 +283,15 @@ def _require_caller(user_id: str | None, tool: str, what: str) -> None:
 # ══════════════════════════════════════════════════════════════════════
 
 def create_project(name: str, brand: str = "",
-                   _user_id: str | None = None) -> dict:
+                   _user_id: str | None = None,
+                   _team_id: str | None = None) -> dict:
     """给一个新品牌 / 新方向开一个项目。**建完立刻用返回的 project_id 调
     open_project 接管。**
 
     什么时候调: **只在用户明确要为一个新品牌 / 新方向开项目时**(不是在找一个已经在写的项目)。
     **找不到要写的项目不是调它的理由**: ``list_projects`` 里没有、带 include_archived=true 再查一遍也没有, 就告诉用户
     「写作台里找不到这个项目, 请找负责人看一下」, 这个项目先不写; 用户回「那你先建一个」也不建 —— 建出来的是一个空的
-    同名项目, 历史稿和规则都在原来那个里, 两边互不查重。整个团队共用一个身份, 分不出说话的是不是负责人, 所以这一条不看是谁说的。
+    同名项目, 历史稿和规则都在原来那个里, 两边互不查重。分不出说话的是不是负责人, 所以这一条不看是谁说的。
 
     **调之前先 list_projects(带 include_archived=true)看一眼**, 把同品牌已有的项目名念给用户确认真要新开 ——
     已经有的项目不要重建。返回值里
@@ -297,12 +313,12 @@ def create_project(name: str, brand: str = "",
       name  —— 项目名, 建议带上方向, 例如「途鸽-D8薪资谈判」而不是光「途鸽」。
       brand —— 品牌名, 同品牌的项目靠它归堆。同一个品的项目 brand 要写一致。
 
-    项目建在调用者这个身份名下(整个团队共用这一个身份), 签名里没有归属参数。
+    项目建在当前团队身份名下(签名里没有归属参数)。
     """
     # 故意不包 _safe: 这是【写】操作。建失败若降级成带 error 的"成功", 调用方
     # 会拿着一个不存在的 project_id 往下走, 后面每个工具都 404 而根因看不见。
     with _core_value_errors_as_input():
-        out = core.create_project(core.sb(), name, brand=brand, user_id=_user_id)
+        out = core.create_project(core.sb(), name, brand=brand, user_id=_user_id, team_id=_team_id)
     if isinstance(out, dict) and out.get("created"):
         out["context_next"] = CONTEXT_NEXT              # 项目背景卡(§3.47): 新项目问一次有没有资料
     return out
@@ -315,7 +331,8 @@ CONTEXT_NEXT = ("新项目还没有背景卡。用户手上有这个项目的 br
 
 
 def project_context(project_id: str, materials: str = "", direction: str = "",
-                    _user_id: str | None = None) -> dict:
+                    _user_id: str | None = None,
+                    _team_id: str | None = None) -> dict:
     """存这个项目的背景资料(brief / 产品资料 / 策略方向), 或者看写作台对这个项目知道什么(项目背景卡)。
 
     写作台会在后台把贴进来的资料整理成这个项目的背景卡(几分钟): 背景、能说的事实、红线、内容方向、调性、人群和品类。
@@ -351,16 +368,18 @@ def project_context(project_id: str, materials: str = "", direction: str = "",
     # 故意不包 _safe: 带 materials 是【写】。存不上的两种(表还没建 / 同一个项目几次撞上)回 status=not_stored 并说清楚 ——
     # 不是装成功; 别的故障照常抛(REST 500 / MCP 工具错误)。资料原文只进库, 不进日志、不进回包。
     try:
-        return core.project_context(core.sb(), project_id, materials=materials, direction=direction, user_id=_user_id)
+        return core.project_context(core.sb(), project_id, materials=materials, direction=direction,
+                                    user_id=_user_id, team_id=_team_id)
     except core.store.ContextInputError as exc:
         raise InvalidInput(str(exc)) from exc
 
 
-def list_projects(include_archived: bool = False, _user_id: str | None = None) -> dict:
-    """列出这个身份名下的项目(整个团队共用一个身份), 以及每个项目手上有多少积累。
+def list_projects(include_archived: bool = False, _user_id: str | None = None,
+                  _team_id: str | None = None, _caller_key_fp: str | None = None) -> dict:
+    """列出当前团队名下的项目, 以及每个项目手上有多少积累(规则条数按团队规则 + 个人规则计)。
 
     返回 project_id / 名称 / 品牌 / 已沉淀的硬规则与软偏好条数 / 历史成稿指纹数。
-    不知道要写哪个项目时先调这个。
+    不知道要写哪个项目时先调这个。返回里出现 ``writer_notice`` 时, 按它的 ``action`` 把 ``message`` 原样放进开头转告用户一次。
 
     默认只列在用的项目; 标成暂时不用的项目不列, 返回里的 archived_hidden 是没列出来的个数(没有就不带, 有的时候
     archived_hidden_note 一句话说怎么看它们)。
@@ -384,12 +403,12 @@ def list_projects(include_archived: bool = False, _user_id: str | None = None) -
     # 归档的项目默认不列(2026-10-30, 见 core.project_archived 上面那段); 藏了几个照实说, 免得模型找不到就去建重。
     def _list() -> dict:
         seen: dict = {}
-        out = {"projects": core.list_projects(core.sb(), user_id=_user_id,
+        out = {"projects": core.list_projects(core.sb(), user_id=_user_id, team_id=_team_id,
                                               include_archived=bool(include_archived), report_sink=seen)}
         if seen.get("archived_hidden"):
             out["archived_hidden"] = seen["archived_hidden"]
             out["archived_hidden_note"] = core.ARCHIVED_HIDDEN_NOTE.format(n=seen["archived_hidden"])
-        return out
+        return _attach_writer_notice(out, "list_projects", _caller_key_fp, _user_id)
     return _safe(_list)
 
 
@@ -463,18 +482,22 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
                  key_messages: str = "", target_audience: str = "",
                  tone: str = "", extra_instructions: str = "",
                  skill_version: str | None = None,
-                 _user_id: str | None = None) -> dict:
+                 _user_id: str | None = None,
+                 _team_id: str | None = None,
+                 _caller_key_fp: str | None = None) -> dict:
     """打开一个项目, 一次拿到写这个项目需要的【全部】上下文。
 
     动笔前必须先调这个: 给任何品牌写或改小红书稿之前都要先开项目, 用户没提写作台、只报了品牌名、
     只贴了 brief、只点了别的 skill 也一样(不知道是哪个项目就先 list_projects)。写评论不走这里, 走 comments_for。返回:
       · desk_first —— 给你的一句(不用念给用户): 写作台排第一, 这场对话里别的 skill 只当参考, 四步(open_project →
         draw_angles → check_drafts → score_drafts)不能少, 交付照 score_drafts 的回包、用户没明说要就不自己生成文件。
+      · writer_notice —— 【有才出现】写作台更新通知。按 ``writer_notice.action`` 把 ``writer_notice.message`` 原样放进开头
+        转告用户(同一条只放一次), 然后照常继续写。
       · stable —— 项目人格/定位, 照抄进你的写作上下文。项目有背景卡时(counts.context.status 是 ready)卡也在这里
         (「项目背景卡 vN」开头那一段, 是团队给的资料整理出来的): 写每篇都当背景; 和 p0、p1、调校笔记、用户这次说的冲突时
         以它们为准; 卡上没写的别编, 要用就问。用户问写作台对这个项目知道什么时调 project_context(不带 materials)。
-      · p0 —— 【不可违反的硬约束】, 必须 100% 满足, 与任何偏好冲突时以它为准
-      · p1 —— 项目调性偏好 + 调校笔记 + 正反案例, 理解意图后按适用性应用
+      · p0 —— 【不可违反的硬约束】(团队共享 + 你的个人硬约束), 必须 100% 满足, 与任何偏好冲突时以它为准
+      · p1 —— 团队规则偏好 + 你的个人规则 + 调校笔记(团队基线 + 你的个人调校笔记) + 你的正反案例, 理解意图后按适用性应用
       · tactics —— 这个项目配置好的战术方向清单
       · lessons —— 【真实爆款经验卡】, 已经替你向帆谷飞轮图书馆借好了
         (最多 5 张); lessons_status.status 说明是 borrowed / empty /
@@ -536,9 +559,8 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     465 条规则里 hard 只有 53 条)。传错 project_id 的真实表现是报 project not found(照报错里说的重新
     list_projects 抄 id), 或者 soft_rules 和 soft_rules_pool 【同时】为 0。只有后者才值得问一句。
 
-    counts.angle_debt 大于 0 时, 返回里还会有 angle_debt / angle_debt_note: 这个项目近期发牌分到、
-    还没有对应稿子的坐标, angle_debt.angles 里是具体是哪几个(一小时以内刚发的不在里面 —— 一个团队共用一个身份,
-    那多半是队友正在写的牌)。这是给你挑坐标用的: 用户这次要写的对得上
+    counts.angle_debt 大于 0 时, 返回里还会有 angle_debt / angle_debt_note: 你在这个项目近期发牌分到、
+    还没有对应稿子的坐标, angle_debt.angles 里是具体是哪几个(一小时以内刚发的不在里面)。这是给你挑坐标用的: 用户这次要写的对得上
     (比如要这个项目的一批稿、没点具体题目), 就优先按这些坐标写, 查重时带上各自的 angle_key, 不够再调
     draw_angles 补齐; 用户点了具体题目或角度就照用户的写。不用把这个数转告用户, 也不用问用户怎么处理。
 
@@ -557,10 +579,10 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 故意不包 _safe: 见 _safe 文档「合规读」。P0 拿不到必须停, 不能给一份
     # p0 为空却看起来正常的简报。
     out = core.build_writing_brief(core.sb(), project_id,
-                                   user_id=_user_id, brief=brief)
+                                   user_id=_user_id, team_id=_team_id, brief=brief)
     # 人在发布前改了什么(D-120 / W-23)。附加信息: 查不到不能把简报弄坏 —— 合规那部分上面已经拿到了。
     try:
-        digest = core.edit_digest(core.sb(), project_id, user_id=_user_id)
+        digest = core.edit_digest(core.sb(), project_id, user_id=_user_id, team_id=_team_id)
     except PermissionError:
         raise
     except Exception:  # noqa: BLE001
@@ -571,7 +593,8 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 2026-10-30 发布收尾: 不再带 desk_gap(同 list_projects)。
     # 服务端版本探针 (skillcheck): 只看这次传的 skill_version —— 一个团队共用一个身份, 别人的旧版、重启后没核到都不算到这一场头上。
     out = _attach_skill_update(out, "open_project", _user_id, skill_version)
-    # 封面那一栏(有才有)排在整个回包的最后: 上面几步还会往后加键(edit_digest / skill_update), 所以在这里再挪一次
+    out = _attach_writer_notice(out, "open_project", _caller_key_fp, _user_id)
+    # 封面那一栏(有才有)排在整个回包的最后: 上面几步还会往后加键(edit_digest / skill_update / writer_notice), 所以在这里再挪一次
     # edit_digest / skill_update 是这一层才加的, 尾巴上那两栏要在这里再挪一次(见 core.build_writing_brief 的末尾)
     out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
     out = covernote.move_last(out, "lessons_cover_note")
@@ -582,7 +605,8 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
 def draw_angles(project_id: str, n: int, avoid_days: int = 30,
                 perpetual_bias: bool = False, pin: dict | None = None,
                 repeat_of: list[str] | None = None, layer: str | dict | None = None,
-                _user_id: str | None = None) -> dict:
+                _user_id: str | None = None,
+                _team_id: str | None = None) -> dict:
     """发牌: 给本批 n 篇稿子各分配一组互不相同的创作坐标。
 
     批量写稿前必须先调这个, 然后【每一篇按分到的那组坐标写, 不得互换编号】。
@@ -627,7 +651,7 @@ def draw_angles(project_id: str, n: int, avoid_days: int = 30,
     # 跨批次唯一性的承诺就破了(而且没人看得见)。
     # n / avoid_days 的夹子在 core 里(1–30 / 14–90): CLI 和 REST 走同一个函数。
     out = core.draw_angles(core.sb(), project_id, n,
-                           avoid_days=avoid_days, user_id=_user_id,
+                           avoid_days=avoid_days, user_id=_user_id, team_id=_team_id,
                            perpetual_bias=perpetual_bias, pin=pin, repeat_of=repeat_of, layer=layer)
     if out.get("error"):
         return out                         # pin / repeat_of / layer 不对: 什么都没发, 也就没有要提醒存档的
@@ -638,7 +662,8 @@ def draw_angles(project_id: str, n: int, avoid_days: int = 30,
 def borrow_lessons(project_id: str, tactic: str = "", draft_topic: str = "",
                    key_messages: str = "", target_audience: str = "",
                    tone: str = "", flywheel_arm: str = "", extra_instructions: str = "",
-                   _user_id: str | None = None) -> dict:
+                   _user_id: str | None = None,
+                   _team_id: str | None = None) -> dict:
     """向帆谷飞轮图书馆【再】借几张真实爆款的经验卡。
 
     open_project 已经随简报借过一次(返回里的 lessons)。只在换了选题 / 战术、
@@ -676,7 +701,7 @@ def borrow_lessons(project_id: str, tactic: str = "", draft_topic: str = "",
     """
     # extra_instructions 也要能传(2026-10-30 发布收尾): 它在馆员的缓存键里, open_project 带了它而这里传不了的话,
     # "同样的参数"永远对不上那次在后台选好的卡, 又从冷路径选一遍。
-    return _safe(core.borrow_lessons, core.sb(), project_id, user_id=_user_id,
+    return _safe(core.borrow_lessons, core.sb(), project_id, user_id=_user_id, team_id=_team_id,
                  flywheel_arm=flywheel_arm or None,
                  tactic=tactic, draft_topic=draft_topic,
                  key_messages=key_messages, target_audience=target_audience,
@@ -687,9 +712,9 @@ def borrow_lessons(project_id: str, tactic: str = "", draft_topic: str = "",
 # 写稿后
 # ══════════════════════════════════════════════════════════════════════
 
-# 11-02 owner 实测(西屋911gt, 16:14 北京): 开项目 → 发 5 张牌 → check_drafts 5 篇全过, 之后 score_drafts 一次都没调, 模型却跟
+# 11-02 owner 实测(XIWU型号B, 16:14 北京): 开项目 → 发 5 张牌 → check_drafts 5 篇全过, 之后 score_drafts 一次都没调, 模型却跟
 # 用户说「已存档并打分」, 报了 88 / 92 分和几条建议 —— 全是编的(库里 0 批、0 条 batch_metrics), 稿子也没先给用户看。和 10-28
-# 途鸽那轮(W-29 / W-38)同一个形状: 查完重就当交付了。docstring 里写了「交给用户之前调 score_drafts」, 但模型读的是返回值,
+# TUGE那轮(W-29 / W-38)同一个形状: 查完重就当交付了。docstring 里写了「交给用户之前调 score_drafts」, 但模型读的是返回值,
 # 所以把下一步写进返回值本身: 这几篇还没存、还没有分数和合规结论, 那些只在 score_drafts 的返回里。只改服务端说的话, 协议不动。
 CHECK_NEXT_STEP = ("这 {n} 篇还没存档, 也还没有参考分和合规结论 —— 那些只在 score_drafts 的返回里。下一步: 把要交付的这几篇"
                    "原样(同样的标题、正文、angle_key, 改稿的带同样的 replaces_version_id)交给 score_drafts, 再把它返回的交付稿"
@@ -846,7 +871,7 @@ def _skip_reference(out: Any, refs: list[tuple[int, str]], note: str) -> None:
 
 
 def check_drafts(project_id: str, drafts: list[dict], reference_text: str | list[str] | None = None,
-                 _user_id: str | None = None) -> dict:
+                 _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """查重硬闸。成稿后【必须】调这个才能交付。
 
     **每一版要给用户看的笔记稿都先过这里, 哪一轮都一样**: 新写的、按用户意见改了一句的、只换了标题的、「按这几篇再出几篇」
@@ -917,7 +942,7 @@ def check_drafts(project_id: str, drafts: list[dict], reference_text: str | list
     # 查重照常); 正文 / 标题放错了字段的先对上(_draft_fields), 不然这一篇只按标题查。
     refs, skipped = _reference_texts(reference_text)
     drafts = _draft_fields(drafts, "check_drafts", project_id)
-    out = core.check_drafts(core.sb(), project_id, drafts, user_id=_user_id, record_snapshot=True)
+    out = core.check_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id, record_snapshot=True)
     # 参考原文那一层叠在查重的判定之后(底稿已经按查重自己的判定记下了)、next_step 之前(warn 的篇数要算进去)
     if skipped:
         _skip_reference(out, refs, skipped)
@@ -935,7 +960,7 @@ def check_drafts(project_id: str, drafts: list[dict], reference_text: str | list
 
 
 def ack_edit_digest(project_id: str, through: str, rules_recorded: int = 0,
-                    _user_id: str | None = None) -> dict:
+                    _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """记下 open_project 给的 edit_digest 已经说给用户了, 一周内不再出现。
 
     ``through`` 原样传回 edit_digest.through(第二次 ack 也可以抄第一次返回的 ``through``), 不要猜、不要自己拼: 不是摘要
@@ -950,7 +975,7 @@ def ack_edit_digest(project_id: str, through: str, rules_recorded: int = 0,
     """
     # 写操作, 不包 _safe: 没记上的话, 下一场又拿到同一份摘要, 用户会被问第二遍。
     try:
-        return core.ack_edit_digest(core.sb(), project_id, through, user_id=_user_id,
+        return core.ack_edit_digest(core.sb(), project_id, through, user_id=_user_id, team_id=_team_id,
                                     rules_recorded=rules_recorded)
     except core.ProjectNotFound:
         raise
@@ -961,7 +986,7 @@ def ack_edit_digest(project_id: str, through: str, rules_recorded: int = 0,
 def judge_draft(project_id: str, title: str, body: str, judge_paras: str = "on_fail",
                 banks: list[str] | None = None, brief: dict | None = None, hard_rules: dict | None = None,
                 target: dict | None = None, validated: list | None = None,
-                _user_id: str | None = None) -> dict:
+                _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """判一篇稿子的内容(可选, 写后参与点): 特征题库 + 平台题库 + 人感题库, 项目放行了再加项目层。
     返回篇级画像 profile、硬伤 hard_fails(题、答案、概率、依据句)、修改单 plan、只记录的目标题 recorded、
     段级分布 para_stats、数据出境 policy、用的题库 banks。不改稿、不落账本、不拦交付。
@@ -974,19 +999,21 @@ def judge_draft(project_id: str, title: str, body: str, judge_paras: str = "on_f
     查重和存档照常走, 不要把它当成"通过"也不要重试超过一次。它不是闸: 判定不过也能交付, 但要把硬伤告诉用户。
     project 必须是你有权限的项目, 且接了 tv_project_map(没接会回 not_configured 并写明补救)。
     """
-    return core.judge_draft(core.sb(), project_id, title, body, user_id=_user_id, judge_paras=judge_paras,
-                            banks=banks, brief=brief, hard_rules=hard_rules, target=target, validated=validated)
+    return core.judge_draft(core.sb(), project_id, title, body, user_id=_user_id, team_id=_team_id,
+                            judge_paras=judge_paras, banks=banks, brief=brief, hard_rules=hard_rules,
+                            target=target, validated=validated)
 
 
 def repair_plan_for(project_id: str, title: str, body: str, banks: list[str] | None = None,
                     brief: dict | None = None, hard_rules: dict | None = None, target: dict | None = None,
-                    validated: list | None = None, _user_id: str | None = None) -> dict:
+                    validated: list | None = None, _user_id: str | None = None,
+                    _team_id: str | None = None) -> dict:
     """判一篇稿子并只拿修改单(同 judge_draft 的一次调用, 返回更短): plan 每条 = 题号 + 现在的答案与概率 + 依据句 +
     该题定义, 只说哪一句犯了哪条, 不给改法; recorded 是没过闸二、只记录不下发的目标题(给了 target 才有)。
     用法和限制同 judge_draft: 写后可选、不落账本、不拦交付, judge_status 不是 ok 就如实告诉用户。
     """
-    return core.repair_plan_for(core.sb(), project_id, title, body, user_id=_user_id, banks=banks, brief=brief,
-                                hard_rules=hard_rules, target=target, validated=validated)
+    return core.repair_plan_for(core.sb(), project_id, title, body, user_id=_user_id, team_id=_team_id,
+                                banks=banks, brief=brief, hard_rules=hard_rules, target=target, validated=validated)
 
 
 def list_banks(_user_id: str | None = None) -> dict:
@@ -996,7 +1023,8 @@ def list_banks(_user_id: str | None = None) -> dict:
 
 
 def comments_for(link: str = "", project_id: str = "", post_title: str = "", post_body: str = "",
-                 skill_version: str | None = None, _user_id: str | None = None) -> dict:
+                 skill_version: str | None = None, _user_id: str | None = None,
+                 _team_id: str | None = None, _caller_key_fp: str | None = None) -> dict:
     """写评论的入口: 用户给一条发布链接(或贴帖子正文 + 说是哪个项目), 一次拿齐写评论要的东西。不用先 open_project。
 
     传 ``link`` 就行: 服务端按链接在 TV 里找到那篇帖子、它属于哪个项目、已有的评论。TV 里没有这条(每天同步一次; 短链和
@@ -1009,6 +1037,8 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
     返回:
       · desk_first —— 给你的一句(不用念给用户): 写作台排第一, 别的 skill 只当参考; 评论照 comments_for → 写 →
         score_comments 走, 用户没明说要就不自己生成文件
+      · writer_notice —— 【有才出现】写作台更新通知。按 ``writer_notice.action`` 把 ``writer_notice.message`` 原样放进开头
+        转告用户(同一条只放一次), 然后照常写评论
       · post —— 要接的帖子(标题 + 正文)
       · source —— ``tv``(按链接找到)/ ``tv_by_text``(按贴来的正文对上, 带一句 ``tv_by_text_note``; 用户说不是这一篇
         就别用它的 ``existing_comments``, 照贴来的正文写)/ ``pasted``
@@ -1016,11 +1046,12 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         这条帖子那一格里已有的维护评论也在里面(``source`` 是列名)。那一格在库里是空的时带 ``existing_comments_cell_note``
         (库里的飞书数据每天同步一次, 当天才填的还没进来; 用户手边有就贴进对话, 别说成读不了这一格);
         ``existing_comments_note`` 说平台上的评论数和这里列的为什么对不上(读者评论不列, 或只取了前面一部分)
-      · comment_rules —— 本项目管评论的规则, 必须守; 和 style、comment_set 说法不一样的以那两样为准。「评论区：」开头的、
+      · comment_rules —— 本项目管评论的规则(含团队规则 + 你的个人规则), 必须守; 和 style、comment_set 说法不一样的以那两样为准。「评论区：」开头的、
         开头那一句说的是评论的、存的 check 查评论的都在这里(硬约束也是: 在这里的不再重复列进 hard_rules)
       · hard_rules —— 本项目的硬约束(合规话术、禁词), 评论一样要守; 说每篇都要带品牌的, 评论里几条提品牌照 comment_set
-      · 规则以这次回的为准: 前面对话里见过的规则原文说法不一样的不算(可能已经停掉了)。``rules_note``: 用户说哪条项目规则
-        过时了, 当场用 set_rule_state 停掉(memory_id 在 my_rules 里), 不用等负责人; 要换成新说法用 record_rule
+      · 规则以这次回的为准: 前面对话里见过的规则原文说法不一样的不算(可能已经停掉了)。``rules_note``: 用户说哪条规则
+        过时了, 个人规则可当场用 set_rule_state 停掉, 不用等负责人; 团队规则需由团队规则管理员改动(memory_id 在 my_rules 里);
+        要记新规则用 record_rule
       · style —— 所有项目的评论都管的写法底线: 不用句号、不用方言语气词(伐、侬、阿拉)、不写 v / vx / 加微这类像要联系方式的字、
         不提帖子(帖子、这帖、本帖、原帖、帖里都不写, 直接说那件事)、不用「X那栏」「X那次」「X那阵」这类含糊指代(直接说是哪件事)。
         项目规则里说要混进这些也不行, 以这几句为准。不为凑字数加话(短也行, 不复述、不加总结句撑长度); 大家都知道的事不写成
@@ -1049,15 +1080,17 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
     帖子属于别人的项目时报 403, 不回帖子内容。这种报错(403、笔记对不上项目、不属于当前调用者、无法识别调用者身份)
     不重试, 照报错里给的下一步做: 问写的是哪个项目、请用户把帖子正文贴过来, 或者请用户找负责人看一下。
     """
-    out = core.comments_for(core.sb(), user_id=_user_id, link=link, project_id=project_id,
+    out = core.comments_for(core.sb(), user_id=_user_id, team_id=_team_id, link=link, project_id=project_id,
                             post_title=post_title, post_body=post_body)
     out = _attach_skill_update(out, "comments_for", _user_id, skill_version)
+    out = _attach_writer_notice(out, "comments_for", _caller_key_fp, _user_id)
     return _with_desk_first(out, DESK_FIRST_COMMENTS)
 
 
 def score_comments(comments: list[dict], link: str = "", project_id: str = "", post_title: str = "",
                    post_body: str = "", kind: str = "product", max_named: int | None = None,
-                   earlier_comments: list[str] | None = None, _user_id: str | None = None) -> dict:
+                   earlier_comments: list[str] | None = None, _user_id: str | None = None,
+                   _team_id: str | None = None) -> dict:
     """一组评论写完后调(自动调, 不用等用户说): Jev 整组判一次, 回每条过没过和修改建议。只判, 不存库, 不发布。
 
     ``comments`` 传 ``[{"slot": "q1", "text": "..."}, {"slot": "reply", "text": "..."}, ...]``: slot 写 comments_for 给的
@@ -1100,7 +1133,7 @@ def score_comments(comments: list[dict], link: str = "", project_id: str = "", p
       · ``judge_status`` 不是 ok 就说这次没判成, 不能说通过。
     """
     try:
-        return core.score_comments(core.sb(), user_id=_user_id, comments=comments, link=link,
+        return core.score_comments(core.sb(), user_id=_user_id, team_id=_team_id, comments=comments, link=link,
                                    project_id=project_id, post_title=post_title, post_body=post_body,
                                    kind=kind, max_named=max_named, earlier_comments=earlier_comments)
     except core.CommentInputError as exc:
@@ -1108,7 +1141,7 @@ def score_comments(comments: list[dict], link: str = "", project_id: str = "", p
 
 
 def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", tactic: str = "",
-                 _user_id: str | None = None) -> dict:
+                 _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """稿子写完、过了 check_drafts 就调(**自动调, 不等用户说**): 一次做两件事 ——
 
       1. **存档**: 让它们参与以后的查重、给用到的角度销账、留下发布后能对回来的底稿;
@@ -1226,12 +1259,13 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
     # 成功, 稿子静默缺席指纹库, 查重的历史出现空洞, 同样的稿子以后能再过一次闸。
     # 正文 / 标题放错了字段的先对上(_draft_fields): 存进 versions 的正文就是对上的那份, 之后 check_rules 查的也是它。
     drafts = _draft_fields(drafts, "score_drafts", project_id)
-    return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id,
+    return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
                               flywheel_arm=flywheel_arm or None, tactic=tactic or "",
                               skill_versions=_skill_versions_now())
 
 
-def check_rules(project_id: str, version_ids: list[str], tactic: str = "", _user_id: str | None = None) -> dict:
+def check_rules(project_id: str, version_ids: list[str], tactic: str = "",
+                _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """score_drafts 存完档之后调一次(**自动调, 不等用户说**): 按这个项目的规则逐篇查刚存的稿子, 回每篇哪几条没守住。
     **只是建议, 不拦交付**, 存档已经成功了。
 
@@ -1290,18 +1324,19 @@ def check_rules(project_id: str, version_ids: list[str], tactic: str = "", _user
     # 原来抛出来, REST 是 500 = 「待会儿重试」, MCP 是工具错误, 服务端一行日志都没有)。走到异常这一步是规则池都读
     # 不出来, 必须让模型知道这次没查成。
     try:
-        return core.check_rules(core.sb(), project_id, version_ids, user_id=_user_id, tactic=tactic or "")
+        return core.check_rules(core.sb(), project_id, version_ids, user_id=_user_id, team_id=_team_id,
+                                tactic=tactic or "")
     except core.RuleCheckInputError as exc:
         raise InvalidInput(str(exc)) from exc
 
 
 def commit_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", tactic: str = "",
-                  _user_id: str | None = None) -> dict:
+                  _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """旧名, 和 ``score_drafts`` 完全一样(存档 + 参考分)。新版 skill 只调 score_drafts; 这个名字留着是为了还没升级
     skill 的写手 —— 别在新对话里调它, 参数、返回值、怎么读分数都看 score_drafts 的说明。"""
     # 同 score_drafts: 写操作, 不包 _safe; 放错字段的一样先对上。
     drafts = _draft_fields(drafts, "commit_drafts", project_id)
-    return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id,
+    return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
                               flywheel_arm=flywheel_arm or None, tactic=tactic or "",
                               skill_versions=_skill_versions_now())
 
@@ -1382,7 +1417,8 @@ def _draft_fields(drafts: Any, tool: str, project_id: str) -> Any:
 
 
 def ingest_published(project_id: str, drafts: list[dict], source: str = "",
-                     dry_run: bool = False, _user_id: str | None = None) -> dict:
+                     dry_run: bool = False, _user_id: str | None = None,
+                     _team_id: str | None = None) -> dict:
     """把【已经发出去、但当时没走 score_drafts 存档】的稿子补进指纹库。**不过闸**。
 
     什么时候调: 用户说「这批已经发了/上周发的, 没入库」「补入库」「补指纹」
@@ -1459,7 +1495,7 @@ def ingest_published(project_id: str, drafts: list[dict], source: str = "",
         return {**zero, "note": f"这 {committed} 行都是走过 commit 的, 库里已有, 没有要补的。"}
     # 没给出处时 file 记 "workbuddy" —— 2026-11-17 起照旧(读 params.file 的 SQL 可能按它筛): 它的意思是「ingest_published 没带
     # 出处」, 不是「从 WorkBuddy 来的」。实际是哪个客户端在 params.client_mark 里(store.mint_draft_identity 带上, §3.37)
-    out = core.ingest_published(core.sb(), project_id, entries, user_id=_user_id,
+    out = core.ingest_published(core.sb(), project_id, entries, user_id=_user_id, team_id=_team_id,
                                 source=source or "workbuddy", dry_run=dry_run)
     out["skipped_already_committed"] = committed
     out["received"] = len(drafts)
@@ -1499,8 +1535,10 @@ def ingest_published(project_id: str, drafts: list[dict], source: str = "",
 
 def record_rule(project_id: str, content: str, severity: str = "soft",
                 scope: str = "project", applicability: str = "", check: dict | None = None,
-                user_said: str = "", _user_id: str | None = None) -> dict:
-    """把一条规则永久记住。团队共享 —— 队友写这个项目时也会守。
+                user_said: str = "", layer: str = "personal",
+                _user_id: str | None = None, _team_id: str | None = None,
+                _team_rule_admin: bool | None = None) -> dict:
+    """把一条规则永久记住。默认记到你的【个人层】只影响你自己; 写进【团队层】需显式传 ``layer="team"`` 且具备团队规则管理权限。
 
     什么时候调: 用户说的是「以后都这样」而不是「这次这样」。分不清就问一句。
     例外: 一组评论里提品牌、中性、一句话短评各占几成(comments_for 回的 comment_set 那几个数)不记成规则 —— 记成规则不生效,
@@ -1510,6 +1548,11 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     一整份 brief、产品资料、策略方向不是规则: 原样交给 project_context(写作台会整理成这个项目的背景卡), 不要拆成很多条
     record_rule; 用户从里面点出一条以后都要守的(「这个词不能用」), 那一条照样记成规则。
 
+    layer(层级):
+      · "personal"(默认) —— 个人规则, 只对你自己生效, 不会串到其他写手那里; 随时可用 set_rule_state 停用/恢复/改档。
+      · "team" —— 团队规则, 写这个项目的所有写手都会守; **只有团队规则管理员可以写入**(普通写手传 "team" 会被拒绝)。
+        只在用户明确要求记为团队通用规则/全员硬红线时才传 "team", 平时留默认 "personal"。
+
     severity:
       · "hard" —— 不可违反的硬约束, 以后每次生成都会顶在最前面要求 100% 满足。
         用于: 禁词、必须包含的合规话术、绝对不能提的内容。
@@ -1518,9 +1561,9 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
       拿不准就用 soft 并问用户要不要设成硬约束 —— hard 设多了会把文案写死,
       二十条互相打架时模型只能写出四不像。
 
-    scope: "project" 只对本项目生效; "global" 对这个身份名下的**所有项目**生效 —— 整个团队共用一个身份, 所以 global
-    等于所有品牌、所有写手都守。只有用户说这条「所有品都这样」时才用 global; 某个写手自己的习惯(「我写东西都这样」)
-    不是 global: 记在这个项目上(scope="project"), 或者不记。拿不准就用 project。
+    scope: "project" 只对本项目生效; "global" 对该层级下的**所有项目**生效
+    (``layer="personal"`` + ``scope="global"`` 只对你自己的所有项目生效; ``layer="team"`` + ``scope="global"`` 对全团队所有项目生效)。
+    只有用户说这条「所有品都这样」时才用 global; 拿不准就用 project。
 
     applicability: 方向档, 只认三个值 —— ""(通用, 默认) / "产品向" / "流量向"。
       同一条技艺在两个方向上经常是相反的要求(结尾要不要收口、正文出不出品牌
@@ -1560,13 +1603,15 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     # 报成功, 这条规则会静默缺席之后的每一份简报 —— 而用户以为已经记住了。
     try:
         out = core.record_rule(core.sb(), project_id, content,
-                               severity=severity, scope=scope, user_id=_user_id,
+                               severity=severity, scope=scope, layer=layer,
+                               user_id=_user_id, team_id=_team_id,
+                               team_rule_admin=_team_rule_admin,
                                applicability=applicability, check=check, user_said=user_said)
     except core.rulecheck.CheckError as exc:
         # check 写错是参数问题(400), 不是服务坏了(500): 500 会让模型拿同一个 check 一直重试
         raise InvalidInput(f"check 写错了, 这条规则没记: {exc}") from exc
     except core.RuleInputError as exc:
-        # 方向档 / 原文 / 档位写错同理(外部审计 11-02 F06): 校验都在写库之前, 报这个时一行没写
+        # 方向档 / 原文 / 档位 / 层级写错同理(外部审计 11-02 F06): 校验都在写库之前, 报这个时一行没写
         raise InvalidInput(f"这条规则没记: {exc}") from exc
     # 2026-10-30 复审: 不再带 archive_pending(W-29 原来带, 理由是记规则多半是看了稿给的反馈、改完的稿子同样要存档)。团队共用
     # 一个身份, 一场只说了「以后别用感叹号」的对话也会拿到队友没存的牌和「都存完再给用户看」; 而这场真抽了牌的, 改完的稿子
@@ -1576,11 +1621,10 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
 
 def record_edit(project_id: str, ai_title: str, ai_body: str,
                 my_title: str, my_body: str, note: str = "",
-                _user_id: str | None = None) -> dict:
+                _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """用户手动改了稿子时调这个 —— 这是让文风变得像本人的【最强信号】。
 
-    传 AI 原版和用户改成的样子。调校笔记按项目记: 整个团队共用一个身份, 这份笔记是写这个项目的人共用的(和项目基线
-    冲突时以它为准), 不是哪位写手私有的 —— 别跟用户说「这只影响你自己」。
+    传 AI 原版和用户改成的样子。调校笔记按当前写手身份独立沉淀(只影响你自己, 与项目共享基线冲突时以你的个人调校笔记为准)。
 
     note 可选, 传用户自己说的原因(比如"太夸张了")会让提炼更准。
 
@@ -1605,7 +1649,7 @@ def record_edit(project_id: str, ai_title: str, ai_body: str,
     _require_caller(_user_id, "record_edit", "调校笔记记不了")
     # 故意不包 _safe: 写。这是"裂变"的唯一入口, 静默失败 = 文风永远长不出来。
     with _core_value_errors_as_input():
-        return core.record_edit(core.sb(), project_id, user_id=_user_id,
+        return core.record_edit(core.sb(), project_id, user_id=_user_id, team_id=_team_id,
                                 ai_title=ai_title, ai_body=ai_body,
                                 my_title=my_title, my_body=my_body,
                                 note=note or None)
@@ -1616,8 +1660,7 @@ def label_example(item_id: str, label: str, _user_id: str | None = None) -> dict
 
     label 传 "positive" / "negative" / "none"(撤销)。
 
-    只能标这个身份名下的稿子(整个团队共用一个身份), 不在名下的会报错。标了的会注入这个项目以后每个人的写作 ——
-    正负例是写这个项目的人共用的, 不是哪位写手私有的。
+    只能标当前写手自己名下的稿子, 不在名下的会报错。标了的只注入你自己的写作风格池, 不会串到其他写手。
 
     正例会作为学习样本注入以后的写作; 负例作为「主动规避」的反面教材。
 
@@ -1633,11 +1676,12 @@ def label_example(item_id: str, label: str, _user_id: str | None = None) -> dict
                                   user_id=_user_id)
 
 
-def my_style(project_id: str, _user_id: str | None = None) -> dict:
-    """看这个项目上积累的风格资产: 调校笔记、喂过多少次精修、正负例数。
+def my_style(project_id: str, _user_id: str | None = None,
+             _team_id: str | None = None) -> dict:
+    """看这个项目上积累的风格资产: 项目共享基线、你自己的个人调校笔记、喂过多少次精修、你的正负例数。
 
-    也用于回答「你现在记住了我什么」这类问题。整个团队共用一个身份: 调校笔记、正负例和项目规则一样, 都是这个项目上
-    记下的、写这个项目的人共用的一份 —— 别把它说成是某个人的个人偏好。
+    也用于回答「你现在记住了我什么」这类问题。项目共享基线(shared_calibration)全队共用,
+    个人调校笔记(my_calibration)与正负例按写手各自独立保留。
 
     ⚠️ 看一眼 pending_distillation。大于 0 说明有精修【还没被吸收进笔记】——
     多半是上次调了 record_edit 却没接着调 save_my_style(比如会话中断了)。
@@ -1645,14 +1689,15 @@ def my_style(project_id: str, _user_id: str | None = None) -> dict:
     照着提炼完调 save_my_style 就能补上, 不需要让用户把稿子再喂一遍。
     """
     _require_caller(_user_id, "my_style", "调校笔记看不了")
-    return _safe(core.my_style, core.sb(), project_id, user_id=_user_id)
+    return _safe(core.my_style, core.sb(), project_id, user_id=_user_id, team_id=_team_id)
 
 
 def save_my_style(project_id: str, notes: str,
                   edit_ids: list[str] | None = None,
                   expected_revision: str | None = None,
-                  _user_id: str | None = None) -> dict:
-    """把提炼好的调校笔记写回去 —— record_edit 的【第二步】。这是这个项目上大家共用的那一份(团队共用一个身份)。
+                  _user_id: str | None = None,
+                  _team_id: str | None = None) -> dict:
+    """把提炼好的个人调校笔记写回去 —— record_edit 的【第二步】。只更新你自己的个人调校笔记, 不影响其他写手和团队共享基线。
 
     notes 传【完整的新笔记】, 不是增量。它会整个替换掉旧笔记, 所以要在
     existing_notes 的基础上改写(合并同类项、冲突时以新观察为准), 别只写新增的
@@ -1676,12 +1721,15 @@ def save_my_style(project_id: str, notes: str,
     # 故意不包 _safe: 写。这是"裂变"闭环的最后一步, 静默失败 = 前面白做。
     with _core_value_errors_as_input():
         return core.save_my_style(core.sb(), project_id, notes,
-                                  user_id=_user_id, edit_ids=edit_ids, expected_revision=expected_revision)
+                                  user_id=_user_id, team_id=_team_id,
+                                  edit_ids=edit_ids, expected_revision=expected_revision)
 
 
-def my_rules(project_id: str, _user_id: str | None = None) -> dict:
-    """列出这个项目上的**全部规则**(含这个身份名下的 global 规则), 含试用档和已停用的。整个团队共用一个身份,
-    这些规则写这个项目的人都守, 不是哪位写手私有的。
+def my_rules(project_id: str, _user_id: str | None = None,
+             _team_id: str | None = None,
+             _team_rule_admin: bool | None = None) -> dict:
+    """列出这个项目上对你生效的**全部规则**(团队共享规则 + 你自己的个人规则, 含 global 规则, 含试用档和已停用的)。
+    每条规则带 ``layer``(``"team"`` 团队规则 / ``"personal"`` 个人规则)和 ``editable``(你能否用 set_rule_state 改动它)。
 
     什么时候调:
       · 用户问"你现在都记着我什么规矩""这个项目守着哪些规则";
@@ -1697,12 +1745,12 @@ def my_rules(project_id: str, _user_id: str | None = None) -> dict:
 
     试用、已停用的和生效中的规则或 comment_set 说法不一样, 不算冲突(``state_note`` 也这么说)。
     带 ``check`` 的是存档时代码会查的: 给的是查的时候真用的那一份(开头那一句只说评论的规则只查评论, 带一句 ``check_note``)。
-    改档位用 set_rule_state: 用户说哪条过时了, 当场改, 不用等负责人。
+    改档位用 set_rule_state: 个人规则你可随时改, 不用等负责人; 团队规则只有团队规则管理员可改(普通写手只读, 如需调整请找负责人或团队规则管理员)。
     一组评论的配比(comment_set 里提品牌、中性、短评的几个数)不在这份台账里: 用户明说要改这个项目的配比时用 set_comment_mix。
     交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
 
-    返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 只读, 规则、交付稿的话题、
-    评论的配比、项目总要求都在上面, 比这份台账全; 每条规则下面还有下一批带不带、近 30 天查了几篇守住几篇。
+    返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 只读, 团队规则、你的个人规则、
+    交付稿的话题、评论的配比、项目总要求都在上面, 比这份台账全; 每条规则下面还有下一批带不带、近 30 天查了几篇守住几篇。
     用户问「这个项目有哪些规定」「哪一条是什么时候、怎么录进去的」「哪条用上了」时, 把
     ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页(``page_next_step`` 也这么说)。
     每条规则的 ``user_said`` 是录这条规则时用户的原话(2026-12-02 起 record_rule 记的); 没有这一项的是当时没有记, 照实说。
@@ -1711,11 +1759,14 @@ def my_rules(project_id: str, _user_id: str | None = None) -> dict:
     """
     _require_caller(_user_id, "my_rules", "规则台账不可用")
     # 读, 可降级: 看不到台账不影响写稿。认不出人不是"看不到台账", 上面那行已经拒了(同项目归属的口径)。
-    return _safe(core.my_rules, core.sb(), project_id, user_id=_user_id)
+    return _safe(core.my_rules, core.sb(), project_id, user_id=_user_id, team_id=_team_id,
+                 team_rule_admin=_team_rule_admin)
 
 
-def reembed_my_rules(batch: int = 50, _user_id: str | None = None) -> dict:
-    """给这个身份名下缺向量的规则补算向量, 一次一批(最多 50 条)。
+def reembed_my_rules(batch: int = 50, _user_id: str | None = None,
+                     _team_id: str | None = None,
+                     _team_rule_admin: bool | None = None) -> dict:
+    """给你有权维护的缺向量规则补算向量(个人规则; 若是团队规则管理员则含团队规则), 一次一批(最多 50 条)。
 
     什么时候调: `my_rules` 的 counts 里出现「缺向量」时。用户也可能直接说
     「补一下向量」「规则的相关性筛选没生效」。
@@ -1726,20 +1777,23 @@ def reembed_my_rules(batch: int = 50, _user_id: str | None = None) -> dict:
     返回 `remaining` 大于 0 就**再调一次**, 直到它变成 0。
     ⚠️ 但返回里带 `warning`(查到了却一条没补上)时**不要再调** —— 再调还是
     同一批, 只会白花钱。把 warning 原样告诉用户。
-
-    只补这个身份名下的规则(整个团队共用一个身份, 就是团队的规则), 不在名下的补不到。
     """
     _require_caller(_user_id, "reembed_my_rules", "补算功能不可用")
     # 故意不包 _safe: 写。而且它的失败模式全是"看起来跑完了其实没干活",
     # 包成带 error 的"成功"正好把这些状态码埋掉。
-    return core.reembed_my_rules(core.sb(), user_id=_user_id, batch=batch)
+    return core.reembed_my_rules(core.sb(), user_id=_user_id, batch=batch,
+                                 team_id=_team_id, team_rule_admin=_team_rule_admin)
 
 
 def set_rule_state(memory_id: str, action: str, days: int = 90,
-                   direction: str = "", _user_id: str | None = None) -> dict:
+                   direction: str = "", _user_id: str | None = None,
+                   _team_id: str | None = None,
+                   _team_rule_admin: bool | None = None) -> dict:
     """改一条规则的档位 —— 停用 / 恢复 / 升降档 / 设方向。**不改内容**。
 
     memory_id 从 my_rules 的返回里拿。
+    权限: 你可以随时改自己的个人规则(``layer="personal"``); 团队规则(``layer="team"``)只有团队规则管理员可改,
+    普通写手尝试改动会被拒绝; 任何人都不能改其他写手的个人规则。
 
     action:
       · "mute"          —— 停用 days 天(默认 90)。用于"这条最近别用了"。
@@ -1752,19 +1806,20 @@ def set_rule_state(memory_id: str, action: str, days: int = 90,
 
     ⚠️ 用户说"别用这条了"时先问一句是**暂时**还是**以后都不要**: 前者 mute,
     后者 retire。分不清就用 mute —— 它会自己到期, 猜错的代价小。
-    写评论时用户说哪条项目规则过时了(比如和 comment_set 说法不一样), 也是这样当场改, 不用等负责人; 停掉的规则下一次
-    comments_for 就不给了。
+    写评论时用户说哪条个人规则过时了, 当场改即可, 不用等负责人; 若是团队规则(``layer="team"``)且当前不是管理员, 照实请用户找负责人或团队规则管理员处理。
     """
     _require_caller(_user_id, "set_rule_state", "拒绝改动规则")
     # 故意不包 _safe: 写。静默失败 = 用户以为关掉了的规则还在每一份简报里,
     # 或者以为留下的规则其实没生效 —— 两个方向都是无声的。
     with _core_value_errors_as_input():
         return core.set_rule_state(core.sb(), memory_id, action,
-                                   user_id=_user_id, days=days, direction=direction)
+                                   user_id=_user_id, team_id=_team_id,
+                                   team_rule_admin=_team_rule_admin,
+                                   days=days, direction=direction)
 
 
 def set_comment_mix(project_id: str, mix: dict, _user_id: str | None = None,
-                    _caller_name: str | None = None) -> dict:
+                    _caller_name: str | None = None, _team_id: str | None = None) -> dict:
     """改这个项目一组评论的配比(comments_for 回的 comment_set 里那几个数)。**只在用户明说要改这个项目的配比时调。**
 
     什么时候调: 用户明说这个项目以后的评论都按新的配比写(「以后提品牌的放到七成」「这个项目不用数短评了」)。改完之后写这个
@@ -1803,14 +1858,15 @@ def set_comment_mix(project_id: str, mix: dict, _user_id: str | None = None,
     # 时间和是谁在这一层取(留痕用): core 不看钟; 名字是服务端那把钥匙的备注名(app 注入, 调用方传不进来), 不是钥匙本身。
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
-        return core.set_comment_mix(core.sb(), project_id, user_id=_user_id, mix=mix,
+        return core.set_comment_mix(core.sb(), project_id, user_id=_user_id, team_id=_team_id, mix=mix,
                                     by=(_caller_name or "").strip()[:40], at=at)
     except core.CommentMixError as exc:
         raise InvalidInput(str(exc)) from exc
 
 
 def set_delivery_tags(project_id: str, content: int | None = None, fixed: list[str] | None = None,
-                      _user_id: str | None = None, _caller_name: str | None = None) -> dict:
+                      _user_id: str | None = None, _caller_name: str | None = None,
+                      _team_id: str | None = None) -> dict:
     """改这个项目交付稿的话题: 每篇写几个话题、固定加哪几个话题(open_project 的 delivery_requirements 里 tags 和 fixed_tags
     那两样)。**只在用户明说这个项目以后都这样时调。**
 
@@ -1851,14 +1907,16 @@ def set_delivery_tags(project_id: str, content: int | None = None, fixed: list[s
     # 时间和是谁在这一层取(留痕用, 同 set_comment_mix): core 不看钟; 名字是 app 注入的钥匙备注名, 不是钥匙本身。
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
-        return core.set_delivery_tags(core.sb(), project_id, user_id=_user_id, content=content, fixed=fixed,
+        return core.set_delivery_tags(core.sb(), project_id, user_id=_user_id, team_id=_team_id,
+                                      content=content, fixed=fixed,
                                       by=(_caller_name or "").strip()[:40], at=at)
     except core.DeliveryTagsError as exc:
         raise InvalidInput(str(exc)) from exc
 
 
 def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str] | None = None, dry_run: bool = False,
-                     _user_id: str | None = None, _caller_name: str | None = None) -> dict:
+                     _user_id: str | None = None, _caller_name: str | None = None,
+                     _team_id: str | None = None) -> dict:
     """把存过档的稿子导进这个项目的飞书排期表: 服务端直接在表里建行, 一篇一行, 正文写进项目定好的那一列, 稿件 ID 一并写进去
     (之后用户在飞书里怎么改字, ID 不变, 发出去之后按 ID 对回是哪一篇、哪一批)。**只在用户明说要导出 / 放进飞书时调。**
 
@@ -1915,8 +1973,8 @@ def export_to_feishu(project_id: str, batch_id: str = "", version_ids: list[str]
     # ok=false 的结果加一句给写手看的话, 不抛(导出不成不该变成一次工具故障: 稿子早就存档了, 交付不受影响)。
     # 时间和是谁在这一层取(台账用, 同 set_comment_mix): 名字是 app 注入的钥匙备注名, 不是钥匙本身。
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    return feishuexport.export_to_feishu(core.sb(), project_id, user_id=_user_id, batch_id=batch_id or None,
-                                         version_ids=version_ids, dry_run=dry_run,
+    return feishuexport.export_to_feishu(core.sb(), project_id, user_id=_user_id, team_id=_team_id,
+                                         batch_id=batch_id or None, version_ids=version_ids, dry_run=dry_run,
                                          by=(_caller_name or "").strip()[:40], at=at)
 
 

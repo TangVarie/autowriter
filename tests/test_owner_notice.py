@@ -52,7 +52,7 @@ def posts(monkeypatch):
     return sent, state
 
 
-def _create(name="木南-新品", brand="木南"):
+def _create(name="示例品牌-新品", brand="示例品牌"):
     return core.create_project(FakeClient(rows={"projects": []}), name, brand=brand, user_id=ME)
 
 
@@ -64,7 +64,7 @@ def test_without_a_webhook_nothing_is_sent_and_the_writer_is_asked_to_pass_it_on
     assert sent == [], "没配就一个请求都不发"
     setup = out["judge_setup"]
     assert setup["connected"] is False and setup["owner_notified"] is False
-    assert "木南-新品" in setup["message"] and "发给负责人" in setup["message"]
+    assert "示例品牌-新品" in setup["message"] and "发给负责人" in setup["message"]
     assert "已经通知" not in setup["message"]
 
 
@@ -78,7 +78,7 @@ def test_with_a_webhook_the_owner_gets_the_project_and_the_command(monkeypatch, 
     assert payload["msg_type"] == "text"
     text = payload["content"]["text"]
     assert text.startswith(f"【{ownernotice.KEYWORD}】"), "机器人开了关键词校验时靠开头这个词过"
-    assert "木南-新品" in text and "木南" in text and out["project_id"] in text
+    assert "示例品牌-新品" in text and "示例品牌" in text and out["project_id"] in text
     assert f"python -m deskcore.cli tv-map add --tv-project <TV项目号> --project {out['project_id']}" in text
     setup = out["judge_setup"]
     assert setup["owner_notified"] is True
@@ -142,8 +142,8 @@ def test_a_webhook_error_never_leaks_the_token_into_the_log(monkeypatch, posts, 
 def test_reusing_an_existing_project_sends_nothing(monkeypatch, posts):
     sent, _ = posts
     monkeypatch.setattr(config, "DESKCORE_OWNER_WEBHOOK_URL", HOOK, raising=False)
-    existing = {"id": "p-old", "name": "木南-新品", "brand": "木南", "owner_id": ME}
-    out = core.create_project(FakeClient(rows={"projects": [existing]}), "木南-新品", brand="木南", user_id=ME)
+    existing = {"id": "p-old", "name": "示例品牌-新品", "brand": "示例品牌", "owner_id": ME}
+    out = core.create_project(FakeClient(rows={"projects": [existing]}), "示例品牌-新品", brand="示例品牌", user_id=ME)
     assert out["created"] is False and "judge_setup" not in out
     assert sent == [], "那个项目不是这次建的, 不提醒"
 
@@ -167,9 +167,9 @@ def _ago(days):
 def _client():
     return FakeClient(rows={
         "projects": [
-            {"id": "p-mapped", "name": "途鸽", "brand": "途鸽", "default_params": None},
-            {"id": "p-new", "name": "木南-新品", "brand": "木南", "default_params": None},
-            {"id": "p-busy", "name": "木南-老品", "brand": "木南", "default_params": {}},
+            {"id": "p-mapped", "name": "TUGE", "brand": "TUGE", "default_params": None},
+            {"id": "p-new", "name": "示例品牌-新品", "brand": "示例品牌", "default_params": None},
+            {"id": "p-busy", "name": "示例品牌-老品", "brand": "示例品牌", "default_params": {}},
             {"id": "p-idle", "name": "早就不写的", "brand": "旧", "default_params": None},
             {"id": "p-archived", "name": "标成不用的", "brand": "旧", "default_params": {"archived": True}},
         ],
@@ -190,7 +190,7 @@ def _client():
 def test_only_projects_still_being_written_and_not_mapped_are_listed():
     missing = core.projects_missing_judge(_client(), now=NOW)
     assert [m["project_id"] for m in missing] == ["p-busy", "p-new"], "批次多的在前; 接了的、早就不写的、归档的都不列"
-    assert missing[0] == {"project_id": "p-busy", "name": "木南-老品", "brand": "木南", "batches": 2}
+    assert missing[0] == {"project_id": "p-busy", "name": "示例品牌-老品", "brand": "示例品牌", "batches": 2}
 
 
 def test_nothing_missing_when_everything_written_is_mapped():
@@ -218,7 +218,7 @@ def test_tv_map_list_prints_the_gap_after_the_table(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "TUGE_phase1" in out
     assert "没接判定服务的项目(2 个)" in out
-    assert "木南-老品" in out and "p-busy" in out and "木南-新品" in out
+    assert "示例品牌-老品" in out and "p-busy" in out and "示例品牌-新品" in out
     assert "早就不写的" not in out and "标成不用的" not in out
     assert out.index("TUGE_phase1") < out.index("没接判定服务")
 

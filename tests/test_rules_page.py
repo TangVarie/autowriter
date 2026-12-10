@@ -73,12 +73,12 @@ def _db(rules=None, **project) -> FakeClient:
     return FakeClient(rows={"projects": rows, "memories": list(rules or [])})
 
 
-def _page(db, project_id=PROJ) -> dict:
-    return core.rules_page_data(db, project_id, EXP)
+def _page(db, project_id=PROJ, *, viewer_user_id=None) -> dict:
+    return core.rules_page_data(db, project_id, EXP, viewer_user_id=viewer_user_id)
 
 
-def _html(db, project_id=PROJ) -> str:
-    return viewpage.render_rules(_page(db, project_id), "n0nce")
+def _html(db, project_id=PROJ, *, viewer_user_id=None) -> str:
+    return viewpage.render_rules(_page(db, project_id, viewer_user_id=viewer_user_id), "n0nce")
 
 
 def _words(out: str) -> str:
@@ -589,7 +589,7 @@ def test_record_rule_stores_what_the_user_said():
     assert out["user_said"] == "以后标题都别超过18个字" and "user_said_note" not in out
     ledger = core.my_rules(db, PROJ, user_id=ME)["rules"]
     assert ledger[0]["user_said"] == "以后标题都别超过18个字"
-    assert "以后标题都别超过18个字" in _html(db) and viewpage.SAID_MISSING not in _words(_html(db))
+    assert "以后标题都别超过18个字" in _html(db, viewer_user_id=ME) and viewpage.SAID_MISSING not in _words(_html(db, viewer_user_id=ME))
 
 
 def test_without_it_nothing_changes_and_old_rows_are_not_backfilled():
@@ -598,7 +598,7 @@ def test_without_it_nothing_changes_and_old_rows_are_not_backfilled():
     out = core.record_rule(db, PROJ, "结尾不要总结句", user_id=ME)
     assert db.rows["memories"][-1]["source_feedback"] == "deskcore" and "user_said" not in out
     assert all("user_said" not in r for r in core.my_rules(db, PROJ, user_id=ME)["rules"])
-    words = _words(_html(db))
+    words = _words(_html(db, viewer_user_id=ME))
     assert words.count(viewpage.SAID_MISSING) == 5 and "老写作台里的一段反馈" not in words and "手动添加" not in words
 
 
@@ -625,9 +625,9 @@ def test_a_page_link_in_the_quote_is_not_stored(linked):
     assert db.rows["memories"][0]["source_feedback"] == core.RULE_SAID_PREFIX + want and out["user_said"] == want
     ledger = json.dumps(core.my_rules(db, PROJ, user_id=ME)["rules"], ensure_ascii=False)
     for where in (json.dumps(db.rows["memories"], ensure_ascii=False, default=str), json.dumps(out, ensure_ascii=False),
-                  ledger, _html(db)):
+                  ledger, _html(db, viewer_user_id=ME)):
         assert not [t for t in tokens if t in where] and "desk.example.com" not in where
-    assert core.RULE_SAID_LINK in _words(_html(db))
+    assert core.RULE_SAID_LINK in _words(_html(db, viewer_user_id=ME))
     # 没写 http 的也认(认的是 /v/ 后面那段令牌); 不是令牌的 /v/ 原样
     out = core.record_rule(db, PROJ, "结尾不要总结句", user_id=ME,
                            user_said=f"desk.example.com/v/{tokens[0]} 结尾别总结, 目录 /v/2 不是链接")
@@ -670,12 +670,12 @@ def test_recording_the_same_rule_again_keeps_the_first_quote():
     again = core.record_rule(db, PROJ, "不写「绝对」「第一」", user_id=ME, severity="hard", user_said="把那条改成硬约束")
     assert len(db.rows["memories"]) == 1 and again["severity"] == "hard"
     assert again["user_said"] == "以后别写绝对、第一这种词" and again["user_said_note"] == core.RULE_SAID_EXISTING_NOTE
-    # 以前没记过原话的老规则, 再记一次也不补
+    # 以前没记过原话的老规则(默认归团队层), 再记一次也不补
     db = _db([_rule(1, content="老规则", source_feedback="deskcore")])
-    old = core.record_rule(db, PROJ, "老规则", user_id=ME, user_said="这条再强调一下")
+    old = core.record_rule(db, PROJ, "老规则", user_id=ME, user_said="这条再强调一下", layer="team")
     assert "user_said" not in old and old["user_said_note"] == core.RULE_SAID_EXISTING_NOTE
     assert db.rows["memories"][0]["source_feedback"] == "deskcore"
-    same = core.record_rule(db, PROJ, "老规则", user_id=ME)
+    same = core.record_rule(db, PROJ, "老规则", user_id=ME, layer="team")
     assert "user_said" not in same and "user_said_note" not in same
 
 

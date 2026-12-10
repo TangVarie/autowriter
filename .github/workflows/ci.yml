@@ -2297,7 +2297,7 @@ jobs:
       - name: deskcore app 真的能起 + /health 不炸 + MCP 能握手 (round-6/7 P1)
         run: |
           # ⚠️ 这一步存在的理由: /health 里一个 `getattr(config, ...)` 因为
-          # config 的 import 被误删而 NameError 500, 而 railway.json 把 /health
+          # config 的 import 被误删而 NameError 500, 而 Railway 服务设置把 /health
           # 配成健康检查路径 —— 部署会永远起不来。
           # py_compile 抓不到(运行期错误), 下面那步 import 图又刻意不 import
           # app.py(它需要 fastapi + mcp, 不在主 lockfile 里)。于是 app.py 的
