@@ -217,8 +217,8 @@ python -m deskcore.cli tv-sync --all               # 写对照 + 补录指纹, �
 python -m deskcore.cli tv-sync --all --write-tv    # 回填 source_autowriter_*(TV 2026-09-18 已确认, 见下)
 ```
 
-之后每天跑一次 `tv-sync --all --write-tv`。Railway 上另建一个 service（同仓同分支），config-as-code
-指到 `deskcore/railway.cron.json`（cron `0 14 * * *` = 北京 22:00，启动命令就是这条），变量用
+之后每天跑一次 `tv-sync --all --write-tv`。Railway 上另建一个 service（同仓同分支），当时 config-as-code
+指到 `deskcore/railway.cron.json`；现在设置只在 Railway 里，那份已删（2026-12-10，S-27，抄本 `docs/railway-service-settings.json`）（cron `0 14 * * *` = 北京 22:00，启动命令就是这条），变量用
 Variable Reference 引 deskcore 主服务的三个：`SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` /
 `GOOGLE_API_KEY`（CLI 不读 `SUPABASE_ANON_KEY`，那是 Streamlit app 的）。增量：已对上的笔记只比 TV 正文的指纹，
 指纹没变就跳过，变了才核；整篇换了的会挪（§1.13）。`--rematch` 是全部按内容重对。一个 TV 项目抛错（锁没等到、库错）不影响 `--all` 里后面的项目，退出码非零；
@@ -1142,8 +1142,8 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 
 ### 第 1 步 · 部署 deskcore service ✅ **已完成（2026-08-26，Railway）**
 
-新建一个 Railway service（与 `worker.py` 同级的独立 service），config 指
-`deskcore/railway.json`。
+新建一个 Railway service（与 `worker.py` 同级的独立 service），当时 config 指
+`deskcore/railway.json`；2026-12-10 起设置只在 Railway 服务设置里（S-27），抄本 `docs/railway-service-settings.json`。
 
 | env | 必需 | 说明 |
 |---|---|---|
@@ -2041,14 +2041,16 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 
 **要撤回**：revert 那个提交再部署，版本号回到 `2d357c4b6075`；已经重导的写手会收到一次升级提醒（指回旧版），再导一次。能不撤就不撤，往前修一版。
 
-### 6.6 哪些合并会重新部署写作台（2026-12-02，`deskcore/railway.json` 的 `build.watchPatterns`）
+### 6.6 哪些合并会重新部署写作台（2026-12-02，写作台的 `build.watchPatterns`）
+
+> **2026-12-10 起（S-27）**：Railway 2027-01-01 起不读仓里的 `railway.json`。写作台的设置（含下面的 Watch Paths）已经只在 Railway 服务设置里，`deskcore/railway.json` 和没在用的 `deskcore/railway.cron.json` 已删。改设置：先在 Railway 改，再改抄本 `docs/railway-service-settings.json`（改它不部署），`tests/test_railway_watch_patterns.py` 读抄本、并钉住仓里不再出现 `railway.json` / `railway.toml`。下面写「`deskcore/railway.json`」的地方都按「Railway 服务设置 + 抄本」读。
 
 写手白天一直开着写作台，每次部署都会重启服务、打断正在写的人。所以 `deskcore/railway.json` 加了路径过滤（写法和 JevforCoentent、truth-vault 一样）：第一条 `**` 先全部包含，后面只排除服务运行和构建都不读的路径：`docs/`、`tests/`、`.github/`、`scripts/`、`migrations/`，以及根目录的 `README.md`、`HANDOFF.md`。
 
 - **只动这些路径的合并不部署、不重启。** 所以 `/health` 的 `build.commit` 可以落后于 `main` 的最新提交，该对上的是最后一次动到别的路径的合并。动到别的任何文件（`deskcore/`、`skills/`、`clients/`、根目录的 `.py`、`requirements*`、`Procfile`，以及这里没列的新路径）照旧部署。空提交也不再触发部署，要原样再部署一次就在 Railway 控制台手动点。
 - **`skills/`、`clients/` 不排除**：服务运行时按路径读它们。`skills/bywood-writing-desk/SKILL.md` 的头和 `deskcore/protocol.md` 一起算协议版本号，`clients/dsh-plugin-index/index.json` 是 `GET /dsh/index.json` 每次现读的。`migrations/` 能排除：代码里只按文件名提到它们（`doctor` 的提示），不读文件；迁移照旧在 SQL Editor 手动跑。
 - **改排除项之前**：只能排除服务不 import、也不按路径读的路径。`tests/test_railway_watch_patterns.py` 钉住：第一条是全包含、后面只有排除项、目录成对写（`!/docs/` 和 `!/docs/**`，按 git 的规则只写后一条排除不掉）、排除项碰不到 `deskcore`、`requirements`、`Procfile`、`skills`、`clients` 和服务 import 到的根目录模块；从 `deskcore.app` 走得到的代码不 import 被排除的目录，也不用常见写法拼出指向它们的路径。拼出来的文件名、环境变量给的路径它抓不到，加读文件的代码时自己看一眼。排除项写错或漏写，最坏是和以前一样每次合并都部署。
-- **只管写作台这一个 service。** tv-sync 的 cron service 读的是 `deskcore/railway.cron.json`，那份没加过滤，和以前一样。
+- **只管写作台这一个 service。** tv-sync 的 cron service 没加过滤，和以前一样（12-10 读回时它已经不指配置文件，设置在 Railway 里，抄本见上）。
 
 **合并后怎么验证**（三步都看到才算生效）：
 

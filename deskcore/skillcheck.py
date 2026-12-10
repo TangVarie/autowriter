@@ -19,7 +19,7 @@ skill 自己核版本 (get_protocol) 靠模型愿不愿意调, 更老的 skill �
 用法下既认不出是谁, 也说不准 —— 所以不再按身份推断, 只认这一次调用自己报的。
 
 不拦任何调用: 旧版 skill 照样能写 (get_protocol 在版本对不上时会把新正文发下去), 提醒只是让写手尽快升级。
-计数状态只在进程内存 (deskcore 单进程, railway.json 的 uvicorn 没开 --workers)。计数走要 key 的 /skill-versions,
+计数状态只在进程内存 (deskcore 单进程, Railway 启动命令的 uvicorn 没开 --workers)。计数走要 key 的 /skill-versions,
 不放 /health —— /health 不鉴权, 按 app.py 的规矩不许放业务数据。
 """
 

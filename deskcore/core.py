@@ -4608,7 +4608,7 @@ def _comment_set_lines(cfg: dict) -> list[str]:
 #     after}。时间和是谁由工具那一层传进来, 这里不看钟、不认人。
 #   · 读、改、写不在一个事务里(同 delivery_format / project_archive)。复审 11-11: 这一列现在是写手的模型在对话里写, 不只是
 #     负责人手敲的命令, 所以这里多做三件事: ① 同一个项目的 set_comment_mix 在进程里排队(``_mix_lock``; 线上是单进程,
-#     railway.json 的 uvicorn 没开 --workers), ② 排到了再读一次项目行, 在最新的那份上合并(不拿排队之前读的那份),
+#     Railway 启动命令的 uvicorn 没开 --workers), ② 排到了再读一次项目行, 在最新的那份上合并(不拿排队之前读的那份),
 #     ③ 写完再读一次, 配比或这次的留痕有一样对不上就照实说没改成。
 #     还剩的一个口子: 这次读和写之间(一次库往返)另一个进程写了这一列(负责人正好在跑 delivery-format / project-archive),
 #     那一次会被这次盖掉, 两边都看不出来 —— 要关上得让库按「读到的值没变才写」来写, 这一版没做。
@@ -8039,7 +8039,7 @@ def reembed_fingerprints(client, project_id: str | None, *, chunk: int = 50,
 
 # tv-sync 每晚顺手补标题向量(2026-10-30 发布收尾复审)。sportsix 有一条有标题、没向量的指纹, 之后每一批 check_drafts /
 # score_drafts 都报 semantic_degraded(标题语义没比全); 补它的 reembed 是运维命令, 没有任何东西排着跑。tv-sync 的 cron 本来
-# 就带着 embedding 的 key(railway.cron.json), 同步完顺手补: 有标题、没有当前模型向量的行(三种, 见
+# 就带着 embedding 的 key(tv-sync cron 服务的变量), 同步完顺手补: 有标题、没有当前模型向量的行(三种, 见
 # store.fingerprints_needing_vectors), 每晚最多这么多行(跨所有项目, 不只是 tv_project_map 里的), 缺向量的排在换模型作废的
 # 前面。尽力而为: 补不成照其它步骤的警告报、退出码 1, 这晚写进去的对照一行不动; 没补完的明晚接着补。
 TV_SYNC_REEMBED_MAX = 200
@@ -12602,7 +12602,7 @@ def _project_mapped(client, project_id, *, wait: float = _PROJECT_TV_IDS_WAIT_SE
 #   · "brief"      —— open_project / borrow_lessons 把臂随简报交给模型, 模型入库时原样传回 (commit_drafts 的
 #                     flywheel_arm)。只有它分得清同一写手同一项目同时开着的两场 (各拿各的简报);
 #   · "borrow"     —— 模型没传: 用这个 (项目, 写手) 最近一次借卡时记下的臂 (进程内存; deskcore 单进程,
-#                     railway.json 的 uvicorn 没开 --workers);
+#                     Railway 启动命令的 uvicorn 没开 --workers);
 #   · "recomputed" —— 重启过 / 36 小时内没借过卡: 按入库时重算。分析对照组时可以只看前两种。改稿不建新 batch,
 #                     挂的旧 batch 来源还是它自己的, 所以另标 flywheel_arm_unverified (见 _mark_mixed_arm_batches)。
 #

@@ -84,7 +84,7 @@ deskcore/
 ├── cli.py          本地 adapter, 含【不连库不联网】的 selftest
 ├── vendor/         从 truth-vault 原样复制的词表 + sha256(见 vendor/README.md)
 ├── requirements.txt 相对主 lockfile 的增量依赖: fastapi / uvicorn / mcp
-└── railway.json    Railway service 配置(startCommand / healthcheckPath=/health)
+                   (Railway 设置不在仓里: 在 Railway 服务设置里改, 抄本 docs/railway-service-settings.json)
 ```
 
 > ⚠️ 这里的 `app.py` 是 deskcore 的 FastAPI 服务，**不是**仓库根目录那个 Streamlit 工作台的 `app.py`。同名，两回事。

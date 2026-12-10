@@ -1,7 +1,7 @@
 """tv-sync 每晚顺手补标题向量(2026-10-30 发布收尾复审)。
 
 sportsix 有一条有标题、没向量的指纹, 之后每一批 check_drafts / score_drafts 都报 ``semantic_degraded``(标题语义没比全);
-补它的 ``reembed`` 是运维命令, 没有任何东西排着跑。``tv-sync --all`` 是每晚的 cron(railway.cron.json), 本来就带着
+补它的 ``reembed`` 是运维命令, 没有任何东西排着跑。``tv-sync --all`` 是每晚的 cron(tv-sync cron 服务), 本来就带着
 embedding 的 key, 同步完顺手补 —— core.reembed_after_sync。这里钉的是:
 
   · 补的是有标题、没有当前模型向量的三种行(缺向量 / 来路不明 / 换模型作废), 跨所有项目, 空标题的不碰;
