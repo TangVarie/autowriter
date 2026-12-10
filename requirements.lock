@@ -16,12 +16,8 @@ attrs==26.1.0
     # via
     #   jsonschema
     #   referencing
-blinker==1.9.0
-    # via streamlit
 cachetools==6.2.6
-    # via
-    #   pyiceberg
-    #   streamlit
+    # via pyiceberg
 certifi==2026.5.20
     # via
     #   httpcore
@@ -54,10 +50,6 @@ extra-streamlit-components==0.1.81
     # via -r requirements.txt
 fsspec==2026.4.0
     # via pyiceberg
-gitdb==4.0.12
-    # via gitpython
-gitpython==3.1.59
-    # via streamlit
 google-auth==2.53.0
     # via google-genai
 google-genai==0.8.0
@@ -72,8 +64,6 @@ hpack==4.2.0
     # via h2
 httpcore==1.0.9
     # via httpx
-httptools==0.8.0
-    # via streamlit
 httpx==0.28.1
     # via
     #   anthropic
@@ -131,7 +121,7 @@ packaging==26.2
     #   streamlit
 pandas==3.0.3
     # via streamlit
-pillow==12.3.0
+pillow==13.0.0
     # via
     #   -r requirements.txt
     #   streamlit
@@ -202,15 +192,13 @@ rpds-py==0.30.0
     #   referencing
 six==1.17.0
     # via python-dateutil
-smmap==5.0.3
-    # via gitdb
 sniffio==1.3.1
     # via anthropic
 starlette==1.6.0
     # via streamlit
 storage3==2.30.0
     # via supabase
-streamlit==1.57.0
+streamlit==1.66.1
     # via
     #   -r requirements.txt
     #   extra-streamlit-components
@@ -225,11 +213,7 @@ supabase-auth==2.30.0
 supabase-functions==2.30.0
     # via supabase
 tenacity==9.1.4
-    # via
-    #   pyiceberg
-    #   streamlit
-toml==0.10.2
-    # via streamlit
+    # via pyiceberg
 typing-extensions==4.15.0
     # via
     #   altair

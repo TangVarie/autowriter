@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -414,7 +415,9 @@ def test_dedup_shared_across_team_while_archive_pending_is_per_writer():
     body = "这是一篇足够长的合成示例小红书正文，讨论日常通勤轻装出行怎么选双肩包，肩带减压和分隔收纳都很重要。" * 3
     c = _team_db(angle_ledger=[
         {"id": "ang-a", "project_id": PROJ, "angle_key": "通勤双肩包", "drawn_by": WRITER_A,
-         "drawn_at": "2026-12-09T09:00:00+00:00", "status": "drawn", "batch_id": None},
+         # 相对时间: archive_pending 只数近 ARCHIVE_PENDING_DAYS 天的牌, 写死日期过一天就红
+         "drawn_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+         "status": "drawn", "batch_id": None},
     ])
 
     # 待归档账单只提醒抽了牌的写手 A, 不打扰写手 B
