@@ -10349,8 +10349,9 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
 
     · 同一版同一题有几行(Jev 换过模型重判、题目升过版本)时取最后判的那一行(按 extracted_at, 同 store._latest_answer;
       不按抽取器的名字排);
-    · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 那一版上发过的题(哪条规则的都算)一道都没
-      判出来 —— Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版不算, 同 check_rules 的「没判完」, 往前找);
+    · 一篇(item)改过几版的按判出了结果的最新一版算(版本 created_at 最新的那一版; 落这条答案的那一次发过的题(哪条规则的都算;
+      一次落的行 extracted_at 一样)一道都没判出来 —— Jev 标了 text_too_short / missing 之类、账本里只有空答案 —— 的那一版
+      不算, 同 check_rules 的「没判完」, 往前找; 同一版以前别的几次判出来的不算);
       一版都没判出来的那篇不算查过。那一版判完了、只是这条的题没判出来的(线上多是 evidence_not_found)算查了、不算守住:
       check_rules 那一篇也算查完了, 这条记「没判出来」(12-09 自查疑点 1; 原来按这条自己的题判, 整篇跳过, 查了几篇少数);
     · 守住 = 那一版这条规则每道题都判成守住(rulecompile.answer_verdict, 同 check_rules: 拿不准、没判出来都不算守住; 账本里
@@ -10360,6 +10361,7 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
       疑点 2)。不照账本数的话, 这一篇哪儿都不算进去。"""
     qid_rule = {qid: rid for rid, plan in plans.items() for qid in plan["qids"]}
     latest: dict[tuple[str, str], tuple] = {}
+    judged_calls: set[tuple[str, datetime]] = set()     # (版本, extracted_at): 那一次判出了至少一道题
     for a in answers:
         vid, qid = canon.get(str(a.get("subject_id"))), str(a.get("question_id") or "")
         if vid not in mine:
@@ -10368,9 +10370,9 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
         at = store._ts(a.get("extracted_at")) or datetime.min.replace(tzinfo=timezone.utc)
         if cur is None or at >= cur[0]:
             latest[(vid, qid)] = (at, a)
-    # check_rules 判完了的那几版: 那一版上的题(哪条规则的都算, 页面上不列的也算)有一道判出来了(没判出来跟 pass_if 无关)
-    finished = {vid for (vid, _qid), (_at, a) in latest.items()
-                if rulecompile.answer_verdict(a.get("answer"), a.get("prob"), a.get("invalid_reason"), "否") != "unjudged"}
+        # 没判出来跟 pass_if 无关
+        if rulecompile.answer_verdict(a.get("answer"), a.get("prob"), a.get("invalid_reason"), "否") != "unjudged":
+            judged_calls.add((vid, at))
     verdicts: dict[str, dict[str, dict[str, str]]] = {}     # memory_id → {版本: {题号: 判法}}
     for (vid, qid), (_at, a) in latest.items():
         rid = qid_rule.get(qid)
@@ -10381,8 +10383,11 @@ def _rules_page_tally(plans: dict[str, dict], answers: list[dict], canon: dict[s
     out: dict[str, dict] = {}
     for rid, plan in plans.items():
         last: dict[str, tuple] = {}                     # 一篇(item) → 判出了结果的最新一版 (版本时间, 版本 id)
-        for vid in verdicts.get(rid, {}):
-            if vid not in finished:
+        for vid, got in verdicts.get(rid, {}).items():
+            # check_rules 那一次判完了没有: 这条的答案是哪一次落的(Jev 一次写账本的行 extracted_at 都一样, 见 Jev 的
+            # postgrest_upsert), 那一次发的题(哪条规则的都算, 页面上不列的也算)有一道判出来了就算判完了; 同一版以前几次
+            # (改字之前的题)判出来的不算数 —— 那几次不是这一次
+            if not any((vid, latest[(vid, qid)][0]) in judged_calls for qid in got):
                 continue
             key = (store._ts(mine[vid].get("created_at")) or datetime.min.replace(tzinfo=timezone.utc), vid)
             item = mine[vid]["item_id"]

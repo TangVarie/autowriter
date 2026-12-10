@@ -811,6 +811,18 @@ def test_doubt1_a_draft_check_rules_finished_counts_as_checked_for_a_rule_whose_
     # 那一篇照样算查完了, 这条照样是查了、没守住
     lone = _one(R_QUIET, RES_QUIET, [ans(1, Q_OLD, "否"), ans(1, quiet, None, None, reason="evidence_not_found")])
     assert uses(lone)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 0}, "页面上不列的题判出来了, 也算那一篇查完了"
+    # 判没判完只看落这条答案的那一次(Jev 一次写账本的行 extracted_at 一样): 同一版以前那一次(改字之前的旧题)判出来的,
+    # 不算后来那一次判完了 —— 后来那一次这条的题全没判出来, check_rules 那一次是「没判完」(Codex 复审)
+    stale = _one(R_QUIET, RES_QUIET, [ans(1, Q_OLD, "否", at="2026-11-20T01:00:00+00:00"),
+                                     ans(1, quiet, None, None, reason="evidence_not_found", at="2026-11-25T00:00:00+00:00")])
+    assert uses(stale)[R_QUIET["content"]]["check"] == {"checked": 0, "held": 0}, "以前那一次判出来的不算这一次判完了"
+    # 同一篇: 新那一版只有以前那一次的旧答案判出来了、这一次全没判出来 → 不算; 退回去数判完了的旧那一版(守住)
+    back = _one(R_QUIET, RES_QUIET,
+                [ans(1, quiet, "否", at="2026-11-20T01:00:00+00:00"),
+                 ans(2, Q_OLD, "否", at="2026-11-21T01:00:00+00:00"),
+                 ans(2, quiet, None, None, reason="evidence_not_found", at="2026-11-25T00:00:00+00:00")],
+                versions=[version(1, 1, "2026-11-20T00:00:00+00:00"), version(2, 1, "2026-11-21T00:00:00+00:00")])
+    assert uses(back)[R_QUIET["content"]]["check"] == {"checked": 1, "held": 1}, "退回判完了的那一版"
 
 
 def test_doubt2_a_draft_check_rules_timed_out_on_is_counted_from_the_ledger_like_the_sweep(monkeypatch):
