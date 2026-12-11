@@ -214,6 +214,19 @@ def test_carried_parts_in_the_pending_version_stay_carried_and_are_squeezed_firs
     assert (r["version"], r["parts"], r["carried"], r["dropped"], r["stored"]) == (2, 4, 1, 2, 2)
 
 
+def test_parts_only_carried_into_the_pending_version_are_not_a_duplicate():
+    c = _client()
+    _seed_ready(c, [A, B, C])                                     # 上一版三段
+    store.insert_context_part(c, PID, P, now=T0)                  # 别的一次: 开了 v2 = [A, B, C 带过来的, P]
+    r = store.insert_context_batch(c, PID, [A, B], source="ops", now=T0 + timedelta(seconds=20))
+    assert r["duplicate"] is False, "A、B 在攒着的那一版里只是带过来的, 不算这一批已经存下了"
+    v1, v2 = _rows(c)
+    assert _shas(v2) == [_sha(t) for t in (C, P, A, B)]
+    assert [p["carried"] for p in v2["parts"]] == [True, False, False, False], "A、B 换成这一次的, 不会再被先挤掉"
+    again = store.insert_context_batch(c, PID, [A, B], source="ops", now=T0 + timedelta(seconds=30))
+    assert again["duplicate"] is True, "换成这一次的以后再存一次才是重复"
+
+
 def test_other_fresh_pending_parts_are_never_squeezed_out():
     c = _client()
     store.insert_context_part(c, PID, _part("别的一次", 12000), now=T0)

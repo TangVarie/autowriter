@@ -5936,8 +5936,8 @@ def insert_context_batch(sb, project_id: str, texts, *, direction: str = "", sou
     规矩(没提到的同 insert_context_part):
       · 每段去掉首尾空白, 空的跳过; 任一段超过 CONTEXT_PART_MAX_CHARS 整批不收; 批内一字不差的只留第一次出现的; 一段都
         不剩 → ContextInputError; 方向超长同 insert_context_part;
-      · **全重复**: 最新那一版是攒着 / 整理中 / 整理好的, 这一批每一段都已经在里面, 而且没给方向或方向和那一版的一样 →
-        一个字不写, 回 duplicate;
+      · **全重复**: 最新那一版是攒着 / 整理中 / 整理好的, 这一批每一段都已经在里面(攒着的那一版只算这一次以前贴的, 不算
+        从上一版带过来的), 而且没给方向或方向和那一版的一样 → 一个字不写, 回 duplicate;
       · 否则: 有攒着的那一版 → 那一版里和这一批不重样的段原样留着(carried 照旧), 后面接上这一批; 没有 → 开新的一版,
         最新那一版里和这一批不重样的段都算带过来的(carried), 后面接上这一批。放不下先挤最早带过来的; 这一批自己就放不下
         → ContextInputError(一行不写)。写库同 insert_context_part(比较并替换 / 撞唯一索引重读, 几次都撞上 ContextBusy)。
@@ -5972,8 +5972,11 @@ def insert_context_batch(sb, project_id: str, texts, *, direction: str = "", sou
         rows = _context_live_rows(sb, project_id)
         newest = rows[0] if rows else None
         old = _context_parts(newest)
+        # 攒着的那一版里只是「带过来的」段不算这一批已经存下了(还会被后来贴的挤掉): 那时照常并进去, 把它们换成这一次的
+        pending_now = bool(newest) and newest.get("status") == "pending"
+        have = {m.get("sha") for m, _t in old if not (pending_now and m.get("carried"))}
         if (newest and newest.get("status") in ("pending", "building", "ready")
-                and seen <= {m.get("sha") for m, _t in old}
+                and seen <= have
                 and (not direction or direction == (newest.get("direction") or "").strip())):
             logger.info("context batch duplicate (project=%s version=%s parts=%d sha=%s)",
                         project_id, newest.get("version"), len(batch), shas)
