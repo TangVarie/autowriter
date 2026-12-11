@@ -921,6 +921,66 @@ def _use_bits(use: dict, days: int) -> list[str]:
     return bits
 
 
+# 「多久没更新」那一行(2026-12-11; docs/deskcore.md §3.54): 页头下面一行, 数据是 core.rules_page_data 的 ``freshness``
+# (见 core._rules_page_freshness)。团队规则最后新记过了 FRESH_STALE_DAYS 天的那一段标黄。没有 ``freshness`` 的页面数据
+# (12-11 之前的)不出这一行、不加它的样式, 和以前一个字不差。
+FRESH_STALE_DAYS = 30
+FRESH_LAST = "团队规则最后新记："
+FRESH_NONE = "还没有"
+FRESH_TODAY = "今天"
+FRESH_BASELINE = "共享基线："
+FRESH_CARD = "背景卡："
+FRESH_DIRECTION = "本周方向："
+FRESH_UNREAD = "这次没读到"
+FRESH_ERROR = "这个项目多久没更新：这次没读到，刷新页面再看。"
+_FRESH_CSS = """
+:root{--warn-bg:#fff3d6;--warn:#7a4f00}
+@media (prefers-color-scheme:dark){:root{--warn-bg:#3d2f0b;--warn:#f2c35a}}
+.fresh{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px;text-align:center}
+.fresh .stale{padding:1px 8px;border-radius:6px;background:var(--warn-bg);color:var(--warn);font-weight:600}""".rstrip()
+
+
+def _fresh_yes(value) -> str:
+    return "有" if value is True else "没有" if value is False else FRESH_UNREAD
+
+
+def _fresh_last(iso, days) -> tuple[str, bool]:
+    """「团队规则最后新记：约 MM-DD（N 天前）」和要不要标黄。今年是哪年按那天加 ``days`` 天算(不看服务器的钟, 同一份数据
+    出同一行字): 不是今年的带上年份; ``days`` 不对就写全日期、不写几天前、不标黄。日期读不出来写「这次没读到」。"""
+    if not iso:
+        return FRESH_LAST + FRESH_NONE, False
+    try:
+        day = datetime.strptime(str(iso), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return FRESH_LAST + FRESH_UNREAD, False
+    if not (isinstance(days, int) and not isinstance(days, bool) and days >= 0):
+        return f"{FRESH_LAST}约 {day:%Y-%m-%d}", False
+    try:
+        same_year = (day + timedelta(days=days)).year == day.year
+    except OverflowError:
+        same_year = False
+    shown = f"{day:%m-%d}" if same_year else f"{day:%Y-%m-%d}"
+    ago = FRESH_TODAY if days == 0 else f"{days} 天前"
+    return f"{FRESH_LAST}约 {shown}（{ago}）", days > FRESH_STALE_DAYS
+
+
+def _fresh_line(fresh: dict) -> str:
+    """页头下面那一行: 团队规则最后新记 · 共享基线 · 背景卡 · 本周方向。字都过 _e。"""
+    if fresh.get("error"):
+        return f"<p class=\"fresh\">{_e(FRESH_ERROR)}</p>"
+    parts: list[tuple[str, bool]] = [_fresh_last(fresh.get("team_rule_last_added"), fresh.get("days_since"))]
+    if "has_shared_baseline" in fresh:
+        parts.append((FRESH_BASELINE + _fresh_yes(fresh["has_shared_baseline"]), False))
+    parts.append((FRESH_CARD + _fresh_yes(fresh.get("has_background_card")), False))
+    direction = str(fresh.get("weekly_direction") or "").strip()
+    if direction:
+        parts.append((FRESH_DIRECTION + direction, False))
+    return ("<p class=\"fresh\">"
+            + " · ".join(f"<span class=\"stale\">{_e(t)}</span>" if stale else f"<span>{_e(t)}</span>"
+                         for t, stale in parts)
+            + "</p>")
+
+
 def _rules_block(title: str, hint: str, rules: list[dict], days: int = 30, *, editing: bool = False,
                  mute_until=None) -> str:
     return (f"<section class=\"sheet blk\"><h2>{_e(title)}({len(rules)} 条)</h2><p class=\"hint\">{_e(hint)}</p>"
@@ -967,7 +1027,8 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。没有脚本。没有 ``edit`` 的(v2 / v3
     令牌)只读: 没有表单、没有按钮, 和 12-10 之前一个字不差。带 ``edit`` 的(v4, 2026-12-10)多: 顶上那一行换成能在这里改、
     别转给别人, ``edit.result`` 是认识的代号时出一句结果, 能改的那几条下面是停用 / 恢复的表单, 页脚换一句; 带 ``recent``
-    的(2026-12-11)在软规则后面、话题前面多「最近改过的」一块。``nonce`` 同 ``render``。库里来的字全部转义。"""
+    的(2026-12-11)在软规则后面、话题前面多「最近改过的」一块。带 ``freshness`` 的(2026-12-11, §3.54)页头下面多「多久没
+    更新」那一行(_fresh_line)和它的样式; 不带的一个字不变。``nonce`` 同 ``render``。库里来的字全部转义。"""
     nonce = nonce or secrets.token_urlsafe(16)
     project = str(page.get("project") or "").strip() or "写作台"
     rules = [r for r in page.get("rules") or [] if isinstance(r, dict)]
@@ -988,9 +1049,11 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     # 「用没用上」怎么算, 整页说一次(只在有规则带着这一行时说)
     use_hint = (f"<p class=\"hint\">{_e(USE_HINT.format(cap=int(use.get('cap') or 0), days=days))}</p>"
                 if use and any(isinstance(r.get("use"), dict) for r in rules) else "")
+    fresh = page.get("freshness") if isinstance(page.get("freshness"), dict) else None
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
             "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
+            + (_fresh_line(fresh) if fresh is not None else "")
             + (f"<p class=\"result\" role=\"status\">{_e(result)}</p>" if result else "") + use_hint,
             _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days, editing=editing, mute_until=mute_until),
             _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days,
@@ -1010,8 +1073,9 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
              (f"<p class=\"foot\">{_e(EDIT_FOOT)}</p>" if editing else
               "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
              + "</main>"]
+    css = _RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS
     return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
-                css=_RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS)
+                css=css + _FRESH_CSS if fresh is not None else css)
 
 
 ERROR_STATUS = 404

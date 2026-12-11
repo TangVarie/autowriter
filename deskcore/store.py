@@ -5888,6 +5888,15 @@ def current_context(sb, project_id: str) -> dict:
     return {"ready": ready, "open": opened, "failed": failed}
 
 
+def context_ready_exists(sb, project_id: str) -> bool:
+    """这个项目有没有一版整理好的背景卡(``status = ready``; 退掉的、攒着的、整理中的、失败的都不算)。只取 ``id``、最多一行,
+    不碰卡和资料。规定页顶上「多久没更新」那一行用(core._rules_page_card, docs/deskcore.md §3.54)。异常原样上抛(缺表由调用方
+    用 context_table_missing 认)。"""
+    rows = (sb.table(CONTEXT_TABLE).select("id").eq("project_id", project_id).eq("status", "ready")
+            .limit(1).execute()).data or []
+    return bool(rows)
+
+
 def context_row(sb, project_id: str, version: int | None = None, *, with_materials: bool = False) -> dict | None:
     """一版(不给版本号就是最新的一版整理好的)。CONTEXT_SHOW_COLS, 不带资料原文; ``with_materials`` 才多带 ``materials``
     (context-show 拿它核出处, 不打印)。没有回 None。"""
