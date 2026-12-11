@@ -129,8 +129,10 @@ class FakeQuery:
         return self
 
     # ── 写 ──────────────────────────────────────────────────────────
-    def insert(self, payload):
+    def insert(self, payload, **kwargs):
+        # ``returning="minimal"``(store.rule_edits_append 用)只记下来: 假件照样回写进去的行, 调用方不该看它
         self.op, self.payload = "insert", payload
+        self.returning = kwargs.get("returning")
         return self
 
     def update(self, payload):
