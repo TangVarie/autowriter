@@ -31,6 +31,8 @@
 
 **规定页顶上「这个项目多久没更新」**（飞轮第 5 步，TV D-212；本地分支 `aw-rules-staleness`，`docs/deskcore.md` §3.54）：**做完了**。页头下面一行：团队规则最后新记约哪天（超过 30 天标黄）、共享基线有没有、背景卡有没有（只算 `ready` 的）、本周方向「还没接上」。只读，读不到就写「这次没读到」，页面照常出；不动 MCP 工具、文档串、协议版本和写稿路径。
 
+**运营面板传文件 → 背景卡资料；评论工具带卡**（owner 12-11；本 PR，`docs/deskcore.md` §3.55，runbook §1.20 末尾「运营面板接写作台」）：**做完了，暗着**。新路由 `POST` / `GET /ops/context` 只给监控服务的运营面板用（`DESKCORE_OPS_TOKEN` 没设就 404）：抽字（md / txt / docx / pdf；pdf 用新钉的 `pypdf==7.3.1`，只在 `deskcore/requirements.txt`），按代号存进近 30 天在写的项目的背景卡资料（`source=ops`，一个项目一次上传 = 一版 = 一次整理）；`comments_for` 回包多 `project_card`（卡上的方向和红线，同 `DESKCORE_CONTEXT_CARD` 一个开关）。不用跑 SQL；工具说明多一行，协议版本没动，写手不用重导 skill。上线要写作台设 `DESKCORE_OPS_TOKEN`、监控服务设同一串 `OPS_DESK_TOKEN`，再照 runbook 的顺序开。一份文件切出的几段一次写进同一版（`store.insert_context_batch`，Codex 复审的 P1）；**还没改的**：CLI `context-submit` 仍一段一段调 `insert_context_part`，同一份里和上一版一字不差的段可能被同一份后几段挤掉，下次用到时改走 `insert_context_batch`。
+
 **TangVarie/autowriter#197**（另一个会话）：tv-sync 复查 TV 改指向之前生成的写作台链接，默认 dry，15:00 UTC 以后合。
 
 ## 怎么测、怎么合

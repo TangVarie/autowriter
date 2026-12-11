@@ -48,7 +48,7 @@ python -m deskcore.cli selftest                            # 不连库不联网,
 | `requirements.txt` | 源清单，每个依赖锁到下一个 major 之前（R-017） |
 | `requirements.lock` | `uv pip compile` 出的**部署**闭包，线上装这份 |
 | `requirements-dev.txt` | 只有 pytest，**部署环境不要装** |
-| `deskcore/requirements.txt` | 相对主清单的增量：fastapi / uvicorn / mcp |
+| `deskcore/requirements.txt` | 相对主清单的增量：fastapi / uvicorn / mcp；pypdf（运营面板传上来的 PDF 抽字，`docs/deskcore.md` §3.55） |
 
 ⚠️ `tests/sql_parity_check.py` **不是 pytest 用例**，它需要一个活的 PostgreSQL，由 CI 单独起一步跑。
 本地跑法写在该文件末尾。

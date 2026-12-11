@@ -328,9 +328,24 @@ _MCP_SCHEMAS_SHA256 = "b7de830aa020421a5f93e910e74361700d371885e6c7bf38f3fc732ba
 _PROTOCOL_VERSION = "00ff79b30fcc"
 
 
+def _without_project_card(doc: str) -> str:
+    """去掉 comments_for「返回」里的 project_card 那一条(连同它缩进更深的续行)。2026-12-12 docs/deskcore.md §3.55 有意加的,
+    是这一步之后说明串里唯一改动的地方; 去掉它再比 b3f3f78 那一版, 别处一个字没动照样钉得住。"""
+    lines = doc.split("\n")
+    i = next(k for k, x in enumerate(lines) if "· project_card ——" in x)
+    indent = len(lines[i]) - len(lines[i].lstrip())
+    j = i + 1
+    while j < len(lines) and len(lines[j]) - len(lines[j].lstrip()) > indent:
+        j += 1
+    return "\n".join(lines[:i] + lines[j:])
+
+
 def test_tool_descriptions_and_protocol_version_did_not_change():
-    docs = "\n\x00\n".join(f"{name}\n{inspect.cleandoc(fn.__doc__ or '')}"
-                           for name, (fn, _who) in sorted(tools.TOOLS.items()))
+    def doc(name, fn):
+        text = inspect.cleandoc(fn.__doc__ or "")
+        return _without_project_card(text) if name == "comments_for" else text
+
+    docs = "\n\x00\n".join(f"{name}\n{doc(name, fn)}" for name, (fn, _who) in sorted(tools.TOOLS.items()))
     assert hashlib.sha256(docs.encode("utf-8")).hexdigest() == _TOOL_DOCS_SHA256
     assert tools.protocol_text()[1] == _PROTOCOL_VERSION
 

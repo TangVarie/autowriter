@@ -1231,25 +1231,9 @@ def _read_outside_repo(path: str, what: str) -> tuple[str | None, str | None]:
 
 
 def _context_chunks(text: str, cap: int) -> list[str]:
-    """一份资料按行切成每段不超过 ``cap`` 字的几段(一行本身超长的硬切)。只在换行符 ``\n`` 处分开, 行里的字(回车、
-    全角空格、别的分隔符)原样留着; 每段存的时候和工具一样去掉首尾空白(store.insert_context_part), 所以段和段之间
-    那个换行、段首段尾的空白不留。"""
-    chunks, cur = [], ""
-    for line in text.strip().split("\n"):
-        while len(line) > cap:
-            if cur:
-                chunks.append(cur)
-                cur = ""
-            chunks.append(line[:cap])
-            line = line[cap:]
-        if cur and len(cur) + 1 + len(line) > cap:
-            chunks.append(cur)
-            cur = line
-        else:
-            cur = f"{cur}\n{line}" if cur else line
-    if cur.strip():
-        chunks.append(cur)
-    return [c for c in chunks if c.strip()]
+    """一份资料按行切成每段不超过 ``cap`` 字的几段: 就是 store.context_chunks(2026-12-12 挪过去, 运营面板传的文件也用它)。"""
+    from . import store
+    return store.context_chunks(text, cap)
 
 
 def _context_submit(core, sb, args) -> int:

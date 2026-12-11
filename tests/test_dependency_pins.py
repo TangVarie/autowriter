@@ -56,3 +56,12 @@ def test_deskcore_pins_httptools_now_that_streamlit_no_longer_does():
     deskcore = (ROOT / "deskcore" / "requirements.txt").read_text(encoding="utf-8")
     assert "httptools" not in lock, "锁里又有 httptools 了: 那就不用在 deskcore 里再钉一遍, 两处会打架"
     assert re.search(r"^httptools==\d", deskcore, re.M), "uvicorn[standard] 要它; 不钉就每次部署现解"
+
+
+def test_deskcore_pins_pypdf_exactly_and_the_lock_does_not_carry_it():
+    # 2026-12-12: 运营面板传上来的 PDF 抽字(deskcore/opsdoc.py)。deskcore 的增量依赖只在 deskcore/requirements.txt 钉;
+    # 锁文件是 uv 从主 requirements.txt 生成的, pypdf 不进主 requirements, 锁里也就不该有它。
+    deskcore = (ROOT / "deskcore" / "requirements.txt").read_text(encoding="utf-8")
+    assert re.search(r"^pypdf==\d+\.\d+\.\d+\s*$", deskcore, re.M), "pypdf 要精确钉一个版本"
+    assert "pypdf" not in _lock()
+    assert not re.search(r"^pypdf", (ROOT / "requirements.txt").read_text(encoding="utf-8"), re.M | re.I)
