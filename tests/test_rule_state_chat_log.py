@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -495,7 +496,8 @@ def test_a_global_rule_kicks_on_the_teams_mapped_project(kicks):
 
 # ── 8. 工具层 ─────────────────────────────────────────────────────────────────────────────────
 
-_DOC_SHA256 = "6955c77684bfbd9470879ba08956a6bc7148af8f7a6f89a8c39d4d00158f67d1"   # 12-11 之前的工具说明, 一个字不改
+_DOC_SHA256 = "7d2f9b948f7e1c6d5d147ec2c48e8568d869a54f67d445650b9654948db81648"   # 12-11 之前的工具说明, 一个字不改
+# 先 cleandoc 再算: 3.13 编译时会去掉说明的缩进, 3.11 (CI) 不去, 直接算两边对不上
 _PROTOCOL_VERSION = "00ff79b30fcc"
 _SCHEMA = {"properties": {"action": {"title": "Action", "type": "string"},
                           "days": {"default": 90, "title": "Days", "type": "integer"},
@@ -514,6 +516,7 @@ def test_the_tool_passes_the_injected_name_and_key_fingerprint_to_core(monkeypat
 
 
 def test_the_server_injects_name_and_key_and_ignores_what_the_caller_sends(monkeypatch):
+    pytest.importorskip("fastapi")                                   # CI 第一遍不装 deskcore 的依赖, 第二遍装了再跑
     import deskcore.app as A
     c = _db()
     monkeypatch.setattr(core, "sb", lambda: c)
@@ -530,11 +533,16 @@ def test_the_server_injects_name_and_key_and_ignores_what_the_caller_sends(monke
     assert {"_caller_name", "_caller_key_fp"} <= set(A._INJECTED_PARAMS)
 
 
-def test_the_tool_description_schema_and_protocol_version_did_not_change():
-    anyio = pytest.importorskip("anyio")
-    import deskcore.app as A
-    assert hashlib.sha256(tools.set_rule_state.__doc__.encode("utf-8")).hexdigest() == _DOC_SHA256
+def test_the_tool_description_and_protocol_version_did_not_change():
+    assert hashlib.sha256(inspect.cleandoc(tools.set_rule_state.__doc__).encode("utf-8")).hexdigest() == _DOC_SHA256
     assert tools.protocol_text()[1] == _PROTOCOL_VERSION
+
+
+def test_the_mcp_schema_does_not_show_the_injected_name_and_key():
+    anyio = pytest.importorskip("anyio")
+    pytest.importorskip("fastapi")
+    pytest.importorskip("mcp")
+    import deskcore.app as A
     assert A._mcp is not None
     by = {t.name: t for t in anyio.run(A._mcp.list_tools)}
     assert by["set_rule_state"].inputSchema == _SCHEMA, "注入的 _caller_name / _caller_key_fp 不露出来"
