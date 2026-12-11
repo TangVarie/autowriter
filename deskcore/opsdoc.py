@@ -11,8 +11,8 @@ owner 12-11: 大的内容方向在会上定, 整理成文档(PDF / Word / MD), �
                       空的、超过 4 万字的、切成段一版放不下的抛 OpsError(422);
   · ``ops_projects``  代号 → 写作台项目: tv_project_map 里 TV 项目 id 等于代号、或以「代号_」开头的, 只留近 30 天存过稿、
                       没归档的;
-  · ``upload``        每个项目照背景卡现成的存法存(store.insert_context_part, source="ops"): 同一次请求的几段都在 90 秒的
-                      攒批里, 并进同一版 —— 一个项目一次上传 = 一版 = 一次整理;
+  · ``upload``        每个项目一次写进去(store.insert_context_batch, source="ops"): 这一次切出来的几段都算这一次贴的,
+                      不会被同一次的后几段挤掉; 要么全存下、要么一段都没存 —— 一个项目一次上传 = 一版 = 一次整理;
   · ``card_view``     GET 那一路: 每个项目现在的卡(现读, 不走 10 分钟的备忘)和最近几版。
 
 写作台一次模型都不调; 整理是三省六部的 worker 做的(花费走背景卡现成的上限)。日志只有代号、字数、项目个数、结果:
@@ -73,7 +73,6 @@ DUPLICATE_MSG = "这份文件之前传过，没有重复整理"
 PARTIAL_MSG = "{ok} 个写作台项目交给了后台，{bad} 个没存上（原因看各项目的说明），过几分钟重新上传一次"
 BUSY_NOTE = "这个项目这会儿有别的资料在存，这一份没存上"
 FAILED_NOTE = "这个项目这一份没存上"
-STORED_BEFORE_TAIL = "（前 {k} 段已经存下了）"
 
 
 class OpsError(Exception):
@@ -303,40 +302,35 @@ def ops_projects(sb, code: str, now: datetime | None = None) -> list[dict]:
 # ══════════════════════════════════════════════════════════════════════
 
 def _store_one(sb, proj: dict, chunks: list[str], direction: str, now: datetime | None, sleep) -> dict:
-    """一个项目: 几段一段一段存。``{"name", "result", "version", "dropped"}``(没存上的多一句 ``message``)。缺表抛 NotReady。"""
+    """一个项目: 这一份的几段一次写进去(store.insert_context_batch), 要么全存下、要么一段都没存。
+    ``{"name", "result", "version", "dropped"}``(没存上的多一句 ``message``)。缺表抛 NotReady。"""
     out = {"name": proj["name"], "result": "not_stored", "version": None, "dropped": 0}
     hints = priors.context_category_hint(proj["project"])
-    queued = stored = 0
-    for chunk in chunks:
-        receipt, why = None, None
-        for attempt in (1, 2):
-            try:
-                receipt = store.insert_context_part(sb, proj["id"], chunk, direction=direction, source="ops",
-                                                    now=now, hints=hints)
-                break
-            except store.ContextBusy:
-                if attempt == 1:
-                    sleep(BUSY_RETRY_SEC)
-                    continue
-                why = BUSY_NOTE
-            except store.ContextInputError as exc:
-                why = str(exc)                          # 说给人听的那句, 没有资料原文
-                break
-            except Exception as exc:                    # noqa: BLE001
-                if store.context_table_missing(exc):
-                    raise NotReady() from None
-                logger.warning("ops context: a project was not stored (%s)", type(exc).__name__)
-                why = FAILED_NOTE
-                break
-        if receipt is None:
-            out["message"] = (why or FAILED_NOTE) + (STORED_BEFORE_TAIL.format(k=stored) if stored else "")
-            return out
-        stored += 1
-        if not receipt.get("duplicate") or receipt.get("new_direction"):
-            queued += 1
-        out["version"] = receipt.get("version")
-        out["dropped"] += int(receipt.get("dropped") or 0)
-    out["result"] = "queued" if queued else "duplicate"
+    receipt, why = None, None
+    for attempt in (1, 2):
+        try:
+            receipt = store.insert_context_batch(sb, proj["id"], chunks, direction=direction, source="ops",
+                                                 now=now, hints=hints)
+            break
+        except store.ContextBusy:
+            if attempt == 1:
+                sleep(BUSY_RETRY_SEC)
+                continue
+            why = BUSY_NOTE
+        except store.ContextInputError as exc:
+            why = str(exc)                              # 说给人听的那句, 没有资料原文
+            break
+        except Exception as exc:                        # noqa: BLE001
+            if store.context_table_missing(exc):
+                raise NotReady() from None
+            logger.warning("ops context: a project was not stored (%s)", type(exc).__name__)
+            why = FAILED_NOTE
+            break
+    if receipt is None:
+        out["message"] = why or FAILED_NOTE
+        return out
+    out.update(result="duplicate" if receipt.get("duplicate") else "queued", version=receipt.get("version"),
+               dropped=int(receipt.get("dropped") or 0))
     return out
 
 

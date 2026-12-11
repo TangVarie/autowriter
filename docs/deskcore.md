@@ -3441,21 +3441,21 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **代号 → 写作台项目**（`opsdoc.ops_projects`）。`tv_project_map` 里 TV 项目 id（去空白、大写）**等于代号、或以「代号_」开头**的那些写作台项目（`DEMO2` 不算 `DEMO` 的），只留近 30 天存过稿（`store.projects_written_since`）、没归档的（`core.project_archived`），按项目名排。只算在写的项目是为了控花费：每对上一个项目就是一次整理。一个都没有 → 200 `no_project`（「代号 DEMO 还没对上在写的写作台项目，文件先存着；对上以后要重新上传一次」）。
 
-**存。** 每个项目：资料 = 第一行「【方向文件 2026-12-12｜纪要.docx｜一句话说明】」（知识文件没写说明就省掉最后一节和它前面的「｜」）+ 空一行 + 抽出来的字；按 `store.context_chunks` 切段（CLI 的 `context-submit` 用的也是这一个，挪到了 store；一行太长要从中间切时在句末标点后面切，没有句末标点才硬切），一段一段 `store.insert_context_part(..., source="ops", hints=priors.context_category_hint(project))`。
+**存。** 每个项目：资料 = 第一行「【方向文件 2026-12-12｜纪要.docx｜一句话说明】」（知识文件没写说明就省掉最后一节和它前面的「｜」）+ 空一行 + 抽出来的字；按 `store.context_chunks` 切段（CLI 的 `context-submit` 用的也是这一个，挪到了 store；一行太长要从中间切时在句末标点后面切，没有句末标点才硬切），一个项目一次写进去：`store.insert_context_batch(..., source="ops", hints=priors.context_category_hint(project))`。这一次的几段都算这一次贴的，不会被同一次的后几段挤掉；一次读、一次写，要么全存下、要么一段都没存。（原来一段一段调 `store.insert_context_part`：和上一版一字不差的那段当重复直接回、在新开的一版里仍算「带过来的」，同一次的后几段放不下时就先把它挤掉——上一版 `[A, B, C, D]`、这次切出 `[A′, B, C, E]`，存完是 `[C, D, A′, E]`，B 丢了、过时的 D 留着。现在存下来是 `[A′, B, C, E]`。）
 
 - 方向文件的 `note` 记进这一版的 `direction`；知识文件不给方向，store 的规矩是**沿用上一版的方向**（开新的一版时 `direction or 上一版的 direction`；并进攒着的那一版时不给就不改）。
-- 同一次请求的几段都在 90 秒的攒批里，并进同一版：**一个项目一次上传 = 一版 = 一次整理**。整理是三省六部的 worker 做的，花费受它那边的 `CONTEXT_MONTHLY_JOB_CAP` 管（背景卡现成的上限）；写作台一次模型都不调、不加付费请求。
-- 一版放不下时先挤掉最早带过来的段（回包里每个项目的 `dropped` 累加，message 里说「其中 N 个项目一版放不下，挤掉了 M 段最早的资料（一版最多 4 段、4 万字）」）。同一份再传 = `duplicate`（「这份文件之前传过，没有重复整理」），一个字不写、不再整理。
-- `ContextBusy` → 等 1 秒再试一次，还不行这个项目 `not_stored`；`ContextInputError` → 这个项目 `not_stored`，带那句话；前几段存下了的说「（前 k 段已经存下了）」；缺表（024 没跑）→ 整个请求 503 `{"error":"not_ready","message":"写作台的背景卡表还没建，找工程"}`；别的异常 → 这个项目 `not_stored`，日志只有异常类型。有项目没存上整个请求是 `partial`。
+- 有攒着的那一版就并进去（那一版里别的几次贴的段原样留着，和这一份一样的段换成这一份的、挪到后面），没有就开新的一版（最新那一版里和这一份不重样的段带过来）：**一个项目一次上传 = 一版 = 一次整理**。整理是三省六部的 worker 做的，花费受它那边的 `CONTEXT_MONTHLY_JOB_CAP` 管（背景卡现成的上限）；写作台一次模型都不调、不加付费请求。
+- 一版放不下时先挤掉最早带过来的段，这一份的段一段都不挤（回包里每个项目的 `dropped` 是挤掉了几段，message 里说「其中 N 个项目一版放不下，挤掉了 M 段最早的资料（一版最多 4 段、4 万字）」）。同一份再传（每一段都已经在最新那一版里——攒着 / 整理中 / 整理好的，方向也没变）= `duplicate`（「这份文件之前传过，没有重复整理」），一个字不写、不再整理；方向变了照常存（攒着的那一版改方向，已经在整理 / 整理好了就开新的一版）。
+- `ContextBusy` → 等 1 秒再试一次，还不行这个项目 `not_stored`；`ContextInputError` → 这个项目 `not_stored`，带那句话（整份没存上，一段都没写）；缺表（024 没跑）→ 整个请求 503 `{"error":"not_ready","message":"写作台的背景卡表还没建，找工程"}`；别的异常 → 这个项目 `not_stored`，日志只有异常类型。有项目没存上整个请求是 `partial`。
 - `source` 记 `ops`（`store.CONTEXT_SOURCES` 加了这一个）：024 对它没有 CHECK —— 它只记在 `parts` 那一列 JSONB 的 `src` 里，不是一列，所以不用改库。
 
 **评论工具带卡**（`core._ctx_comment_block`）。`comments_for` 回包多一个键 `project_card`：`DESKCORE_CONTEXT_CARD` 开着（和简报那张卡同一个开关，默认关）、这个项目有一版整理好的合格卡时才有：`{"version","direction","red_lines":["不能说的 → 换成", …],"note"}`。红线最多 8 条，没有「换成」的只写不能说的；`note` 是固定的一句：卡上的策略方向和红线评论一样要守，和 hard_rules、comment_rules、style、用户这次说的不一样时以它们为准，卡上没写的别编。方向和红线都空、别的状态（攒着 / 整理中 / 失败 / 怪卡）、开关关着、读挂了 → 没有这个键，回包别的一个字不变。读卡走 `_ctx_state`（10 分钟备忘、验过卡、不抛），出了意外只记异常类型。**不碰 `next_step`**：读者数那一句（§3.44 的 ③）仍然是 `next_step` 的最后一句。单号双号、哪一天都一样给：算项目的配置，不是要比的那一臂（同 §3.47(二) 对简报里那张卡的口径），代码里不看 W-62 的分组。工具说明的「返回」里加了一行 `project_card`；`protocol.md`、`OUTSIDE_PROTOCOL`、协议版本（`00ff79b30fcc`）、`calllog.VERSION` 都没动；`context.py` 没动（三省六部那边有一份按字节钉住的拷贝）。
 
-**日志里没有的。** POST 一行 INFO：`ops context code=DEMO kind=方向 chars=N projects=2 results=queued,duplicate`；拒的时候一行（状态码和固定的错误名）；钥匙不对一行固定的警告。文件名、一句话说明、正文、项目名、project_id 都不进这一路的日志；GET 不记正文（访问日志的路径里有代号，那是代号，没关系）。背景卡存资料那一行（`store.insert_context_part` 的 `context part stored (project=…)`，CLI 和 `project_context` 工具存资料时也是这一行）和读到怪卡的那一行（`core._ctx_state_of`）是共用的，照它们一贯的写法带项目 id，这一路没改它们。
+**日志里没有的。** POST 一行 INFO：`ops context code=DEMO kind=方向 chars=N projects=2 results=queued,duplicate`；拒的时候一行（状态码和固定的错误名）；钥匙不对一行固定的警告。文件名、一句话说明、正文、项目名、project_id 都不进这一路的日志；GET 不记正文（访问日志的路径里有代号，那是代号，没关系）。背景卡存资料那一行（这一路是 `store.insert_context_batch` 的 `context batch stored / duplicate (project=…)`，和 CLI、`project_context` 工具存资料时 `store.insert_context_part` 的 `context part stored (project=…)` 同一个写法）照背景卡存法一贯的写法带项目 id（只有版本号、段数、字数、sha 的前 8 位，没有资料的字）；读到怪卡的那一行（`core._ctx_state_of`）是共用的，这一路没改它。
 
 **不做的。** 撤回卡（要退找负责人，用现成的 `context-retire --version N`）；不读飞书、不存原文件；不加迁移、不改三省六部、不改 `context.py`、不碰写稿简报那一路（`DESKCORE_CONTEXT_CARD` 现成的那一路）。
 
-**回归**：`tests/test_ops_context.py`（鉴权、体积、校验、抽字、代号、存、日志、GET 各状态、新文件里没有真品牌和 UUID 样子的串）、`tests/test_comments_for_card.py`（开关、各状态、红线的写法和上限、读挂了、next_step 最后一句、单号双号、FORBIDDEN_WORDS、协议版本）；`tests/test_dependency_pins.py` 多一条 `pypdf==` 精确钉、锁文件里没有。
+**回归**：`tests/test_ops_context.py`（鉴权、体积、校验、抽字、代号、存、日志、GET 各状态、新文件里没有真品牌和 UUID 样子的串）、`tests/test_project_context_batch.py`（`store.insert_context_batch`：上面那个例子、第一段和上一版一样、全重复、全重复但方向新、并进攒着的那一版、批内重复 / 空段 / 超长段 / 空批、比较并替换没写上重读、运营面板端到端）、`tests/test_comments_for_card.py`（开关、各状态、红线的写法和上限、读挂了、next_step 最后一句、单号双号、FORBIDDEN_WORDS、协议版本）；`tests/test_dependency_pins.py` 多一条 `pypdf==` 精确钉、锁文件里没有。
 
 ## 4. 接入
 

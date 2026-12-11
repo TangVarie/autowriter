@@ -8,8 +8,9 @@
   · 抽字: md / txt 的 utf-8、BOM、gb18030; docx 的段落和表格(一行的格子用「｜」连); pdf(pypdf, 每页之间空一行);
     扫描件样子的空 PDF、要密码的、坏的都当空 → 422 no_text; 超过 4 万字 → 422 too_long(带实际字数);
   · 代号 → 写作台项目: 等于 / 「代号_」开头 / 不分大小写; DEMO2 不被 DEMO 吃进去; 30 天没存过稿的、归档的不算;
-  · 存: 一个项目一次请求的几段都进同一版; 第一段带「【方向文件 …】」那一行; 方向文件带 note、知识文件不带(沿用上一版的方向);
-    source 记 ops; 重复的不再整理; 挤掉的段数累加; ContextBusy 等一秒再试一次; 缺表整个请求 503;
+  · 存: 一个项目一次请求的几段一次写进同一版(store.insert_context_batch), 要么全存下、要么一段都没存; 第一段带
+    「【方向文件 …】」那一行; 方向文件带 note、知识文件不带(沿用上一版的方向); source 记 ops; 重复的不再整理; 挤掉的段数
+    照回执报; 和上一版有几段一字不差时这一次的段一段不少; ContextBusy 等一秒再试一次; 缺表整个请求 503;
   · 日志: 文件名、note、正文、项目名一个字都不进日志; 运营面板这一路自己的日志里也没有 project_id;
   · GET: none / pending / building / ready(带 show、gaps、open)/ failed / invalid / unavailable; 最近几版最多 5 条;
     对不上 = []; in_brief 跟背景卡的开关;
@@ -398,24 +399,58 @@ def test_dropped_parts_add_up_per_project():
     out = _upload(c, _long_text(20000))
     by = {p["name"]: p for p in out["projects"]}
     assert by["示例项目B" + NAMEMARK]["dropped"] == 2 and by["示例项目B" + NAMEMARK]["version"] == 2, \
-        "两段都要挤掉一段最早带过来的: 累加"
+        "两段一次写进去, 要挤掉两段最早带过来的"
     assert by["示例项目A" + NAMEMARK]["dropped"] == 0
     assert out["message"].endswith("；其中 1 个项目一版放不下，挤掉了 2 段最早的资料（一版最多 4 段、4 万字）")
     row = _rows(c, P1)[-1]
     assert [p["carried"] for p in row["parts"]] == [True, False, False]
 
 
+def _block(mark: str) -> str:
+    """一行九千来字(切段时自成一段: 两行加起来超过一段的上限)。"""
+    return _long_text(9000, mark).replace("\n", "")
+
+
+@pytest.mark.parametrize("day2, tail, kept, dropped", [
+    # 换了日子: 第一段的抬头变了(A′), B、C 和上一版一字不差 → 新的一版正好是这一次的 [A′, B, C, E], 挤掉 A 和 D
+    ("2026-12-13", ["乙", "丙", "戊"], [], 2),
+    # 同一天、同文件名、同说明、开头没改: 第一段 A 和上一版一字不差 → [D, A, B, X], 只挤掉 C
+    (DAY, ["乙", "新"], ["丁"], 1),
+])
+def test_an_upload_sharing_parts_with_the_last_version_keeps_every_part_of_this_upload(day2, tail, kept, dropped):
+    """一段一段存时, 和上一版一样的段当重复、在新开的一版里仍算带过来的, 同一次的后几段放不下就先把它挤掉
+    (回包还写 queued)。现在一个项目一次写进去: 这一次的段一段不少。"""
+    c = _client()
+    _upload(c, "\n".join(_block(m) for m in ("甲", "乙", "丙", "丁")))
+    for r in c.rows["project_context"]:
+        assert len(r["parts"]) == 4
+        r["status"] = "ready"
+    fields = _fields("\n".join(_block(m) for m in ["甲"] + tail), day=day2)
+    chunks = opsdoc.prepare(fields)["chunks"]
+    assert len(chunks) == 1 + len(tail)
+    out = opsdoc.upload(c, fields, opsdoc.prepare(fields), now=NOW, sleep=lambda s: None)
+    assert out["status"] == "queued"
+    assert [(p["result"], p["version"], p["dropped"]) for p in out["projects"]] == [("queued", 2, dropped)] * 2
+    for pid in (P1, P2):
+        old, new = _rows(c, pid)
+        assert [p["sha"] for p in new["parts"] if not p["carried"]] == [store._sha256(x) for x in chunks], \
+            "这一次的段一段不少、都算这一次的, 顺序照原样"
+        assert [t for m, t in store._context_parts(new) if m["carried"]] == [_block(m) for m in kept], \
+            "带过来的只剩上一版里和这一次不重样、放得下的"
+        assert [p["carried"] for p in new["parts"]] == [True] * len(kept) + [False] * len(chunks)
+
+
 def test_context_busy_is_retried_once_after_a_second(monkeypatch):
     c = _client()
-    real, seen, slept = store.insert_context_part, [], []
+    real, seen, slept = store.insert_context_batch, [], []
 
-    def flaky(sb, pid, text, **kw):
+    def flaky(sb, pid, texts, **kw):
         seen.append(pid)
         if pid == P1 and seen.count(P1) == 1:
             raise store.ContextBusy("撞上了")
-        return real(sb, pid, text, **kw)
+        return real(sb, pid, texts, **kw)
 
-    monkeypatch.setattr(store, "insert_context_part", flaky)
+    monkeypatch.setattr(store, "insert_context_batch", flaky)
     out = _upload(c, "正文", sleep=slept.append)
     assert slept == [1.0] and out["status"] == "queued"
     assert [p["result"] for p in out["projects"]] == ["queued", "queued"]
@@ -423,42 +458,43 @@ def test_context_busy_is_retried_once_after_a_second(monkeypatch):
 
 def test_context_busy_twice_is_not_stored_and_the_request_is_partial(monkeypatch):
     c = _client()
-    real, slept = store.insert_context_part, []
+    real, slept = store.insert_context_batch, []
 
-    def busy_for_p1(sb, pid, text, **kw):
+    def busy_for_p1(sb, pid, texts, **kw):
         if pid == P1:
             raise store.ContextBusy("撞上了")
-        return real(sb, pid, text, **kw)
+        return real(sb, pid, texts, **kw)
 
-    monkeypatch.setattr(store, "insert_context_part", busy_for_p1)
+    monkeypatch.setattr(store, "insert_context_batch", busy_for_p1)
     out = _upload(c, "正文", sleep=slept.append)
     assert slept == [1.0], "只再试一次"
     assert out["status"] == "partial"
     assert out["projects"][1] == {"name": "示例项目B" + NAMEMARK, "result": "not_stored", "version": None, "dropped": 0,
                                   "message": opsdoc.BUSY_NOTE}
     assert out["message"] == "1 个写作台项目交给了后台，1 个没存上（原因看各项目的说明），过几分钟重新上传一次"
+    assert _rows(c, P1) == [] and len(_rows(c, P2)) == 1
 
 
 def test_input_errors_and_other_failures_are_not_stored_for_that_project(monkeypatch, caplog):
     c = _client()
-    real = store.insert_context_part
-    calls = {"n": 0}
+    seen = []
 
-    def second_part_refused(sb, pid, text, **kw):
-        calls["n"] += 1
-        if pid == P2 and calls["n"] == 2:
+    def refused(sb, pid, texts, **kw):
+        seen.append((pid, len(texts)))
+        if pid == P2:
             raise store.ContextInputError("这一版的资料放不下了(示例)")
-        if pid == P1:
-            raise RuntimeError("connection reset " + BODYMARK)
-        return real(sb, pid, text, **kw)
+        raise RuntimeError("connection reset " + BODYMARK)
 
-    monkeypatch.setattr(store, "insert_context_part", second_part_refused)
+    monkeypatch.setattr(store, "insert_context_batch", refused)
     caplog.set_level(logging.DEBUG)
     out = _upload(c, _long_text(20000))
+    assert seen == [(P2, 2), (P1, 2)], "一个项目只调一次, 这一份的两段一起交"
     p2, p1 = out["projects"]
-    assert p2["result"] == "not_stored" and p2["message"] == "这一版的资料放不下了(示例)（前 1 段已经存下了）"
+    assert p2 == {"name": "示例项目A" + NAMEMARK, "result": "not_stored", "version": None, "dropped": 0,
+                  "message": "这一版的资料放不下了(示例)"}, "整份没存上: 就那句话, 不再说前几段存下了"
     assert p1["result"] == "not_stored" and p1["message"] == opsdoc.FAILED_NOTE
     assert out["status"] == "partial"
+    assert c.rows["project_context"] == [], "要么全存下、要么一段都没存"
     assert "RuntimeError" in caplog.text and BODYMARK not in caplog.text, "别的异常只记类型"
 
 
@@ -487,8 +523,8 @@ def test_logs_carry_no_file_name_note_text_or_project_name(caplog):
     assert f"ops context code=DEMO kind=方向 chars={len(_long_text(15000, BODYMARK))} projects=2 results=queued,queued" \
         in lines
     assert f"ops context code=NOPE kind=方向 chars={len(BODYMARK)} projects=0 results=-" in lines
-    # 运营面板这一路自己记的日志里没有 project_id。背景卡的存法(store.insert_context_part)那一行照它一贯的写法记
-    # project_id(CLI、project_context 工具存资料时也是那一行), 不在这一路改。
+    # 运营面板这一路自己记的日志里没有 project_id。背景卡的存法(store.insert_context_batch)那一行照背景卡存法一贯的写法
+    # 记 project_id(CLI、project_context 工具存资料时 store.insert_context_part 也是这样记), 不在这一路改。
     own = [r.getMessage() for r in caplog.records if r.name in ("deskcore", "deskcore.opsdoc")]
     assert own and not any(pid in m for m in own for pid in (P1, P2, P_OTHER))
 
@@ -741,7 +777,8 @@ def test_http_logs_carry_nothing_from_the_file(http, caplog):
 # 公开仓: 新加的文件里没有真品牌、没有 UUID 样子的串
 # ══════════════════════════════════════════════════════════════════════
 
-NEW_FILES = ("deskcore/opsdoc.py", "tests/test_ops_context.py", "tests/test_comments_for_card.py")
+NEW_FILES = ("deskcore/opsdoc.py", "tests/test_ops_context.py", "tests/test_comments_for_card.py",
+             "tests/test_project_context_batch.py")
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
