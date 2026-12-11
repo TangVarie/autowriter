@@ -3251,9 +3251,9 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 试用的规则没有按钮（让它生效还是在对话里说），复制回对话的那一句照旧。是不是团队规则管理员看现在的钥匙记录，不看令牌。
 
-**via / by_name / by_key。** `via` 写死 `'page'`。`by_name` 是现在的钥匙记录的 `name`（去空白、最多 40 字），没有就是 `user` + user_id 前 8 位（库里还会去控制字符、截 40）。`by_key` 是钥匙指纹：带服务端秘密（`SUPABASE_SERVICE_ROLE_KEY`，没有就 `DESKCORE_VIEW_SECRET`）的 HMAC-SHA256 截 16 位十六进制，满足 025 文件头「by_key 带服务端秘密、不可反推」，不用新的环境变量。它就是对话里注入的 `_caller_key_fp`，以后对话里的改动也走这个函数留痕时，同一个人是同一个 `by_key`、同一个次数上限、同一个作废办法。两个秘密都没有时（`identity.key_fp_keyed()` 为 False）指纹谁都算得出来：只发 v3，POST 一律 `r=off`。
+**via / by_name / by_key。** `via` 写死 `'page'`。`by_name` 是现在的钥匙记录的 `name`（去空白、最多 40 字），没有就是 `user` + user_id 前 8 位（库里还会去控制字符、截 40）。`by_key` 是钥匙指纹：带服务端秘密（`SUPABASE_SERVICE_ROLE_KEY`，没有就 `DESKCORE_VIEW_SECRET`）的 HMAC-SHA256 截 16 位十六进制，满足 025 文件头「by_key 带服务端秘密、不可反推」，不用新的环境变量。它就是对话里注入的 `_caller_key_fp`：2026-12-11 起对话里的改动也走这个函数留痕（§3.52），同一个人在页面上和对话里是同一个 `by_key`、同一个作废办法（次数上限只算页面上的，见下）。两个秘密都没有时（`identity.key_fp_keyed()` 为 False）指纹谁都算得出来：只发 v3，POST 一律 `r=off`。
 
-**每把钥匙每小时 30 次。** 改之前数 `rule_edits` 里这把钥匙近一小时记了几行（只取 `id`，不读 `before` / `after`），满 30 就回 `rate`、不调函数。哪一路记的都算（以后对话里的改动也会算进来）；没改成的（本来就是这样、被拒了）不记行、不算。先数后改：几个人同时点会多出去几次，最多是页面的线程额度（3）那么多，这是有意接受的近似值。`by_key` 上没有索引（025 留着没建），表很小，是顺序扫。
+**每把钥匙每小时 30 次。** 改之前数 `rule_edits` 里这把钥匙近一小时记了几行（只取 `id`，不读 `before` / `after`），满 30 就回 `rate`、不调函数。只数页面上记的（`via = 'page'`；2026-12-11 起对话里的改动也带 `by_key`，不算进页面的限额，§3.52）；没改成的（本来就是这样、被拒了）不记行、不算。先数后改：几个人同时点会多出去几次，最多是页面的线程额度（3）那么多，这是有意接受的近似值。`by_key` 上没有索引（025 留着没建），表很小，是顺序扫。
 
 **页面上那一句**（`viewpage.EDIT_RESULTS`，只按错误码和 HINT 分，从不看库里的报错原文；页面和日志都不带报错原文）：
 
@@ -3272,7 +3272,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 `busy` 的说法是故意的：超时的那一次库里可能已经改成了。不认识的代号页面上不出那一句；v2 / v3 的页面不看 `r`。
 
-**025 / 027 没跑会怎样。** GET 不探函数在不在，所以按钮照出（12-11 起 v4 页面读 `rule_edits`，表不在时「最近改过的」那一块写「这次没读到」，页面照出，§3.51）；点了回 `off`（「这个链接现在不能改规则」），写手照旧在对话里改（不留痕）。doctor 那一行会报：025 的表和两个函数之外，027 那一段多探一次 10 参的 `deskcore_rule_set_state`（全是 NULL，只认第一句 `_via` 为空的 22023，写不了东西），只跑过 025 的库上它报 missing（12-11 起再多探一次 8 参的 `deskcore_rule_undo`，同一个探法，§3.51）。生产上 025 12-08 跑了、027 12-09 跑了，这种情况实际碰不到。
+**025 / 027 没跑会怎样。** GET 不探函数在不在，所以按钮照出（12-11 起 v4 页面读 `rule_edits`，表不在时「最近改过的」那一块写「这次没读到」，页面照出，§3.51）；点了回 `off`（「这个链接现在不能改规则」），写手照旧在对话里改（不留痕；12-11 起对话那一路有 027 时留痕、没有时退回直写，§3.52）。doctor 那一行会报：025 的表和两个函数之外，027 那一段多探一次 10 参的 `deskcore_rule_set_state`（全是 NULL，只认第一句 `_via` 为空的 22023，写不了东西），只跑过 025 的库上它报 missing（12-11 起再多探一次 8 参的 `deskcore_rule_undo`，同一个探法，§3.51）。生产上 025 12-08 跑了、027 12-09 跑了，这种情况实际碰不到。
 
 **安全。**
 
@@ -3282,7 +3282,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 - **全部作废**：换一个 `DESKCORE_VIEW_SECRET`（稿子页、规定页的链接一起作废）。
 - 令牌和整条链接不进日志、不进任何一张表；`POST` 的日志一行：项目 id 前 8 位、op、结果代号（出错时加错误类型和码），没有名字、完整 id、报错原文。303 的 `Location` 是相对这一页的地址（`./{令牌}?r=…`），`Cache-Control: private, no-store`、`Referrer-Policy: no-referrer`。
 
-**这一步没做的**（留给下一步）：~~页面上的「最近改过的」清单和「撤销」~~——2026-12-11 做了（用 025 / 027 的 `deskcore_rule_undo`，见 §3.51）；改字、删除、恢复删掉的、试用转生效 / 降回试用、改方向、对话里的改动也走这个函数留痕，都在后面；global 规则不在页面上改。
+**这一步没做的**（留给下一步）：~~页面上的「最近改过的」清单和「撤销」~~——2026-12-11 做了（用 025 / 027 的 `deskcore_rule_undo`，见 §3.51）；改字、删除、恢复删掉的、试用转生效 / 降回试用、改方向，都在后面（~~对话里的改动也走这个函数留痕~~——2026-12-11 做了，§3.52）；global 规则不在页面上改。
 
 **回归**：`tests/test_rules_page_edit.py`——v4 令牌来回、被改、过期、钥匙不对、和 v3 / v2 / 按批的互相打不开、指纹只认 16 位小写十六进制、`mint_rules` 只在三样都齐时发 v4、`page.note` 那一句照样被认页面链接的正则拿掉；`caller_for_key_fp` 几把钥匙里找对那一把、配坏了是 None、单钥匙模式、两个秘密都没有时 `key_fp_keyed` 为 False；GET 的按钮按上面那张表、停用 / 恢复按状态、只有 v4 是 `form-action 'self'`、没有脚本 / 链接 / 图片、表单不带 `action`、隐藏的值转义、只读库（12-11 起 v4 页面读一次 `rule_edits`，§3.51）、钥匙删了 / 换了人一次库都不碰；POST 别的动词 401、别的令牌出错页且不读请求体、太大 / 类型不对 / op 不认识 / id 不对是 `bad` 且不碰库（12-10 那时 `undo` 也算不认识的 op，12-11 起认它，§3.51）、夹带的身份字段不看；正好 10 个具名参数、90 天、`_expect` 是页面上的原样、名字和管理员标记看现在的记录；每个错误码一个代号、别的异常是 `busy` 且日志里没有原文；30 次 / 29 次 / 别的钥匙 / 一小时以前；恢复之后用 `sb()` 补编、补编出错不影响；新字过 `FORBIDDEN`；日志里没有令牌、完整 id、名字；参数名和 027 对得上。`tests/test_rules_page.py`、`tests/test_view_page_route.py`：v2 / v3 / 按批的令牌 POST 是出错页且不碰库，别的动词照旧 401，免钥匙的路由形状还是 `/v/<一段>`。`tests/test_migration_doctor.py`：025 那几行新的影响说明、027 那一段 10 参的探测。
 
@@ -3325,7 +3325,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `unsupported`，停用 / 恢复时照旧是 `bad`；PT404 → `not_found`、42501 → `forbidden`、22023（比如从页面撤一次改了别的字段的）→ `bad`、函数或表不在 → `off`、55P03 / 57014 / 40P01 和别的异常 → `busy`，同 §3.50。`muted` / `unmuted` 两句末尾各多半句「, 也可以在下面「最近改过的」里撤销。」。
 
-**025 / 027 没跑会怎样。** v4 页面上「最近改过的」那一块写「这次没读到」，停用 / 恢复按钮照出、点了回 `off`；写手照旧在对话里改（不留痕）。doctor 的 027 那一段在 10 参 `deskcore_rule_set_state` 那一行下面多一行 `deskcore_rule_undo(8 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)`：8 个具名参数全传 NULL，只认 027 第一句 `_via` 为空的 22023（在任何读写之前，写不了东西），和 10 参那一行走同一段代码；只跑过 025 的库上它报 missing。`RULE_EDITS_IMPACT` 那一句改成「规定页的停用 / 恢复和「最近改过的」撤销用它; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, 「最近改过的」那一块写「这次没读到」, 写手照旧在对话里改(不留痕)」。生产上 025、027 都跑了，这种情况实际碰不到。
+**025 / 027 没跑会怎样。** v4 页面上「最近改过的」那一块写「这次没读到」，停用 / 恢复按钮照出、点了回 `off`；写手照旧在对话里改（不留痕，§3.52）。doctor 的 027 那一段在 10 参 `deskcore_rule_set_state` 那一行下面多一行 `deskcore_rule_undo(8 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)`：8 个具名参数全传 NULL，只认 027 第一句 `_via` 为空的 22023（在任何读写之前，写不了东西），和 10 参那一行走同一段代码；只跑过 025 的库上它报 missing。`RULE_EDITS_IMPACT` 那一句改成「规定页的停用 / 恢复和「最近改过的」撤销用它; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, 「最近改过的」那一块写「这次没读到」, 写手照旧在对话里改(不留痕)」（12-11 第三步又改了一次，§3.52）。生产上 025、027 都跑了，这种情况实际碰不到。
 
 **安全。**
 
@@ -3335,9 +3335,58 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 - 不加环境变量。`DESKCORE_RULES_PAGE_EDIT=0` 把清单和撤销一起关掉：不读清单、不出那一块，撤销的 POST 回 `off`。
 - 撤销算进每把钥匙每小时 30 次。
 
-**这一步没做的**（留给下一步）：对话里的改动还不走这个函数，所以不在清单里（那一块的提示写着「对话里改的现在还不记在这里」），下一步让对话里的改动也走 RPC（`_via='chat'`）留痕；改字 / 删除等负责人三个回答（删除是停掉能找回还是真删、能不能撤回；改字放不放页面；非管理员能不能只对自己停团队规则）；试用转生效 / 降回试用、改方向还在对话里；global 规则不在页面上改、也不在清单里；撤销那一行自己没有按钮（要改回去直接在规则下面点停用或恢复）；清单只看最近 60 次，更早的改动不列、也不按它们判按钮（库里照样核）。
+**这一步没做的**（留给下一步）：~~对话里的改动还不走这个函数，所以不在清单里（那一块的提示写着「对话里改的现在还不记在这里」）~~——2026-12-11 第三步做了（`_via='chat'`，那一块的提示也改了，§3.52）；改字 / 删除等负责人三个回答（删除是停掉能找回还是真删、能不能撤回；改字放不放页面；非管理员能不能只对自己停团队规则）；试用转生效 / 降回试用、改方向还在对话里；global 规则不在页面上改、也不在清单里；撤销那一行自己没有按钮（要改回去直接在规则下面点停用或恢复）；清单只看最近 60 次，更早的改动不列、也不按它们判按钮（库里照样核）。
 
 **回归**：`tests/test_rules_page_edit.py` 第 13 节起——读法只取 8 列 + 8 个 JSON 路径（不取整列 `before` / `after`、不取 `by_key`）、`project_id` 等号、`id` 倒序、60 行，形状不对的行丢掉、每行只留 16 样；清单新的在前、最多 20、只列这一页上的规则（别的写手的个人规则、别的项目的不列），规则开头 30 字、空白并成一个；每种改动的代号和说法、停用日子按北京日、停没停着按那一次的时刻；撤销那一行带前缀、没有按钮；六个条件去掉哪一条都没有按钮，团队规则只有管理员钥匙有，试用的规则也能撤；读挂了页面照出「这次没读到」、没有按钮、日志里没有原文；读卡住了到点就放下（预算在测试里调成 0.2 秒）、规则和「用没用上」照出、日志一行，截止已过就不发这一读；空的说「还没有」；v2 / v3 / 开关关着的 v4 一次都不读，只读页面逐字节和以前一样（sha256 钉着）；POST `undo` 正好 8 个具名参数且和 027 对得上，名字和管理员标记看现在的记录，`edit_id` 不对（0、前导零、负数、小数、全角、带空格、超 bigint、缺）是 `bad` 且不碰库，bigint 上限能过，开关关着是 `off`；`store.rule_undo` 只认那 8 个参数、只交出两样、返回形状不对是 `busy`；每个 HINT 一个代号，0A000 只在撤销时是 `unsupported`；在假的库上从停用、恢复到撤销走一遍（又改过、撤过了、留痕之外改过、没这一次）；撤销算名额、满了是 `rate`；撤销让规则重新生效才补编、补编出错不影响；doctor 的 8 参探测；那一块在软规则之后、话题之前，表单只有 `op` 和 `edit_id`、没有 `action`；名字和规则开头转义；新字过 `FORBIDDEN` 和用词检查；日志一行，没有 `edit_id`、名字、id。`tests/test_migration_doctor.py`：027 那一段多探一次撤销，影响说明换成新的那句。
+
+### 3.52 对话里改档位也留痕（2026-12-11，W-73 / W-76 PR 2 第三步）
+
+**为什么。** §3.50 / §3.51 之后，规定页上的停用 / 恢复和撤销只走 027 的函数，每次改动在 `rule_edits` 里记一行，v4 页面「最近改过的」照它列。对话里的 `set_rule_state` 还是 `store.update_memory_fields` 直写：改了不留痕，「最近改过的」里看不到（那一块的提示只好写「对话里改的现在还不记在这里」），页面上要撤对话里改过的那条规则之前的一次，库里也只能拒成「留痕之外改过」。025 / 027 本来就给对话这一路留了口子（`_via='chat'`：能改 `status` / `muted_until` / `severity` / `applicability`，所有项目通用的规则也行，`_by_key` 可以是 NULL），这一步把它接上。
+
+**做了什么。**
+
+- `core.set_rule_state` app 这边的检查一条不动（action 白名单、找行、是不是规则、个人 / 团队 / 所有项目通用的归属和管理员、`assert_project_access`、天数和方向的校验），写手看得懂的那几句还是它们给；`_fields` 照旧（mute → `muted_until` = 现在 + days 天；unmute → `muted_until` 为 null；retire → `status = candidate`；promote → `status = confirmed`；set_direction → `applicability`，`""` / `通用` 是 null）。检查过了之后，原来那一句直写换成调一次 `store.rule_set_state`，**正好 10 个具名参数**（`tests/test_rule_state_chat_log.py` 钉着和 027 的参数名一一对上）：
+
+| 参数 | 值 |
+|---|---|
+| `_memory_id` | 那条规则 |
+| `_project_id` | 规则行的 `project_id`（字符串），没有（所有项目通用的）是 null；027 对所有项目通用的规则不看它，对项目规则要它等于规则所在的项目 |
+| `_user_id` | 调用者 |
+| `_fields` | 同上 |
+| `_via` | 写死 `'chat'` |
+| `_by_name` | app 注入的 `_caller_name`（钥匙的备注名）：控制字符当空格、去首尾空白、最多 40 字；空的退回 `user` + user_id 前 8 位（同页面的 `_editor_by_name`）。从不是空的（027 对空名字报 22023） |
+| `_expect` | null（对话里没有「我看到的是这样」那一份） |
+| `_by_key` | app 注入的 `_caller_key_fp`（同页面那个钥匙指纹），只有匹配 `^[0-9a-f]{8,16}$` 才传，别的形状是 null |
+| `_team_id` | effective team（`_effective_team(user_id, team_id)`） |
+| `_team_rule_admin` | app 这边检查用的同一个值（`_is_team_rule_admin(...)`），一律显式的 true / false |
+
+  库里锁行、再核一遍归属和分层权限、改、记一行 `rule_edits`（`via = 'chat'`），一个事务。本来就是这样的（函数回 `edit_id` 为 NULL）不记行，回报和补编都同以前直写一次没变的值一样。
+- `store.rule_set_state` 多一个只能按名字传的 `keep`：默认 `("status", "muted_until")`，页面那一路的返回值一个字不变；对话那一路传 `("status", "muted_until", "applicability")`。`keep` 只能是四个档位字段里的，规则原文和别的列从不往外交。`set_rule_state` 的回包形状不变：`content` 照旧取自读出来的那一行，`now` 的三样取自函数回的 `after`（`applicability` 没有是「通用」）；补编的条件照旧（试用转生效、恢复、改了方向，且改完是生效档），按 `after` 和读出来的那一行算。
+- `tools.set_rule_state` 多收 `_caller_name` / `_caller_key_fp` 两个注入参数（都在 `app._INJECTED_PARAMS` 里：服务端按调用这一次的钥匙填，调用方自己传的一律摘掉），交给 core 的 `by_name` / `by_key`。**工具说明一个字没改**，MCP 的入参照旧只有 `memory_id` / `action` / `days` / `direction`，`protocol_version` 不变，写手不用重导 skill。
+
+**库里拒了怎样。** 只按错误码分（读码和规定页共用 `core._edit_exc_code`），报错原文不进给写手的话、不进日志；日志一行是 `_edit_exc_label`（错误类型和码）加 memory_id 前 8 位，异常链上也不挂库里的报错：
+
+| 错误码 | 写手那边 |
+|---|---|
+| `PT404` | `ProjectNotFound`「规则不存在: <memory_id>」（同 app 这边找不到时那一句） |
+| `42501` | `PermissionError`「这条规则当前身份不能修改(可能刚换了归属或权限); 请用户找负责人看一下。」（app 这边过了、锁行时归属或权限已经变了才会到这里） |
+| `22023` | `ValueError`「这个值不能用在这条规则上, 没改。」（工具层照旧收成 InvalidInput，400） |
+| 别的（PT409、锁超时、网络……） | 原样上抛（写操作照旧不包 `_safe`） |
+
+先看错误码再看函数在不在：报错原文里碰巧带 "does not exist" 的 42501 也不会被当成没跑 027。
+
+**唯一的退路。** 函数不在（`store.rpc_missing`：PostgREST 找不到这个签名、PG 说函数不存在，也就是没跑 027）时退回原来的 `store.update_memory_fields` 直写，日志一行警告「set_rule_state: 027 的 deskcore_rule_set_state 不在, 对话里这次改动没留痕(memory=<前 8 位>)」，对话照样改得了。别的错一律不退；页面那一路照旧没有退路（§3.50）。生产库 027 12-09 就跑了，这条退路实际碰不到。`RULE_EDITS_IMPACT`（doctor 里 025 / 027 那几行的「缺了会怎样」）改成「规定页的停用 / 恢复和「最近改过的」撤销用它, 对话里改档位也靠它留痕; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, 「最近改过的」那一块写「这次没读到」, 对话里照样改得了, 只是不留痕」。
+
+**规定页跟着改的两处。**
+
+- 每把钥匙每小时 30 次只数页面上的：`store.rule_edits_count_by_key` 多一个 `via = eq.page`。对话里的改动现在也带 `by_key`，不算进页面的限额。
+- 「最近改过的」那一块的提示改成「这里列你在这一页看得到的规则最近 20 次改动(页面上点的和在对话里改的都在)。每次改动只能撤销一次; 那次之后这条规则又改过的, 撤销不了, 直接在规则下面点停用或恢复。」。清单本来就认 `via = 'chat'`（显示「对话」），别的不动：对话里改了软硬或方向的那一次照旧没有撤销按钮（027 不许从页面撤这两样）；所有项目通用的规则的改动 `project_id` 是 NULL，照旧不在清单里。v2 / v3 页面逐字节不变。
+
+**安全。** 没有 SQL 改动，没有新迁移、新环境变量；`protocol.md` / `SKILL.md`、工具说明都没动。名字和钥匙指纹只从服务端的钥匙记录来。函数回的整行里只取三个档位字段，规则原文不从这里出来；日志里没有名字、钥匙指纹、完整 id、报错原文。
+
+**还没留痕的**：`record_rule` 新记、合并的规则，改规则的字——等负责人那三个回答（§3.51「这一步没做的」）。
+
+**回归**：`tests/test_rule_state_chat_log.py`——10 个参数名对着 027 的 SQL；每个 action（mute 带天数、unmute、retire、promote、方向设成一个词 / 通用 / 空）调一次函数，`_via` / `_expect` / `_fields` / `_project_id`（项目规则是字符串、所有项目通用的是 null）/ `_team_id` / 显式 bool 的 `_team_rule_admin`，单人模式下是 true；`_by_name` 去空白、截 40、控制字符、退回 `user` + 前 8 位，`_by_key` 只认 8~16 位小写十六进制；函数在就不直写，不在（PGRST202 / 42883）直写一次、日志一行（只有 memory_id 前 8 位，没有规则原文、名字、指纹）；PT404 / 42501 / 22023 三句话、报错原文不进异常不进日志、42501 带 "does not exist" 也不退，PT409 / 锁超时 / 0A000 / 网络 / 返回形状不对原样上抛且不直写；app 这边的检查先拒（别的写手的、团队的、别的团队项目的、不是规则、找不到、参数不对），函数一次不调；`now` 取自 `after`、`content` 不取自函数；补编同以前（试用转生效、恢复、改了方向补，方向没变、停用、降档、试用的恢复不补，所有项目通用的补在团队接了 TV 的项目上）；工具层注入的名字和指纹到 core、调用方自己传的不算、22023 是 InvalidInput，工具说明的 sha256、MCP 入参、`protocol_version` 钉着；限额只数 `via='page'`（对话里改 32 次不占页面的名额）；新的提示那一句、v3 页面 sha256；`store.rule_set_state` 默认只交两样、`keep` 只认档位字段；在仿 027 的假库上走一遍（真改了一次记一行、本来就是这样不记、所有项目通用的记 `project_id` NULL、「最近改过的」那一读读得到）；读之后归属变了库里拒成 42501、一个字不改。别的测试文件里的假库多半没有这个函数（假件回 PGRST202），那些用例走的是退路，断言一条没动、照样过。
 
 ## 4. 接入
 
@@ -3430,9 +3479,9 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 - `011_angle_outcomes_view.sql`：视图 `v_angle_outcomes`，发牌台账用掉的坐标 → 那一版 → TV 笔记 → `tier`（§3.8 末尾）。**要用底表属主（Supabase 上就是 SQL Editor / `apply_migration` 的默认身份 `postgres`）跑**：视图以属主身份读三张 RLS-on 无 policy 的底表，换个普通角色建出来会永远 0 行且不报错，所以迁移先验当前角色、不够格当场报错。只 GRANT 给 `service_role`。库里没有 `truth_vault.notes` 时它只打 NOTICE 跳过，TV 落库后重跑。今天没有代码读它，缺了不坏任何功能；`doctor` 探得到。
 
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
-- `027_writer_layers.sql`（2026-12-09，D-208 / W-76）：多写手团队层 / 个人层隔离。`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'`（存量自动归入团队层，两条部分索引），`deskcore_save_style_cas` 升级为 6 参（加可选 `_team_id`），`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加可选 `_team_id` / `_team_rule_admin`，个人层只允许本人改、团队层需 `team_rule_admin`）。单人/共号模式向后兼容；**切换 `DESKCORE_KEYS` 为独立 `user_id` + `team_id` 之前必须先跑 `027`**（另按 `scripts/migrate_calibration_notes_w76.sql` 先清理并迁入历史共享 `user_calibration_notes`）。`doctor` 探 `memories.layer` 与 6 参 `deskcore_save_style_cas`，另探规定页调的 10 参 `deskcore_rule_set_state`（12-10，§3.50）和 8 参 `deskcore_rule_undo`（12-11，§3.51）。
+- `027_writer_layers.sql`（2026-12-09，D-208 / W-76）：多写手团队层 / 个人层隔离。`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'`（存量自动归入团队层，两条部分索引），`deskcore_save_style_cas` 升级为 6 参（加可选 `_team_id`），`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加可选 `_team_id` / `_team_rule_admin`，个人层只允许本人改、团队层需 `team_rule_admin`）。单人/共号模式向后兼容；**切换 `DESKCORE_KEYS` 为独立 `user_id` + `team_id` 之前必须先跑 `027`**（另按 `scripts/migrate_calibration_notes_w76.sql` 先清理并迁入历史共享 `user_calibration_notes`）。`doctor` 探 `memories.layer` 与 6 参 `deskcore_save_style_cas`，另探规定页调的 10 参 `deskcore_rule_set_state`（12-10，§3.50；12-11 起对话里的 `set_rule_state` 也调它，§3.52）和 8 参 `deskcore_rule_undo`（12-11，§3.51）。
 - `026_strategy_current.sql`（2026-12-08，owner：策略版本存在我们自己的库里，写作台只拿摘要；**12-08 合并（aw#200）后生产库已执行，当天只读核过**，读数见 runbook §1.22）：新函数 `deskcore_strategy_current(_project_id)`，经 `tv_project_map` 读 TV 的 `strategy.v_current`（每个项目当前那一版，「当前版」怎么算只在 TV 那边写一处），每个对上的 TV 代号一行：版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点。**不回原文和文档链接**，也不回谁改的、几号起。只授 `service_role`。**先跑 TV 的 `schemas/strategy_v1.sql`**（生产库上 12-08 已跑过、核过），顺序反了也不坏（读不到就返回空）；两份都用 `postgres` 跑，`strategy`、`v_current` 和这个函数的属主不是同一个角色时它一直返回空（runbook §1.22 有核对的 SQL）。今天没有调用方，规定页和简报读它是后面的 PR；`doctor` 探这个 RPC。
-- `025_rule_edits.sql`（2026-12-08，负责人定，**生产库已执行，当天只读核过**）：新表 `rule_edits`，规则的每次改动一行（谁改的、从页面还是对话、改前改后、撤销的是哪一次）；只追加，改、删、清空由两个触发器挡，只随项目一起删。另建两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`：在一个事务里改规则的档位并记一行（值没变就不记）、撤销一次档位改动。都只授 `service_role`，表开 RLS、不建 policy。2026-12-10 起规定页的停用 / 恢复用它（调 027 升级后的 10 参 `deskcore_rule_set_state`，§3.50），12-11 起规定页的「最近改过的」读这张表、撤销调 027 升级后的 8 参 `deskcore_rule_undo`（§3.51）；没跑时页面上的按钮点了说「这个链接现在不能改规则」，「最近改过的」那一块写「这次没读到」，写手照旧在对话里改（不留痕）。12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版文件，跑完只读核过（runbook §1.21）。不依赖 024，先于 024 跑也行。`doctor` 探这张表和两个函数；两个触发器探不到，报 `unprobeable` 并给出查的 SQL。
+- `025_rule_edits.sql`（2026-12-08，负责人定，**生产库已执行，当天只读核过**）：新表 `rule_edits`，规则的每次改动一行（谁改的、从页面还是对话、改前改后、撤销的是哪一次）；只追加，改、删、清空由两个触发器挡，只随项目一起删。另建两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`：在一个事务里改规则的档位并记一行（值没变就不记）、撤销一次档位改动。都只授 `service_role`，表开 RLS、不建 policy。2026-12-10 起规定页的停用 / 恢复用它（调 027 升级后的 10 参 `deskcore_rule_set_state`，§3.50），12-11 起规定页的「最近改过的」读这张表、撤销调 027 升级后的 8 参 `deskcore_rule_undo`（§3.51），对话里的 `set_rule_state` 也调 10 参 `deskcore_rule_set_state` 留痕（`via='chat'`，§3.52）；没跑时页面上的按钮点了说「这个链接现在不能改规则」，「最近改过的」那一块写「这次没读到」，写手照旧在对话里改（不留痕）。12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版文件，跑完只读核过（runbook §1.21）。不依赖 024，先于 024 跑也行。`doctor` 探这张表和两个函数；两个触发器探不到，报 `unprobeable` 并给出查的 SQL。
 - `023_dedup_no_seqscan.sql`（2026-11-23）：`deskcore_check_drafts` 和 `deskcore_commit_fingerprints` 各加一个计划器开关 `enable_seqscan = off`（§3.38）。函数体、签名、授权、数据都不动。指纹表长到约 8,000 行之后，计划器绕开 GIN 索引改走全表顺序扫描，一批 5 篇十几秒，超过 PostgREST 的 8 秒上限，`check_drafts` / `score_drafts` 报 `APIError code=57014`、写手交付不了；2026-11-23 负责人让工程直接在生产库跑了，跑完 5 篇 19.3 秒 → 0.26 秒。`doctor` 探不到函数配置，报 `unprobeable` 并给出查的 SQL。
 - `024_project_context.sql`（2026-12-01，owner 定，D-193，**生产库 12-08 已执行，当天只读核过**）：新表 `project_context`，项目背景卡一版一行——团队贴的资料原文、三省六部整理出的卡、复核结论和每一步的用量（§3.47）。只授 `service_role` 的 `SELECT, INSERT, UPDATE`（**故意不给 `DELETE`**，不要的版本改成 `retired`；`tests/sql_parity_check.py` 对这张表反过来查），开 RLS、不建 policy。**可降级，先后都行**：没跑时没有卡、简报照旧，CLI 的 `context-*` 命令说表还没建。`doctor` 探这张表。
 - `022_lesson_exposure.sql`（2026-11-15，十三项第 3 项）：`draft_snapshots` 加一个可空的列 `lesson_exposure`（JSONB）——这次查重的那一场看到了哪几张经验卡、哪几条规律（§3.33）。不建表、不建函数、不发 GRANT、不碰数据。**可降级，先后都行**：没跑时记底稿那一步去掉这一列再写一次（警告一次）、tv-sync 读底稿退回原来那几列，行为和以前一样，`batches.params.lesson_exposure` 照样记；跑了之后最多十分钟自动用上，不用重新部署。`doctor` 探得到这一列。

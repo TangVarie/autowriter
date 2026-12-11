@@ -915,30 +915,40 @@ def update_memory_fields(sb, memory_id: str, fields: dict) -> dict | None:
 # 页面上的改动**只**经过这个函数: 它在一个事务里锁住那条规则、核归属和分层权限、比对「我看到的是这样」(_expect)、改两个状态
 # 字段、往 rule_edits 记一行。应用自己不 UPDATE memories、不往 rule_edits 插行。没有「函数不在就退回直写」那条路: 函数不在
 # 页面上就是改不了(core 把它报成 off), 不悄悄换成不留痕的写法。
+# 2026-12-11 起对话里的 set_rule_state 也走它(via='chat', §3.52)。只有对话那一路在函数不在时退回 update_memory_fields 直写
+# (并记一行警告), 因为对话里改档位在 027 之前就能用; 页面那一路照旧没有这条退路。
 RULE_EDITS_TABLE = "rule_edits"
 RULE_SET_STATE_FN = "deskcore_rule_set_state"
 # 027 里 deskcore_rule_set_state 的 10 个参数名(tests/test_rules_page_edit.py 对着 027 的 SQL 核)
 RULE_SET_STATE_ARGS = ("_memory_id", "_project_id", "_user_id", "_fields", "_via", "_by_name",
                        "_expect", "_by_key", "_team_id", "_team_rule_admin")
+# rule_set_state 能往外交 after 里的哪几样: 只有 027 允许改的四个档位字段, 规则原文和别的列一律不交
+RULE_STATE_FIELDS = ("status", "muted_until", "severity", "applicability")
+RULE_SET_STATE_KEEP = ("status", "muted_until")         # 页面那一路只要这两样(默认)
 
 
 def rule_edits_count_by_key(sb, by_key: str, since_iso: str, cap: int) -> int:
-    """这把钥匙(``by_key`` 指纹)从 ``since_iso`` 起在 rule_edits 里记了几行, 数到 ``cap`` 为止(每把钥匙每小时的限额用)。
+    """这把钥匙(``by_key`` 指纹)从 ``since_iso`` 起在页面上(``via = 'page'``)记了几行, 数到 ``cap`` 为止(规定页每把钥匙
+    每小时的限额用)。对话里的改动(``via = 'chat'``, 2026-12-11 起也带 by_key)不算进页面的限额。
     只取编号: before / after 里是规则原文, 不读。"""
     res = (sb.table(RULE_EDITS_TABLE).select("id")
-             .eq("by_key", by_key).gte("created_at", since_iso)
+             .eq("by_key", by_key).eq("via", "page").gte("created_at", since_iso)
              .limit(int(cap)).execute())
     return len(getattr(res, "data", None) or [])
 
 
-def rule_set_state(sb, args: dict) -> dict:
+def rule_set_state(sb, args: dict, *, keep: tuple[str, ...] = RULE_SET_STATE_KEEP) -> dict:
     """调一次 027 的 ``deskcore_rule_set_state``(参数名必须正好是那 10 个)。
 
     函数回 ``TABLE(edit_id BIGINT, before JSONB, after JSONB)``, 一行: 真改了 ``edit_id`` 是新记的那一行的编号, 没改(本来就是
-    这样)是 NULL。这里只往外交 ``edit_id`` 和 ``after`` 里的两个状态字段 —— before / after 里有规则原文, 不往外带。
+    这样)是 NULL。这里只往外交 ``edit_id`` 和 ``after`` 里 ``keep`` 那几个档位字段(默认 ``status`` / ``muted_until``, 页面那一路
+    用; 对话那一路另要 ``applicability``)—— before / after 里有规则原文, 不往外带; ``keep`` 只能是 ``RULE_STATE_FIELDS`` 里的。
     形状不对抛 RuntimeError; 库里的报错原样上抛(由调用方按错误码和 HINT 分, 不看报错原文)。"""
     if set(args) != set(RULE_SET_STATE_ARGS):
         raise ValueError("deskcore_rule_set_state takes exactly its 10 named arguments")
+    keep = tuple(keep)
+    if not keep or not set(keep) <= set(RULE_STATE_FIELDS):
+        raise ValueError("rule_set_state only hands back the rule state fields")
     data = getattr(sb.rpc(RULE_SET_STATE_FN, dict(args)).execute(), "data", None)
     row = data[0] if isinstance(data, list) and data else None
     if not isinstance(row, dict):
@@ -950,7 +960,7 @@ def rule_set_state(sb, args: dict) -> dict:
     if after is not None and not isinstance(after, dict):
         raise RuntimeError("deskcore_rule_set_state returned an unexpected after")
     return {"edit_id": edit_id,
-            "after": {k: (after or {}).get(k) for k in ("status", "muted_until")} if after is not None else None}
+            "after": {k: (after or {}).get(k) for k in keep} if after is not None else None}
 
 
 # ── 规定页上「最近改过的」和撤销(2026-12-11, docs/deskcore.md §3.51) ─────────────────────────────────────────────

@@ -8432,9 +8432,10 @@ _MIGRATION_025_RPC_ARGS = {
                            "_via": None, "_by_name": None},
 }
 _MIGRATION_025_GUARD = "via must be page or chat"
-# 025 / 027 规则改动那几行 doctor 的「缺了会怎样」(2026-12-10 起规定页的停用 / 恢复用它们, 12-11 起「最近改过的」和撤销也用)
-RULE_EDITS_IMPACT = ("规定页的停用 / 恢复和「最近改过的」撤销用它; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, "
-                     "「最近改过的」那一块写「这次没读到」, 写手照旧在对话里改(不留痕)")
+# 025 / 027 规则改动那几行 doctor 的「缺了会怎样」(2026-12-10 起规定页的停用 / 恢复用它们, 12-11 起「最近改过的」和撤销也用,
+# 12-11 起对话里的 set_rule_state 也用 deskcore_rule_set_state 留痕(via='chat'); 缺了对话那一路退回直写, 照样改得了、不留痕)
+RULE_EDITS_IMPACT = ("规定页的停用 / 恢复和「最近改过的」撤销用它, 对话里改档位也靠它留痕; 缺了页面上的按钮点了会说"
+                     "『这个链接现在不能改规则』, 「最近改过的」那一块写「这次没读到」, 对话里照样改得了, 只是不留痕")
 MIGRATION_025_PROBE_SQL = (
     "select tgname, tgenabled, tgfoid = to_regproc('autowriter.deskcore_rule_edits_append_only') as fn_ok "
     "from pg_trigger where tgrelid = to_regclass('autowriter.rule_edits') "
@@ -10740,11 +10741,13 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
 # D-205 #2: 写手自己停用 / 恢复规则; D-208 #2: 自己的个人层随便改, 团队层只有团队规则管理员能改, 对话和规定页同一口径。
 # 025 的文件头定了页面只改 status / muted_until(负责人批的是停用、恢复), 每次改动都留痕。
 #   · 只走 027 的 deskcore_rule_set_state(store.rule_set_state): 锁行、核归属和分层权限、比对页面上看到的、改、记一行
-#     rule_edits, 都在库里一个事务里。这里不 UPDATE memories、不往 rule_edits 插行。对话里的 set_rule_state 这一步不动。
+#     rule_edits, 都在库里一个事务里。这里不 UPDATE memories、不往 rule_edits 插行。对话里的 set_rule_state 12-11 起也走这个
+#     函数(via='chat', 见 set_rule_state 和 §3.52), 只有它在函数不在时退回不留痕的直写; 页面这一路没有退路。
 #   · via 写死 'page'; 名字、by_key、user、团队、是不是管理员都从**现在的**钥匙记录(identity.caller_for_key_fp)拿, 不从请求、
 #     也不从令牌拿。by_key 是 identity.key_fingerprint(带服务端秘密的 HMAC, 16 位十六进制), 同 _caller_key_fp。
-#   · 每把钥匙每小时最多 RULES_PAGE_EDIT_RATE 次: 改之前数 rule_edits 里这把钥匙近一小时记了几行(先数后改, 几个人同时点
-#     会多出去几次, 最多是页面的线程额度那么多)。没改成的(本来就是这样、被拒了)不记行, 不算数。
+#   · 每把钥匙每小时最多 RULES_PAGE_EDIT_RATE 次: 改之前数 rule_edits 里这把钥匙近一小时在页面上(via='page')记了几行(先数后
+#     改, 几个人同时点会多出去几次, 最多是页面的线程额度那么多)。没改成的(本来就是这样、被拒了)不记行, 不算数; 对话里改的
+#     (via='chat', 12-11 起也带 by_key)不算进页面的限额。
 #   · 结果是一个代号(viewpage.EDIT_RESULTS 的键): 按错误码和 HINT 分, 从不看库里的报错原文; 页面和日志都不带报错原文。
 #   · 恢复之后这条是生效的: 同对话里 set_rule_state 恢复之后那样, 在后台补编这个项目的规则(_kick_rule_compile, 用 sb(),
 #     不用页面那个带超时的 client; 不等它, 出错也不影响结果)。
@@ -10773,10 +10776,16 @@ def rules_page_edit_live() -> bool:
     return rules_page_edit_enabled() and identity.key_fp_keyed()
 
 
+def _edit_exc_code(exc: BaseException) -> str:
+    """库里的报错的错误码(postgrest 的 APIError 带 ``code``), 去空白、大写; 没有是空串。不看报错原文。
+    规定页(_rule_edit_result)和对话里的 set_rule_state 共用这一处。"""
+    return str(getattr(exc, "code", "") or "").strip().upper()
+
+
 def _rule_edit_result(exc: BaseException, op: str = "mute") -> str:
     """deskcore_rule_set_state / deskcore_rule_undo(连同改之前数次数那一读)抛的错 → 结果代号。只看错误码和 HINT,
     不看报错原文。PT409 按 HINT 分(不认识的 HINT 是 busy); 0A000(这种改动还不支持撤销)只有撤销时是 unsupported。"""
-    code = str(getattr(exc, "code", "") or "").strip().upper()
+    code = _edit_exc_code(exc)
     hint = getattr(exc, "hint", None)
     if code in _RULE_EDIT_MISSING_CODES:
         return "off"
@@ -11018,10 +11027,32 @@ def reembed_my_rules(client, *, user_id: str, batch: int = 50,
     return res
 
 
+# 对话里的 set_rule_state 走 027 的 deskcore_rule_set_state 留痕(2026-12-11, W-73 / W-76 PR 2 第三步, docs/deskcore.md §3.52)
+RULE_STATE_CHAT_KEEP = ("status", "muted_until", "applicability")      # 对话那一路要 after 里的这三样(回报 now、判补编)
+_RULE_BY_KEY_RE = re.compile(r"[0-9a-f]{8,16}")                          # 同 027: by_key 只认 8~16 位小写十六进制
+RULE_CHAT_NOT_FOUND = "规则不存在: {memory_id}"
+RULE_CHAT_FORBIDDEN = "这条规则当前身份不能修改(可能刚换了归属或权限); 请用户找负责人看一下。"
+RULE_CHAT_BAD_VALUE = "这个值不能用在这条规则上, 没改。"
+
+
+def _chat_by_name(by_name, user_id) -> str:
+    """对话里改档位时留痕里记的名字: 调用这一次的钥匙的备注名(app 注入的 ``_caller_name``), 控制字符当空格、去空白、最多 40 字;
+    没有就是 user + user_id 前 8 位(同 ``_editor_by_name``)。从不是空的(027 对空名字报 22023)。"""
+    name = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in str(by_name or ""))
+    return name.strip()[:40].strip() or f"user {str(user_id)[:8]}"
+
+
+def _chat_by_key(by_key) -> str | None:
+    """对话里改档位时留痕里记的钥匙指纹(app 注入的 ``_caller_key_fp``): 只有 8~16 位小写十六进制的才传, 别的形状一律 None
+    (027 对别的形状报 22023; 对话那一路 by_key 可以是 NULL)。"""
+    return by_key if isinstance(by_key, str) and _RULE_BY_KEY_RE.fullmatch(by_key) else None
+
+
 def set_rule_state(client, memory_id: str, action: str, *,
                    user_id: str, team_id: str | None = None,
                    team_rule_admin: bool | None = None,
-                   days: int = 90, direction: str = "") -> dict:
+                   days: int = 90, direction: str = "",
+                   by_name: str | None = None, by_key: str | None = None) -> dict:
     """写手自己改一条规则的档位。**不改内容** —— 改内容是 record_rule 的事。
 
     归属与层级校验(W-76 / D-208):
@@ -11029,6 +11060,12 @@ def set_rule_state(client, memory_id: str, action: str, *,
                             即使 ``team_rule_admin=true`` 也不能改他人个人规则;
       · layer='team'     —— 必须 ``team_rule_admin`` 为真(单人模式默认真), 且 global 判 ``row.user_id == effective_team``、
                             project 判 ``assert_project_access``。
+
+    2026-12-11(§3.52): 这些检查过了之后, 改动只走 027 的 ``deskcore_rule_set_state``(``store.rule_set_state``, 10 个具名参数,
+    ``_via='chat'``、``_expect`` NULL): 库里锁行、再核一遍归属和分层权限、改、记一行 ``rule_edits``, 一个事务。``by_name`` /
+    ``by_key`` 是 app 注入的调用者备注名和钥匙指纹(``_caller_name`` / ``_caller_key_fp``)。库里拒了按错误码换成同上面检查
+    一样的异常(PT404 → ProjectNotFound、42501 → PermissionError、22023 → ValueError), 报错原文不进异常也不进日志; 别的错原样
+    上抛。只有函数不在(没跑 027)时退回原来的 ``store.update_memory_fields`` 直写, 记一行警告(这次改动没留痕)。
     """
     action = (action or "").strip().lower()
     if action not in _RULE_ACTIONS:
@@ -11086,7 +11123,8 @@ def set_rule_state(client, memory_id: str, action: str, *,
             raise ValueError(f"direction 只能是 {list(DIRECTION_TAGS)} 或 '通用', "
                              f"收到 {direction!r}")
 
-    saved = store.update_memory_fields(client, memory_id, fields)
+    saved = _chat_rule_set_state(client, memory_id, row, fields, user_id=user_id, effective_team=effective_team,
+                                 is_admin=is_admin, by_name=by_name, by_key=by_key)
     if (saved
             and (saved.get("status") or "").lower() == "confirmed"
             and (action in ("promote", "unmute") or (action == "set_direction"
@@ -11117,6 +11155,47 @@ def set_rule_state(client, memory_id: str, action: str, *,
             "applicability": (saved or {}).get("applicability") or "通用",
         },
     }
+
+
+def _chat_rule_set_state(client, memory_id: str, row: dict, fields: dict, *, user_id: str, effective_team,
+                         is_admin: bool, by_name, by_key) -> dict | None:
+    """``set_rule_state`` 过了 app 这边的检查之后那一写: 调 027 的 ``deskcore_rule_set_state``(via='chat'), 回改完之后库里的
+    ``status`` / ``muted_until`` / ``applicability``(函数回的 ``after``; 本来就是这样时 ``edit_id`` 为 NULL、after 就是现在的样子)。
+    规则原文从不从函数的返回里拿。报错只按错误码分, 日志一行只有错误类型和码、memory_id 前 8 位。"""
+    mid8 = str(memory_id)[:8]
+    project_id = row.get("project_id")
+    try:
+        got = store.rule_set_state(client, {
+            "_memory_id": memory_id,
+            "_project_id": str(project_id) if project_id else None,
+            "_user_id": str(user_id),
+            "_fields": fields,
+            "_via": "chat",
+            "_by_name": _chat_by_name(by_name, user_id),
+            "_expect": None,
+            "_by_key": _chat_by_key(by_key),
+            "_team_id": str(effective_team),
+            "_team_rule_admin": bool(is_admin),
+        }, keep=RULE_STATE_CHAT_KEEP)
+    except Exception as exc:  # noqa: BLE001 — 按错误码分; 报错原文不进异常、不进日志
+        code = _edit_exc_code(exc)
+        if code == "PT404":
+            refused: Exception | None = ProjectNotFound(RULE_CHAT_NOT_FOUND.format(memory_id=memory_id))
+        elif code == "42501":
+            refused = PermissionError(RULE_CHAT_FORBIDDEN)
+        elif code == "22023":
+            refused = ValueError(RULE_CHAT_BAD_VALUE)
+        else:
+            refused = None
+        if refused is not None:
+            logger.warning("set_rule_state: 库里没让改(%s, memory=%s)", _edit_exc_label(exc), mid8)
+            raise refused from None
+        if store.rpc_missing(exc):
+            logger.warning("set_rule_state: 027 的 deskcore_rule_set_state 不在, 对话里这次改动没留痕(memory=%s)", mid8)
+            return store.update_memory_fields(client, memory_id, fields)
+        logger.warning("set_rule_state: 留痕的改动没成(%s, memory=%s)", _edit_exc_label(exc), mid8)
+        raise
+    return got.get("after")
 
 
 # ══════════════════════════════════════════════════════════════════════
