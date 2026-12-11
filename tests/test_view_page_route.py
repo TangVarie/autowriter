@@ -139,12 +139,22 @@ def test_the_page_opens_without_a_key(client, db):
     assert "读者：" in r.text and "第0篇的读者评论" in r.text and "#话题0甲 #话题0乙 #固定话题" in r.text
 
 
-@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "HEAD"])
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "HEAD"])
 def test_other_verbs_on_the_page_path_still_need_a_key(client, db, method):
     batch = db.add_batch(PROJ_T, [_draft(0)], created_at="2026-11-12T06:30:00+00:00")
     before = db.reads
     r = client.request(method, f"/v/{_token(batch)}")
     assert r.status_code == 401, (method, r.status_code)
+    assert db.reads == before
+
+
+def test_a_post_with_a_batch_token_is_the_error_page_and_reads_nothing(client, db):
+    # 2026-12-10(docs/deskcore.md §3.50): POST /v/<一段> 不要钥匙了(规定页的停用 / 恢复按钮), 但只认 v4 规定页令牌;
+    # 按批的令牌 POST 过来是出错页, 不碰库
+    batch = db.add_batch(PROJ_T, [_draft(0)], created_at="2026-11-12T06:30:00+00:00")
+    before = db.reads
+    r = client.post(f"/v/{_token(batch)}", data={"op": "mute"}, follow_redirects=False)
+    assert r.status_code == 404 and "这个链接打不开了" in r.text
     assert db.reads == before
 
 
@@ -155,13 +165,15 @@ def test_nothing_else_became_public(client, path):
 
 
 def test_the_public_path_shape_is_one_segment_under_v_for_get_only():
+    # 2026-12-10: 同一个形状多一个 POST(规定页的停用 / 恢复, 路由只认 v4 令牌); 别的动词、别的形状照旧要钥匙
     class _Req:
         def __init__(self, method, path):
             self.method, self.scope = method, {"path": path}
     assert A._is_view_request(_Req("GET", "/v/abc"))
-    for method, path in (("POST", "/v/abc"), ("HEAD", "/v/abc"), ("OPTIONS", "/v/abc"), ("GET", "/v/"), ("GET", "/v"),
+    assert A._is_view_request(_Req("POST", "/v/abc"))
+    for method, path in (("PUT", "/v/abc"), ("HEAD", "/v/abc"), ("OPTIONS", "/v/abc"), ("GET", "/v/"), ("GET", "/v"),
                          ("GET", "/v/a/b"), ("GET", "/v/a/"), ("GET", "/mcp/v/abc"), ("GET", "/tool/v/abc"),
-                         ("GET", "v/abc"), ("GET", "")):
+                         ("GET", "v/abc"), ("GET", ""), ("POST", "/v/"), ("POST", "/v/a/b"), ("POST", "/mcp/v/abc")):
         assert not A._is_view_request(_Req(method, path)), (method, path)
     assert A._UNAUTHENTICATED_PATHS == frozenset({"/health", "/ready", "", "/dsh/index.json"}), "免鉴权的固定路径没有多出来"
 
@@ -448,7 +460,8 @@ def test_no_log_line_carries_the_token_or_the_full_batch_id(client, db, caplog):
         assert client.get(f"/v/{good}").status_code == 200
         assert client.get(f"/v/{ghost}").status_code == 404
         assert client.get(f"/v/{good[:-2]}").status_code == 404
-        assert client.post(f"/v/{good}").status_code == 401
+        assert client.put(f"/v/{good}").status_code == 401
+        assert client.post(f"/v/{good}").status_code == 404       # 12-10: 按批的令牌 POST 是出错页(只有 v4 规定页令牌能改)
     logged = _server_log(caplog)
     for secret in (good, ghost, good[:20], ghost[:20], batch["id"], SECRET):
         assert secret not in logged

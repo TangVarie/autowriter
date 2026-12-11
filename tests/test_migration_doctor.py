@@ -900,11 +900,14 @@ def test_025_applied_reads_only_ids_and_each_function_once():
     # 表上只有一次读, 只取编号: before / after 里是规则原文, doctor 不读
     assert [(c["op"], c["cols"]) for c in sb.calls if c["table"] == "rule_edits"] == [("select", "id")]
     calls = [n for n, _ in sb.rpc_calls]
-    assert calls.count("deskcore_rule_set_state") == 1 and calls.count("deskcore_rule_undo") == 1
+    # set_state 两次: 025 那一行(7 参)、027 那一行(10 参, 2026-12-10 规定页的停用 / 恢复调的就是它)
+    assert calls.count("deskcore_rule_set_state") == 2 and calls.count("deskcore_rule_undo") == 1
     rows = {c["probe"]: c for c in report["checks"] if c["migration"] == core.MIGRATION_RULE_EDITS}
     assert core.MIGRATION_025_PROBE_SQL in rows[_025_TRIGGERS]["note"]
     impact = rows["表 rule_edits"]["impact"]
-    assert "没有代码用它" in impact and "不影响任何现有功能" in impact and "规定页" in impact
+    assert impact == core.RULE_EDITS_IMPACT
+    assert "规定页的停用 / 恢复用它" in impact and "这个链接现在不能改规则" in impact and "对话里改" in impact
+    assert not any("今天没有代码" in c["impact"] for c in report["checks"]), "12-10 起规定页用它了"
 
 
 def test_025_missing_table_or_function_is_missing_not_error():
@@ -916,7 +919,8 @@ def test_025_missing_table_or_function_is_missing_not_error():
     st = _states(report)
     for probe in _025_PROBES:
         assert st[probe] == "missing", (probe, st[probe])
-    assert report["missing"] == [core.MIGRATION_RULE_EDITS] and report["errors"] == []
+    # 函数不在, 027 那一行(规定页调的 10 参版)也是 missing
+    assert report["missing"] == [core.MIGRATION_RULE_EDITS, core.MIGRATION_WRITER_LAYERS] and report["errors"] == []
     assert report["ok"] is False
 
     # 只少一个函数(删了、换了签名): 照样报 missing —— 只探表的话这里会是一片绿
@@ -924,7 +928,8 @@ def test_025_missing_table_or_function_is_missing_not_error():
         partial = {k: v for k, v in _ALL_RPCS.items() if k != fn}
         report = core.migration_state(FakeClient(rows=_TABLES, rpc_impl=partial))
         assert _states(report)[f"{fn}(via 为空的探测, 不写行)"] == "missing"
-        assert report["missing"] == [core.MIGRATION_RULE_EDITS]
+        want = [core.MIGRATION_RULE_EDITS] + ([core.MIGRATION_WRITER_LAYERS] if fn == "deskcore_rule_set_state" else [])
+        assert report["missing"] == want
 
 
 def test_025_table_without_grant_points_at_025_not_007():
@@ -1045,4 +1050,35 @@ def test_027_missing_layer_column_or_old_5_arg_style_cas_reports_missing():
     assert st2["deskcore_save_style_cas(空笔记探测, 不写行)"] == "applied"
     assert st2["deskcore_save_style_cas(6 参, 含 _team_id)"] == "missing"
     assert rep2["missing"] == [core.MIGRATION_WRITER_LAYERS] and rep2["errors"] == []
+
+
+_027_SET_STATE = "deskcore_rule_set_state(10 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)"
+
+
+def test_027_probes_the_10_arg_rule_set_state_the_rules_page_calls():
+    """2026-12-10 规定页上的停用 / 恢复调 027 的 10 参 deskcore_rule_set_state: doctor 另探一次, 带上 _by_key / _team_id /
+    _team_rule_admin, 全是 NULL, 只认第一句 `_via` 为空的 22023(写不了东西)。只跑过 025 的库(7 参)上报 027 missing。"""
+    sb = FakeClient(rows=_TABLES, rpc_impl=_ALL_RPCS)
+    report = core.migration_state(sb)
+    row = next(c for c in report["checks"] if c["probe"] == _027_SET_STATE)
+    assert row["state"] == "applied" and row["migration"] == core.MIGRATION_WRITER_LAYERS
+    assert row["impact"] == core.RULE_EDITS_IMPACT
+    ten = [a for n, a in sb.rpc_calls if n == "deskcore_rule_set_state" and "_team_rule_admin" in a]
+    assert len(ten) == 1 and set(ten[0]) == set(core._MIGRATION_027_RULE_SET_STATE_ARGS)
+    assert {"_by_key", "_team_id", "_team_rule_admin"} <= set(ten[0]) and all(v is None for v in ten[0].values())
+
+    def only_025(args):         # 7 参版: PostgREST 找不到带 _team_id 的签名
+        if "_team_id" in args or "_team_rule_admin" in args:
+            raise RuntimeError("PGRST202 Could not find the function autowriter.deskcore_rule_set_state(_team_id)")
+        return _rule_fn_guard(args)
+    rep = core.migration_state(FakeClient(rows=_TABLES, rpc_impl={**_ALL_RPCS, "deskcore_rule_set_state": only_025}))
+    st = _states(rep)
+    assert st[_027_SET_STATE] == "missing" and st["deskcore_rule_set_state(via 为空的探测, 不写行)"] == "applied"
+    assert rep["missing"] == [core.MIGRATION_WRITER_LAYERS] and rep["errors"] == []
+
+    # 过了第一句(参数变了能写东西)或者别的报错: error, 不是 applied
+    def other(args):
+        raise _PgError("42501", "permission denied")
+    rep = core.migration_state(FakeClient(rows=_TABLES, rpc_impl={**_ALL_RPCS, "deskcore_rule_set_state": other}))
+    assert _states(rep)[_027_SET_STATE] == "error"
 

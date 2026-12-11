@@ -438,9 +438,19 @@ def test_the_rules_page_opens_without_a_key_and_only_reads(http, db):
     assert db.calls and {c["op"] for c in db.calls} == {"select"}, "页面不写库"
 
 
-@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE", "HEAD"])
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "HEAD"])
 def test_other_verbs_with_a_rules_token_still_need_a_key(http, db, method):
     assert http.request(method, f"/v/{_rules_token()}").status_code == 401
+    assert not db.calls
+
+
+def test_a_post_with_a_read_only_rules_token_is_the_error_page_and_touches_nothing(http, db):
+    # 2026-12-10(§3.50): POST /v/<一段> 不要钥匙了, 但只认 v4 令牌; v2 / v3 / 按批的令牌一律出错页, 不读请求体、不碰库
+    exp = int(time.time()) + 3600
+    for token in (_rules_token(), viewpage.make_rules_writer_token(PROJ, ME, exp, KEY),
+                  viewpage.make_token([db.rows["batches"][0]["id"]], exp, KEY)):
+        r = http.post(f"/v/{token}", data={"op": "mute", "memory_id": str(uuid.uuid4())}, follow_redirects=False)
+        assert r.status_code == 404 and "这个链接打不开了" in r.text
     assert not db.calls
 
 
@@ -451,6 +461,8 @@ def test_no_new_public_route_shape(http):
     for path in ("/v", "/v/", f"/v/{_rules_token()}/", f"/v/rules/{_rules_token()}", f"/rules/{_rules_token()}",
                  f"/p/{_rules_token()}", "/tool/my_rules"):
         assert http.get(path, follow_redirects=False).status_code == 401, path
+        assert http.post(path, follow_redirects=False).status_code == 401, path     # 12-10: 多了 POST, 形状没多
+    assert A._VIEW_METHODS == ("GET", "POST")
 
 
 def test_a_token_of_one_kind_does_not_open_the_other_page(http, db):
@@ -503,7 +515,7 @@ def test_no_log_line_carries_the_rules_token_or_the_full_project_id(http, db, ca
     with caplog.at_level(logging.DEBUG):
         assert http.get(f"/v/{good}").status_code == 200
         assert http.get(f"/v/{ghost}").status_code == 404
-        assert http.post(f"/v/{good}").status_code == 401
+        assert http.post(f"/v/{good}").status_code == 404        # 12-10: v2 令牌的 POST 是出错页(只有 v4 能改)
         monkeypatch.setattr(core, "rules_page_data", lambda *a, **k: 1 / 0)
         assert http.get(f"/v/{good}").status_code == 503
         out = core.my_rules(db, PROJ, user_id=ME)

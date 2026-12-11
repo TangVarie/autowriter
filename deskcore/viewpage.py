@@ -22,6 +22,8 @@ batch id 的前 8 位。平台自己的访问日志会记请求路径, 那一层
 
 2026-12-02 同一条路由上多一种页面: 「本项目的规定」(项目级, 只读; 文件后半「本项目的规定」那一段, docs/deskcore.md §3.46)。
 它的令牌带的是一个项目的 id, 和按批的令牌是两种, 互相冒充不了; 钥匙、对外地址、总开关、响应头都是上面这一套。
+2026-12-10 规定页多一种令牌(v4, 带发链接那把钥匙的指纹): 写手能在页面上停用 / 恢复自己能改的本项目规则(docs/deskcore.md
+§3.50)。只有 v4 的页面有表单, 也只有它的响应头是 ``form-action 'self'``; v2 / v3 的页面和响应头一个字不变。
 """
 
 from __future__ import annotations
@@ -245,9 +247,28 @@ _RULES_SIG_LABEL = b"deskcore.viewpage.rules-token.v1"
 _RULES_WRITER_SIG_LABEL = b"deskcore.viewpage.rules-writer-token.v1"
 _RULES_TOKEN_SIZE = 1 + 4 + 16 + SIG_BYTES
 _RULES_WRITER_TOKEN_SIZE = 1 + 4 + 16 + 16 + 1 + SIG_BYTES
+# v4(2026-12-10, 规定页上停用 / 恢复, docs/deskcore.md §3.50): v3 那几样 + 发链接那把钥匙的指纹(identity.key_fingerprint 的
+# 16 位十六进制, 8 字节), **不带**管理员标记 —— 是不是团队规则管理员、叫什么、属哪个团队, 每次打开、每次点都按指纹去现在的
+# DESKCORE_KEYS 里查(identity.caller_for_key_fp)。和 v2 / v3 / 按批的分得开: 版本号、签名垫的标签、长度(61 字节)都不同。
+RULES_EDIT_TOKEN_VERSION = 4
+KEY_FP_BYTES = 8
+_RULES_EDIT_SIG_LABEL = b"deskcore.viewpage.rules-edit-token.v1"
+_RULES_EDIT_TOKEN_SIZE = 1 + 4 + 16 + 16 + KEY_FP_BYTES + SIG_BYTES
+_KEY_FP_RE = re.compile(r"[0-9a-f]{16}")
+# 规定页上改规则的开关(2026-12-10): 默认开; 0 / false / no / off(不分大小写)关。关了只发 v3(只读)链接, 已经发出去的 v4
+# 链接照样打得开, 但没有按钮、点了也不改(core.rules_page_edit 回 off)。不是必填的。
+EDIT_SWITCH_ENV = "DESKCORE_RULES_PAGE_EDIT"
 # 回包里那一句(my_rules 的 page.note)。开头和 NOTE 是同一个词: 这一行万一被连着稿子一起存回来、贴进飞书, 认 NOTE 的那段
 # 正则(tvlink._VIEW_NOTE_RE)同样把它整行拿掉, 链接不进 versions、指纹、底稿(tests/test_rules_page.py 钉着)。
 RULES_NOTE = "排好版的页面(这个项目现在的规定, 只读, 规定改了之后刷新就是最新): {url}"
+# v4 链接那一句: 开头同上, 认页面链接的那段正则同样整行拿掉(tests/test_rules_page_edit.py 钉着)。
+RULES_EDIT_NOTE = "排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复): {url}"
+
+
+def edit_switched_off(env=None) -> bool:
+    """规定页上改规则的开关(``DESKCORE_RULES_PAGE_EDIT``)关了没有: 0 / false / no / off 是关, 不设或别的值是开。"""
+    env = os.environ if env is None else env
+    return str(env.get(EDIT_SWITCH_ENV, "") or "").strip().lower() in ("0", "false", "no", "off")
 
 
 def make_rules_token(project_id, expires_at: int, key: bytes) -> str:
@@ -279,9 +300,29 @@ def make_rules_writer_token(project_id, user_id, expires_at: int, key: bytes, *,
     ).rstrip(b"=").decode("ascii")
 
 
+def make_rules_edit_token(project_id, user_id, key_fp: str, expires_at: int, key: bytes) -> str:
+    """能在页面上停用 / 恢复的规定页令牌(v4): project_id + viewer user_id + 钥匙指纹(16 位小写十六进制) + 到期时间, 签名同
+    v3(标签不同)。id 不是 UUID、指纹形状不对、时间装不下、钥匙太短都抛 ValueError。"""
+    pid = uuid.UUID(str(project_id))
+    uid = uuid.UUID(str(user_id))
+    if not isinstance(key_fp, str) or not _KEY_FP_RE.fullmatch(key_fp):
+        raise ValueError("key fingerprint must be 16 lowercase hex characters")
+    exp = int(expires_at)
+    if not 0 < exp < 2 ** 32:
+        raise ValueError("expiry out of range")
+    if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
+        raise ValueError("signing key too short")
+    payload = (bytes([RULES_EDIT_TOKEN_VERSION]) + exp.to_bytes(4, "big") + pid.bytes + uid.bytes
+               + bytes.fromhex(key_fp))
+    return base64.urlsafe_b64encode(
+        payload + _sign(payload, bytes(key), _RULES_EDIT_SIG_LABEL)
+    ).rstrip(b"=").decode("ascii")
+
+
 def open_rules_viewer_token(token, key: bytes | None, now: float) -> dict | None:
-    """项目规定页令牌(兼容 v2 项目级与 v3 写手级) → ``{"project_id", "expires_at", "viewer_user_id",
-    "team_rule_admin", "version"}``; 形状不对、被改过、过期、不是规则页令牌、钥匙不对都是 None(不分原因)。"""
+    """项目规定页令牌(v2 项目级、v3 写手级、v4 写手级且能改) → ``{"project_id", "expires_at", "viewer_user_id",
+    "team_rule_admin", "key_fp", "version"}``; 形状不对、被改过、过期、不是规则页令牌、钥匙不对都是 None(不分原因)。
+    ``key_fp`` 只有 v4 有(16 位十六进制), v2 / v3 是 None; v4 的 ``team_rule_admin`` 是 None(看现在的钥匙记录, 不看令牌)。"""
     if not key or not isinstance(token, str) or not 0 < len(token) <= _TOKEN_MAX_CHARS \
             or not _TOKEN_RE.fullmatch(token):
         return None
@@ -291,6 +332,23 @@ def open_rules_viewer_token(token, key: bytes | None, now: float) -> dict | None
         return None
     if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != token:
         return None
+    if len(raw) == _RULES_EDIT_TOKEN_SIZE:
+        payload, sig = raw[:-SIG_BYTES], raw[-SIG_BYTES:]
+        if not hmac.compare_digest(sig, _sign(payload, bytes(key), _RULES_EDIT_SIG_LABEL)):
+            return None
+        if payload[0] != RULES_EDIT_TOKEN_VERSION:
+            return None
+        exp = int.from_bytes(payload[1:5], "big")
+        if exp <= now:
+            return None
+        return {
+            "project_id": str(uuid.UUID(bytes=payload[5:21])),
+            "expires_at": exp,
+            "viewer_user_id": str(uuid.UUID(bytes=payload[21:37])),
+            "team_rule_admin": None,
+            "key_fp": payload[37:37 + KEY_FP_BYTES].hex(),
+            "version": RULES_EDIT_TOKEN_VERSION,
+        }
     if len(raw) == _RULES_WRITER_TOKEN_SIZE:
         payload, sig = raw[:-SIG_BYTES], raw[-SIG_BYTES:]
         if not hmac.compare_digest(sig, _sign(payload, bytes(key), _RULES_WRITER_SIG_LABEL)):
@@ -305,6 +363,7 @@ def open_rules_viewer_token(token, key: bytes | None, now: float) -> dict | None
             "expires_at": exp,
             "viewer_user_id": str(uuid.UUID(bytes=payload[21:37])),
             "team_rule_admin": bool(payload[37] & 1),
+            "key_fp": None,
             "version": RULES_WRITER_TOKEN_VERSION,
         }
     if len(raw) == _RULES_TOKEN_SIZE:
@@ -321,31 +380,39 @@ def open_rules_viewer_token(token, key: bytes | None, now: float) -> dict | None
             "expires_at": exp,
             "viewer_user_id": None,
             "team_rule_admin": None,
+            "key_fp": None,
             "version": RULES_TOKEN_VERSION,
         }
     return None
 
 
 def open_rules_token(token, key: bytes | None, now: float) -> tuple[str, int] | None:
-    """项目级的令牌(v2/v3) → (项目 id, 到期时间); 形状不对、被改过、过期、不是这一种令牌、钥匙不对都是 None(不分原因)。
+    """项目级的令牌(v2/v3/v4) → (项目 id, 到期时间); 形状不对、被改过、过期、不是这一种令牌、钥匙不对都是 None(不分原因)。
     每一步同 open_token; 按批的令牌在这里验不过(标签和版本号都不一样)。"""
     got = open_rules_viewer_token(token, key, now)
     return None if got is None else (got["project_id"], got["expires_at"])
 
 
 def mint_rules(project_id, *, now: float | None = None, env=None,
-               viewer_user_id: str | None = None, team_rule_admin: bool = False) -> dict | None:
+               viewer_user_id: str | None = None, team_rule_admin: bool = False,
+               key_fp: str | None = None) -> dict | None:
     """给一个项目发「本项目的规定」那一页的链接: ``{"url", "expires", "note"}``; 发不了是 None(同 mint: 总开关关了、没有能用
     的秘密、对外地址定不下来、id 不是 UUID)。传了 ``viewer_user_id`` 时签 v3 写手令牌(仅展示团队规则 + 该写手自己的个人规则)。
-    ⚠️ 回来的 url / note 不要记日志、不要落库: 拿到链接就能看这个项目的规定。"""
+    2026-12-10: ``viewer_user_id`` 和 ``key_fp`` 都给了、改规则的开关(``DESKCORE_RULES_PAGE_EDIT``)开着、钥匙指纹有服务端
+    秘密(identity.key_fp_keyed)时签 v4(页面上能停用 / 恢复, note 用 ``RULES_EDIT_NOTE``); 差一样都照旧签 v3。
+    ⚠️ 回来的 url / note 不要记日志、不要落库: 拿到链接就能看这个项目的规定(v4 的还能改)。"""
     env = os.environ if env is None else env
     key, base = signing_key(env), public_base(env)
     if not key or not base:
         return None
     import time
     exp = int(time.time() if now is None else now) + RULES_VALID_DAYS * 86400
+    note = RULES_NOTE
     try:
-        if viewer_user_id:
+        if viewer_user_id and key_fp and not edit_switched_off(env) and _key_fp_keyed():
+            token = make_rules_edit_token(project_id, viewer_user_id, key_fp, exp, key)
+            note = RULES_EDIT_NOTE
+        elif viewer_user_id:
             token = make_rules_writer_token(project_id, viewer_user_id, exp, key,
                                             team_rule_admin=bool(team_rule_admin))
         else:
@@ -354,7 +421,12 @@ def mint_rules(project_id, *, now: float | None = None, env=None,
         return None
     url = f"{base}/v/{token}"
     return {"url": url, "expires": datetime.fromtimestamp(exp, _BEIJING).isoformat(timespec="seconds"),
-            "note": RULES_NOTE.format(url=url)}
+            "note": note.format(url=url)}
+
+
+def _key_fp_keyed() -> bool:
+    from . import identity
+    return identity.key_fp_keyed()
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -647,6 +719,38 @@ GLOBAL_RULE_NOTE = "所有项目通用, 要改找负责人。"
 TEAM_RULE_READONLY_NOTE = "团队共享规则，仅团队规则管理员可修改。"
 PERSONAL_GLOBAL_NOTE = "我的个人跨项目规则，可在写作台对话里修改。"
 
+# ── 页面上停用 / 恢复(2026-12-10, 只有 v4 令牌的页面; docs/deskcore.md §3.50) ───────────────────────────────────────────
+# 按钮是普通的 HTML 表单(没有脚本、没有 cookie、没有 action: 交回这一页自己的地址), POST 之后 303 回到这一页、带 ?r=<代号>,
+# 页面顶上照代号出一句(EDIT_RESULTS; 不认识的代号不出)。哪条有按钮由 core.rules_page_data 定(本项目、自己能改、不是试用),
+# 库里还会再核一遍。v2 / v3 的页面一个字不变(rules_page_data 不给 ``edit``)。
+EDIT_RESULTS = {
+    "muted": "停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, 点这条下面的「恢复」。",
+    "unmuted": "恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」。",
+    "noop": "这条规则本来就是这样, 没有改。",
+    "stale_read": "没改: 你打开这一页之后, 这条规则已经被改过了(可能是同事, 也可能是在对话里改的)。现在显示的是最新的样子, 看一眼再决定。",
+    "not_found": "没找到这条规则或这次改动, 可能已经不在这个项目里了。刷新页面看看。",
+    "forbidden": "这条你改不了: 团队规则只有团队规则管理员能改, 所有项目通用的规则要找负责人。",
+    "bad": "这次没改成。刷新页面再点一次; 还不行, 在写作台的对话里说。",
+    "rate": "这一小时里你已经改了 30 次, 先停一停, 过一会儿再来; 急的话在写作台的对话里说。",
+    "busy": "这会儿没确认改没改成。刷新页面看看这条现在的样子, 再决定要不要再点。",
+    "off": "这个链接现在不能改规则, 只能看。要改, 在写作台的对话里说。",
+}
+EDIT_SUB = ("本项目里你能改的规则可以在这里停用、恢复; 别的照旧在写作台的对话里改", "这个链接能改你的规则, 别转给别人")
+EDIT_MUTE_LABEL = "停用 90 天"
+EDIT_UNMUTE_LABEL = "恢复"
+EDIT_MUTE_HINT = "停用后写稿、写评论都不带它; 到 {month} 月 {day} 日自动恢复, 随时能点恢复"
+EDIT_UNMUTE_HINT = "恢复后下一批起照常用"
+EDIT_ALSO_CHAT = "也可以在写作台的对话里改。"
+EDIT_FOOT = "改完刷新这个页面就是最新的。改字、删除、试用转生效、改方向还在写作台的对话里说。"
+_EDIT_LABELS = {"mute": EDIT_MUTE_LABEL, "unmute": EDIT_UNMUTE_LABEL}
+_RULES_EDIT_CSS = """
+.result{margin:0 0 18px;padding:12px 16px;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--pill);border-radius:0 8px 8px 0;font-size:15px}
+.act{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:10px 0 4px}
+.act button{padding:3px 14px;border:1px solid var(--btn-line);border-radius:6px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer}
+.act button:hover{border-color:var(--pill);color:var(--pill)}
+.act button:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
+.act span{color:var(--sub);font-size:13px}""".rstrip()
+
 # 「用没用上」那一行(core._rules_page_use 的代号 → 字)
 # 停着的不说「下一批不带」(复审): 停到几点就到几点, 过了点开的那一批照带(简报每次现读), 只说到期之前的不带。
 USE_NEXT = {"carried": "下一批会带上", "squeezed": "现在挤不进去", "other": "只管另一种贴",
@@ -682,7 +786,23 @@ def _hashtags(tags) -> str:
     return " ".join("#" + t for t in shown) if shown else "没有"
 
 
-def _rule_html(r: dict, days: int = 30) -> str:
+def _edit_form(edit: dict, mute_until) -> str:
+    """一条规则下面的停用 / 恢复按钮(v4): 一个不带 action 的表单, 隐藏的几项都过 _e; 旁边一句点了会怎样。"""
+    op = "unmute" if edit.get("op") == "unmute" else "mute"
+    fields = (("op", op), ("memory_id", edit.get("memory_id")), ("seen_status", edit.get("status")),
+              ("seen_muted_until", edit.get("muted_until")))
+    if op == "mute":
+        until = _beijing(mute_until)
+        hint = EDIT_MUTE_HINT.format(month=until.month, day=until.day) if until else EDIT_MUTE_HINT.split("; ")[0]
+    else:
+        hint = EDIT_UNMUTE_HINT
+    return ("<form method=\"post\" class=\"act\">"
+            + "".join(f"<input type=\"hidden\" name=\"{_e(k)}\" value=\"{_e(v)}\">" for k, v in fields)
+            + f"<button type=\"submit\">{_e(_EDIT_LABELS[op])}</button><span>{_e(hint)}</span></form>"
+            + f"<p class=\"ask\">{_e(EDIT_ALSO_CHAT)}</p>")
+
+
+def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=None) -> str:
     state = str(r.get("state") or "").strip()
     until = _beijing(r.get("muted_until")) if state == "已停用" else None
     day = _day(r.get("created_at"))
@@ -705,6 +825,8 @@ def _rule_html(r: dict, days: int = 30) -> str:
     copy = str(r.get("copy") or "").strip()
     if str(r.get("scope") or "") == "global":
         out.append(f"<p class=\"ask\">{_e(PERSONAL_GLOBAL_NOTE if layer == 'personal' else GLOBAL_RULE_NOTE)}</p>")
+    elif editing and isinstance(r.get("edit"), dict):
+        out.append(_edit_form(r["edit"], mute_until))      # v4: 按钮替掉复制回对话的那一句
     elif r.get("readonly"):
         out.append(f"<p class=\"ask\">{_e(TEAM_RULE_READONLY_NOTE)}</p>")
     elif copy:
@@ -732,9 +854,11 @@ def _use_bits(use: dict, days: int) -> list[str]:
     return bits
 
 
-def _rules_block(title: str, hint: str, rules: list[dict], days: int = 30) -> str:
+def _rules_block(title: str, hint: str, rules: list[dict], days: int = 30, *, editing: bool = False,
+                 mute_until=None) -> str:
     return (f"<section class=\"sheet blk\"><h2>{_e(title)}({len(rules)} 条)</h2><p class=\"hint\">{_e(hint)}</p>"
-            + ("".join(_rule_html(r, days) for r in rules) if rules else "<p class=\"empty\">现在没有。</p>") + "</section>")
+            + ("".join(_rule_html(r, days, editing=editing, mute_until=mute_until) for r in rules) if rules
+               else "<p class=\"empty\">现在没有。</p>") + "</section>")
 
 
 def _tags_block(tags) -> str:
@@ -773,7 +897,9 @@ def _tags_block(tags) -> str:
 
 
 def render_rules(page: dict, nonce: str | None = None) -> str:
-    """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。只读: 没有脚本、没有表单、没有按钮。
+    """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。没有脚本。没有 ``edit`` 的(v2 / v3
+    令牌)只读: 没有表单、没有按钮, 和 12-10 之前一个字不差。带 ``edit`` 的(v4, 2026-12-10)多: 顶上那一行换成能在这里改、
+    别转给别人, ``edit.result`` 是认识的代号时出一句结果, 能改的那几条下面是停用 / 恢复的表单, 页脚换一句。
     ``nonce`` 同 ``render``。库里来的字全部转义。"""
     nonce = nonce or secrets.token_urlsafe(16)
     project = str(page.get("project") or "").strip() or "写作台"
@@ -781,7 +907,12 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     hard = [r for r in rules if r.get("severity") == "hard"]
     soft = [r for r in rules if r.get("severity") != "hard"]
     until = _beijing(page.get("expires_at"))
-    sub = ["只能看, 不能在这里改"] + ([f"链接到 {until.month} 月 {until.day} 日前有效"] if until else [])
+    edit = page.get("edit") if isinstance(page.get("edit"), dict) else None
+    editing = edit is not None
+    mute_until = (edit or {}).get("mute_until")
+    sub = (list(EDIT_SUB) if editing else ["只能看, 不能在这里改"]) \
+        + ([f"链接到 {until.month} 月 {until.day} 日前有效"] if until else [])
+    result = EDIT_RESULTS.get(str((edit or {}).get("result") or "")) if editing else None
     comments = [str(x) for x in page.get("comments") or [] if str(x).strip()]
     base = page.get("baseline") if isinstance(page.get("baseline"), dict) else {}
     chars = int(base.get("chars") or 0)
@@ -792,9 +923,11 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
                 if use and any(isinstance(r.get("use"), dict) for r in rules) else "")
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
-            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>" + use_hint,
-            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days),
-            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days),
+            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
+            + (f"<p class=\"result\" role=\"status\">{_e(result)}</p>" if result else "") + use_hint,
+            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days, editing=editing, mute_until=mute_until),
+            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days,
+                         editing=editing, mute_until=mute_until),
             _tags_block(page.get("tags")),
             "<section class=\"sheet blk\"><h2>评论</h2>"
             + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
@@ -805,9 +938,11 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
             + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
                f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
                else "<p class=\"empty\">没有内容。</p>") + "</section>",
-            "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>"
-            "</main>"]
-    return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False, css=_RULES_CSS)
+            (f"<p class=\"foot\">{_e(EDIT_FOOT)}</p>" if editing else
+             "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
+            + "</main>"]
+    return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
+                css=_RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS)
 
 
 ERROR_STATUS = 404
@@ -833,12 +968,14 @@ def busy_page(nonce: str | None = None) -> str:
                 nonce or secrets.token_urlsafe(16), script=False)
 
 
-def headers(nonce: str) -> dict[str, str]:
+def headers(nonce: str, *, forms: bool = False) -> dict[str, str]:
     """页面(连同两张出错页)的响应头: 只许这一页自己带 nonce 的样式和脚本, 别的一概不许加载、不许被嵌、不许被收录、
-    不许缓存、跳出去不带来源。``img-src data:`` 只为页面里那个空的图标(不发请求); 别的图片照样加载不了。"""
+    不许缓存、跳出去不带来源。``img-src data:`` 只为页面里那个空的图标(不发请求); 别的图片照样加载不了。
+    ``forms``(2026-12-10, 只有 v4 的规定页): 只把 ``form-action 'none'`` 换成 ``'self'``, 表单只许交回这个站自己, 别的一样。"""
+    action = "'self'" if forms else "'none'"
     return {
         "Content-Security-Policy": (f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; img-src data:; "
-                                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+                                    f"base-uri 'none'; form-action {action}; frame-ancestors 'none'"),
         "X-Robots-Tag": "noindex, nofollow",
         "Referrer-Policy": "no-referrer",
         "Cache-Control": "private, no-store",

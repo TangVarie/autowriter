@@ -1727,7 +1727,8 @@ def save_my_style(project_id: str, notes: str,
 
 def my_rules(project_id: str, _user_id: str | None = None,
              _team_id: str | None = None,
-             _team_rule_admin: bool | None = None) -> dict:
+             _team_rule_admin: bool | None = None,
+             _caller_key_fp: str | None = None) -> dict:
     """列出这个项目上对你生效的**全部规则**(团队共享规则 + 你自己的个人规则, 含 global 规则, 含试用档和已停用的)。
     每条规则带 ``layer``(``"team"`` 团队规则 / ``"personal"`` 个人规则)和 ``editable``(你能否用 set_rule_state 改动它)。
 
@@ -1749,8 +1750,10 @@ def my_rules(project_id: str, _user_id: str | None = None,
     一组评论的配比(comment_set 里提品牌、中性、短评的几个数)不在这份台账里: 用户明说要改这个项目的配比时用 set_comment_mix。
     交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
 
-    返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 只读, 团队规则、你的个人规则、
+    返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接 —— 团队规则、你的个人规则、
     交付稿的话题、评论的配比、项目总要求都在上面, 比这份台账全; 每条规则下面还有下一批带不带、近 30 天查了几篇守住几篇。
+    ``page.note`` 里说能在页面上停用、恢复的, 用户自己能改的本项目规则在页面上点「停用 90 天」或「恢复」就改好了, 不用
+    再在对话里改一遍; 页面上别的(改字、删除、试用转生效、改方向)还是在对话里说。
     用户问「这个项目有哪些规定」「哪一条是什么时候、怎么录进去的」「哪条用上了」时, 把
     ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页(``page_next_step`` 也这么说)。
     每条规则的 ``user_said`` 是录这条规则时用户的原话(2026-12-02 起 record_rule 记的); 没有这一项的是当时没有记, 照实说。
@@ -1759,8 +1762,9 @@ def my_rules(project_id: str, _user_id: str | None = None,
     """
     _require_caller(_user_id, "my_rules", "规则台账不可用")
     # 读, 可降级: 看不到台账不影响写稿。认不出人不是"看不到台账", 上面那行已经拒了(同项目归属的口径)。
+    # _caller_key_fp: 链接上带它(v4), 页面上才有停用 / 恢复的按钮; 点的时候按它查**现在的**钥匙记录(docs/deskcore.md §3.50)
     return _safe(core.my_rules, core.sb(), project_id, user_id=_user_id, team_id=_team_id,
-                 team_rule_admin=_team_rule_admin)
+                 team_rule_admin=_team_rule_admin, key_fp=_caller_key_fp)
 
 
 def reembed_my_rules(batch: int = 50, _user_id: str | None = None,

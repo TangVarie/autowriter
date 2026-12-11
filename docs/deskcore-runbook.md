@@ -321,9 +321,11 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
-### 1.23 `027_writer_layers` —— 多写手团队层 / 个人层隔离（2026-12-09，D-208 / W-76，**待生产执行**）
+### 1.23 `027_writer_layers` —— 多写手团队层 / 个人层隔离（2026-12-09，D-208 / W-76，**生产库 12-09 已执行**）
 
 为多写手团队引入「团队层 + 个人层」隔离：`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'` 列及两条部分索引（存量规则自动归入团队层）；`deskcore_save_style_cas` 升级为 6 参（加 `_team_id DEFAULT NULL`）；`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加 `_team_id` / `_team_rule_admin DEFAULT NULL`），所有函数仍只授 `service_role`。
+
+12-09 已在生产库跑过（下面是当时的上线顺序，留着备查）。2026-12-10 起规定页的停用 / 恢复调的就是这里升级后的 10 参 `deskcore_rule_set_state`（§1.21、`docs/deskcore.md` §3.50），`doctor` 的 027 那一段多一行探它。
 
 上线顺序：
 1. 按 `scripts/migrate_calibration_notes_w76.sql` 先审阅并清理历史上共用的 `user_calibration_notes`（去掉过时/冲突项），迁入 `projects.calibration_notes` 作为项目共享基线；
@@ -366,7 +368,7 @@ where n.nspname = 'autowriter' and p.proname = 'deskcore_strategy_current';
 
 ### 1.21 `025_rule_edits` —— 规则改动留痕表（2026-12-08，**生产库已执行，当天只读核过**）
 
-建表 `autowriter.rule_edits`（规则的每次改动一行；只追加：改、删、清空由两个开成 `ALWAYS` 的触发器挡，只随项目级联删）和两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`（改档位、撤销一次，真改了才记一行）。都只授 `service_role`，表开 RLS、不建 policy。今天没有代码用它，写手不受影响。为什么、以后怎么用、错误码都在文件头，`docs/deskcore.md` §4.1.1 那一条是摘要。
+建表 `autowriter.rule_edits`（规则的每次改动一行；只追加：改、删、清空由两个开成 `ALWAYS` 的触发器挡，只随项目级联删）和两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`（改档位、撤销一次，真改了才记一行）。都只授 `service_role`，表开 RLS、不建 policy。为什么、以后怎么用、错误码都在文件头，`docs/deskcore.md` §4.1.1 那一条是摘要。
 
 **怎么跑的。** 12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版（`postgres` 身份，整份文件一次跑完），跑完按下面「跑过没有」那四句只读核过，读数都和那里写的一样，表里 0 行，目录里的形状和本地库一致。不依赖 024，先于 024 跑也行。跑之前看的几样（长事务、谁对 schema 有 CREATE）和跑完的逐行对照写在文件头。
 
@@ -388,6 +390,18 @@ from pg_class c where c.oid = to_regclass('autowriter.rule_edits');
 ```
 
 `doctor` 里「表 rule_edits」和两个函数 applied。**回滚**照文件头「回滚」那一段（留痕跟着没了；等锁最多 3 秒）。
+
+**2026-12-10 起代码用它了：规定页上的停用 / 恢复**（`docs/deskcore.md` §3.50）。页面上点一下，写作台调 027 升级后的 10 参 `deskcore_rule_set_state`（`via='page'`，名字和 `by_key` 从服务端现在的钥匙记录拿），函数在一个事务里改那条规则、记一行留痕。**不用跑任何 SQL**：025 12-08、027 12-09 都已经在生产库跑过。代码不直接改 `memories`、不直接往这张表插行。撤销（`deskcore_rule_undo`）和「最近改过的」清单是下一个 PR。
+
+- **关掉**：Railway 上设 `DESKCORE_RULES_PAGE_EDIT=0`（`false` / `no` / `off` 也行），重启生效。之后 `my_rules` 只发只读的链接；已经发出去的能改的链接照样打得开，但没有按钮，点了说「这个链接现在不能改规则」。写手照旧在对话里改。
+- **作废一个人的链接**：把那把钥匙从 `DESKCORE_KEYS` 里拿掉，下次部署起它发出去的能改的链接就打不开、也改不了（每次打开、每次点都按链接里的钥匙指纹查现在的钥匙表）。要所有链接一起作废：换一个 `DESKCORE_VIEW_SECRET`（稿子页、规定页的链接一起作废）。
+- **看最近谁改了什么**（只读，不带规则原文）：
+
+```sql
+select id, project_id, action, via, by_name, undoes, created_at from autowriter.rule_edits order by id desc limit 20;
+```
+
+  每把钥匙每小时最多改 30 次（页面上说「先停一停」）；几个人同时点会多出去几次，是近似值。
 
 ### 1.20 `024_project_context` —— 项目背景卡：团队贴的资料一版一行，三省六部整理成卡（2026-12-01，owner 定，D-193，**生产库 12-08 已执行，当天只读核过**）
 

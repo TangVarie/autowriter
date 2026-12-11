@@ -293,15 +293,23 @@ def test_viewpage_v3_token_and_rules_page_isolation():
     opened = viewpage.open_rules_viewer_token(tok_v3, key, now)
     assert opened == {
         "project_id": PROJ, "expires_at": exp,
-        "viewer_user_id": WRITER_B, "team_rule_admin": False, "version": 3,
+        "viewer_user_id": WRITER_B, "team_rule_admin": False, "key_fp": None, "version": 3,
     }
 
     tok_v2 = viewpage.make_rules_token(PROJ, exp, key)
     opened_v2 = viewpage.open_rules_viewer_token(tok_v2, key, now)
     assert opened_v2 == {
         "project_id": PROJ, "expires_at": exp,
-        "viewer_user_id": None, "team_rule_admin": None, "version": 2,
+        "viewer_user_id": None, "team_rule_admin": None, "key_fp": None, "version": 2,
     }
+
+    # v4(2026-12-10, 规定页上停用 / 恢复): v3 那几样 + 钥匙指纹, 不带管理员标记(看现在的钥匙记录)
+    tok_v4 = viewpage.make_rules_edit_token(PROJ, WRITER_B, "0123456789abcdef", exp, key)
+    assert viewpage.open_rules_viewer_token(tok_v4, key, now) == {
+        "project_id": PROJ, "expires_at": exp,
+        "viewer_user_id": WRITER_B, "team_rule_admin": None, "key_fp": "0123456789abcdef", "version": 4,
+    }
+    assert tok_v4 != tok_v3 and viewpage.open_token(tok_v4, key, now) is None
 
     c = _team_db(memories=[
         {"id": "11111111-0000-4000-8000-000000000001", "project_id": PROJ, "scope": "project",
@@ -326,6 +334,22 @@ def test_viewpage_v3_token_and_rules_page_isolation():
     page_v2 = core.rules_page_data(c, PROJ, exp, viewer_user_id=None, team_rule_admin=False)
     texts_v2 = {r["content"] for r in page_v2["rules"]}
     assert texts_v2 == {"团队共用规则一条"}
+
+    # v4 以写手 B 查看(现在的钥匙记录: 不是团队规则管理员): 看到的同 v3, 只有自己的个人规则有按钮, 团队规则只读
+    writer_b = identity.Caller(WRITER_B, "写手乙", True, team_id=TEAM, team_rule_admin=False, key_fp="0123456789abcdef")
+    page_b4 = core.rules_page_data(c, PROJ, exp, viewer_user_id=WRITER_B, editor=writer_b)
+    by_text_b4 = {r["content"]: r for r in page_b4["rules"]}
+    assert set(by_text_b4) == texts_b
+    assert by_text_b4["写手 B 私密个人规则"]["edit"]["op"] == "mute"
+    assert "edit" not in by_text_b4["团队共用规则一条"] and by_text_b4["团队共用规则一条"].get("readonly") is True
+    # 同一个人的钥匙记录变成团队规则管理员: 团队规则也有按钮(看现在的记录, 不看令牌)
+    admin_b = identity.Caller(WRITER_B, "写手乙", True, team_id=TEAM, team_rule_admin=True, key_fp="0123456789abcdef")
+    page_admin = core.rules_page_data(c, PROJ, exp, viewer_user_id=WRITER_B, editor=admin_b)
+    assert {r["content"]: r for r in page_admin["rules"]}["团队共用规则一条"]["edit"]["op"] == "mute"
+    # 钥匙记录已经换到别的团队: 同一张出错页
+    moved = identity.Caller(WRITER_B, "写手乙", True, team_id=OUTSIDER, team_rule_admin=True, key_fp="0123456789abcdef")
+    with pytest.raises(core.ViewNotFound):
+        core.rules_page_data(c, PROJ, exp, viewer_user_id=WRITER_B, editor=moved)
 
 
 # ══════════════════════════════════════════════════════════════════════
