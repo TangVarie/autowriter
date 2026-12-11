@@ -7,3 +7,6 @@ uvicorn[standard]>=0.29,<1.0
 # 锁里掉了; 不在这里钉的话每次部署按 uvicorn 的下限现解。钉在线上一直在用的这一版(12-01 两个服务的构建日志都是 0.8.0)。
 httptools==0.8.0
 mcp==1.30.0
+# 2026-12-12: 运营面板传上来的 PDF 抽字用(deskcore/opsdoc.py, docs/deskcore.md §3.55)。纯 Python(3.11 起不带别的依赖); 不进主
+# requirements.txt / requirements.lock(锁文件是 uv 从主 requirements.txt 生成的), 只在这里钉。
+pypdf==7.3.1

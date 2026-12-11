@@ -38,6 +38,8 @@
              (GET /v/{令牌}, 见 viewpage.py): 都不配也能用 —— 签名的钥匙从 service_role 派生, 地址用
              Railway 给的公网域名; DESKCORE_VIEW_PAGE=0 整个关掉。
              DESKCORE_PLAIN_LAYOUT=0 不给没有交付模板的项目那句默认的排法(core.PLAIN_LAYOUT_NEXT_STEP, 默认给)。
+          DESKCORE_OPS_TOKEN        可选, 随机 ≥ 32 个字符: 运营面板(监控服务)服务对服务打 /ops/context 用的那一把
+             (docs/deskcore.md §3.55)。没设或太短 = 这两个路由 404, 和没有这个功能一样。
           DESKCORE_ALLOWED_ORIGINS  可选, 逗号分隔的完整 origin; 不设 = 允许全部。
              放开是安全的: 身份靠显式传的 key, 从不靠 cookie, 浏览器不会自动
              附上 —— 没有 CSRF 面。见 CORS 那段。
@@ -54,6 +56,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import contextvars
+import hmac
 import inspect
 import json
 import logging
@@ -75,7 +78,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from logger_utils import SecretMaskingFormatter
 
-from . import (calllog, clientmark, core, dshindex, feishuexport, identity,
+from . import (calllog, clientmark, core, dshindex, feishuexport, identity, opsdoc,
                skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
@@ -476,6 +479,17 @@ def _is_view_request(request: Request) -> bool:
     return request.method in _VIEW_METHODS and _VIEW_PATH.fullmatch(request.scope.get("path") or "") is not None
 
 
+# 运营面板接写作台(2026-12-12, docs/deskcore.md §3.55): 监控服务服务对服务打 ``GET`` / ``POST /ops/context``, 带的是
+# ``DESKCORE_OPS_TOKEN`` 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放这一个路径、
+# 这两个动词: ``/ops/context/``、``/ops``、别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
+_OPS_PATH = "/ops/context"
+_OPS_METHODS = ("GET", "POST")
+
+
+def _is_ops_request(request: Request) -> bool:
+    return request.method in _OPS_METHODS and (request.scope.get("path") or "") == _OPS_PATH
+
+
 def _log_path(path: str) -> str:
     """进日志的路径: ``/v/…`` 后面那一串是令牌, 不记(别的动词打到 /v/ 上被拒时, 拒绝的那行日志会带路径)。"""
     return "/v/-" if str(path).startswith("/v/") else path
@@ -510,8 +524,8 @@ async def auth_middleware(request: Request, call_next):
 
 
 async def _authenticated(request: Request, call_next):
-    if request.url.path.rstrip("/") in _UNAUTHENTICATED_PATHS or _is_view_request(request):
-        return await call_next(request)     # 健康检查/就绪探测不带 key; 排好版的页面凭链接里的令牌
+    if request.url.path.rstrip("/") in _UNAUTHENTICATED_PATHS or _is_view_request(request) or _is_ops_request(request):
+        return await call_next(request)     # 健康检查/就绪探测不带 key; 排好版的页面凭链接里的令牌; 运营面板凭它自己的钥匙
     try:
         caller = identity.resolve(_extract_key(request))
     except identity.AuthError as exc:
@@ -906,6 +920,9 @@ async def _collect_health() -> dict:
             # 导出到飞书(export_to_feishu, 2026-12-02)的应用凭证配没配: 取值走工具自己用的那个函数(同下面 judge 的说法),
             # 只回一个布尔。项目各自的导出目标不在这里(看 cli export-target --show)。
             "feishu_export": {"configured": feishuexport.credentials() is not None},
+            # 运营面板接写作台(§3.55): DESKCORE_OPS_TOKEN 配好了没有(没设、或者不到 32 个字符都是 false)。只有这一个布尔,
+            # 不回值、不回长度。
+            "ops_context": {"configured": _ops_token() is not None},
             # 存档时的判定(score_drafts / commit_drafts 之后发给 judge; D-120 起分数给写手看, 仍不拦)。取值走
             # judge_client 自己那两个函数 —— 与真正发请求的地方同源(docs/deskcore.md §4.2
             # 那条教训: 回显另读一遍 env, 配错时就当场看不见)。只回"接没接"和截止秒数, 不探活:
@@ -1326,6 +1343,96 @@ class _HideViewToken(logging.Filter):
 
 
 logging.getLogger("uvicorn.access").addFilter(_HideViewToken())
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 运营面板接写作台  POST / GET /ops/context  (2026-12-12, deskcore/opsdoc.py, docs/deskcore.md §3.55)
+# ══════════════════════════════════════════════════════════════════════
+# 监控服务的运营面板(另一个服务)把运营传的方向 / 知识文件服务对服务交过来, 写作台抽字、存进项目背景卡的资料(三省六部
+# 整理成卡); 面板打开时再来读每个项目的卡。只在服务器之间用, 不进浏览器。顺序是死的:
+#   1. ``DESKCORE_OPS_TOKEN`` 没设、或者去掉首尾空白后不到 32 个字符 → 404(和没有这条路由一样), 别的都不看;
+#   2. ``Authorization: Bearer <token>``, hmac.compare_digest 比; 不对 → 401(一句中文, 不回显对方发来的东西);
+#   3. POST 的请求体最多 15 MB: 先看 Content-Length, 没有就边读边数(_read_small_body), 超了 413, 不整个读进来;
+#   4. 解析、校验、抽字、读写库都在私有的线程额度里跑(不和工具、/health 抢默认那个池子), 库用页面那个带超时的 client。
+# 日志: POST 一行 INFO(代号、方向 / 知识、字数、项目个数、每个项目的结果), 拒的时候一行(状态码和固定的错误名);
+# 文件名、一句话说明、正文、项目名、project_id 都不进日志。GET 不记正文(访问日志里路径带代号, 那是代号, 没关系)。
+_OPS_LIMITER = anyio.CapacityLimiter(2)
+
+
+def _ops_token() -> str | None:
+    token = (os.environ.get(opsdoc.OPS_TOKEN_ENV) or "").strip()
+    return token if len(token) >= opsdoc.OPS_TOKEN_MIN_CHARS else None
+
+
+def _ops_gate(request: Request) -> JSONResponse | None:
+    """没开 → 404; 钥匙不对 → 401; 过了 → None。每次现读环境变量(换钥匙重新部署就生效, 测试也好设)。"""
+    token = _ops_token()
+    if token is None:
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    scheme, _, given = (request.headers.get("authorization") or "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode("utf-8"), token.encode("utf-8")):
+        logger.warning("ops context: rejected a request with a wrong or missing token")
+        return JSONResponse({"detail": "运营面板的钥匙不对：这两个路由只给监控服务用（DESKCORE_OPS_TOKEN）"},
+                            status_code=401)
+    return None
+
+
+def _ops_refused(exc: "opsdoc.OpsError") -> JSONResponse:
+    logger.info("ops context: refused %d %s", exc.status, exc.body.get("error"))
+    return JSONResponse(exc.body, status_code=exc.status)
+
+
+@app.post(_OPS_PATH)
+async def ops_context_upload(request: Request):
+    """运营面板传上来的一个文件(``{code, kind, day, note, filename, content_b64}``): 抽字, 存进代号对上的每个写作台项目的
+    背景卡资料。回 ``{status, chars, projects, message}``; 400 / 413 / 415 / 422 / 503 的回包都是 ``{error, message}``。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    try:
+        body = await _read_small_body(request, opsdoc.BODY_MAX_BYTES)
+    except _BodyTooLarge:
+        logger.info("ops context: refused 413 body_too_large")
+        return JSONResponse({"error": "too_large", "message": opsdoc.BODY_TOO_LARGE_MSG}, status_code=413)
+
+    def _run() -> dict:
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            raise opsdoc.OpsError(400, {"error": "bad_request", "message": "请求体不是 JSON"}) from None
+        fields = opsdoc.parse_upload(payload)
+        prepared = opsdoc.prepare(fields)
+        return opsdoc.upload(_view_client(), fields, prepared)
+
+    try:
+        result = await anyio.to_thread.run_sync(_run, limiter=_OPS_LIMITER)
+    except opsdoc.OpsError as exc:
+        return _ops_refused(exc)
+    except opsdoc.NotReady:
+        logger.warning("ops context: project_context table is missing (migrations/024)")
+        return JSONResponse({"error": "not_ready", "message": opsdoc.NOT_READY_MSG}, status_code=503)
+    except Exception as exc:  # noqa: BLE001 — 异常原文不进日志、不回给对方
+        logger.warning("ops context: failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
+
+
+@app.get(_OPS_PATH)
+async def ops_context_cards(request: Request, code: str = ""):
+    """代号对上的每个写作台项目现在的背景卡(现读, 不走备忘)和最近几版: ``{in_brief, projects: [{name, card, history}]}``。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    norm = opsdoc.normalize_code(code)
+    if norm is None:
+        return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request",
+                                                  "message": "code 不对：要是项目代号，只有字母和数字，最多 32 个"}))
+    try:
+        result = await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), norm), limiter=_OPS_LIMITER)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ops context: card read failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
 
 
 @app.get("/skill-versions")

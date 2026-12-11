@@ -3427,6 +3427,36 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 规定页（v2 / v3 / v4 都有）页头下面多一行，例：「团队规则最后新记：约 09-07（95 天前） · 共享基线：有 · 背景卡：没有 · 本周方向：还没接上」。团队规则最后新记取本项目、团队层、现在在用（生效中 / 方向不符）的规则里最晚的录入日（北京日期；合并同一条规则不改录入时间，所以写「约」；一条都没有写「还没有」），超过 30 天那一段标黄；共享基线看项目行上的 `calibration_notes`（简报里的「项目共享基线」）；背景卡看 `project_context` 有没有一版 `ready`（只多读这一次：只取 `id`、最多一行，最多等 1 秒、不过「用没用上」的截止，读挂了、表没建、慢了写「这次没读到」）；本周方向还没接进写作台，写死「还没接上」。整行算挂了只写「这个项目多久没更新：这次没读到，刷新页面再看。」，别的照出。只读不写库，日志只有错误类型和码、项目 id 前 8 位；没有新 SQL、新环境变量，工具说明、MCP 入参、`protocol_version`、对话里的回包都没动。数据在 `core.rules_page_data` 的 `freshness`（`core._rules_page_freshness`），排版在 `viewpage._fresh_line`；不带 `freshness` 的页面数据和以前逐字节一样。**回归**：`tests/test_rules_page_freshness.py`。
 
+### 3.55 运营面板传文件 → 背景卡资料；评论工具带卡（2026-12-12）
+
+**谁用、为什么。** owner 12-11 定：大的内容方向在会上定，整理成文档（PDF / Word / MD），运营在监控服务的运营面板上传，后台 AI 整理成项目背景卡（§3.47），写手写稿（简报里那张卡）和评论工具（`comments_for` 的 `project_card`）自动带上。监控、运营、策略三个面板各管各的、数据不互通；运营面板这一路只通过下面两个服务对服务的路由碰写作台。原文件存在监控服务那边（飞书附件）：写作台不存原文件、不读飞书，只存抽出来的字。
+
+**两个路由**（`deskcore/app.py`；除路由以外的逻辑都在 `deskcore/opsdoc.py`）。
+
+- **鉴权。** `DESKCORE_OPS_TOKEN`（可选，随机 ≥ 32 个字符，去掉首尾空白后算）。没设或太短 → 两个路由一律 404 `{"detail":"Not Found"}`，和没有这个功能一样。请求头 `Authorization: Bearer <token>`，`hmac.compare_digest` 比；不对 → 401（一句中文，不回显对方发来的东西）。只有 `/ops/context` 这一个路径的 GET / POST 不走写手钥匙那一层（判的是路由匹配用的同一个 `scope["path"]`）；这个路径上别的动词、`/ops/context/`、`/ops` 照旧要写手钥匙。`/health` 的 `config.ops_context.configured` 只报配好了没有，不报值和长度。
+- **`POST /ops/context`**，JSON `{"code","kind","day","note","filename","content_b64"}`。请求体最多 15 MB：先看 `Content-Length`，没有就边读边数，超了 413，不整个读进来。逐项校验：`code` NFKC + 去空白 + 大写，只许 `[A-Z0-9]{1,32}`；`kind` 只许 `方向` / `知识`；`day` 是 `YYYY-MM-DD`；`note` 去空白、方向文件必填、≤ 100 字；`filename` 只留最后一段、≤ 120 字、扩展名（小写）只许 `.md` `.txt` `.docx` `.pdf`（别的 415 `bad_type`）；`content_b64` 解不开 400、解出来超过 10 MB 413。不合的都是 400 `{"error":"bad_request","message":"一句中文说哪一项不对"}`。解析、抽字、读写库都在私有的线程额度（2）里跑，不卡事件循环、不和工具抢池子；库用页面那个带超时的 service_role client（`_view_client`）。回 200 `{"status":"queued"|"duplicate"|"no_project"|"partial","chars":N,"projects":[{"name","result","version","dropped"}],"message":"…"}`；没存上的项目（`result=not_stored`）多一句 `message`。
+- **`GET /ops/context?code=DEMO`**，回 `{"in_brief": 背景卡进不进简报（DESKCORE_CONTEXT_CARD）, "projects":[{"name","card":{"status","version","at","open","show","gaps"},"history":[{"version","status","at"}]}]}`。卡**现读**（不走简报那 10 分钟的备忘：运营传完马上看得到「攒着 / 整理中」），状态和简报同一个口径（`core._ctx_state_of`：卡上的出处要是这一版资料的原文，怪卡 = `invalid`）；读挂了 = `unavailable`；一版都没有 = `none`；另外还有 `pending` / `building` / `ready` / `failed`。`open` 是有攒着 / 整理中的那一版时它的状态；`show` 只在 `ready` 时给（`context.render` 的 SHOW 档，≤ 4000 字），`gaps` 是卡上的缺口。`history` 是最近 5 版（`at` 取 `ready_at` / `retired_at`，别的状态取 `updated_at`）。代号对不上 = `"projects": []`。资料原文不进回包。
+
+**抽字**（`opsdoc.extract_text`，纯函数）。`.md` `.txt` 先 utf-8（去 BOM），不行再 gb18030；`.docx` 用 python-docx（锁文件里有），段落 + 表格每格的字，一行表格的格子之间用「｜」连，按文档顺序（解开超过 200 MB 的不读，防压缩炸弹）；`.pdf` 用 **pypdf**（`deskcore/requirements.txt` 钉 `7.3.1`，不进主 requirements / 锁文件），每页 `extract_text()`、页之间空一行，不做 OCR；只限制编辑打印的（空的打开密码）照读，要打开密码的当空。坏文件、其实不是这种格式的都当空。最后统一：`\r\n` / `\r` → `\n`，去掉 `\x00` 和别的控制字符（留 `\n` `\t`），连续三个以上空行压成两个，首尾去空白。空 → 422 `no_text`（「这个文件读不出字（多半是扫描件或图片）…」）；超过 4 万字 → 422 `too_long`（带实际字数 `chars`）；字数没超、但加上开头那行切成段以后一版放不下（> 4 段或拼起来 > 4 万字）也是 422 `too_long`，前面就拦住，不让每个项目各报一次没存上。
+
+**代号 → 写作台项目**（`opsdoc.ops_projects`）。`tv_project_map` 里 TV 项目 id（去空白、大写）**等于代号、或以「代号_」开头**的那些写作台项目（`DEMO2` 不算 `DEMO` 的），只留近 30 天存过稿（`store.projects_written_since`）、没归档的（`core.project_archived`），按项目名排。只算在写的项目是为了控花费：每对上一个项目就是一次整理。一个都没有 → 200 `no_project`（「代号 DEMO 还没对上在写的写作台项目，文件先存着；对上以后要重新上传一次」）。
+
+**存。** 每个项目：资料 = 第一行「【方向文件 2026-12-12｜纪要.docx｜一句话说明】」（知识文件没写说明就省掉最后一节和它前面的「｜」）+ 空一行 + 抽出来的字；按 `store.context_chunks` 切段（CLI 的 `context-submit` 用的也是这一个，挪到了 store；一行太长要从中间切时在句末标点后面切，没有句末标点才硬切），一段一段 `store.insert_context_part(..., source="ops", hints=priors.context_category_hint(project))`。
+
+- 方向文件的 `note` 记进这一版的 `direction`；知识文件不给方向，store 的规矩是**沿用上一版的方向**（开新的一版时 `direction or 上一版的 direction`；并进攒着的那一版时不给就不改）。
+- 同一次请求的几段都在 90 秒的攒批里，并进同一版：**一个项目一次上传 = 一版 = 一次整理**。整理是三省六部的 worker 做的，花费受它那边的 `CONTEXT_MONTHLY_JOB_CAP` 管（背景卡现成的上限）；写作台一次模型都不调、不加付费请求。
+- 一版放不下时先挤掉最早带过来的段（回包里每个项目的 `dropped` 累加，message 里说「其中 N 个项目一版放不下，挤掉了 M 段最早的资料（一版最多 4 段、4 万字）」）。同一份再传 = `duplicate`（「这份文件之前传过，没有重复整理」），一个字不写、不再整理。
+- `ContextBusy` → 等 1 秒再试一次，还不行这个项目 `not_stored`；`ContextInputError` → 这个项目 `not_stored`，带那句话；前几段存下了的说「（前 k 段已经存下了）」；缺表（024 没跑）→ 整个请求 503 `{"error":"not_ready","message":"写作台的背景卡表还没建，找工程"}`；别的异常 → 这个项目 `not_stored`，日志只有异常类型。有项目没存上整个请求是 `partial`。
+- `source` 记 `ops`（`store.CONTEXT_SOURCES` 加了这一个）：024 对它没有 CHECK —— 它只记在 `parts` 那一列 JSONB 的 `src` 里，不是一列，所以不用改库。
+
+**评论工具带卡**（`core._ctx_comment_block`）。`comments_for` 回包多一个键 `project_card`：`DESKCORE_CONTEXT_CARD` 开着（和简报那张卡同一个开关，默认关）、这个项目有一版整理好的合格卡时才有：`{"version","direction","red_lines":["不能说的 → 换成", …],"note"}`。红线最多 8 条，没有「换成」的只写不能说的；`note` 是固定的一句：卡上的策略方向和红线评论一样要守，和 hard_rules、comment_rules、style、用户这次说的不一样时以它们为准，卡上没写的别编。方向和红线都空、别的状态（攒着 / 整理中 / 失败 / 怪卡）、开关关着、读挂了 → 没有这个键，回包别的一个字不变。读卡走 `_ctx_state`（10 分钟备忘、验过卡、不抛），出了意外只记异常类型。**不碰 `next_step`**：读者数那一句（§3.44 的 ③）仍然是 `next_step` 的最后一句。单号双号、哪一天都一样给：算项目的配置，不是要比的那一臂（同 §3.47(二) 对简报里那张卡的口径），代码里不看 W-62 的分组。工具说明的「返回」里加了一行 `project_card`；`protocol.md`、`OUTSIDE_PROTOCOL`、协议版本（`00ff79b30fcc`）、`calllog.VERSION` 都没动；`context.py` 没动（三省六部那边有一份按字节钉住的拷贝）。
+
+**日志里没有的。** POST 一行 INFO：`ops context code=DEMO kind=方向 chars=N projects=2 results=queued,duplicate`；拒的时候一行（状态码和固定的错误名）；钥匙不对一行固定的警告。文件名、一句话说明、正文、项目名、project_id 都不进这一路的日志；GET 不记正文（访问日志的路径里有代号，那是代号，没关系）。背景卡存资料那一行（`store.insert_context_part` 的 `context part stored (project=…)`，CLI 和 `project_context` 工具存资料时也是这一行）和读到怪卡的那一行（`core._ctx_state_of`）是共用的，照它们一贯的写法带项目 id，这一路没改它们。
+
+**不做的。** 撤回卡（要退找负责人，用现成的 `context-retire --version N`）；不读飞书、不存原文件；不加迁移、不改三省六部、不改 `context.py`、不碰写稿简报那一路（`DESKCORE_CONTEXT_CARD` 现成的那一路）。
+
+**回归**：`tests/test_ops_context.py`（鉴权、体积、校验、抽字、代号、存、日志、GET 各状态、新文件里没有真品牌和 UUID 样子的串）、`tests/test_comments_for_card.py`（开关、各状态、红线的写法和上限、读挂了、next_step 最后一句、单号双号、FORBIDDEN_WORDS、协议版本）；`tests/test_dependency_pins.py` 多一条 `pypdf==` 精确钉、锁文件里没有。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3462,6 +3492,7 @@ env：
 | `DESKCORE_PLAIN_LAYOUT` | 可选 | 默认开。`0` 不给没有交付模板的项目那句默认的排法（§3.29）；页面链接不受它管 |
 | `DESKCORE_VIEW_SECRET` | 可选 | 页面链接签名用的秘密，16 个字符以上。不设就从 `SUPABASE_SERVICE_ROLE_KEY` 派生（够用；只是轮换 service_role 时没到期的链接一起失效）。设了但太短 = 功能关着，`/health` 的 `view_page.reason` 是 `secret_too_short` |
 | `DESKCORE_RULES_PAGE_EDIT` | 可选 | 默认开。规定页上的停用 / 恢复（§3.50）和「最近改过的」、撤销（§3.51）。`0` / `false` / `no` / `off`（不分大小写）关：之后只发只读的链接，已经发出去的能改的链接照样打得开、但没有按钮，点了说「这个链接现在不能改规则」 |
+| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `POST` / `GET /ops/context` 用的钥匙（§3.55）：随机 ≥ 32 个字符，和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。没设、或去掉首尾空白后不到 32 个字符 = 这两个路由 404，和没有这个功能一样；`/health` 的 `config.ops_context.configured` 只报配好了没有 |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 飞书群机器人的 webhook 地址。写手新建项目时往这里发一条，提醒负责人接判定服务（§3.35）。不设就不发，建项目的返回里改成请写手转告。机器人的关键词填「写作台」，不要开签名校验 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，`export_to_feishu` 往飞书表里建行用（§3.45）。两个都配了才算接上；不配时这个工具回「找负责人配置」，别的功能不受影响。应用要开多维表格的权限，并在每张目标表里加成可编辑的协作者 |
 | `DESKCORE_PUBLIC_URL` | 可选 | 页面链接的前半截，`https://主机`（本机才许 http）。不设就用 Railway 给的 `RAILWAY_PUBLIC_DOMAIN`，再没有就用写手那次请求自己的地址。换了自定义域名、或者前面另有一层转发时才需要配 |

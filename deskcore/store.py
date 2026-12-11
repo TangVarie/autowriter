@@ -5656,7 +5656,9 @@ CONTEXT_PART_SEP = "\n\n"
 CONTEXT_STATUSES = ("pending", "building", "ready", "failed", "retired")
 CONTEXT_OPEN = ("pending", "building")
 CONTEXT_LIVE = ("pending", "building", "ready", "failed")
-CONTEXT_SOURCES = ("tool", "cli")
+# 这一段从哪来, 只记在 parts 那一列的 JSON 里(``src``)。024 对它没有 CHECK(parts 是 JSONB, 不是一列), 所以 2026-12-12 加
+# ``ops``(运营面板传的文件, deskcore/opsdoc.py, docs/deskcore.md §3.55)不用改库。
+CONTEXT_SOURCES = ("tool", "cli", "ops")
 CONTEXT_RETRIES = 3
 _CONTEXT_SRC_COLS = "id, project_id, version, status, materials, parts, direction, materials_sha"
 _CONTEXT_READ_COLS = "id, project_id, version, status, card, error_class, created_at, ready_at"
@@ -5747,6 +5749,46 @@ def _context_fit(entries: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
                 "(几分钟)之后再贴, 那时会开新的一版。")
         del entries[i]
     return entries
+
+
+# 一行太长、只能从中间切开时, 在这几个句末标点后面切(后面紧跟的收尾引号、括号一起带上), 不从半句切开
+_CONTEXT_SENTENCE_ENDS = frozenset("。！？!?；;…")
+_CONTEXT_CLOSERS = frozenset("」』”’）)】》\"'")
+
+
+def _context_cut(line: str, cap: int) -> int:
+    """一行超过 ``cap`` 字时第一段切在哪: 后半截(cap 的一半往后)里最后一个句末标点之后; 没有就硬切在 ``cap``。"""
+    for i in range(cap - 1, cap // 2 - 1, -1):
+        if line[i] in _CONTEXT_SENTENCE_ENDS:
+            j = i + 1
+            while j < cap and line[j] in _CONTEXT_CLOSERS:
+                j += 1
+            return j
+    return cap
+
+
+def context_chunks(text: str, cap: int = CONTEXT_PART_MAX_CHARS) -> list[str]:
+    """一份资料按行切成每段不超过 ``cap`` 字的几段。只在换行符 ``\\n`` 处分开, 行里的字(回车、全角空格、别的分隔符)原样
+    留着; 一行本身超长的, 在后半截最后一个句末标点之后切, 没有句末标点才硬切。每段存的时候去掉首尾空白
+    (insert_context_part), 所以段和段之间那个换行、段首段尾的空白不留。CLI 的 context-submit 和运营面板传的文件
+    (deskcore/opsdoc.py)都用它。"""
+    chunks, cur = [], ""
+    for line in (text or "").strip().split("\n"):
+        while len(line) > cap:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            cut = _context_cut(line, cap)
+            chunks.append(line[:cut])
+            line = line[cut:]
+        if cur and len(cur) + 1 + len(line) > cap:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur.strip():
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()]
 
 
 def _context_live_rows(sb, project_id: str) -> list[dict]:

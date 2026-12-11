@@ -427,6 +427,19 @@ python -m deskcore.cli context-retire --project <uuid> --version N   # 这一版
 
 整理是三省六部的 worker 做的（另一个仓，按 owner 12-01 批的花费：一个新项目约 ¥0.25、一版最多 ¥1、一个月最多 40 版）；写作台这边一次模型都不调。`/health` 的 `config.project_context` 是各状态几版、几个项目有卡（只有数）。
 
+
+#### 运营面板接写作台（2026-12-12，`docs/deskcore.md` §3.55）
+
+运营在监控服务的运营面板上传方向 / 知识文件（原文件存在那边的飞书附件），监控服务服务对服务打写作台的 `POST /ops/context`：写作台抽字，存进代号对上的每个在写的写作台项目的背景卡资料，三省六部整理成卡；面板打开时打 `GET /ops/context?code=…` 看每个项目现在的卡和最近几版。三个面板（监控、运营、策略）各管各的，写作台只认这两个路由。
+
+- **设钥匙。** `DESKCORE_OPS_TOKEN` 设在写作台 web 服务（autowriter）上：随机 ≥ 32 个字符（例如 `python -c "import secrets; print(secrets.token_urlsafe(32))"`，出来 43 个字符），和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。只配在这两个服务的变量里，不贴进聊天、文档、仓库。设好重新部署，`/health` 的 `config.ops_context.configured` 变成 `true`（只报配没配，不报值和长度）。不需要别的变量，也不用跑 SQL（用的是 §1.20 那张表）。
+- **换钥匙。** 生成一串新的：先改写作台的 `DESKCORE_OPS_TOKEN` 部署，再改监控服务的 `OPS_DESK_TOKEN` 部署。两边换完之前那几分钟，运营面板上传、看卡会被 401（面板上会说钥匙不对），换完就好。钥匙漏了就立刻换。
+- **关掉。** 删掉写作台的 `DESKCORE_OPS_TOKEN`（或者设成不到 32 个字符）重新部署：两个路由 404，和没有这个功能一样。已经存进去的资料、整理好的卡不受影响（要退卡见下面）。
+- **上线顺序。** ① 三省六部 worker 开 `CONTEXT_JOBS=1`（不开的话资料存着、一直「攒着」不整理）→ ② 运营传第一份（面板上看到「已交给后台」，几分钟后看卡那一路变成整理好）→ ③ 负责人用 `python -m deskcore.cli context-show --project <id>` 看卡，觉得可以 → ④ 写作台设 `DESKCORE_CONTEXT_CARD=1` 部署一次：卡进写稿简报，`comments_for` 回包里多 `project_card`（卡上的方向和红线）。第 ④ 步之前运营照样可以传、面板照样看得到卡，只是写手和评论工具还看不到。
+- **出问题怎么退。** 某一版卡不对：`python -m deskcore.cli context-retire --project <id> --version N`，回到上一版整理好的（写作台和面板上都没有撤回卡的按钮，要退找负责人）。整体先不带卡：`DESKCORE_CONTEXT_CARD=0` 部署一次（简报和评论工具都不带卡；存资料、面板看卡不受影响）。不想再收运营面板的文件：见上面「关掉」。
+- **花费。** 一个项目一次上传 = 一版 = 一次整理，受三省六部那边的 `CONTEXT_MONTHLY_JOB_CAP` 管；一个代号对上几个在写的项目（近 30 天存过稿、没归档的）就整理几次。同一份文件再传不再整理。写作台一次模型都不调。
+- **看日志。** 写作台日志里一次上传一行 `ops context code=… kind=… chars=… projects=… results=…`；拒的一行 `ops context: refused <状态码> <错误名>`；钥匙不对一行 `ops context: rejected a request with a wrong or missing token`。文件名、一句话说明、正文、项目名都不进日志。上传回 503 `not_ready` = 024 没跑（本节上面）；503 `unavailable` = 写作台这会儿读不了库，过几分钟重传。
+
 ### 1.19 `023_dedup_no_seqscan` —— 查重的两个函数不许走全表顺序扫描（2026-11-23，**生产库已执行，当天只读核过**）
 
 写手报「查重 `check_drafts` 连续报错（`APIError`）、交付不了」时先看这一条。服务日志搜 `code=57014`（语句超时，约 8.6 秒一次）：PostgREST 每条请求上限 8 秒，查重函数超时。原因和做法见 `docs/deskcore.md` §3.38。
@@ -1243,6 +1256,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 | `DESKCORE_VIEW_PAGE` / `DESKCORE_VIEW_SECRET` / `DESKCORE_PUBLIC_URL` | 可选 | 管「排好版的页面」（`GET /v/{令牌}`，2026-11-12，`docs/deskcore.md` §3.29）。**都不配也能用**：签名的钥匙从 service_role 派生，地址用 Railway 给的公网域名（没有就用写手那次请求自己的 https 地址）。`DESKCORE_VIEW_PAGE=0` 整个关掉；`DESKCORE_VIEW_SECRET`（≥16 个字符）让链接不跟着 service_role 的轮换失效；`DESKCORE_PUBLIC_URL`（`https://主机`）只在换了自定义域名时需要。配了但用不了的不会退回默认，功能直接关着，`/health` 的 `view_page.reason` 说是哪一个。另有 `DESKCORE_PLAIN_LAYOUT=0`：不给没有交付模板的项目那句默认的排法（默认给） |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 写手新建项目时提醒负责人接判定服务（2026-11-16，`docs/deskcore.md` §3.35）。在要收提醒的飞书群里加一个「自定义机器人」，安全设置选「自定义关键词」填 `写作台`（不要选签名校验），把它给的 webhook 地址配到这里，重新部署。不配不发，写手会被请去转告负责人。收到提醒后照消息里的命令 `tv-map add`；想看还有哪些在写的项目没接，跑 `python -m deskcore.cli tv-map list`，对照表后面那一段就是 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，写手说「导出到飞书」时服务端往飞书表里建行用（2026-12-02，`docs/deskcore.md` §3.45）。两个都配才算接上，配完重新部署，`/health` 的 `config.feishu_export.configured` 变成 true；不配时那个工具回「找负责人配置」，别的不受影响。每个项目导到哪张表另用 `python -m deskcore.cli export-target` 设 |
+| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `/ops/context` 用（2026-12-12，`docs/deskcore.md` §3.55）。随机 ≥ 32 个字符，和监控服务的 `OPS_DESK_TOKEN` 是同一串；不设或太短 = 那两个路由 404，别的不受影响。怎么设、换、关和上线顺序见 §1.20 末尾「运营面板接写作台」 |
 | `DESKCORE_ALLOWED_ORIGINS` | 可选 | 逗号分隔的完整 origin。**不设 = 允许全部，这是安全的**：身份靠显式传的 key、从不靠 cookie，浏览器不会自动附上，所以没有 CSRF 面。配错的表现是客户端 **`fetch failed`**，服务端零痕迹 |
 | `DESKCORE_ALLOW_ANONYMOUS` | ⛔ 仅本地 | 设 `1` 才允许免 key 访问。**生产绝不能设** —— service_role 绕 RLS，匿名 = 全租户数据开放 |
 

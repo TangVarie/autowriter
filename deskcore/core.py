@@ -741,6 +741,47 @@ def _ctx_brief_block(client, project: dict, project_rule_count: int) -> tuple[st
     return text, counts
 
 
+# comments_for 带卡上的策略方向和红线(2026-12-12, docs/deskcore.md §3.55): 运营面板传的方向文件整理进卡以后, 评论也照它写。
+# 同 DESKCORE_CONTEXT_CARD 一个开关; 算项目的配置, 不是要比的那一臂(§3.47(二) 对简报里那张卡的口径), 哪一天都一样给。
+# 只拿 direction 和红线两样, 不改 context.py(三省六部那边有一份按字节钉住的拷贝)。
+COMMENT_CARD_NOTE = ("项目背景卡里的策略方向和红线：评论一样要守；和 hard_rules、comment_rules、style、用户这次说的不一样时，"
+                     "以它们为准；卡上没写的别编")
+COMMENT_CARD_RED_LINES_MAX = 8
+
+
+def _one_line(value) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _ctx_comment_block(client, pid) -> dict | None:
+    """comments_for 回包里的 ``project_card``: 开关开着、这个项目有一版整理好(合格)的卡时, ``{version, direction, red_lines,
+    note}``; ``red_lines`` 是「不能说的 → 换成」(没有换成就只写不能说的), 最多 COMMENT_CARD_RED_LINES_MAX 条。方向和红线都
+    空、别的状态、开关关着 → None。读卡走 _ctx_state(10 分钟备忘、验过卡、不抛)。**不抛**: 出了意外只记异常类型、回 None,
+    不能碰写评论。"""
+    if not context_card_on():
+        return None
+    try:
+        state = _ctx_state(client, pid)
+        card = (state or {}).get("card")
+        if not state or state.get("status") != "ready" or not isinstance(card, dict):
+            return None
+        reds = []
+        for r in card.get("red_lines") or []:
+            if not isinstance(r, dict) or not _one_line(r.get("rule")):
+                continue
+            rule, instead = _one_line(r.get("rule")), _one_line(r.get("instead"))
+            reds.append(f"{rule} → {instead}" if instead else rule)
+            if len(reds) >= COMMENT_CARD_RED_LINES_MAX:
+                break
+        direction = _one_line(card.get("direction"))
+        if not direction and not reds:
+            return None
+        return {"version": state.get("v"), "direction": direction, "red_lines": reds, "note": COMMENT_CARD_NOTE}
+    except Exception as exc:                            # noqa: BLE001 — 只是少一块参考, 不能碰写评论
+        logger.warning("comments_for project card skipped (%s)", type(exc).__name__)
+        return None
+
+
 def _ctx_meta(project_id) -> dict | None:
     """存档那一行指标里的 context 块: 这个项目 12 小时里最近那次简报里带的卡 {v, level}。最近那次没带卡 / 没开过 /
     进程重启过 → None。"""
@@ -5697,6 +5738,9 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
             out["next_step"] += (f"existing_comments 里 source 是「{column}」的, 是这条帖子那一格里已经有的维护评论: "
                                  "里面用过的说法也别再用; 它们是按以前的规矩写的(提品牌多、短评少), 只拿来避开重复, "
                                  "配比照 comment_set。")
+    card_block = _ctx_comment_block(client, project["id"])     # §3.55: 卡上的策略方向和红线(开关开着、有整理好的卡才有)
+    if card_block:
+        out["project_card"] = card_block
     _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
     if comment_rules or hard_rules:
         out["rules_note"] = RULE_SELF_SERVICE

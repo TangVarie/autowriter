@@ -1070,6 +1070,9 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         每位都可自然点名品牌, 不要求每条点名。可写感受、比较、推荐、答疑, 亲历和旁观推荐也可用;
         具体经历、效果和数字依提供素材, 不编造事实; 没有素材时写提问或一般讨论。用户另有要求(比如只要两条提问)就照用户的, 位的 id 照用
       · project_id —— 下一步 score_comments 要带的
+      · project_card —— 【有才出现】项目背景卡开着、这个项目有整理好的卡时才有: 卡上的策略方向(``direction``)和红线
+        (``red_lines``, 「不能说的 → 换成」), 评论一样要守; 和 hard_rules、comment_rules、style、comment_set、用户这次说的
+        不一样时以它们为准; 卡上没写的别编
       · next_step —— 接下来怎么写、怎么交(给你的指示, 不是念给用户的原话)。最后可能多一句这个项目读者平时怎么写评论的
         参考: 只有几个数, 只是参考、不是要求, 也不是要写到的目标; 和 hard_rules、comment_rules、style、comment_set、
         用户这次的要求不一样时以它们为准, 判过的评论不用为它重写。没有这一句就照常写
