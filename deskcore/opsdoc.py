@@ -1,4 +1,4 @@
-"""deskcore/opsdoc.py — 运营面板传上来的文件 → 项目背景卡的资料(2026-12-12, docs/deskcore.md §3.55)。
+"""deskcore/opsdoc.py — 运营面板传上来的文件 → 项目背景卡的资料(2026-12-11, docs/deskcore.md §3.55)。
 
 owner 12-11: 大的内容方向在会上定, 整理成文档(PDF / Word / MD), 运营在监控服务的运营面板上传, 后台整理成背景卡, 写手写稿、
 评论工具自动带上。监控服务那边存原文件(飞书附件), 再把文件本身服务对服务 POST 到写作台的 ``/ops/context``(deskcore/app.py)。

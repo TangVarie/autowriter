@@ -741,7 +741,7 @@ def _ctx_brief_block(client, project: dict, project_rule_count: int) -> tuple[st
     return text, counts
 
 
-# comments_for 带卡上的策略方向和红线(2026-12-12, docs/deskcore.md §3.55): 运营面板传的方向文件整理进卡以后, 评论也照它写。
+# comments_for 带卡上的策略方向和红线(2026-12-11, docs/deskcore.md §3.55): 运营面板传的方向文件整理进卡以后, 评论也照它写。
 # 同 DESKCORE_CONTEXT_CARD 一个开关; 算项目的配置, 不是要比的那一臂(§3.47(二) 对简报里那张卡的口径), 哪一天都一样给。
 # 只拿 direction 和红线两样, 不改 context.py(三省六部那边有一份按字节钉住的拷贝)。
 COMMENT_CARD_NOTE = ("项目背景卡里的策略方向和红线：评论一样要守；和 hard_rules、comment_rules、style、用户这次说的不一样时，"

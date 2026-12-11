@@ -479,7 +479,7 @@ def _is_view_request(request: Request) -> bool:
     return request.method in _VIEW_METHODS and _VIEW_PATH.fullmatch(request.scope.get("path") or "") is not None
 
 
-# 运营面板接写作台(2026-12-12, docs/deskcore.md §3.55): 监控服务服务对服务打 ``GET`` / ``POST /ops/context``, 带的是
+# 运营面板接写作台(2026-12-11, docs/deskcore.md §3.55): 监控服务服务对服务打 ``GET`` / ``POST /ops/context``, 带的是
 # ``DESKCORE_OPS_TOKEN`` 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放这一个路径、
 # 这两个动词: ``/ops/context/``、``/ops``、别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
 _OPS_PATH = "/ops/context"
@@ -1346,7 +1346,7 @@ logging.getLogger("uvicorn.access").addFilter(_HideViewToken())
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 运营面板接写作台  POST / GET /ops/context  (2026-12-12, deskcore/opsdoc.py, docs/deskcore.md §3.55)
+# 运营面板接写作台  POST / GET /ops/context  (2026-12-11, deskcore/opsdoc.py, docs/deskcore.md §3.55)
 # ══════════════════════════════════════════════════════════════════════
 # 监控服务的运营面板(另一个服务)把运营传的方向 / 知识文件服务对服务交过来, 写作台抽字、存进项目背景卡的资料(三省六部
 # 整理成卡); 面板打开时再来读每个项目的卡。只在服务器之间用, 不进浏览器。顺序是死的:
