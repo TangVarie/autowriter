@@ -10541,6 +10541,7 @@ def _page_editable(entry: dict, row: dict | None, pid: str, editor) -> str | Non
 RULES_PAGE_RECENT_READ = store.RULE_EDITS_RECENT_LIMIT
 RULES_PAGE_RECENT_SHOWN = 20
 RULES_PAGE_RECENT_HEAD = 30                     # 规则开头列几个字(空白并成一个空格之后)
+RULES_PAGE_RECENT_BUDGET_SEC = 2.0              # 整页墙钟 8 秒,「用没用上」等到 RULES_PAGE_USE_BUDGET_SEC; 这一读最多占 2 秒, 给它们留时间
 # 不是档位改动的那几种(今天还没有, 以后改字、删除之类会记进来): action → 代号(viewpage.RECENT_WHAT 的键)
 _RECENT_ACTION_CODES = {"create": "create", "merge": "merge", "text": "text", "delete": "delete", "restore": "restore"}
 
@@ -10578,15 +10579,31 @@ def _recent_what(r: dict) -> list[str]:
     return codes or ["other"]
 
 
-def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], editor) -> dict:
+def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], editor, *, deadline: float) -> dict:
     """「最近改过的」那一块的数据: ``{"unread": bool, "rows": [...]}``。只在 v4、改规则的开关开着时调。不抛: 读挂了
     (表不在、超时、别的)是 unread, 日志一行(错误类型和码, 没有报错原文)。
+
+    不等过 ``deadline``(time.monotonic 的时刻; rules_page_data 给的是最多 RULES_PAGE_RECENT_BUDGET_SEC 秒、不过页面
+    「用没用上」那个截止): 那一次读在一个工作线程里跑(同 _rules_page_use), 到点没回来的放下不等, 这一块写「这次没读到」;
+    截止已经过了就不发。不然视图那个客户端一次请求最多等 6 秒, 前面读项目、台账已经花了几秒时, 这一读慢了会把整页拖过
+    8 秒的墙钟、变成「这会儿忙」那一页(Codex 在 autowriter#207 上指出的)。
 
     只列这一页上的规则(``rows``: 团队规则 + 这个人自己的个人规则)的改动: 别的写手的个人规则的改动一条不给看(D-208)。
     撤销按钮(``can_undo``)只是省得点了被拒, 库里每次还会再核: 档位改动、不是撤销那一行、窗口里没有撤销它的、是这条规则
     在窗口里最新的一次、只改了 status / muted_until(027 不许页面撤别的)、现在的钥匙能动这条(``_page_may_edit``, 不看状态)。"""
+    fut = None
+    if time.monotonic() < deadline:
+        ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-recent")
+        try:
+            fut = ex.submit(contextvars.copy_context().run, store.rule_edits_recent, client, pid, RULES_PAGE_RECENT_READ)
+            cf.wait([fut], timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    if fut is None or not fut.done() or fut.cancelled():   # 没发、没回来、还在排队就被放下了
+        logger.warning("rules_page_data: 最近改过的到点没读完, 这一块写「这次没读到」(project=%s)", pid[:8])
+        return {"unread": True, "rows": []}
     try:
-        window = store.rule_edits_recent(client, pid, RULES_PAGE_RECENT_READ)
+        window = fut.result()
     except Exception as exc:  # noqa: BLE001 — 页面照出, 这一块写「这次没读到」
         logger.warning("rules_page_data: 读最近改过的失败(%s, project=%s)", _edit_exc_label(exc), pid[:8])
         return {"unread": True, "rows": []}
@@ -10663,8 +10680,12 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         rows = [r for r in raw_rows if store.row_layer(r) == "team"]
         can_edit_team = True if team_rule_admin is None else bool(team_rule_admin)
     entries = _ledger_entries(project, rows)
-    # 「最近改过的」在「用没用上」之前读: 那几次读自己掐着 use_deadline, 这一次慢了也只是它们少读几样, 整页不会被拖过墙钟
-    recent = _rules_page_recent(client, str(project["id"]), rows, entries, editor) if editing else None
+    # 「最近改过的」在「用没用上」之前读, 这一读也掐着钟: 在工作线程里跑, 最多等 RULES_PAGE_RECENT_BUDGET_SEC 秒、不过
+    # use_deadline, 到点没回来这一块写「这次没读到」(Codex 在 autowriter#207 上指出: 前面读项目、台账已经花了几秒时, 不掐
+    # 的话这一读慢了会把整页拖过 8 秒的墙钟、变成「这会儿忙」); 「用没用上」那几次读自己掐着 use_deadline, 留给它们的时间还在
+    recent_deadline = min(use_deadline, time.monotonic() + RULES_PAGE_RECENT_BUDGET_SEC)
+    recent = (_rules_page_recent(client, str(project["id"]), rows, entries, editor, deadline=recent_deadline)
+              if editing else None)
     use = _rules_page_use(client, project, str(owner), rows, use_deadline, viewer_user_id=viewer_user_id)
     raw_rows = {str(r.get("id")): r for r in rows} if editing else {}
     rules = []

@@ -29,6 +29,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1285,6 +1286,69 @@ def test_a_failed_read_shows_the_page_with_the_unread_line_and_no_buttons(http, 
     assert "写手乙的个人规则" not in logged and "schema cache" not in logged and PROJ not in logged
     assert "statement timeout" not in logged
     assert _recent(db) == {"unread": True, "rows": []}
+
+
+# 读慢了(Codex 在 autowriter#207): 那一读在工作线程里跑, 最多等 RULES_PAGE_RECENT_BUDGET_SEC 秒、不过页面的截止
+
+def _stalled_edit_log(db, monkeypatch):
+    """rule_edits 那一读卡住, 等 ``release``(最多 5 秒)之后才照常读; ``started`` 记发了几次, ``finished`` 是读完了。"""
+    release, finished, started = threading.Event(), threading.Event(), []
+    orig = db.table
+
+    def table(name):
+        if name != "rule_edits":
+            return orig(name)
+        started.append(name)
+        release.wait(5)
+        try:
+            return orig(name)
+        finally:
+            finished.set()
+    monkeypatch.setattr(db, "table", table)
+    return release, finished, started
+
+
+def test_a_stalled_read_is_let_go_at_its_budget_and_the_rest_of_the_page_still_comes_back(db, monkeypatch, caplog):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    fast = core.rules_page_data(db, PROJ, EXP, viewer_user_id=WRITER_B, editor=_editor())
+    assert fast["recent"]["unread"] is False and fast["recent"]["rows"]
+    assert all(r["use"]["next"] != "unread" for r in fast["rules"])
+    release, finished, started = _stalled_edit_log(db, monkeypatch)
+    monkeypatch.setattr(core, "RULES_PAGE_RECENT_BUDGET_SEC", 0.2)     # 「用没用上」的 4 秒不动
+    try:
+        with caplog.at_level(logging.DEBUG):
+            t0 = time.monotonic()
+            got = core.rules_page_data(db, PROJ, EXP, viewer_user_id=WRITER_B, editor=_editor())
+            took = time.monotonic() - t0
+    finally:
+        release.set()
+        assert finished.wait(5), "卡住的那一读放开之后得自己收场, 不留线程给别的用例"
+    assert started == ["rule_edits"]
+    assert took < 2.0, f"等了 {took:.2f} 秒: 卡住的那一读没有到点就放下"
+    assert got["recent"] == {"unread": True, "rows": []}
+    assert got["rules"] == fast["rules"], "规则和「用没用上」照出, 没被这一读饿着"
+    lines = [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()]
+    assert lines == [f"rules_page_data: 最近改过的到点没读完, 这一块写「这次没读到」(project={PROJ[:8]})"]
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert PROJ not in logged and "写手乙的个人规则" not in logged
+
+
+def test_a_deadline_already_past_never_starts_the_read(db, monkeypatch, caplog):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    release, _finished, started = _stalled_edit_log(db, monkeypatch)
+    release.set()
+    with caplog.at_level(logging.DEBUG):
+        got = core.rules_page_data(db, PROJ, EXP, deadline=time.monotonic(), viewer_user_id=WRITER_B, editor=_editor())
+    assert started == [] and not [c for c in db.calls if c["table"] == "rule_edits"]
+    assert got["recent"] == {"unread": True, "rows": []}
+    assert [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()] == [
+        f"rules_page_data: 最近改过的到点没读完, 这一块写「这次没读到」(project={PROJ[:8]})"]
+
+
+def test_the_recent_budget_is_two_seconds_and_inside_the_page_clock():
+    import deskcore.app as A
+    assert core.RULES_PAGE_RECENT_BUDGET_SEC == 2.0
+    assert core.RULES_PAGE_RECENT_BUDGET_SEC < core.RULES_PAGE_USE_BUDGET_SEC < A._VIEW_TIMEOUT
 
 
 def test_an_empty_list_says_so(http, db):
