@@ -5644,7 +5644,7 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
 #     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒。丢了几段记在回执的 ``dropped`` 里(工具和 CLI 都
 #     照实说, 那几段里可能有客户的禁用说法);
 #   · 每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理;
-#   · 并进 pending 是比较并替换(materials_sha 没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
+#   · 并进 pending 是比较并替换(materials_sha 和 updated_at 都没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
 #   · 一份资料切出来的几段(运营面板传的文件)用 insert_context_batch 一次读、一次写: 这几段都算这一次贴的, 不会被同一次的
 #     后几段挤掉; 要么全存下、要么一段都没存;
 #   · 日志里只有版本号、段数、字数、sha 的前 8 位, 没有资料的字。
@@ -5662,7 +5662,7 @@ CONTEXT_LIVE = ("pending", "building", "ready", "failed")
 # ``ops``(运营面板传的文件, deskcore/opsdoc.py, docs/deskcore.md §3.55)不用改库。
 CONTEXT_SOURCES = ("tool", "cli", "ops")
 CONTEXT_RETRIES = 3
-_CONTEXT_SRC_COLS = "id, project_id, version, status, materials, parts, direction, materials_sha"
+_CONTEXT_SRC_COLS = "id, project_id, version, status, materials, parts, direction, materials_sha, updated_at"
 _CONTEXT_READ_COLS = "id, project_id, version, status, card, error_class, created_at, ready_at"
 CONTEXT_LIST_COLS = ("id, project_id, version, status, parts, card, attempts, error_class, "
                      "created_at, updated_at, ready_at, retired_at")
@@ -5808,6 +5808,16 @@ def _context_max_version(sb, project_id: str) -> int:
         return 0
 
 
+def _context_cas(q, row: dict):
+    """改攒着的那一版时的比较并替换条件: 还攒着、资料没变、而且从读到现在这一行没被改过(``updated_at`` 每写一次都换)。
+    只比 materials_sha 不够(Codex 复审 12-11 的 P2): insert_context_batch 把「带过来的」段改成这一次贴的, 资料一字不差、
+    sha 不变 —— 读得早的另一次贴照样写得上去, 又把那几段当带过来的挤掉。读回来没有 updated_at(测试里手搭的行)就只比前两样。"""
+    q = q.eq("id", row["id"]).eq("status", "pending").eq("materials_sha", row.get("materials_sha") or "")
+    if row.get("updated_at"):
+        q = q.eq("updated_at", row["updated_at"])
+    return q
+
+
 def _context_write(sb, project_id: str, entries: list[tuple[dict, str]], *, pending: dict | None,
                    newest: dict | None, direction: str, hints: dict | None,
                    at: datetime) -> tuple[int, str, list[dict]] | None:
@@ -5823,9 +5833,7 @@ def _context_write(sb, project_id: str, entries: list[tuple[dict, str]], *, pend
     if pending:
         if direction:
             payload["direction"] = direction
-        res = (sb.table(CONTEXT_TABLE).update(payload)
-               .eq("id", pending["id"]).eq("status", "pending")
-               .eq("materials_sha", pending.get("materials_sha") or "").execute())
+        res = _context_cas(sb.table(CONTEXT_TABLE).update(payload), pending).execute()
         if not (res.data or []):
             return None                                 # 别人刚并进去一段, 或者 worker 刚领走: 重读再来
         return pending.get("version"), materials, parts
@@ -5883,11 +5891,10 @@ def insert_context_part(sb, project_id: str, text: str, *, direction: str = "", 
                         "duplicate": True, "dropped": 0, "new_direction": False}
             if newest.get("status") == "pending":
                 # 资料一样、方向是新的, 那一版还攒着: 只把方向改进去(比较并替换: 还攒着、资料没被别人并过)
-                res = (sb.table(CONTEXT_TABLE)
-                       .update({"direction": direction, "updated_at": at.isoformat(),
-                                "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat()})
-                       .eq("id", newest["id"]).eq("status", "pending")
-                       .eq("materials_sha", newest.get("materials_sha") or "").execute())
+                res = _context_cas(sb.table(CONTEXT_TABLE)
+                                   .update({"direction": direction, "updated_at": at.isoformat(),
+                                            "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat()}),
+                                   newest).execute()
                 if not (res.data or []):
                     continue                            # 别人刚并进去一段, 或者 worker 刚领走: 重读再来
                 logger.info("context direction updated on a duplicate part (project=%s version=%s sha=%s chars=%d)",

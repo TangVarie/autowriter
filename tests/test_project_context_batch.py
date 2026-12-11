@@ -12,6 +12,7 @@
     别的几次贴的段不挤, 这一批放不下就整批不收;
   · 批内重复只留第一次、空段跳过、超长段 / 空批 / 方向超长整批不收、一行不写; source、hints 的规矩同 insert_context_part;
   · 比较并替换没写上重读再来、只写一版; 次数用完 ContextBusy; 新开一版撞唯一索引重读、并进别人刚开的那一版;
+    另一次只把带过来的段换成这一次贴的(资料一字不差、sha 不变), 读得早的这一次也写不上、重读(Codex 复审 12-11 的 P2);
   · 日志里只有版本号、段数、字数、sha 的前 8 位。
 
 全部是合成数据: 项目号 ``p-demo-…``, 资料是虚构的示例句子。
@@ -343,6 +344,35 @@ def test_three_lost_compare_and_swaps_are_busy_and_write_nothing():
     with pytest.raises(store.ContextBusy):
         store.insert_context_batch(c, PID, [Q, R], now=T0 + timedelta(seconds=20))
     assert c.rows["project_context"] == before
+
+
+class _AnotherUploadFirst(FakeClient):
+    """第一次改 project_context 之前, 先让另一次贴(``other``)整个跑完 —— 这一次手里读到的那份已经旧了。"""
+
+    other = None
+
+    def _execute(self, q):
+        if q.op == "update" and q.table_name == "project_context" and self.other:
+            run, self.other = self.other, None
+            run()
+        return super()._execute(q)
+
+
+def test_a_stale_writer_rereads_after_another_upload_only_promoted_carried_parts():
+    """攒着的 [A, B, C 带过来的, X]; 这一次 [Y] 读完、还没写, 另一次 [A, B, C, X] 把四段都换成这一次贴的 —— 资料一字不差、
+    materials_sha 不变。只比 sha 的话这一次照样写得上, 把 A 当带过来的挤掉(另一次已经回了「存下了」)。现在 updated_at
+    变了, 这一次写不上、重读: 四段都是贴过的、不挤, 放不下就整批不收, A、B、C、X 都在。"""
+    y = _part("又一段")
+    c = _client(cls=_AnotherUploadFirst)
+    _seed_ready(c, [A, B, C])
+    store.insert_context_part(c, PID, X, now=T0)                          # v2 = [A, B, C 带过来的, X]
+    c.other = lambda: store.insert_context_batch(c, PID, [A, B, C, X], source="ops", now=T0 + timedelta(seconds=30))
+    with pytest.raises(store.ContextInputError):
+        store.insert_context_batch(c, PID, [y], source="ops", now=T0 + timedelta(seconds=20))
+    v2 = _rows(c)[-1]
+    assert _shas(v2) == [_sha(t) for t in (A, B, C, X)], "另一次存下的四段一段不少"
+    assert [p["carried"] for p in v2["parts"]] == [False] * 4
+    assert v2["updated_at"] == (T0 + timedelta(seconds=30)).isoformat(), "留下的是另一次写的那一下"
 
 
 class _UniqueClash(FakeClient):
