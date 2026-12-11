@@ -3294,7 +3294,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 - **读清单**（`store.rule_edits_recent`）：只在 v4 链接、改规则的开关开着（`rules_page_edit_live()`）时读：读完规则之后，同一个 client、同一次请求里读一次 `rule_edits`，`project_id = eq.<项目>`，`id` 倒序，最多 60 行。**只取**这几样：`id, memory_id, created_at, via, by_name, undoes, target, action`，加 8 个 JSON 路径取值 `b_status:before->>status`、`a_status:after->>status`、`b_muted` / `a_muted`（`->>muted_until`）、`b_sev` / `a_sev`（`->>severity`）、`b_app` / `a_app`（`->>applicability`）（`store.RULE_EDITS_RECENT_COLS`）。**从不取整列 `before` / `after`**（那是整行，带规则原文），也不取 `by_key`。形状不对的行（不是对象、`id` 不是整数、`undoes` 既不是整数也不是空）丢掉，每行只留这 16 样。global 规则的改动 `project_id` 是 NULL，读不到。v2 / v3 页面和开关关着的 v4 一次都不读 `rule_edits`，页面和以前逐字节一样。GET 照旧只有 `select`、不写库。这一次读排在「用没用上」那几次读之前，页面的 8 秒墙钟上限照旧。
 - **读挂了不挡页面**：表不在、超时、别的什么错，页面照出，那一块写「这次没读到最近改过的, 刷新页面再看。」，没有撤销按钮；日志一行，只有错误类型和码、项目 id 前 8 位，没有报错原文。这一读在一个工作线程里跑，最多等 2 秒（`RULES_PAGE_RECENT_BUDGET_SEC`），也不过「用没用上」那个截止（截止已过就不发）；慢了到点没回来同样写「这次没读到」、页面照出，日志一行「到点没读完」，只有项目 id 前 8 位（Codex 在 autowriter#207 上指出：不掐的话，前面读项目、台账已经花了几秒时这一读一慢，整页会过 8 秒墙钟、变成「这会儿忙」那一页）。
-- **列哪些**（`core._rules_page_recent`）：只留这一页上的规则的改动（团队规则 + 这个人自己的个人规则，同 `my_rules` 那一份台账），别的写手的个人规则的改动一条不给看（D-208）。新的在前，最多 20 次。一次一行：「M 月 D 日 HH:MM（北京时间）· 名字 · 页面 / 对话 · 「规则开头 30 个字…」(编号 memory_id 前 8 位) · 改了什么」。名字是那一次记下的 `by_name`。规则开头取页面上那一条自己显示的内容，空白并成一个空格，超过 30 个字加「…」。一次都没有：「这个项目还没有在页面上改过规则。」
+- **列哪些**（`core._rules_page_recent`）：只留这一页上的规则的改动（团队规则 + 这个人自己的个人规则，同 `my_rules` 那一份台账），别的写手的个人规则的改动一条不给看（D-208）。新的在前，最多 20 次。一次一行：「M 月 D 日 HH:MM（北京时间）· 名字 · 页面 / 对话 · 「规则开头 30 个字…」(编号 memory_id 前 8 位) · 改了什么」。名字是那一次记下的 `by_name`。规则开头取页面上那一条自己显示的内容，空白并成一个空格，超过 30 个字加「…」。一次都没有：「这一页上的规则还没有改动记录。」
 - **改了什么**（`core._recent_what` 出代号，`viewpage.RECENT_WHAT` 出字）：按改前改后那几个字段比；停没停着按**那一次自己的** `created_at` 那一刻算（不按现在），`muted_until` 没有或解析不了算没停：
 
 | 代号 | 什么时候 | 页面上的话 |
@@ -3318,7 +3318,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 |---|---|---|
 | `undone` | 撤销成了 | 撤销好了, 这条规则回到了那次改动之前的样子。 |
 | `changed_again` | PT409 + HINT `changed_again` | 撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。 |
-| `outside_log` | PT409 + HINT `outside_log` | 撤销不了: 那次之后这条规则在别处被改过(比如在写作台的对话里)。要改, 直接在这条规则下面点停用或恢复。 |
+| `outside_log` | PT409 + HINT `outside_log` | 撤销不了: 那次之后这条规则被改过, 那次改动没记在这里。要改, 直接在这条规则下面点停用或恢复。 |
 | `already_undone` | PT409 + HINT `already_undone` | 这一次已经撤销过了, 不用再点。 |
 | `moved` | PT409 + HINT `moved` | 撤销不了: 这条规则后来换了归属(比如从团队规则变成了个人规则)。要改, 在写作台的对话里说。 |
 | `unsupported` | 撤销时 0A000（那一次不是档位改动） | 这一次改动在页面上撤销不了。要改, 在写作台的对话里说。 |
