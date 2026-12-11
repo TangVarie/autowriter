@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 import db
@@ -913,10 +914,12 @@ def update_memory_fields(sb, memory_id: str, fields: dict) -> dict | None:
 
 # ── 规定页上停用 / 恢复(2026-12-10, docs/deskcore.md §3.50): 只走 027 的 deskcore_rule_set_state ──────────────────────
 # 页面上的改动**只**经过这个函数: 它在一个事务里锁住那条规则、核归属和分层权限、比对「我看到的是这样」(_expect)、改两个状态
-# 字段、往 rule_edits 记一行。应用自己不 UPDATE memories、不往 rule_edits 插行。没有「函数不在就退回直写」那条路: 函数不在
-# 页面上就是改不了(core 把它报成 off), 不悄悄换成不留痕的写法。
+# 字段、往 rule_edits 记一行。改档位时应用自己不 UPDATE memories、不往 rule_edits 插行(改档位的留痕只有这个函数和下面的
+# deskcore_rule_undo 写)。没有「函数不在就退回直写」那条路: 函数不在页面上就是改不了(core 把它报成 off), 不悄悄换成不留痕的写法。
 # 2026-12-11 起对话里的 set_rule_state 也走它(via='chat', §3.52)。只有对话那一路在函数不在时退回 update_memory_fields 直写
 # (并记一行警告), 因为对话里改档位在 027 之前就能用; 页面那一路照旧没有这条退路。
+# 唯一的例外是 record_rule 新记 / 合并(§3.53): 按 025 开头的约定, 应用在 upsert_memory 之后直接插一行(rule_edits_append,
+# action 'create' / 'merge'), 不经函数。
 RULE_EDITS_TABLE = "rule_edits"
 RULE_SET_STATE_FN = "deskcore_rule_set_state"
 # 027 里 deskcore_rule_set_state 的 10 个参数名(tests/test_rules_page_edit.py 对着 027 的 SQL 核)
@@ -935,6 +938,45 @@ def rule_edits_count_by_key(sb, by_key: str, since_iso: str, cap: int) -> int:
              .eq("by_key", by_key).eq("via", "page").gte("created_at", since_iso)
              .limit(int(cap)).execute())
     return len(getattr(res, "data", None) or [])
+
+
+# record_rule 新记 / 合并的那一行(2026-12-11, docs/deskcore.md §3.53): 只许这几个键, id / created_at 用默认值, undoes 不带
+_RULE_EDITS_APPEND_KEYS = frozenset(("project_id", "memory_id", "target", "action", "before", "after", "via", "by_name",
+                                     "by_key"))
+_RULE_EDITS_BY_KEY_RE = re.compile(r"[0-9a-f]{8,16}")
+
+
+def rule_edits_append(sb, row: dict) -> None:
+    """record_rule 新记 / 合并时往 ``rule_edits`` 直接插一行(025 开头的约定: 不另建函数, 应用以 service_role 直接 INSERT)。
+
+    发之前按 025 的 CHECK 核一遍形状, 不对抛 ValueError(一个字节都不发): ``target`` 是 'rule' 且 ``memory_id`` 不空;
+    ``action`` 只能是 'create' / 'merge'; ``before`` 是 NULL; ``after`` 是不带 ``embedding`` 的对象; ``via`` 是 'chat';
+    ``by_name`` 1~40 字、首尾没有空白、没有控制字符; ``by_key`` 是 NULL 或 8~16 位小写十六进制; 只许那九个键(不带 id /
+    created_at / undoes)。插完不要回显(``returning="minimal"``): after 里是规则原文, 不往回带, 这里也从不记日志。
+    库里的报错原样上抛(调用方只记错误类型和码: CHECK 失败的报错里带整行)。"""
+    if not isinstance(row, dict) or not set(row) <= _RULE_EDITS_APPEND_KEYS:
+        raise ValueError("rule_edits_append takes only its nine columns")
+    mid = row.get("memory_id")
+    if row.get("target") != "rule" or not isinstance(mid, str) or not mid.strip():
+        raise ValueError("rule_edits_append needs target 'rule' and a memory_id")
+    if row.get("action") not in ("create", "merge"):
+        raise ValueError("rule_edits_append only logs create / merge")
+    pid = row.get("project_id")
+    if pid is not None and (not isinstance(pid, str) or not pid.strip()):
+        raise ValueError("rule_edits_append needs project_id to be a string or None")
+    after = row.get("after")
+    if row.get("before") is not None or not isinstance(after, dict) or "embedding" in after:
+        raise ValueError("rule_edits_append needs before NULL and an after object without embedding")
+    if row.get("via") != "chat":
+        raise ValueError("rule_edits_append only logs via 'chat'")
+    name = row.get("by_name")
+    if (not isinstance(name, str) or not 1 <= len(name) <= 40 or name != name.strip()
+            or any(unicodedata.category(ch) == "Cc" for ch in name)):
+        raise ValueError("rule_edits_append needs a 1-40 character by_name")
+    key = row.get("by_key")
+    if key is not None and not (isinstance(key, str) and _RULE_EDITS_BY_KEY_RE.fullmatch(key)):
+        raise ValueError("rule_edits_append needs by_key to be NULL or 8-16 lowercase hex characters")
+    sb.table(RULE_EDITS_TABLE).insert(dict(row), returning="minimal").execute()
 
 
 def rule_set_state(sb, args: dict, *, keep: tuple[str, ...] = RULE_SET_STATE_KEEP) -> dict:

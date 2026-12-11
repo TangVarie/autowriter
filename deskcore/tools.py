@@ -1537,7 +1537,9 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
                 scope: str = "project", applicability: str = "", check: dict | None = None,
                 user_said: str = "", layer: str = "personal",
                 _user_id: str | None = None, _team_id: str | None = None,
-                _team_rule_admin: bool | None = None) -> dict:
+                _team_rule_admin: bool | None = None,
+                _caller_name: str | None = None,
+                _caller_key_fp: str | None = None) -> dict:
     """把一条规则永久记住。默认记到你的【个人层】只影响你自己; 写进【团队层】需显式传 ``layer="team"`` 且具备团队规则管理权限。
 
     什么时候调: 用户说的是「以后都这样」而不是「这次这样」。分不清就问一句。
@@ -1601,12 +1603,15 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     """
     # 故意不包 _safe: 这是【写】操作, 且写的可能是 hard 合规规则。写失败若
     # 报成功, 这条规则会静默缺席之后的每一份简报 —— 而用户以为已经记住了。
+    # 2026-12-11(docs/deskcore.md §3.53): 新记 / 合并往 rule_edits 留痕, 留痕里的名字和钥匙指纹是 app 注入的
+    # _caller_name / _caller_key_fp(调用方自己传的一律被 app 摘掉), 不进工具说明、不出现在入参里。
     try:
         out = core.record_rule(core.sb(), project_id, content,
                                severity=severity, scope=scope, layer=layer,
                                user_id=_user_id, team_id=_team_id,
                                team_rule_admin=_team_rule_admin,
-                               applicability=applicability, check=check, user_said=user_said)
+                               applicability=applicability, check=check, user_said=user_said,
+                               by_name=_caller_name, by_key=_caller_key_fp)
     except core.rulecheck.CheckError as exc:
         # check 写错是参数问题(400), 不是服务坏了(500): 500 会让模型拿同一个 check 一直重试
         raise InvalidInput(f"check 写错了, 这条规则没记: {exc}") from exc

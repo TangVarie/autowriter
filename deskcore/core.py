@@ -9781,7 +9781,8 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
                 user_id: str | None = None,
                 team_id: str | None = None,
                 team_rule_admin: bool | None = None,
-                applicability: str = "", check: dict | None = None, user_said: str = "") -> dict:
+                applicability: str = "", check: dict | None = None, user_said: str = "",
+                by_name: str | None = None, by_key: str | None = None) -> dict:
     """沉淀一条规则(默认个人层 ``layer='personal'``, 只管自己; 显式 ``layer='team'`` 需团队规则管理权限, 全队共享)。severity='hard' 的下次进 P0。
 
     复用 db.upsert_memory —— 它带并发安全(keyed lock + CAS 重试)和
@@ -9799,6 +9800,9 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
 
     ``user_said``(2026-12-02): 用户当时说的那句话, 存进 ``source_feedback``(见 ``RULE_SAID_PREFIX`` 上面那段); 回包的
     ``user_said`` 是库里这条规则留着的那一句, 这次没存上的带一句 ``user_said_note``。
+
+    2026-12-11(docs/deskcore.md §3.53): upsert_memory 一回来、后面两次写之前, 往 ``rule_edits`` 记一行新记 / 合并
+    (``_record_rule_log``; ``by_name`` / ``by_key`` 是 app 注入的调用者备注名和钥匙指纹)。记不上只记一行警告, 不影响回包。
     """
     # 审计 COR-015。scope='global' 时 project_id 其实不参与写入, 但照样校验 ——
     # 规则是"每个项目级入口都以这一行开头", 留例外就等于留一个以后会被忘掉的
@@ -9886,6 +9890,9 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
         layer=layer,
         strict_layer=strict_layer,
     )
+    # 新记 / 合并留痕(§3.53): 在后面两次写(方向、check)之前记, 用 upsert_memory 回的那一行。记不上不影响下面任何一步
+    if isinstance(row, dict) and row.get("id"):
+        _record_rule_log(client, row, user_id=user_id, by_name=by_name, by_key=by_key)
     # 以【库里实际的值】为准回报, 别回报入参 —— 回报入参正是上面那个 bug 之所以
     # 看不见的原因: 库里没改, 返回值却说改了。
     stored = (row or {}).get("severity") or severity
@@ -9952,6 +9959,41 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     _kick_rule_compile(client, project_id, reason="record_rule", bypass_cooldown=True,
                        user_id=user_id, team_id=effective_team)
     return out
+
+
+def _record_rule_log(client, row: dict, *, user_id, by_name, by_key) -> None:
+    """record_rule 新记 / 合并往 ``rule_edits`` 记的那一行(2026-12-11, W-73 / W-76 PR 2 第四步, docs/deskcore.md §3.53)。
+
+    按 025 开头的约定: 不另建函数, 应用直接插(``store.rule_edits_append``); ``after`` 是 upsert_memory 回的那一行去掉
+    ``embedding``, ``project_id`` 取那一行的(不取请求里的), 合并拿不到改前的整行, ``before`` 是 NULL; 不带 id / created_at。
+    新记还是合并看 ``frequency``: db._upsert_memory_locked 新建那一路写的是 1, 命中已有的那一路(CAS 和 3 次都冲突之后的
+    强写)写的都是旧值 + 1(≥ 2); 没有、不是整数的算合并(合并同样允许 before 为 NULL)。唯一认错的一种: 3 次 CAS 都冲突、
+    强写又没回行时它回的是读到的旧行, 那时旧值是 1 就会记成新记 —— 极少, 形状照样合 025, 不为它多读一次。
+    via 写死 'chat'(record_rule 只有对话一条路), 名字和钥匙指纹同 set_rule_state(``_chat_by_name`` / ``_chat_by_key``)。
+
+    **记不上不让 record_rule 失败**: 规则已经存下了, 这时报错就是 F06 那种「调用方收到失败、库里却有」。所以吞掉所有异常
+    (表不在、CHECK 不过、网络、形状不对的 ValueError), 只记一行警告: 错误类型和码、memory_id 前 8 位。没有报错原文(025 的
+    CHECK 失败时报错里带整行, 也就是规则原文)、完整 id、名字、钥匙指纹。不重试。
+
+    接受的竞态(025 开头写的二选一, 选了不建函数): 这一行是另一个请求、不拿规则的行锁, upsert 和它之间要是插进一次页面上的
+    改动, 那次改动的编号反而更小, 列表里合并排在它后面, 撤那次改动会被误拒成 changed_again。窗口只有一个请求来回。"""
+    mid = str(row["id"])
+    freq = row.get("frequency")
+    pid = row.get("project_id")
+    try:
+        store.rule_edits_append(client, {
+            "project_id": str(pid) if pid else None,
+            "memory_id": mid,
+            "target": "rule",
+            "action": "create" if isinstance(freq, int) and not isinstance(freq, bool) and freq == 1 else "merge",
+            "before": None,
+            "after": {k: v for k, v in row.items() if k != "embedding"},
+            "via": "chat",
+            "by_name": _chat_by_name(by_name, user_id),
+            "by_key": _chat_by_key(by_key),
+        })
+    except Exception as exc:  # noqa: BLE001 — 规则已经存下了, 留痕记不上不能让这次调用失败; 报错原文不进日志
+        logger.warning("record_rule: 这次新记 / 合并没留痕(memory=%s) %s", mid[:8], _edit_exc_label(exc))
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -10543,7 +10585,7 @@ RULES_PAGE_RECENT_READ = store.RULE_EDITS_RECENT_LIMIT
 RULES_PAGE_RECENT_SHOWN = 20
 RULES_PAGE_RECENT_HEAD = 30                     # 规则开头列几个字(空白并成一个空格之后)
 RULES_PAGE_RECENT_BUDGET_SEC = 2.0              # 整页墙钟 8 秒,「用没用上」等到 RULES_PAGE_USE_BUDGET_SEC; 这一读最多占 2 秒, 给它们留时间
-# 不是档位改动的那几种(今天还没有, 以后改字、删除之类会记进来): action → 代号(viewpage.RECENT_WHAT 的键)
+# 不是档位改动的那几种(新记、合并 12-11 起由 record_rule 记, §3.53; 以后改字、删除之类也会记进来): action → 代号(viewpage.RECENT_WHAT 的键)
 _RECENT_ACTION_CODES = {"create": "create", "merge": "merge", "text": "text", "delete": "delete", "restore": "restore"}
 
 
