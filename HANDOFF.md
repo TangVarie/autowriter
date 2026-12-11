@@ -33,6 +33,8 @@
 
 **运营面板传文件 → 背景卡资料；评论工具带卡**（owner 12-11；本 PR，`docs/deskcore.md` §3.55，runbook §1.20 末尾「运营面板接写作台」）：**做完了，暗着**。新路由 `POST` / `GET /ops/context` 只给监控服务的运营面板用（`DESKCORE_OPS_TOKEN` 没设就 404）：抽字（md / txt / docx / pdf；pdf 用新钉的 `pypdf==7.3.1`，只在 `deskcore/requirements.txt`），按代号存进近 30 天在写的项目的背景卡资料（`source=ops`，一个项目一次上传 = 一版 = 一次整理）；`comments_for` 回包多 `project_card`（卡上的方向和红线，同 `DESKCORE_CONTEXT_CARD` 一个开关）。不用跑 SQL；工具说明多一行，协议版本没动，写手不用重导 skill。上线要写作台设 `DESKCORE_OPS_TOKEN`、监控服务设同一串 `OPS_DESK_TOKEN`，再照 runbook 的顺序开。一份文件切出的几段一次写进同一版（`store.insert_context_batch`，Codex 复审的 P1）；**还没改的**：CLI `context-submit` 仍一段一段调 `insert_context_part`，同一份里和上一版一字不差的段可能被同一份后几段挤掉，下次用到时改走 `insert_context_batch`。
 
+**运营面板选写作台代号 + 只抽字**（owner 12-11 自测：面板把自己的项目名当代号发过来，一律 400；`docs/deskcore.md` §3.55）：**做完了，同一把钥匙**。`GET /ops/codes` 回写作台认得的代号（`tv_project_map` 第一个 `_` 前面那段），每个代号下是在写的项目名和不在写的个数，面板拿来给每个项目建议、挑「写作台代号」；`POST /ops/extract` 收一个文件只回抽出来的字（前 4 万字，不碰库、不存），给面板的 AI 起草节点和指标。不用跑 SQL、不加变量，写手不用重导 skill。
+
 **TangVarie/autowriter#197**（另一个会话）：tv-sync 复查 TV 改指向之前生成的写作台链接，默认 dry，15:00 UTC 以后合。
 
 ## 怎么测、怎么合

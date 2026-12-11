@@ -479,15 +479,20 @@ def _is_view_request(request: Request) -> bool:
     return request.method in _VIEW_METHODS and _VIEW_PATH.fullmatch(request.scope.get("path") or "") is not None
 
 
-# 运营面板接写作台(2026-12-11, docs/deskcore.md §3.55): 监控服务服务对服务打 ``GET`` / ``POST /ops/context``, 带的是
-# ``DESKCORE_OPS_TOKEN`` 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放这一个路径、
-# 这两个动词: ``/ops/context/``、``/ops``、别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
+# 运营面板接写作台(2026-12-11, docs/deskcore.md §3.55): 监控服务服务对服务打下面这几个路由, 带的是 ``DESKCORE_OPS_TOKEN``
+# 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放 _OPS_ROUTES 里写明的(动词, 路径),
+# 整个相等才算: ``GET`` / ``POST /ops/context``(交文件、看卡)、``GET /ops/codes``(写作台认得的代号, 面板给项目定「写作台
+# 代号」用)、``POST /ops/extract``(只抽字不存, 面板的 AI 读方向文件用)。不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、
+# 这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
 _OPS_PATH = "/ops/context"
-_OPS_METHODS = ("GET", "POST")
+_OPS_CODES_PATH = "/ops/codes"
+_OPS_EXTRACT_PATH = "/ops/extract"
+_OPS_ROUTES = frozenset({("GET", _OPS_PATH), ("POST", _OPS_PATH),
+                         ("GET", _OPS_CODES_PATH), ("POST", _OPS_EXTRACT_PATH)})
 
 
 def _is_ops_request(request: Request) -> bool:
-    return request.method in _OPS_METHODS and (request.scope.get("path") or "") == _OPS_PATH
+    return (request.method, request.scope.get("path") or "") in _OPS_ROUTES
 
 
 def _log_path(path: str) -> str:
@@ -1346,16 +1351,20 @@ logging.getLogger("uvicorn.access").addFilter(_HideViewToken())
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 运营面板接写作台  POST / GET /ops/context  (2026-12-11, deskcore/opsdoc.py, docs/deskcore.md §3.55)
+# 运营面板接写作台  POST / GET /ops/context, GET /ops/codes, POST /ops/extract  (2026-12-11, deskcore/opsdoc.py,
+# docs/deskcore.md §3.55)
 # ══════════════════════════════════════════════════════════════════════
 # 监控服务的运营面板(另一个服务)把运营传的方向 / 知识文件服务对服务交过来, 写作台抽字、存进项目背景卡的资料(三省六部
-# 整理成卡); 面板打开时再来读每个项目的卡。只在服务器之间用, 不进浏览器。顺序是死的:
+# 整理成卡); 面板打开时再来读每个项目的卡。面板给每个项目定「写作台代号」时来读写作台认得的代号(``/ops/codes``); 面板的
+# AI 要读方向文件起草节点和指标时, 把文件交过来只抽字、不存(``/ops/extract``, 不碰库)。只在服务器之间用, 不进浏览器。
+# 四个路由顺序都是死的:
 #   1. ``DESKCORE_OPS_TOKEN`` 没设、或者去掉首尾空白后不到 32 个字符 → 404(和没有这条路由一样), 别的都不看;
 #   2. ``Authorization: Bearer <token>``, hmac.compare_digest 比; 不对 → 401(一句中文, 不回显对方发来的东西);
 #   3. POST 的请求体最多 15 MB: 先看 Content-Length, 没有就边读边数(_read_small_body), 超了 413, 不整个读进来;
 #   4. 解析、校验、抽字、读写库都在私有的线程额度里跑(不和工具、/health 抢默认那个池子), 库用页面那个带超时的 client。
 # 日志: POST 一行 INFO(代号、方向 / 知识、字数、项目个数、每个项目的结果), 拒的时候一行(状态码和固定的错误名);
 # 文件名、一句话说明、正文、项目名、project_id 都不进日志。GET 不记正文(访问日志里路径带代号, 那是代号, 没关系)。
+# ``/ops/codes`` 一行 INFO 只有代号个数; ``/ops/extract`` 一行 INFO 只有字数和截没截。
 _OPS_LIMITER = anyio.CapacityLimiter(2)
 
 
@@ -1372,13 +1381,13 @@ def _ops_gate(request: Request) -> JSONResponse | None:
     scheme, _, given = (request.headers.get("authorization") or "").partition(" ")
     if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode("utf-8"), token.encode("utf-8")):
         logger.warning("ops context: rejected a request with a wrong or missing token")
-        return JSONResponse({"detail": "运营面板的钥匙不对：这两个路由只给监控服务用（DESKCORE_OPS_TOKEN）"},
+        return JSONResponse({"detail": "运营面板的钥匙不对：这几个路由只给监控服务用（DESKCORE_OPS_TOKEN）"},
                             status_code=401)
     return None
 
 
-def _ops_refused(exc: "opsdoc.OpsError") -> JSONResponse:
-    logger.info("ops context: refused %d %s", exc.status, exc.body.get("error"))
+def _ops_refused(exc: "opsdoc.OpsError", what: str = "ops context") -> JSONResponse:
+    logger.info("%s: refused %d %s", what, exc.status, exc.body.get("error"))
     return JSONResponse(exc.body, status_code=exc.status)
 
 
@@ -1431,6 +1440,52 @@ async def ops_context_cards(request: Request, code: str = ""):
         result = await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), norm), limiter=_OPS_LIMITER)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ops context: card read failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
+
+
+@app.get(_OPS_CODES_PATH)
+async def ops_codes(request: Request):
+    """写作台认得的代号: ``{recent_days, codes: [{code, projects: [项目名], inactive}]}``(opsdoc.ops_codes)。面板给每个项目
+    定「写作台代号」时拿来建议、给人挑。只读一次对照表、一次近 30 天存过稿的项目; 读挂了 503。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    try:
+        result = await anyio.to_thread.run_sync(lambda: opsdoc.ops_codes(_view_client()), limiter=_OPS_LIMITER)
+    except Exception as exc:  # noqa: BLE001 — 异常原文不进日志、不回给对方
+        logger.warning("ops codes: failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
+
+
+@app.post(_OPS_EXTRACT_PATH)
+async def ops_extract(request: Request):
+    """一个文件(``{filename, content_b64}``) → 抽出来的字: ``{chars, text, truncated}``(opsdoc.extract, 只回前 4 万字)。
+    给面板的 AI 读方向文件、起草节点和指标用; 不碰库、什么都不存。400 / 413 / 415 / 422 的回包都是 ``{error, message}``,
+    和 ``POST /ops/context`` 的文件那两项同一套话。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    try:
+        body = await _read_small_body(request, opsdoc.BODY_MAX_BYTES)
+    except _BodyTooLarge:
+        logger.info("ops extract: refused 413 body_too_large")
+        return JSONResponse({"error": "too_large", "message": opsdoc.BODY_TOO_LARGE_MSG}, status_code=413)
+
+    def _run() -> dict:
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            raise opsdoc.OpsError(400, {"error": "bad_request", "message": "请求体不是 JSON"}) from None
+        return opsdoc.extract(payload)
+
+    try:
+        result = await anyio.to_thread.run_sync(_run, limiter=_OPS_LIMITER)
+    except opsdoc.OpsError as exc:
+        return _ops_refused(exc, "ops extract")
+    except Exception as exc:  # noqa: BLE001 — 异常原文不进日志、不回给对方(抽字本身不抛, 这里是兜底)
+        logger.warning("ops extract: failed (%s)", _exc_label(exc))
         return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
     return JSONResponse(result)
 

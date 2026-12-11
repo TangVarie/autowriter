@@ -11,12 +11,16 @@ owner 12-11: 大的内容方向在会上定, 整理成文档(PDF / Word / MD), �
                       空的、超过 4 万字的、切成段一版放不下的抛 OpsError(422);
   · ``ops_projects``  代号 → 写作台项目: tv_project_map 里 TV 项目 id 等于代号、或以「代号_」开头的, 只留近 30 天存过稿、
                       没归档的;
+  · ``ops_codes``     ``GET /ops/codes`` 那一路: 写作台认得的全部代号, 每个代号下是 ops_projects 会给的那几个项目名、
+                      和对上了但不算在写的项目个数(面板给每个项目定「写作台代号」时拿来建议、给人挑);
+  · ``extract``       ``POST /ops/extract`` 那一路: 文件 → 字(同 parse_upload 的文件名、base64 校验, 同 extract_text),
+                      只回前 4 万字, 不碰库、不存(面板的 AI 读方向文件、草拟节点和指标用);
   · ``upload``        每个项目一次写进去(store.insert_context_batch, source="ops"): 这一次切出来的几段都算这一次贴的,
                       不会被同一次的后几段挤掉; 要么全存下、要么一段都没存 —— 一个项目一次上传 = 一版 = 一次整理;
   · ``card_view``     GET 那一路: 每个项目现在的卡(现读, 不走 10 分钟的备忘)和最近几版。
 
 写作台一次模型都不调; 整理是三省六部的 worker 做的(花费走背景卡现成的上限)。日志只有代号、字数、项目个数、结果:
-文件名、一句话说明、正文、项目名、project_id 一个字都不进日志。
+文件名、一句话说明、正文、项目名、project_id 一个字都不进日志(``ops_codes`` 只记代号个数, ``extract`` 只记字数和截没截)。
 """
 
 from __future__ import annotations
@@ -112,6 +116,37 @@ def _ext(filename: str) -> str:
     return "." + filename.rsplit(".", 1)[1].lower() if "." in filename else ""
 
 
+def _check_filename(raw) -> str:
+    """文件名: 只留最后一段、去控制字符和多余空白, 非空、≤ FILENAME_MAX_CHARS 字, 扩展名(小写)在 EXTENSIONS 里。
+    不对抛 OpsError(400 / 415)。parse_upload 和 parse_file 共用这一份, 拒的话一字不差。"""
+    if not isinstance(raw, str):
+        raise _bad("filename 要是文件名")
+    filename = _one_line(re.split(r"[\\/]", raw)[-1])
+    if not filename:
+        raise _bad("filename 是空的")
+    if len(filename) > FILENAME_MAX_CHARS:
+        raise _bad(f"文件名最多 {FILENAME_MAX_CHARS} 字")
+    if _ext(filename) not in EXTENSIONS:
+        raise OpsError(415, {"error": "bad_type", "message": BAD_TYPE_MSG})
+    return filename
+
+
+def _check_content(raw) -> bytes:
+    """``content_b64`` → 文件的字节: 去掉空白后要是有效的 base64, 解出来 ≤ FILE_MAX_BYTES。不对抛 OpsError(400 / 413)。"""
+    if not isinstance(raw, str):
+        raise _bad("content_b64 要是文件的 base64")
+    compact = "".join(raw.split())
+    if len(compact) > _B64_MAX_CHARS:
+        raise OpsError(413, {"error": "too_large", "message": FILE_TOO_LARGE_MSG})
+    try:
+        data = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        raise _bad("content_b64 不是有效的 base64") from None
+    if len(data) > FILE_MAX_BYTES:
+        raise OpsError(413, {"error": "too_large", "message": FILE_TOO_LARGE_MSG})
+    return data
+
+
 def parse_upload(payload) -> dict:
     """POST 的请求体 → ``{code, kind, day, note, filename, data}``。按 code / kind / day / note / filename / content_b64 的
     顺序逐项校验, 第一项不对就抛 OpsError: 400(bad_request, 一句中文说哪一项不对)、415(扩展名)、413(解出来超过 10 MB)。"""
@@ -141,29 +176,17 @@ def parse_upload(payload) -> dict:
         raise _bad("方向文件要写一句话说明（note）")
     if len(note) > NOTE_MAX_CHARS:
         raise _bad(f"一句话说明最多 {NOTE_MAX_CHARS} 字，这次有 {len(note)} 字")
-    filename = payload.get("filename")
-    if not isinstance(filename, str):
-        raise _bad("filename 要是文件名")
-    filename = _one_line(re.split(r"[\\/]", filename)[-1])
-    if not filename:
-        raise _bad("filename 是空的")
-    if len(filename) > FILENAME_MAX_CHARS:
-        raise _bad(f"文件名最多 {FILENAME_MAX_CHARS} 字")
-    if _ext(filename) not in EXTENSIONS:
-        raise OpsError(415, {"error": "bad_type", "message": BAD_TYPE_MSG})
-    content = payload.get("content_b64")
-    if not isinstance(content, str):
-        raise _bad("content_b64 要是文件的 base64")
-    compact = "".join(content.split())
-    if len(compact) > _B64_MAX_CHARS:
-        raise OpsError(413, {"error": "too_large", "message": FILE_TOO_LARGE_MSG})
-    try:
-        data = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError):
-        raise _bad("content_b64 不是有效的 base64") from None
-    if len(data) > FILE_MAX_BYTES:
-        raise OpsError(413, {"error": "too_large", "message": FILE_TOO_LARGE_MSG})
+    filename = _check_filename(payload.get("filename"))
+    data = _check_content(payload.get("content_b64"))
     return {"code": code, "kind": kind, "day": day, "note": note, "filename": filename, "data": data}
+
+
+def parse_file(payload) -> dict:
+    """``POST /ops/extract`` 的请求体 → ``{filename, data}``。只有 filename / content_b64 两项, 校验和拒的话同
+    parse_upload 的这两项(_check_filename / _check_content)。"""
+    if not isinstance(payload, dict):
+        raise _bad("请求体要是一个 JSON 对象")
+    return {"filename": _check_filename(payload.get("filename")), "data": _check_content(payload.get("content_b64"))}
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -271,9 +294,58 @@ def prepare(fields: dict) -> dict:
     return {"chars": n, "chunks": chunks, "direction": fields["note"] if fields["kind"] == "方向" else ""}
 
 
+def extract(payload) -> dict:
+    """``POST /ops/extract``: 文件 → 字, 给面板的 AI 读方向文件、草拟节点和指标用(面板那边只有标准库, 读不了 PDF / Word)。
+    回 ``{chars: 全文字数, text: 前 TEXT_MAX_CHARS 个字, truncated}``; 校验不过同 parse_upload 的 400 / 413 / 415,
+    抽不出字 422 no_text。超过 4 万字不拒(和 prepare 不一样): 面板只要前 4 万字拿来起草。不碰库、不存; 记一行 INFO,
+    只有字数和截没截, 文件名和正文不进日志。"""
+    fields = parse_file(payload)
+    text = extract_text(fields["filename"], fields["data"])     # 已经过了 normalize_text
+    if not text:
+        raise OpsError(422, {"error": "no_text", "message": NO_TEXT_MSG})
+    n = len(text)
+    truncated = n > TEXT_MAX_CHARS
+    logger.info("ops extract chars=%d truncated=%s", n, truncated)
+    return {"chars": n, "text": text[:TEXT_MAX_CHARS], "truncated": truncated}
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 代号 → 写作台项目
 # ══════════════════════════════════════════════════════════════════════
+
+def _tv_id(row: dict) -> str:
+    return str(row.get("tv_project_id") or "").strip().upper()
+
+
+def _mapped_ids(map_rows: list[dict], code: str) -> set[str]:
+    """对照表的行(``store.tv_project_map``)里 TV 项目 id(去空白、大写)等于 ``code``、或以 ``code + "_"`` 开头的那些写作台
+    项目 id。``DEMO2_…`` 不算 ``DEMO`` 的。"""
+    ids = set()
+    for row in map_rows:
+        tv = _tv_id(row)
+        if row.get("project_id") and (tv == code or tv.startswith(code + "_")):
+            ids.add(str(row["project_id"]))
+    return ids
+
+
+def _recent_projects(sb, now: datetime | None) -> list[dict]:
+    """近 RECENT_DAYS 天存过稿的项目(``store.projects_written_since``), 一次读。"""
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=RECENT_DAYS)).isoformat()
+    return store.projects_written_since(sb, since)
+
+
+def _in_use(ids: set[str], recent: list[dict]) -> list[dict]:
+    """``ids`` 里近 RECENT_DAYS 天存过稿(在 ``recent`` 里)、没归档的项目, 一个项目一条, 按项目名排,
+    ``[{"id", "name", "project"}]``。ops_projects 和 ops_codes 用的是这同一个筛法。"""
+    out, seen = [], set()
+    for p in recent:
+        pid = str(p.get("id") or "")
+        if pid in ids and pid not in seen and not core.project_archived(p):
+            seen.add(pid)
+            out.append({"id": pid, "name": str(p.get("name") or ""), "project": p})
+    out.sort(key=lambda x: (x["name"], x["id"]))
+    return out
+
 
 def ops_projects(sb, code: str, now: datetime | None = None) -> list[dict]:
     """``tv_project_map`` 里 TV 项目 id(去空白、大写)等于 ``code``、或以 ``code + "_"`` 开头的那些写作台项目, 只留近
@@ -282,19 +354,37 @@ def ops_projects(sb, code: str, now: datetime | None = None) -> list[dict]:
     code = (code or "").upper()
     if not code:
         return []
-    ids = set()
-    for row in store.tv_project_map(sb):
-        tv = str(row.get("tv_project_id") or "").strip().upper()
-        if row.get("project_id") and (tv == code or tv.startswith(code + "_")):
-            ids.add(str(row["project_id"]))
+    ids = _mapped_ids(store.tv_project_map(sb), code)
     if not ids:
         return []
-    since = ((now or datetime.now(timezone.utc)) - timedelta(days=RECENT_DAYS)).isoformat()
-    out = [{"id": str(p["id"]), "name": str(p.get("name") or ""), "project": p}
-           for p in store.projects_written_since(sb, since)
-           if str(p.get("id") or "") in ids and not core.project_archived(p)]
-    out.sort(key=lambda x: (x["name"], x["id"]))
-    return out
+    return _in_use(ids, _recent_projects(sb, now))
+
+
+def ops_codes(sb, now: datetime | None = None) -> dict:
+    """``GET /ops/codes`` 的回包 ``{recent_days, codes: [{code, projects, inactive}]}``: 面板给每个项目定「写作台代号」时
+    拿来建议、给人挑。
+
+    代号 = TV 项目 id(去首尾空白、大写)第一个「_」前面那段, 合 ``[A-Z0-9]{1,32}`` 才算(中文、带符号的、空的跳过), 一个代号
+    一条, 按代号排。``projects`` 是 ops_projects 对这个代号会给的那几个项目的名字(同一个筛法 _mapped_ids + _in_use, 同样
+    按名排、一个项目一条); ``inactive`` 是对上了、但不在 ``projects`` 里的项目个数(近 30 天没存过稿, 或者归档了)。只有
+    不在写的项目的代号照样列出来(projects 为空), 面板好说「对上了, 但近 30 天没写稿, 交了不会整理」。
+
+    不管多少个代号, 只读一次对照表、一次近 30 天存过稿的项目(没有代号就不读后一个)。异常原样上抛。记一行 INFO, 只有
+    代号个数: 项目名、project_id 不进日志。回包里只有名字, 没有 project_id。"""
+    map_rows = store.tv_project_map(sb)
+    prefixes = {_tv_id(row).split("_", 1)[0] for row in map_rows}
+    codes = sorted(c for c in prefixes if _CODE.fullmatch(c))
+    recent = _recent_projects(sb, now) if codes else []
+    out = []
+    for code in codes:
+        ids = _mapped_ids(map_rows, code)
+        if not ids:                                     # 这个代号的行都没有写作台项目(库里 project_id 非空, 防一手)
+            continue
+        active = _in_use(ids, recent)
+        out.append({"code": code, "projects": [p["name"] for p in active],
+                    "inactive": len(ids - {p["id"] for p in active})})
+    logger.info("ops codes codes=%d", len(out))
+    return {"recent_days": RECENT_DAYS, "codes": out}
 
 
 # ══════════════════════════════════════════════════════════════════════
