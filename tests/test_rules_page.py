@@ -341,8 +341,10 @@ def test_only_this_project_is_on_the_page():
     assert "乙项目的规则不该在这" in plain and "甲项目自己的规则" not in plain and "甲固定" not in plain
     assert "示例项目甲的整体要求" not in plain
     touched = {(c["table"], c["op"]) for c in db.calls}
-    # 只读。12-09 起多读两样(「用没用上」): 规则编译结果、规则池(还是 memories); 这几条规则一条都没编出题, 账本不用读
-    assert touched == {("projects", "select"), ("memories", "select"), ("rule_compiles", "select")}
+    # 只读。12-09 起多读两样(「用没用上」): 规则编译结果、规则池(还是 memories); 这几条规则一条都没编出题, 账本不用读。
+    # 12-11 起多读一次背景卡(页头「多久没更新」那一行, §3.54)
+    assert touched == {("projects", "select"), ("memories", "select"), ("rule_compiles", "select"),
+                       ("project_context", "select")}
     asked = [f for c in db.calls if c["table"] == "projects" for f in c["filters"]]
     assert all(f == ("eq", "id", PROJ) or f == ("eq", "id", PROJ_PLAIN) for f in asked), "项目只按这一个 id 读"
 

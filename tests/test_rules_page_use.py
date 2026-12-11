@@ -550,7 +550,8 @@ def test_the_page_only_reads():
     page(db)
     assert {c["op"] for c in db.calls} == {"select"}
     assert {c["table"] for c in db.calls} == {"projects", "memories", "rule_compiles", "tv_project_map",
-                                              "truth_vault.note_feature_answers", "versions"}
+                                              "truth_vault.note_feature_answers", "versions",
+                                              "project_context"}, "12-11 起多读一次背景卡(§3.54)"
     asked = [c for c in db.calls if c["table"] == "truth_vault.note_feature_answers"]
     assert ("eq", "run_tag", "shadow-rules") in asked[0]["filters"] and "evidence" not in asked[0]["cols"]
     assert ("eq", "subject_type", "aw_version") in asked[0]["filters"]

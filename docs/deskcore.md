@@ -3423,6 +3423,10 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **回归**：`tests/test_record_rule_log.py`——第一次记是一行 `create`：`before` NULL、`after` 等于 upsert_memory 回的那一行去掉向量（假件里那一行带着向量）、只发九个键、`returning=minimal`、`id` / `created_at` 用默认值；所有项目通用的记 `project_id` NULL，`project_id` 取回来的那一行的；同一句再记一次是 `merge`（`frequency` 2），`frequency` 没有 / 不是整数 1 都是 `merge`，并核 `db._upsert_memory_locked` 新建写 1、命中写旧值 + 1；次序是 memories → `rule_edits` → 方向 → check（新记、合并各一遍）；记下的行过照 025 SQL 写的 CHECK 抄本（另一条用例核抄本和 SQL 逐句对得上、坏形状抄本也认得出）；名字去空白、截 40、控制字符、退回 `user` + 前 8 位，指纹只认 8～16 位小写十六进制；插不进（带规则原文的 23514、带原文的网络错、42P01、PGRST205、形状不对的 `ValueError`）时回包和不留痕时逐字一样、规则和后面两次写照常、日志正好一行（`memory=<前 8 位>` 加错误类型和码，没有原文、完整 id、名字、指纹、报错原文），不重试；`store.rule_edits_append` 拒四十来种坏形状且一个请求不发；工具层注入的名字和指纹到 core、调用方自己传的不算，工具说明的 sha256（01c6013 那一版）、MCP 入参、`protocol_version` 钉着；规定页上一行新记、一行合并照列成「对话 · … · 新记 / 合并」、没有撤销按钮，同一页上的档位改动照旧有；`rule_edits_recent` 读 `before` 为 NULL 的行不出错。`tests/fakes.py` 的 `insert` 多收 `returning` 之类的关键字参数（只记下来）。
 
+### 3.54 规定页顶上写「这个项目多久没更新」（2026-12-11）
+
+规定页（v2 / v3 / v4 都有）页头下面多一行，例：「团队规则最后新记：约 09-07（95 天前） · 共享基线：有 · 背景卡：没有 · 本周方向：还没接上」。团队规则最后新记取本项目、团队层、现在在用（生效中 / 方向不符）的规则里最晚的录入日（北京日期；合并同一条规则不改录入时间，所以写「约」；一条都没有写「还没有」），超过 30 天那一段标黄；共享基线看项目行上的 `calibration_notes`（简报里的「项目共享基线」）；背景卡看 `project_context` 有没有一版 `ready`（只多读这一次：只取 `id`、最多一行，最多等 1 秒、不过「用没用上」的截止，读挂了、表没建、慢了写「这次没读到」）；本周方向还没接进写作台，写死「还没接上」。整行算挂了只写「这个项目多久没更新：这次没读到，刷新页面再看。」，别的照出。只读不写库，日志只有错误类型和码、项目 id 前 8 位；没有新 SQL、新环境变量，工具说明、MCP 入参、`protocol_version`、对话里的回包都没动。数据在 `core.rules_page_data` 的 `freshness`（`core._rules_page_freshness`），排版在 `viewpage._fresh_line`；不带 `freshness` 的页面数据和以前逐字节一样。**回归**：`tests/test_rules_page_freshness.py`。
+
 ## 4. 接入
 
 ### 4.1 部署

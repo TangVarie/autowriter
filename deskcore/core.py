@@ -10678,6 +10678,76 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
     return {"unread": False, "rows": out}
 
 
+# 「多久没更新」(2026-12-11; docs/deskcore.md §3.54): 规定页顶上一行, 让写手一眼看到这个项目的知识最后一次更新大约是哪天。
+# 整页多一项 ``freshness``, v2 / v3 / v4 都有。**只读**: 只有 select, 不写库; 日志只有错误类型和码、项目 id 前 8 位。
+#   · ``team_rule_last_added``: 本项目的团队规则里现在在用的(生效中 / 方向不符; 试用的、停着的、个人规则、所有项目通用的
+#     不算)最晚的 created_at, 按北京日期(YYYY-MM-DD); 一条都没有是 None。同一句再记一次是合并, 不改 created_at, 所以页面
+#     写「约」。用的是页面本来就读到的那份台账, 不另读。``days_since``: 那天到今天(北京日)隔几天。
+#   · ``has_shared_baseline``: 项目行上的 calibration_notes(简报里的「项目共享基线」)有没有字。项目行本来就读了, 不另读;
+#     项目行上没有这一列就不给这一项(页面也不写)。
+#   · ``has_background_card``: project_context 里有没有一版整理好的卡(ready, 退掉的不算)。另读一次, 只取 id、最多一行, 在
+#     工作线程里跑、最多等 RULES_PAGE_FRESH_BUDGET_SEC 秒、不过「用没用上」那个截止(同 _rules_page_recent)。读挂了、表没建、
+#     到点没回来都是 None, 页面写「这次没读到」。
+#   · ``weekly_direction``: 本周方向还没接进写作台, 写死 RULES_PAGE_WEEKLY_DIRECTION。
+#   · 别的出错(本不该有): 整项是 ``{"error": True}``, 页面那一行写「这次没读到」, 别的照出。
+RULES_PAGE_FRESH_BUDGET_SEC = 1.0
+RULES_PAGE_WEEKLY_DIRECTION = "还没接上"
+_RULES_PAGE_FRESH_STATES = ("生效中", "方向不符")
+
+
+def _rules_page_last_added(entries: list[dict]):
+    """本项目的团队规则里现在在用的那几条, 最晚的录入日(北京日, ``date``); 没有是 None。created_at 解析不了的那条不算。"""
+    days = []
+    for e in entries:
+        if (e.get("layer") or "team") != "team" or e.get("scope") != "project" \
+                or e.get("state") not in _RULES_PAGE_FRESH_STATES:
+            continue
+        at = db.parse_ts(e.get("created_at"))
+        if at is not None:
+            days.append(at.astimezone(_CN_TZ).date())
+    return max(days) if days else None
+
+
+def _rules_page_card(client, pid: str, *, deadline: float) -> bool | None:
+    """这个项目有没有一版整理好的背景卡(store.context_ready_exists)。不抛, 不等过 ``deadline``(time.monotonic 的时刻):
+    读在一个工作线程里跑(同 _rules_page_recent), 到点没回来的放下不等; 截止已经过了就不发。读挂了、表没建、没回来都是 None。"""
+    fut = None
+    if time.monotonic() < deadline:
+        ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-card")
+        try:
+            fut = ex.submit(contextvars.copy_context().run, store.context_ready_exists, client, pid)
+            cf.wait([fut], timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    if fut is None or not fut.done() or fut.cancelled():
+        logger.warning("rules_page_data: 背景卡那一读到点没读完, 写「这次没读到」(project=%s)", pid[:8])
+        return None
+    try:
+        return bool(fut.result())
+    except Exception as exc:  # noqa: BLE001 — 页面照出, 这一样写「这次没读到」
+        why = "表还没建" if store.context_table_missing(exc) else "读失败"
+        logger.warning("rules_page_data: 背景卡%s(%s, project=%s)", why, _edit_exc_label(exc), pid[:8])
+        return None
+
+
+def _rules_page_freshness(client, project: dict, entries: list[dict], *, deadline: float) -> dict:
+    """规定页顶上「多久没更新」那一行的数据(见上面那段)。不抛: 出错是 ``{"error": True}``。"""
+    pid = str(project.get("id") or "")
+    try:
+        last = _rules_page_last_added(entries)
+        today = _utcnow().astimezone(_CN_TZ).date()
+        out = {"team_rule_last_added": last.isoformat() if last else None,
+               "days_since": max(0, (today - last).days) if last else None}
+        if "calibration_notes" in project:
+            out["has_shared_baseline"] = bool(str(project.get("calibration_notes") or "").strip())
+        out["has_background_card"] = _rules_page_card(client, pid, deadline=deadline)
+        out["weekly_direction"] = RULES_PAGE_WEEKLY_DIRECTION
+        return out
+    except Exception as exc:  # noqa: BLE001 — 页面照出, 那一行写「这次没读到」
+        logger.warning("rules_page_data: 「多久没更新」那一行没读到(%s, project=%s)", _edit_exc_label(exc), pid[:8])
+        return {"error": True}
+
+
 def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
                     viewer_user_id: str | None = None, team_rule_admin: bool | None = None,
                     editor: "identity.Caller | None" = None, result: str | None = None) -> dict:
@@ -10729,6 +10799,9 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     recent_deadline = min(use_deadline, time.monotonic() + RULES_PAGE_RECENT_BUDGET_SEC)
     recent = (_rules_page_recent(client, str(project["id"]), rows, entries, editor, deadline=recent_deadline)
               if editing else None)
+    # 「多久没更新」那一行(§3.54): 只多读一次背景卡, 同样掐着钟(最多 RULES_PAGE_FRESH_BUDGET_SEC 秒、不过 use_deadline)
+    freshness = _rules_page_freshness(client, project, entries,
+                                      deadline=min(use_deadline, time.monotonic() + RULES_PAGE_FRESH_BUDGET_SEC))
     use = _rules_page_use(client, project, str(owner), rows, use_deadline, viewer_user_id=viewer_user_id)
     raw_rows = {str(r.get("id")): r for r in rows} if editing else {}
     rules = []
@@ -10767,7 +10840,7 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     page = {"project": project.get("name") or "", "expires_at": int(expires_at), "rules": rules, "tags": tags,
             "comments": _rules_page_comments(project, tpl),
             "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text},
-            "use": {"cap": soft_rule_cap(), "days": RULES_PAGE_USE_DAYS}}
+            "use": {"cap": soft_rule_cap(), "days": RULES_PAGE_USE_DAYS}, "freshness": freshness}
     if editing:
         page["edit"] = {"result": result if result in viewpage.EDIT_RESULTS else None,
                         "mute_until": (datetime.now(timezone.utc)
