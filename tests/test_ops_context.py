@@ -778,7 +778,7 @@ def test_http_logs_carry_nothing_from_the_file(http, caplog):
 # ══════════════════════════════════════════════════════════════════════
 
 NEW_FILES = ("deskcore/opsdoc.py", "tests/test_ops_context.py", "tests/test_comments_for_card.py",
-             "tests/test_project_context_batch.py")
+             "tests/test_project_context_batch.py", "tests/test_ops_codes_extract.py")
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
