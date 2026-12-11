@@ -1162,7 +1162,7 @@ async def view_page(token: str, r: str | None = None):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 规定页上的停用 / 恢复  POST /v/{令牌}  (2026-12-10, docs/deskcore.md §3.50)
+# 规定页上的停用 / 恢复 / 撤销  POST /v/{令牌}  (2026-12-10, docs/deskcore.md §3.50; 撤销 2026-12-11, §3.51)
 # ══════════════════════════════════════════════════════════════════════
 # 普通 HTML 表单(没有脚本、没有 cookie), 提交回页面自己的地址。顺序是死的:
 #   1. 验令牌: 不是 v4(批的、v2、v3 一律)或者页面整个关着 → 出错页。请求体不读, 库不碰。
@@ -1170,7 +1170,8 @@ async def view_page(token: str, r: str | None = None):
 #   3. 改规则的开关关着 / 指纹没有服务端秘密 → 303 r=off。
 #   4. 只收 application/x-www-form-urlencoded, 请求体最多 _VIEW_EDIT_BODY_MAX 字节(边读边数, 超了就停), 最多 10 个字段;
 #      不对 → 303 r=bad, 不碰库。
-#   5. 只看 op / memory_id / seen_status / seen_muted_until 四个字段, 别的(by_name、by_key、via、user_id……)一律不看。
+#   5. 停用 / 恢复只看 op / memory_id / seen_status / seen_muted_until 四个字段; 撤销(op=undo)只看 op / edit_id 两个
+#      (edit_id 是 1 到 BIGINT 上限的十进制整数, 不带前导 0)。别的(by_name、by_key、via、user_id……)一律不看。
 #   6. 读库改库同 GET 那一套名额、线程额度、墙钟上限; core.rules_page_edit 回一个结果代号。超时 / 出错 → 303 r=busy
 #      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。
 #   7. 303 回 ./{令牌}?r=<代号>(相对这一页的地址, 挂在路径前缀下也回得来; 同源, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
@@ -1179,6 +1180,8 @@ _VIEW_EDIT_MAX_FIELDS = 10
 _VIEW_EDIT_FORM_TYPE = "application/x-www-form-urlencoded"
 _VIEW_EDIT_SEEN_STATUS = ("", "candidate", "confirmed")
 _VIEW_EDIT_SEEN_MUTED = re.compile(r"[0-9TZ:.+\- ]{0,40}")
+_VIEW_EDIT_ID = re.compile(r"[1-9][0-9]{0,18}")
+_VIEW_EDIT_ID_MAX = 9223372036854775807             # rule_edits.id 是 BIGINT
 
 
 class _BodyTooLarge(Exception):
@@ -1203,15 +1206,21 @@ async def _read_small_body(request: Request, cap: int) -> bytes:
 
 
 def _edit_form(body: bytes) -> dict | None:
-    """表单 → 四个字段(每个取第一个值); 形状不对回 None。别的字段不看。"""
+    """表单 → 停用 / 恢复的四个字段, 或者撤销的 ``op`` + ``edit_id``(整数)(每个取第一个值); 形状不对回 None。别的字段不看。"""
     try:
         fields = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True,
                                        max_num_fields=_VIEW_EDIT_MAX_FIELDS)
     except (UnicodeDecodeError, ValueError):
         return None
-    form = {k: (fields.get(k) or [""])[0] for k in ("op", "memory_id", "seen_status", "seen_muted_until")}
-    if form["op"] not in core.RULES_PAGE_EDIT_OPS:
+    op = (fields.get("op") or [""])[0]
+    if op not in core.RULES_PAGE_EDIT_OPS:
         return None
+    if op == "undo":                                    # memory_id / seen_* 不看(可以没有)
+        raw = (fields.get("edit_id") or [""])[0]
+        if not _VIEW_EDIT_ID.fullmatch(raw) or int(raw) > _VIEW_EDIT_ID_MAX:
+            return None
+        return {"op": op, "edit_id": int(raw)}
+    form = {k: (fields.get(k) or [""])[0] for k in ("op", "memory_id", "seen_status", "seen_muted_until")}
     try:
         form["memory_id"] = str(uuid.UUID(form["memory_id"]))
     except (ValueError, TypeError, AttributeError):
@@ -1225,8 +1234,8 @@ def _edit_form(body: bytes) -> dict | None:
 
 @app.post("/v/{token}")
 async def view_page_edit(token: str, request: Request):
-    """规定页上点了「停用 90 天」/「恢复」(只有 v4 令牌)。回 303 跳回这一页, 带结果代号; 令牌不对 / 过期 / 不是 v4 / 钥匙对不上
-    / 项目不在了 → 同一张出错页。上面那段是顺序。"""
+    """规定页上点了「停用 90 天」/「恢复」/「最近改过的」里的「撤销」(只有 v4 令牌)。回 303 跳回这一页, 带结果代号; 令牌不对 /
+    过期 / 不是 v4 / 钥匙对不上 / 项目不在了 → 同一张出错页。上面那段是顺序。"""
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
 
@@ -1274,6 +1283,10 @@ async def view_page_edit(token: str, request: Request):
     def _run() -> str:
         slot.started = True
         try:
+            if form["op"] == "undo":
+                return core.rules_page_edit(
+                    _view_client(), rules["project_id"], viewer_user_id=rules["viewer_user_id"], editor=editor,
+                    op="undo", edit_id=form["edit_id"])
             return core.rules_page_edit(
                 _view_client(), rules["project_id"], viewer_user_id=rules["viewer_user_id"], editor=editor,
                 op=form["op"], memory_id=form["memory_id"],

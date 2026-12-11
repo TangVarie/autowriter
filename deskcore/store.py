@@ -953,6 +953,76 @@ def rule_set_state(sb, args: dict) -> dict:
             "after": {k: (after or {}).get(k) for k in ("status", "muted_until")} if after is not None else None}
 
 
+# ── 规定页上「最近改过的」和撤销(2026-12-11, docs/deskcore.md §3.51) ─────────────────────────────────────────────
+# 撤销同样只走 027 的 deskcore_rule_undo: 按编号锁那条规则、核归属和分层权限、核「之后没再改过、留痕之外没改过、没撤过、
+# 没挪过」、改回去、记一行(undoes 指着被撤的那一次)。应用自己不 UPDATE memories、不往 rule_edits 插行。
+RULE_UNDO_FN = "deskcore_rule_undo"
+# 027 里 deskcore_rule_undo 的 8 个参数名(tests/test_rules_page_edit.py 对着 027 的 SQL 核)
+RULE_UNDO_ARGS = ("_edit_id", "_project_id", "_user_id", "_via", "_by_name", "_by_key", "_team_id", "_team_rule_admin")
+RULE_EDITS_RECENT_LIMIT = 60
+# 「最近改过的」那一读取哪几样: 八个普通列 + before / after 里四个字段各取一次(PostgREST 的 JSON 路径, 别名在冒号前)。
+# **从不取整列 before / after**: 那是整行快照, 里面有规则原文(别的写手的个人规则也在里面, 读回来之后才筛就晚了)。
+# 也不取 by_key(钥匙指纹, 页面上用不着)。
+_RULE_EDITS_RECENT_PLAIN = ("id", "memory_id", "created_at", "via", "by_name", "undoes", "target", "action")
+_RULE_EDITS_RECENT_PATHS = (("b_status", "before", "status"), ("a_status", "after", "status"),
+                            ("b_muted", "before", "muted_until"), ("a_muted", "after", "muted_until"),
+                            ("b_sev", "before", "severity"), ("a_sev", "after", "severity"),
+                            ("b_app", "before", "applicability"), ("a_app", "after", "applicability"))
+RULE_EDITS_RECENT_COLS = ", ".join(_RULE_EDITS_RECENT_PLAIN
+                                   + tuple(f"{alias}:{col}->>{key}" for alias, col, key in _RULE_EDITS_RECENT_PATHS))
+_RULE_EDITS_RECENT_KEYS = _RULE_EDITS_RECENT_PLAIN + tuple(alias for alias, _c, _k in _RULE_EDITS_RECENT_PATHS)
+
+
+def _is_bigint(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def rule_edits_recent(sb, project_id: str, limit: int = RULE_EDITS_RECENT_LIMIT) -> list[dict]:
+    """这个项目最近 ``limit`` 次规则改动(新的在前), 一次读: 只有 ``RULE_EDITS_RECENT_COLS`` 那几样, 没有规则原文。
+
+    全局规则的改动 ``project_id`` 是 NULL, 读不到(页面上本来也不列)。哪几行该给这个人看由调用方按页面上的规则筛
+    (别的写手的个人规则的改动不给看)。形状轻轻核一下: 回的不是列表抛 RuntimeError; 不是字典、``id`` 不是整数、
+    ``undoes`` 既不是 NULL 也不是整数的那几行丢掉; 每行只留上面那几个键。库里的报错原样上抛。"""
+    res = (sb.table(RULE_EDITS_TABLE).select(RULE_EDITS_RECENT_COLS)
+             .eq("project_id", str(project_id)).order("id", desc=True)
+             .limit(int(limit)).execute())
+    data = getattr(res, "data", None)
+    if not isinstance(data, list):
+        raise RuntimeError("rule_edits returned an unexpected shape")
+    out = []
+    for row in data:
+        if not isinstance(row, dict) or not _is_bigint(row.get("id")):
+            continue
+        if row.get("undoes") is not None and not _is_bigint(row.get("undoes")):
+            continue
+        out.append({k: row.get(k) for k in _RULE_EDITS_RECENT_KEYS})
+    return out
+
+
+def rule_undo(sb, args: dict) -> dict:
+    """调一次 027 的 ``deskcore_rule_undo``(参数名必须正好是那 8 个)。
+
+    函数回 ``TABLE(edit_id BIGINT, before JSONB, after JSONB)``, 一行: ``edit_id`` 是新记的那一行(撤销那一行)的编号。
+    before / after 是整行(含规则原文), 这里只往外交两边的 ``status`` / ``muted_until``。形状核法同 ``rule_set_state``:
+    不对抛 RuntimeError; 库里的报错原样上抛(调用方按错误码和 HINT 分, 不看报错原文)。"""
+    if set(args) != set(RULE_UNDO_ARGS):
+        raise ValueError("deskcore_rule_undo takes exactly its 8 named arguments")
+    data = getattr(sb.rpc(RULE_UNDO_FN, dict(args)).execute(), "data", None)
+    row = data[0] if isinstance(data, list) and data else None
+    if not isinstance(row, dict):
+        raise RuntimeError("deskcore_rule_undo returned an unexpected shape")
+    edit_id = row.get("edit_id")
+    if edit_id is not None and not _is_bigint(edit_id):
+        raise RuntimeError("deskcore_rule_undo returned an unexpected edit_id")
+    out: dict = {"edit_id": edit_id}
+    for side in ("before", "after"):
+        snap = row.get(side)
+        if snap is not None and not isinstance(snap, dict):
+            raise RuntimeError(f"deskcore_rule_undo returned an unexpected {side}")
+        out[side] = {k: snap.get(k) for k in ("status", "muted_until")} if snap is not None else None
+    return out
+
+
 # ── 正负例(个人层, 带向量) ────────────────────────────────────────────────
 
 def labeled_examples(sb, project_id: str, label: str,

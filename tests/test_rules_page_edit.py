@@ -1,4 +1,5 @@
-"""规定页上直接停用 / 恢复(2026-12-10, W-73 / W-76 PR 2 第一步, docs/deskcore.md §3.50)。
+"""规定页上直接停用 / 恢复(2026-12-10, W-73 / W-76 PR 2 第一步, docs/deskcore.md §3.50), 和「最近改过的」清单、撤销
+(2026-12-11, 第二步, §3.51; 第 13 节起)。
 
 钉住:
   1. v4 令牌: 来回一致; 被改、过期、钥匙不对是 None; 和 v3 / v2 / 按批的互相打不开; 指纹只认 16 位小写十六进制;
@@ -9,13 +10,16 @@
      只有 v4 的 CSP 是 form-action 'self'; 没有脚本、链接、图片, 表单不带 action; 隐藏的值都转义; 只读库;
      钥匙删了、换了人 → 出错页, 一次库都不碰(换了团队: 读一次项目行之后出错页, 规则一条不读);
   4. POST 的形状: 别的动词照旧要钥匙; v2 / v3 / 按批的令牌是出错页(不读请求体、不碰库); 请求体太大、类型不对、
-     op 不认识(含这一步还没有的 undo)、id 不是 UUID → r=bad 不碰库; 表单里夹带的名字、钥匙、via、user、团队一律不看;
+     op 不认识、id 不是 UUID(撤销没有 edit_id)→ r=bad 不碰库; 表单里夹带的名字、钥匙、via、user、团队一律不看;
   5. 调函数的参数: 正好 10 个具名参数; 停用 90 天 / 恢复是清掉 muted_until; _expect 是页面上看到的原样; 名字、by_key、
      团队、是不是管理员都从现在的钥匙记录拿;
-  6. 报错 → 结果代号(只看错误码和 HINT); 别的异常是 busy, 日志里没有报错原文;
+  6. 报错 → 结果代号(只看错误码和 HINT; 12-11 起 PT409 的五种 HINT 各有一句); 别的异常是 busy, 日志里没有报错原文;
   7. 每把钥匙每小时 30 次: 别的钥匙的、一小时以前的不算;
   9. 恢复之后同对话那样在后台补编(用 core.sb()), 补编出错不影响结果;
  10. 写手看得到的新字都过 FORBIDDEN; 11. 日志里没有令牌、完整 id、名字; 12. 参数名和 027 的函数对得上。
+13～22(12-11): 「最近改过的」读法(只取 JSON 路径上的几样)、清单(新的在前、最多 20、只列这一页上的规则、每种改动的说法)、
+撤销按钮的六个条件、读挂了照出页面、v2 / v3 / 开关关着不读、POST undo 的参数和形状、HINT → 代号、限额、撤销之后补编、
+doctor 的 8 参探测、页面上那一块(只在 v4、转义、表单只有 op 和 edit_id)。
 所有文本都是合成的, 钥匙是测试里现编的。
 """
 from __future__ import annotations
@@ -25,6 +29,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -116,17 +121,80 @@ def _fake_set_state(client: FakeClient):
         if all(row.get(k) == v for k, v in args["_fields"].items()):
             return [{"edit_id": None, "before": before, "after": before}]
         row.update(args["_fields"])
+        after = {k: v for k, v in row.items() if k != "embedding"}
         edits = client.rows.setdefault("rule_edits", [])
-        new_id = len(edits) + 1
-        edits.append({"id": new_id, "project_id": row["project_id"], "memory_id": row["id"], "via": args["_via"],
-                      "by_name": args["_by_name"], "by_key": args["_by_key"],
+        new_id = max((e["id"] for e in edits), default=0) + 1
+        edits.append({"id": new_id, "project_id": row["project_id"], "memory_id": row["id"], "target": "rule",
+                      "action": "state", "before": before, "after": after, "via": args["_via"],
+                      "by_name": args["_by_name"], "by_key": args["_by_key"], "undoes": None,
                       "created_at": datetime.now(timezone.utc).isoformat()})
-        return [{"edit_id": new_id, "before": before, "after": {k: v for k, v in row.items() if k != "embedding"}}]
+        return [{"edit_id": new_id, "before": before, "after": after}]
     return impl
 
 
+_STATE_FIELDS = ("status", "muted_until", "severity", "applicability")
+
+
+def _fake_undo(client: FakeClient):
+    """027 的 deskcore_rule_undo 在假件上的样子(只做这几条用例用得到的, 次序同真函数): via → 找那一次(不是这个项目的当
+    没有)→ 只撤档位改动 → 归属 → 撤过了 / 之后又改过 / 留痕之外改过 → 改回那次改了的字段 + 记一行(undoes 指着它)。"""
+    def impl(args):
+        if args.get("_via") not in ("page", "chat"):
+            raise _PgError("22023", "via must be page or chat")
+        edits = client.rows.setdefault("rule_edits", [])
+        ed = next((e for e in edits if e["id"] == args["_edit_id"]), None)
+        if ed is None or (ed.get("project_id") is not None and ed["project_id"] != args["_project_id"]):
+            raise _PgError("PT404", "edit not found")
+        if ed.get("target") != "rule" or ed.get("action") != "state":
+            raise _PgError("0A000", "undo of this edit is not supported yet")
+        row = next((r for r in client.rows["memories"] if r["id"] == ed["memory_id"]), None)
+        if row is None:
+            raise _PgError("PT404", "rule not found")
+        if row["layer"] == "personal" and row["user_id"] != args["_user_id"]:
+            raise _PgError("42501", "personal rule of another identity")
+        if row["layer"] == "team" and not args["_team_rule_admin"]:
+            raise _PgError("42501", "team rule requires team_rule_admin")
+        if any(e.get("undoes") == ed["id"] for e in edits):
+            raise _PgError("PT409", "edit already undone", hint="already_undone")
+        if any(e.get("memory_id") == ed["memory_id"] and e["id"] > ed["id"] for e in edits):
+            raise _PgError("PT409", "rule changed again after this edit", hint="changed_again")
+        if any(row.get(k) != ed["after"].get(k) for k in _STATE_FIELDS):
+            raise _PgError("PT409", "rule changed outside the log since this edit", hint="outside_log")
+        before = {k: v for k, v in row.items() if k != "embedding"}
+        for k in _STATE_FIELDS:
+            if ed["before"].get(k) != ed["after"].get(k):
+                row[k] = ed["before"].get(k)
+        after = {k: v for k, v in row.items() if k != "embedding"}
+        new_id = max(e["id"] for e in edits) + 1
+        edits.append({"id": new_id, "project_id": ed["project_id"], "memory_id": row["id"], "target": "rule",
+                      "action": "state", "before": before, "after": after, "via": args["_via"],
+                      "by_name": args["_by_name"], "by_key": args["_by_key"], "undoes": ed["id"],
+                      "created_at": datetime.now(timezone.utc).isoformat()})
+        return [{"edit_id": new_id, "before": before, "after": after}]
+    return impl
+
+
+_JSON_PATH_COL = re.compile(r"([a-z_]+):([a-z_]+)->>([a-z_]+)")
+
+
+class _Db(FakeClient):
+    """同 FakeClient, 另外认 select 里 PostgREST 的 JSON 路径取值 ``别名:列->>键``: 只回 select 里点了名的那几样(整列
+    before / after 没点名就不回)。FakeClient 自己遇到别名一律回整行, 那样「只取几个字段」这件事在测试里就看不出来了。"""
+
+    def _project_cols(self, row, cols):
+        names = [c.strip() for c in (cols or "").split(",") if c.strip()]
+        if not any(":" in n for n in names) or not all(
+                _JSON_PATH_COL.fullmatch(n) or re.fullmatch(r"[a-z_]+", n) for n in names):
+            return FakeClient._project_cols(row, cols)
+        out = {}
+        for n in names:
+            m = _JSON_PATH_COL.fullmatch(n)
+            out[m.group(1) if m else n] = self._resolve(row, f"{m.group(2)}->>{m.group(3)}" if m else n)
+        return out
+
+
 def _db() -> FakeClient:
-    c = FakeClient(rows={
+    c = _Db(rows={
         "projects": [
             {"id": PROJ, "name": "示例项目-产品向", "brand": "示例牌", "owner_id": TEAM, "system_prompt": "示例总要求",
              "default_params": "{}"},
@@ -136,6 +204,7 @@ def _db() -> FakeClient:
         "rule_edits": [],
     })
     c.rpc_impl["deskcore_rule_set_state"] = _fake_set_state(c)
+    c.rpc_impl["deskcore_rule_undo"] = _fake_undo(c)
     return c
 
 
@@ -494,7 +563,7 @@ def test_the_result_banner_shows_only_known_codes_and_only_on_v4(http, db):
     for code, msg in viewpage.EDIT_RESULTS.items():
         r = http.get(f"/v/{_v4()}?r={code}")
         assert r.status_code == 200 and f'<p class="result" role="status">{msg}</p>' in r.text, code
-    for junk in ("undone", "unknown", "<script>", "muted" * 40, ""):
+    for junk in ("undo", "unknown", "<script>", "muted" * 40, ""):
         r = http.get(f"/v/{_v4()}", params={"r": junk})
         assert r.status_code == 200 and 'class="result"' not in r.text, junk
     plain = http.get(f"/v/{_v3()}")
@@ -504,12 +573,14 @@ def test_the_result_banner_shows_only_known_codes_and_only_on_v4(http, db):
     assert strip.sub("", with_r.text) == strip.sub("", plain.text), "v3 的页面不看 r"
 
 
-def test_get_only_reads_and_never_reads_the_edit_log(http, db):
+def test_get_only_reads_and_reads_the_edit_log_once_without_rule_text(http, db):
     for token in (_v4(), _v4(ADMIN, KEY_ADMIN), f"{_v4()}?r=muted"):
         assert http.get(f"/v/{token}").status_code == 200
     assert db.calls and {c["op"] for c in db.calls} == {"select"}, "页面不写库"
-    assert not [c for c in db.calls if c["table"] == "rule_edits"], "这一步 GET 不读改动记录"
-    assert not _set_state_calls(db)
+    reads = [c for c in db.calls if c["table"] == "rule_edits"]
+    assert len(reads) == 3, "12-11 起 v4 页面每打开一次读一次「最近改过的」"
+    assert all(c["cols"] == store.RULE_EDITS_RECENT_COLS for c in reads)
+    assert not _set_state_calls(db) and not [n for n, _a in db.rpc_calls]
 
 
 def test_a_revoked_or_reassigned_key_closes_the_link_before_the_database(http, db, monkeypatch):
@@ -682,7 +753,7 @@ def test_a_writer_cannot_edit_another_writers_rule_by_posting_its_id(http, db):
 # ── 6. 报错 → 结果代号 ───────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("code,hint,want", [
-    ("PT404", None, "not_found"), ("PT409", "stale_read", "stale_read"), ("PT409", "changed_again", "busy"),
+    ("PT404", None, "not_found"), ("PT409", "stale_read", "stale_read"), ("PT409", "changed_again", "changed_again"),
     ("PT409", None, "busy"), ("42501", None, "forbidden"), ("22023", None, "bad"), ("0A000", None, "bad"),
     ("55P03", None, "busy"), ("57014", None, "busy"), ("40P01", None, "busy"),
     ("PGRST202", None, "off"), ("PGRST205", None, "off"), ("42883", None, "off"), ("42P01", None, "off"),
@@ -698,10 +769,12 @@ def test_each_error_code_maps_to_one_result(db, code, hint, want):
 
 def test_every_result_code_is_a_message_and_only_these(db):
     assert set(viewpage.EDIT_RESULTS) == {"muted", "unmuted", "noop", "stale_read", "not_found", "forbidden", "bad",
-                                          "rate", "busy", "off"}
+                                          "rate", "busy", "off", "undone", "changed_again", "outside_log",
+                                          "already_undone", "moved", "unsupported"}
     assert viewpage.EDIT_RESULTS["muted"] == ("停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, "
-                                              "点这条下面的「恢复」。")
-    assert viewpage.EDIT_RESULTS["unmuted"] == "恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」。"
+                                              "点这条下面的「恢复」, 也可以在下面「最近改过的」里撤销。")
+    assert viewpage.EDIT_RESULTS["unmuted"] == ("恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」, "
+                                                "也可以在下面「最近改过的」里撤销。")
 
 
 def test_a_missing_function_is_off_and_a_noop_is_noop(http, db):
@@ -916,3 +989,787 @@ def test_store_refuses_other_arg_sets_and_returns_no_rule_text():
     for broken in ({**args, "_extra": 1}, {k: v for k, v in args.items() if k != "_by_key"}):
         with pytest.raises(ValueError):
             store.rule_set_state(c, broken)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 12-11 「最近改过的」和撤销(W-73 / W-76 PR 2 第二步, docs/deskcore.md §3.51)
+# ══════════════════════════════════════════════════════════════════════
+
+AT = "2026-12-10T02:30:00+00:00"                 # 北京 12 月 10 日 10:30
+LATER = "2027-03-04T17:00:00+00:00"              # 北京 2027 年 3 月 5 日 01:00
+UNDO_FIELDS = {"op", "edit_id"}
+
+
+def _snap(rid: str, **kw) -> dict:
+    """那条规则的整行快照(去掉向量), 同 027 记进 before / after 的那样(里面有规则原文)。"""
+    row = next(r for r in _rows() if r["id"] == rid)
+    out = {k: v for k, v in row.items() if k != "embedding"}
+    out.update(kw)
+    return out
+
+
+def _edit(eid: int, rid: str, *, before=None, after=None, at=AT, by=NAME_B, via="page", undoes=None,
+          action="state", target="rule", project=PROJ) -> dict:
+    return {"id": eid, "project_id": project, "memory_id": rid, "target": target, "action": action,
+            "before": _snap(rid, **(before or {})), "after": _snap(rid, **(after or {})), "via": via, "by_name": by,
+            "by_key": _fp(KEY_B), "undoes": undoes, "created_at": at}
+
+
+def _mute_edit(eid: int, rid: str = R_B, **kw) -> dict:
+    return _edit(eid, rid, before={"muted_until": None}, after={"muted_until": LATER}, **kw)
+
+
+def _set_rule(db, rid: str, **kw) -> None:
+    next(r for r in db.rows["memories"] if r["id"] == rid).update(kw)
+
+
+def _recent(db, raw: str = KEY_B, user: str = WRITER_B) -> dict:
+    return core.rules_page_data(db, PROJ, EXP, viewer_user_id=user, editor=_editor(raw))["recent"]
+
+
+def _can(db, raw: str = KEY_B, user: str = WRITER_B) -> dict[int, bool]:
+    return {r["edit_id"]: r["can_undo"] for r in _recent(db, raw, user)["rows"]}
+
+
+def _undo_forms(text: str) -> list[dict]:
+    """页面上的撤销表单: 每个 → {"_attrs": 表单的属性, 隐藏字段..., "_inputs": 几个 input}。"""
+    out, cur = [], None
+    for tag, attrs in _Doc(text).tags:
+        if tag == "form":
+            cur = {"_attrs": attrs, "_inputs": []}
+            out.append(cur)
+        elif tag == "input" and cur is not None:
+            cur["_inputs"].append(attrs)
+            cur[attrs.get("name")] = attrs.get("value")
+    return [f for f in out if f.get("op") == "undo"]
+
+
+def _undo_calls(db) -> list[dict]:
+    return [a for n, a in db.rpc_calls if n == "deskcore_rule_undo"]
+
+
+def _recent_text(r: dict) -> str:
+    import html as _html
+    return _html.unescape(re.sub(r"<[^>]+>", "", viewpage._recent_row(r)))
+
+
+# ── 13. 读法: 一次读, 只取 JSON 路径上的几样 ──────────────────────────────────────────────────────
+
+PLAIN = ["id", "memory_id", "created_at", "via", "by_name", "undoes", "target", "action"]
+PATHS = ["b_status:before->>status", "a_status:after->>status", "b_muted:before->>muted_until",
+         "a_muted:after->>muted_until", "b_sev:before->>severity", "a_sev:after->>severity",
+         "b_app:before->>applicability", "a_app:after->>applicability"]
+
+
+def test_the_recent_read_selects_eight_columns_and_eight_json_paths_never_whole_snapshots():
+    cols = [c.strip() for c in store.RULE_EDITS_RECENT_COLS.split(",")]
+    assert cols == PLAIN + PATHS
+    for bare in ("before", "after", "by_key", "*", "project_id"):
+        assert bare not in cols, bare
+    assert not [c for c in cols if re.search(r"\b(before|after)\b", c) and "->>" not in c]
+    c = _db()
+    c.rows["rule_edits"] = [_mute_edit(i) for i in range(1, 71)]
+    got = store.rule_edits_recent(c, PROJ)
+    (call,) = c.calls
+    assert call["table"] == "rule_edits" and call["op"] == "select" and call["cols"] == store.RULE_EDITS_RECENT_COLS
+    assert call["filters"] == [("eq", "project_id", PROJ)]
+    assert call["orders"] == ["id"] and call["range"] == (0, 59), "order id desc, limit 60"
+    assert [r["id"] for r in got] == list(range(70, 10, -1)), "新的在前, 最多 60"
+    assert set(got[0]) == set(PLAIN) | {p.split(":")[0] for p in PATHS}
+    assert (got[0]["b_muted"], got[0]["a_muted"], got[0]["b_status"], got[0]["a_sev"]) == (None, LATER, "confirmed", "hard")
+    assert "写手乙的个人规则" not in json.dumps(got, ensure_ascii=False), "规则原文一个字都不回"
+
+
+class _Returns:
+    """什么都照收、execute 回给定 data 的假件(看 store 怎么核形状)。"""
+
+    def __init__(self, data):
+        self.data = data
+
+    def table(self, _name):
+        return self
+
+    def select(self, *_a, **_k):
+        return self
+
+    def eq(self, *_a):
+        return self
+
+    def order(self, *_a, **_k):
+        return self
+
+    def limit(self, *_a):
+        return self
+
+    def execute(self):
+        return type("R", (), {"data": self.data})()
+
+
+def test_rule_edits_recent_drops_rows_of_the_wrong_shape_and_keeps_only_its_keys():
+    data = [{"id": 3, "memory_id": R_B, "before": {"content": "规则原文"}, "after": {"content": "规则原文"}, "x": 1},
+            {"id": "4"}, {"id": True}, {"id": None}, "not a dict", None, {"id": 5, "undoes": "2"},
+            {"id": 6, "undoes": 2}, {"id": 7, "undoes": False}]
+    got = store.rule_edits_recent(_Returns(data), PROJ)
+    assert [r["id"] for r in got] == [3, 6]
+    assert all(set(r) == set(PLAIN) | {p.split(":")[0] for p in PATHS} for r in got)
+    assert "规则原文" not in json.dumps(got, ensure_ascii=False)
+    for bad in (None, {"id": 1}, "rows"):
+        with pytest.raises(RuntimeError):
+            store.rule_edits_recent(_Returns(bad), PROJ)
+
+
+# ── 14. 清单: 新的在前、最多 20、只列这一页上的规则、每种改动的说法 ───────────────────────────────────
+
+def test_the_list_is_newest_first_at_most_20_and_only_rules_on_this_page(http, db):
+    db.rows["rule_edits"] = (
+        [_mute_edit(i) for i in range(1, 26)]                                # 写手乙自己的, 25 次
+        + [_mute_edit(30, R_A, by="示例写手甲")]                              # 写手甲的个人规则: 写手乙看不到
+        + [_mute_edit(31, R_G_TEAM, project=None)]                           # 所有项目通用的: project_id 为 NULL, 读不到
+        + [dict(_mute_edit(32), memory_id=_rid(99))]                         # 不在这一页上的规则
+        + [_mute_edit(33, R_ELSE, project=PROJ_ELSE)]                        # 别的项目的
+    )
+    rec = _recent(db)
+    assert rec["unread"] is False
+    assert [r["edit_id"] for r in rec["rows"]] == list(range(25, 5, -1))
+    top = rec["rows"][0]
+    assert top == {"edit_id": 25, "when": AT, "by": NAME_B, "via": "page", "head": "写手乙的个人规则", "more": False,
+                   "mid8": R_B[:8], "undo_row": False, "what": ["mute"], "mute_to": LATER, "can_undo": True}
+    assert [r["can_undo"] for r in rec["rows"]] == [True] + [False] * 19, "只有这条规则最新的那一次能撤"
+    page = http.get(f"/v/{_v4()}").text
+    assert "示例写手甲" not in page and "写手甲的私密个人规则" not in page and _rid(99)[:8] not in page
+    assert page.count("<li>12 月 10 日 10:30 · 示例写手乙 · 页面 · 「写手乙的个人规则」(编号 00000003) · 停用到 3 月 5 日") == 20
+    (form,) = _undo_forms(page)
+    assert form["edit_id"] == "25"
+
+
+def test_the_head_is_the_first_30_characters_with_whitespace_collapsed(db, http):
+    _set_rule(db, R_B, content="第一行  有\t空格\n第二行" + "长" * 40)
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    (row,) = _recent(db)["rows"]
+    want = ("第一行 有 空格 第二行" + "长" * 40)[:30]
+    assert row["head"] == want and len(row["head"]) == 30 and row["more"] is True
+    assert f"「{want}…」(编号 {R_B[:8]})" in http.get(f"/v/{_v4()}").text
+
+
+def _what(**kw) -> list[str]:
+    base = {"action": "state", "created_at": AT, "b_status": "confirmed", "a_status": "confirmed", "b_muted": None,
+            "a_muted": None, "b_sev": "soft", "a_sev": "soft", "b_app": None, "a_app": None}
+    base.update(kw)
+    return core._recent_what(base)
+
+
+def test_what_changed_is_read_from_the_before_and_after_fields():
+    assert _what(a_muted=LATER) == ["mute"]
+    assert _what(b_muted=LATER) == ["unmute"]
+    assert _what(b_muted=LATER, a_muted="2027-06-01T00:00:00+00:00") == ["remute"]
+    assert _what(b_muted=LATER, a_muted="2027-03-05T01:00:00+08:00") == ["other"], "同一刻换了写法不算改了日子"
+    assert _what(b_status="candidate") == ["promote"]
+    assert _what(a_status="candidate") == ["demote"]
+    assert _what(a_sev="hard") == ["severity"]
+    assert _what(a_app="流量向") == ["direction"]
+    assert _what() == ["other"]
+    assert _what(b_status="candidate", b_muted=LATER, a_app="产品向", a_sev="hard") == \
+        ["unmute", "promote", "severity", "direction"]
+    # 停没停着按这一次自己的时间算, 不按现在
+    assert _what(b_muted="2026-12-01T00:00:00+00:00", a_muted=LATER) == ["mute"], "改之前那个日子已经过了: 之前没停着"
+    assert _what(created_at="2025-06-01T00:00:00+00:00", a_muted="2025-09-01T00:00:00+00:00") == ["mute"], \
+        "那时停到了以后(现在早过了), 那一次照样是停用"
+    assert _what(a_muted="不是时间") == ["other"] and _what(b_muted="不是时间", a_muted=None) == ["other"]
+    for action, code in (("create", "create"), ("merge", "merge"), ("text", "text"), ("delete", "delete"),
+                         ("restore", "restore"), ("rename", "other"), (None, "other")):
+        assert core._recent_what({"action": action, "a_muted": LATER}) == [code], action
+
+
+def _row(**kw) -> dict:
+    r = {"edit_id": 7, "when": AT, "by": NAME_B, "via": "page", "head": "写手乙的个人规则", "more": False,
+         "mid8": R_B[:8], "undo_row": False, "what": ["mute"], "mute_to": LATER, "can_undo": False}
+    r.update(kw)
+    return r
+
+
+def test_each_change_is_worded_and_mute_days_are_beijing_days():
+    lead = f"12 月 10 日 10:30 · {NAME_B} · 页面 · 「写手乙的个人规则」(编号 {R_B[:8]}) · "
+    assert _recent_text(_row()) == lead + "停用到 3 月 5 日"
+    for codes, want in ((["remute"], "停用改到 3 月 5 日"), (["unmute"], "恢复"), (["promote"], "改成生效"),
+                        (["demote"], "降回试用"), (["severity"], "改了软硬"), (["direction"], "改了方向"),
+                        (["other"], "改了"), ([], "改了"), (["unmute", "promote", "direction"], "恢复、改成生效、改了方向"),
+                        (["create"], "新记"), (["merge"], "合并"), (["text"], "改字"), (["delete"], "删除"),
+                        (["restore"], "找回"), (["whatever"], "改了")):
+        assert _recent_text(_row(what=codes)) == lead + want, codes
+    assert _recent_text(_row(undo_row=True, what=["unmute"])) == lead + "撤销 · 恢复"
+    assert _recent_text(_row(what=["mute"], mute_to="不是时间")) == lead + "停用"
+    assert _recent_text(_row(what=["remute"], mute_to=None)) == lead + "改了停用的日子"
+    chat = _recent_text(_row(via="chat", more=True, by="", when="不是时间"))
+    assert chat == f"时间不详 · 不详 · 对话 · 「写手乙的个人规则…」(编号 {R_B[:8]}) · 停用到 3 月 5 日"
+    # 北京时间跨日: UTC 16:30 是北京第二天 00:30
+    assert _recent_text(_row(when="2026-12-10T16:30:00Z")).startswith("12 月 11 日 00:30 · ")
+
+
+def test_an_undo_row_is_prefixed_and_carries_no_button(http, db):
+    db.rows["rule_edits"] = [_mute_edit(1), _edit(2, R_B, before={"muted_until": LATER}, after={"muted_until": None},
+                                                 undoes=1)]
+    rows = _recent(db)["rows"]
+    assert [(r["edit_id"], r["undo_row"], r["what"], r["can_undo"]) for r in rows] == \
+        [(2, True, ["unmute"], False), (1, False, ["mute"], False)]
+    page = http.get(f"/v/{_v4()}").text
+    assert f"(编号 {R_B[:8]}) · 撤销 · 恢复</li>" in page and not _undo_forms(page)
+
+
+# ── 15. 撤销按钮的六个条件(每一个单独不满足都没有按钮) ───────────────────────────────────────────
+
+def test_the_undo_button_needs_each_of_the_six_conditions(db):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    assert _can(db) == {1: True}, "基准: 写手乙自己的个人规则, 只停了一次"
+    # 1. 不是档位改动
+    for kw in ({"action": "text"}, {"action": "delete"}, {"target": "requirement"}):
+        db.rows["rule_edits"] = [dict(_mute_edit(1), **kw)]
+        assert _can(db) == {1: False}, kw
+    # 2. 它自己就是一次撤销
+    db.rows["rule_edits"] = [_mute_edit(1, undoes=99)]
+    assert _can(db) == {1: False}
+    # 3. 窗口里有一行撤销了它(那一行是哪条规则的都算, 这一页上没有的也算)
+    db.rows["rule_edits"] = [_mute_edit(1), dict(_mute_edit(2, undoes=1), memory_id=_rid(99))]
+    assert _can(db) == {1: False}
+    # 4. 不是这条规则在窗口里最新的一次
+    db.rows["rule_edits"] = [_mute_edit(1), _edit(2, R_B, before={"muted_until": LATER}, after={"muted_until": None})]
+    assert _can(db) == {2: True, 1: False}
+    # 5. 改了软硬、改了方向(027 不许页面撤这两样)
+    db.rows["rule_edits"] = [_edit(1, R_B, before={"muted_until": None, "severity": "soft"},
+                                   after={"muted_until": LATER, "severity": "hard"})]
+    assert _can(db) == {1: False}
+    db.rows["rule_edits"] = [_edit(1, R_B, before={"applicability": None}, after={"applicability": "流量向"})]
+    assert _can(db) == {1: False}
+    # 6. 现在的钥匙不能动这条: 团队规则 + 普通写手; 所有项目通用的规则(改动记在这个项目下, 后来挪成了通用的)
+    db.rows["rule_edits"] = [_mute_edit(1, R_TEAM)]
+    assert _can(db) == {1: False}
+    db.rows["rule_edits"] = [_mute_edit(1, R_G_B)]
+    assert _can(db) == {1: False}
+
+
+def test_team_rule_edits_get_a_button_only_with_an_admin_key_and_state_does_not_matter(db, monkeypatch):
+    db.rows["rule_edits"] = [_mute_edit(1, R_TEAM), _edit(2, R_B_TRIAL, before={"status": "confirmed"},
+                                                          after={"status": "candidate"})]
+    assert _can(db) == {1: False, 2: True}, "试用的规则也能撤(撤的是那次降回试用)"
+    assert _can(db, KEY_ADMIN, ADMIN) == {1: True}, "管理员看得到团队规则、看不到写手乙的个人规则"
+    monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_ADMIN: {"user_id": ADMIN, "name": NAME_ADMIN,
+                                                                        "team_id": TEAM, "team_rule_admin": False}}),
+                                                   ensure_ascii=False))
+    assert _can(db, KEY_ADMIN, ADMIN) == {1: False}, "现在的钥匙记录不是管理员了: 按钮跟着没了"
+
+
+# ── 16. 读挂了: 页面照出, 那一块写「这次没读到」 ───────────────────────────────────────────────────
+
+@pytest.mark.parametrize("err", [
+    RuntimeError("合成的驱动报错 带着 写手乙的个人规则 " + PROJ),
+    _PgError("PGRST205", "Could not find the table 'autowriter.rule_edits' in the schema cache " + PROJ),
+    _PgError("57014", "canceling statement due to statement timeout"),
+])
+def test_a_failed_read_shows_the_page_with_the_unread_line_and_no_buttons(http, db, monkeypatch, caplog, err):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    orig = db.table
+
+    def table(name):
+        if name == "rule_edits":
+            raise err
+        return orig(name)
+    monkeypatch.setattr(db, "table", table)
+    with caplog.at_level(logging.DEBUG):
+        r = http.get(f"/v/{_v4()}")
+    assert r.status_code == 200 and viewpage.RECENT_UNREAD in r.text and viewpage.RECENT_TITLE in r.text
+    assert not _undo_forms(r.text) and viewpage.RECENT_EMPTY not in r.text
+    assert set(_forms(r.text)) == {R_B, R_B_MUTED, R_B_DIR}, "停用 / 恢复的按钮照旧"
+    lines = [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()]
+    code = getattr(err, "code", None)
+    assert lines == [f"rules_page_data: 读最近改过的失败({type(err).__name__}{f' code={code}' if code else ''}, "
+                     f"project={PROJ[:8]})"]
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "写手乙的个人规则" not in logged and "schema cache" not in logged and PROJ not in logged
+    assert "statement timeout" not in logged
+    assert _recent(db) == {"unread": True, "rows": []}
+
+
+# 读慢了(Codex 在 autowriter#207): 那一读在工作线程里跑, 最多等 RULES_PAGE_RECENT_BUDGET_SEC 秒、不过页面的截止
+
+def _stalled_edit_log(db, monkeypatch):
+    """rule_edits 那一读卡住, 等 ``release``(最多 5 秒)之后才照常读; ``started`` 记发了几次, ``finished`` 是读完了。"""
+    release, finished, started = threading.Event(), threading.Event(), []
+    orig = db.table
+
+    def table(name):
+        if name != "rule_edits":
+            return orig(name)
+        started.append(name)
+        release.wait(5)
+        try:
+            return orig(name)
+        finally:
+            finished.set()
+    monkeypatch.setattr(db, "table", table)
+    return release, finished, started
+
+
+def test_a_stalled_read_is_let_go_at_its_budget_and_the_rest_of_the_page_still_comes_back(db, monkeypatch, caplog):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    fast = core.rules_page_data(db, PROJ, EXP, viewer_user_id=WRITER_B, editor=_editor())
+    assert fast["recent"]["unread"] is False and fast["recent"]["rows"]
+    assert all(r["use"]["next"] != "unread" for r in fast["rules"])
+    release, finished, started = _stalled_edit_log(db, monkeypatch)
+    monkeypatch.setattr(core, "RULES_PAGE_RECENT_BUDGET_SEC", 0.2)     # 「用没用上」的 4 秒不动
+    try:
+        with caplog.at_level(logging.DEBUG):
+            t0 = time.monotonic()
+            got = core.rules_page_data(db, PROJ, EXP, viewer_user_id=WRITER_B, editor=_editor())
+            took = time.monotonic() - t0
+    finally:
+        release.set()
+        assert finished.wait(5), "卡住的那一读放开之后得自己收场, 不留线程给别的用例"
+    assert started == ["rule_edits"]
+    assert took < 2.0, f"等了 {took:.2f} 秒: 卡住的那一读没有到点就放下"
+    assert got["recent"] == {"unread": True, "rows": []}
+    assert got["rules"] == fast["rules"], "规则和「用没用上」照出, 没被这一读饿着"
+    lines = [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()]
+    assert lines == [f"rules_page_data: 最近改过的到点没读完, 这一块写「这次没读到」(project={PROJ[:8]})"]
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert PROJ not in logged and "写手乙的个人规则" not in logged
+
+
+def test_a_deadline_already_past_never_starts_the_read(db, monkeypatch, caplog):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    release, _finished, started = _stalled_edit_log(db, monkeypatch)
+    release.set()
+    with caplog.at_level(logging.DEBUG):
+        got = core.rules_page_data(db, PROJ, EXP, deadline=time.monotonic(), viewer_user_id=WRITER_B, editor=_editor())
+    assert started == [] and not [c for c in db.calls if c["table"] == "rule_edits"]
+    assert got["recent"] == {"unread": True, "rows": []}
+    assert [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()] == [
+        f"rules_page_data: 最近改过的到点没读完, 这一块写「这次没读到」(project={PROJ[:8]})"]
+
+
+def test_the_recent_budget_is_two_seconds_and_inside_the_page_clock():
+    import deskcore.app as A
+    assert core.RULES_PAGE_RECENT_BUDGET_SEC == 2.0
+    assert core.RULES_PAGE_RECENT_BUDGET_SEC < core.RULES_PAGE_USE_BUDGET_SEC < A._VIEW_TIMEOUT
+
+
+def test_an_empty_list_says_so(http, db):
+    r = http.get(f"/v/{_v4()}")
+    assert viewpage.RECENT_EMPTY in r.text and viewpage.RECENT_UNREAD not in r.text and not _undo_forms(r.text)
+    assert _recent(db) == {"unread": False, "rows": []}
+
+
+# ── 17. v2 / v3 / 开关关着的 v4: 一次都不读 rule_edits, v2 / v3 一个字不变 ─────────────────────────────
+
+def test_v2_v3_and_a_switched_off_v4_never_read_the_edit_log(http, db, monkeypatch):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    for token in (_v2(), _v3()):
+        r = http.get(f"/v/{token}")
+        assert r.status_code == 200 and viewpage.RECENT_TITLE not in r.text and "<form" not in r.text
+    monkeypatch.setenv("DESKCORE_RULES_PAGE_EDIT", "off")
+    r = http.get(f"/v/{_v4()}")
+    assert r.status_code == 200 and viewpage.RECENT_TITLE not in r.text and "<form" not in r.text
+    monkeypatch.delenv("DESKCORE_RULES_PAGE_EDIT")
+    monkeypatch.setattr(identity, "key_fp_keyed", lambda: False)
+    assert viewpage.RECENT_TITLE not in http.get(f"/v/{_v4()}").text
+    assert not [c for c in db.calls if c["table"] == "rule_edits"]
+    page = core.rules_page_data(db, PROJ, EXP, viewer_user_id=WRITER_B)
+    assert "recent" not in page and "edit" not in page
+
+
+# 一份固定的 v3 页面数据(没有 edit): 12-11 之前(2555d7d)渲染出来的 sha256, 一个字节都不许变
+_V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "rules": [
+    {"content": "团队规则一条", "state": "生效中", "severity": "soft", "scope": "project", "layer": "team",
+     "direction": "通用", "created_at": "2026-11-01T03:00:00+00:00", "muted_until": None, "said": "原话一句",
+     "copy": "把这一条停用", "use": {"next": "carried", "check": {"checked": 3, "held": 2}, "times": 2}},
+    {"content": "写手乙停着的个人规则", "state": "已停用", "severity": "hard", "scope": "project", "layer": "personal",
+     "direction": "通用", "created_at": None, "muted_until": FAR, "said": None, "copy": "恢复这一条",
+     "use": {"next": "muted", "check": {"unread": True}, "times": 1}},
+    {"content": "团队所有项目通用的规则", "state": "生效中", "severity": "soft", "scope": "global", "layer": "team",
+     "direction": "通用", "created_at": "2026-11-01T03:00:00+00:00", "muted_until": None, "said": None, "copy": "",
+     "use": None},
+    {"content": "团队规则只读", "state": "试用", "severity": "soft", "scope": "project", "layer": "team",
+     "direction": "产品向", "created_at": "2026-11-02T03:00:00+00:00", "muted_until": None, "said": None, "copy": "",
+     "readonly": True, "use": {"next": "off", "check": {"none": "inactive"}, "times": 1}},
+], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
+    "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
+    "use": {"cap": 8, "days": 30}}
+_V3_SHA256 = "4bb5bd2519219cf5cf37653bf423eb14bcef7309ac52e0873e315a4e3ea7d3ac"
+
+
+def test_a_read_only_page_renders_byte_for_byte_as_before():
+    import hashlib
+    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001")
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 9104
+    # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
+    with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
+    assert viewpage.render_rules(with_recent, "fixed-nonce-0001") == out
+    assert viewpage._RULES_EDIT_CSS not in out
+
+
+# ── 18. POST op=undo ─────────────────────────────────────────────────────────────────────────────
+
+def test_undo_sends_exactly_the_8_named_args_from_the_live_record(http, db):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    _set_rule(db, R_B, muted_until=LATER)                     # 规则现在就是那次改完的样子
+    r = _post(http, _v4(), op="undo", edit_id="1", memory_id=R_A, by_name="冒名的人", by_key="ffffffffffffffff",
+              via="chat", user_id=WRITER_A, team_id=OUTSIDER, team_rule_admin="true")
+    assert r.status_code == 303 and r.headers["location"].endswith("?r=undone")
+    (args,) = _undo_calls(db)
+    assert list(args) == list(store.RULE_UNDO_ARGS) and len(args) == 8
+    assert args == {"_edit_id": 1, "_project_id": PROJ, "_user_id": WRITER_B, "_via": "page", "_by_name": NAME_B,
+                    "_by_key": _fp(KEY_B), "_team_id": TEAM, "_team_rule_admin": False}
+    assert isinstance(args["_edit_id"], int)
+    assert next(x for x in db.rows["memories"] if x["id"] == R_B)["muted_until"] is None, "回到了那次之前"
+    assert not _set_state_calls(db)
+    undo_row = db.rows["rule_edits"][-1]
+    assert (undo_row["undoes"], undo_row["via"], undo_row["by_name"]) == (1, "page", NAME_B)
+
+
+def test_the_undo_args_match_the_027_function_parameters():
+    sql = (Path(__file__).resolve().parent.parent / "migrations" / "027_writer_layers.sql").read_text(encoding="utf-8")
+    m = re.search(r"CREATE OR REPLACE FUNCTION autowriter\.deskcore_rule_undo\((.*?)\)\s*RETURNS TABLE\((.*?)\)",
+                  sql, re.S)
+    assert m, "027 里找不到 deskcore_rule_undo"
+    params = [ln.strip().split()[0] for ln in m.group(1).split(",") if ln.strip()]
+    assert params == list(store.RULE_UNDO_ARGS)
+    assert [c.strip().split()[0] for c in m.group(2).split(",")] == ["edit_id", "before", "after"]
+    assert list(core._MIGRATION_027_RULE_UNDO_ARGS) == params
+
+
+def test_undo_name_and_admin_flag_come_from_the_live_record(http, db, monkeypatch):
+    token = _v4(ADMIN, KEY_ADMIN)
+    db.rows["rule_edits"] = [_mute_edit(1, R_TEAM)]
+    _set_rule(db, R_TEAM, muted_until=LATER)
+    monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_ADMIN: {"user_id": ADMIN, "team_id": TEAM,
+                                                                        "team_rule_admin": True}}), ensure_ascii=False))
+    assert _post(http, token, op="undo", edit_id="1").headers["location"].endswith("?r=undone")
+    (args,) = _undo_calls(db)
+    assert args["_by_name"] == f"user {ADMIN[:8]}" and args["_team_rule_admin"] is True
+    assert args["_by_key"] == _fp(KEY_ADMIN) and args["_user_id"] == ADMIN
+    # 同一把钥匙现在不是管理员了: 传 False, 库里拒(42501 → forbidden)
+    db.rows["rule_edits"] = [_mute_edit(1, R_TEAM)]
+    _set_rule(db, R_TEAM, muted_until=LATER)
+    monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_ADMIN: {"user_id": ADMIN, "team_id": TEAM,
+                                                                        "team_rule_admin": False}}), ensure_ascii=False))
+    assert _post(http, token, op="undo", edit_id="1").headers["location"].endswith("?r=forbidden")
+    assert _undo_calls(db)[-1]["_team_rule_admin"] is False
+
+
+@pytest.mark.parametrize("edit_id", ["0", "-1", "abc", "1.5", "01", " 1", "1 ", "+1", "1e3", "0x10", "", "１",
+                                     "12345678901234567890", "9223372036854775808", "99999999999999999999", None])
+def test_bad_edit_ids_are_bad_without_the_database(http, db, edit_id):
+    token = _v4()
+    form = {"op": "undo", "memory_id": R_B, "seen_status": "confirmed"}
+    if edit_id is not None:
+        form["edit_id"] = edit_id
+    r = _post(http, token, **form)
+    assert r.status_code == 303 and r.headers["location"] == f"./{token}?r=bad", edit_id
+    assert not db.calls and not db.rpc_calls
+
+
+def test_the_largest_bigint_edit_id_is_accepted_and_only_the_database_says_no(http, db):
+    r = _post(http, _v4(), op="undo", edit_id="9223372036854775807")
+    assert r.headers["location"].endswith("?r=not_found")
+    (args,) = _undo_calls(db)
+    assert args["_edit_id"] == 9223372036854775807
+    assert _post(http, _v4(), op="undo", edit_id="1", **{f"f{i}": "x" for i in range(9)}).headers["location"] \
+        .endswith("?r=bad"), "照旧最多 10 个字段"
+
+
+@pytest.mark.parametrize("edit_id", [None, 0, -1, True, "1", 1.0, 9223372036854775808])
+def test_core_refuses_a_bad_edit_id_before_the_database(db, edit_id):
+    assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo",
+                                edit_id=edit_id) == "bad"
+    assert not db.rpc_calls and not [c for c in db.calls if c["table"] == "rule_edits"]
+
+
+def test_undo_with_the_switch_off_is_off(http, db, monkeypatch):
+    monkeypatch.setenv("DESKCORE_RULES_PAGE_EDIT", "0")
+    assert _post(http, _v4(), op="undo", edit_id="1").headers["location"].endswith("?r=off")
+    assert not db.rpc_calls and not [c for c in db.calls if c["table"] == "rule_edits"]
+
+
+def test_store_rule_undo_refuses_other_arg_sets_and_returns_only_two_fields():
+    c = FakeClient(rpc_impl={"deskcore_rule_undo": lambda a: [
+        {"edit_id": 9, "before": {"content": "规则原文", "status": "confirmed", "muted_until": FAR, "severity": "soft"},
+         "after": {"content": "规则原文", "status": "confirmed", "muted_until": None, "severity": "soft"}}]})
+    args = {k: None for k in store.RULE_UNDO_ARGS}
+    got = store.rule_undo(c, args)
+    assert got == {"edit_id": 9, "before": {"status": "confirmed", "muted_until": FAR},
+                   "after": {"status": "confirmed", "muted_until": None}}
+    assert "规则原文" not in json.dumps(got, ensure_ascii=False)
+    for broken in ({**args, "_extra": 1}, {k: v for k, v in args.items() if k != "_team_rule_admin"},
+                   {k: None for k in store.RULE_SET_STATE_ARGS}):
+        with pytest.raises(ValueError):
+            store.rule_undo(c, broken)
+
+
+@pytest.mark.parametrize("bad_return", [[], None, ["not a dict"], [{"edit_id": "7"}], [{"edit_id": True}],
+                                        [{"edit_id": 7, "after": "x"}], [{"edit_id": 7, "before": ["x"]}]])
+def test_an_unexpected_undo_return_shape_is_busy(db, bad_return):
+    db.rpc_impl["deskcore_rule_undo"] = lambda a: bad_return
+    assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo", edit_id=1) == "busy"
+
+
+def test_an_undo_without_an_edit_id_back_is_busy(db):
+    db.rpc_impl["deskcore_rule_undo"] = lambda a: [{"edit_id": None, "before": {}, "after": {}}]
+    assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo", edit_id=1) == "busy"
+
+
+# ── 19. 撤销被拒 → 结果代号(只看错误码和 HINT) ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("code,hint,want", [
+    ("PT409", "stale_read", "stale_read"), ("PT409", "changed_again", "changed_again"),
+    ("PT409", "outside_log", "outside_log"), ("PT409", "already_undone", "already_undone"), ("PT409", "moved", "moved"),
+    ("PT409", "something_new", "busy"), ("PT409", None, "busy"), ("PT409", ["moved"], "busy"), ("PT409", "MOVED", "busy"),
+    ("0A000", None, "unsupported"), ("PT404", None, "not_found"), ("42501", None, "forbidden"), ("22023", None, "bad"),
+    ("55P03", None, "busy"), ("57014", None, "busy"), ("40P01", None, "busy"),
+    ("PGRST202", None, "off"), ("PGRST205", None, "off"), ("42883", None, "off"), ("42P01", None, "off"),
+])
+def test_each_undo_error_maps_to_one_result(db, code, hint, want):
+    def boom(args):
+        raise _PgError(code, "合成的报错原文", hint=hint)
+    db.rpc_impl["deskcore_rule_undo"] = boom
+    got = core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo", edit_id=1)
+    assert got == want
+
+
+def test_0a000_is_unsupported_only_for_undo_and_missing_function_is_off(db):
+    def boom(args):
+        raise _PgError("0A000", "合成的报错原文")
+    db.rpc_impl["deskcore_rule_set_state"] = boom
+    assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="mute", memory_id=R_B,
+                                seen={"status": "confirmed"}) == "bad"
+    assert core._rule_edit_result(_PgError("0A000"), "undo") == "unsupported"
+    assert core._rule_edit_result(_PgError("0A000"), "unmute") == "bad"
+    assert core._rule_edit_result(_PgError("0A000")) == "bad"
+    del db.rpc_impl["deskcore_rule_undo"]                  # 没跑 027: PostgREST 找不到 8 参的签名
+    assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo", edit_id=1) == "off"
+
+
+def test_the_real_refusals_come_back_as_their_codes_end_to_end(http, db):
+    token = _v4()
+    shown = _forms(http.get(f"/v/{token}").text)[R_B]
+    assert _post(http, token, **{k: v for k, v in shown.items() if k != "button"}).headers["location"] \
+        .endswith("?r=muted")                                                  # 第 1 次: 停用
+    page = http.get(f"/v/{token}?r=muted").text
+    assert viewpage.EDIT_RESULTS["muted"] in page
+    (form,) = _undo_forms(page)
+    assert form["edit_id"] == "1"
+    shown = _forms(page)[R_B]
+    assert _post(http, token, **{k: v for k, v in shown.items() if k != "button"}).headers["location"] \
+        .endswith("?r=unmuted")                                                # 第 2 次: 恢复
+    assert _post(http, token, op="undo", edit_id="1").headers["location"].endswith("?r=changed_again")
+    assert [f["edit_id"] for f in _undo_forms(http.get(f"/v/{token}").text)] == ["2"]
+    assert _post(http, token, op="undo", edit_id="2").headers["location"].endswith("?r=undone")   # 第 3 次: 撤销
+    row = next(x for x in db.rows["memories"] if x["id"] == R_B)
+    assert row["muted_until"] is not None, "撤了那次恢复: 又停着了"
+    assert _post(http, token, op="undo", edit_id="2").headers["location"].endswith("?r=already_undone")
+    after = http.get(f"/v/{token}?r=undone").text
+    assert viewpage.EDIT_RESULTS["undone"] in after and not _undo_forms(after), "撤销那一行和被撤的那一行都没有按钮"
+    assert "撤销 · 停用到" in after
+    # 留痕之外改了(对话里不留痕地改了): 撤不了
+    row["muted_until"] = FAR
+    db.rows["rule_edits"].append(_mute_edit(10, R_B_DIR))
+    _set_rule(db, R_B_DIR, muted_until="2027-01-01T00:00:00+00:00")
+    assert _post(http, token, op="undo", edit_id="10").headers["location"].endswith("?r=outside_log")
+    assert _post(http, token, op="undo", edit_id="77").headers["location"].endswith("?r=not_found")
+
+
+def test_every_new_result_code_shows_its_line_on_v4(http, db):
+    for code in ("undone", "changed_again", "outside_log", "already_undone", "moved", "unsupported"):
+        r = http.get(f"/v/{_v4()}?r={code}")
+        assert f'<p class="result" role="status">{viewpage.EDIT_RESULTS[code]}</p>' in r.text, code
+    assert viewpage.EDIT_RESULTS["undone"] == "撤销好了, 这条规则回到了那次改动之前的样子。"
+    assert viewpage.EDIT_RESULTS["changed_again"] == \
+        "撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。"
+    assert viewpage.EDIT_RESULTS["outside_log"] == ("撤销不了: 那次之后这条规则在别处被改过(比如在写作台的对话里)。"
+                                                    "要改, 直接在这条规则下面点停用或恢复。")
+    assert viewpage.EDIT_RESULTS["already_undone"] == "这一次已经撤销过了, 不用再点。"
+    assert viewpage.EDIT_RESULTS["moved"] == \
+        "撤销不了: 这条规则后来换了归属(比如从团队规则变成了个人规则)。要改, 在写作台的对话里说。"
+    assert viewpage.EDIT_RESULTS["unsupported"] == "这一次改动在页面上撤销不了。要改, 在写作台的对话里说。"
+
+
+# ── 20. 每把钥匙每小时 30 次: 撤销也算、也被挡 ────────────────────────────────────────────────────
+
+def test_undo_counts_toward_and_is_blocked_by_the_hourly_limit(http, db):
+    db.rows["rule_edits"] = _edits(30, by_key=_fp(KEY_B), minutes_ago=10)
+    r = _post(http, _v4(), op="undo", edit_id="1000")
+    assert r.headers["location"].endswith("?r=rate") and not _undo_calls(db)
+    reads = [c for c in db.calls if c["table"] == "rule_edits"]
+    assert len(reads) == 1 and reads[0]["cols"] == "id"
+    # 28 次 + 1 次停用(都在这一小时里)= 29: 撤销照做, 撤完正好 30, 再点停用就停
+    now = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    db.rows["rule_edits"] = ([dict(e, memory_id=_rid(98)) for e in _edits(28, by_key=_fp(KEY_B), minutes_ago=10)]
+                             + [_mute_edit(1, at=now)])
+    _set_rule(db, R_B, muted_until=LATER)
+    assert _post(http, _v4(), op="undo", edit_id="1").headers["location"].endswith("?r=undone")
+    r = _post(http, _v4(), op="mute", memory_id=R_B, seen_status="confirmed", seen_muted_until="")
+    assert r.headers["location"].endswith("?r=rate") and not _set_state_calls(db)
+
+
+# ── 21. 撤销之后补编: 只在撤完这条变成生效的时候 ─────────────────────────────────────────────────
+
+def test_undo_kicks_a_compile_only_when_it_makes_the_rule_live(db, env, monkeypatch):
+    kicks = env
+    service = object()
+    monkeypatch.setattr(core, "sb", lambda: service)
+
+    def undo(edit, rid, **now):
+        db.rows["rule_edits"] = [edit]
+        _set_rule(db, rid, **now)
+        kicks.clear()
+        assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo",
+                                    edit_id=edit["id"]) == "undone"
+        return list(kicks)
+
+    # 撤一次停用: 回到没停着、生效 → 补编(同恢复)
+    ((a, k),) = undo(_mute_edit(1), R_B, muted_until=LATER)
+    assert a == (service, PROJ) and a[0] is not db
+    assert k == {"reason": "rules_page", "bypass_cooldown": True, "user_id": WRITER_B, "team_id": TEAM}
+    # 撤一次恢复: 又停上了 → 不补
+    assert undo(_edit(1, R_B_MUTED, before={"muted_until": FAR}, after={"muted_until": None}),
+                R_B_MUTED, muted_until=None) == []
+    # 撤一次降回试用: 回到生效 → 补
+    assert len(undo(_edit(1, R_B_TRIAL, before={"status": "confirmed"}, after={"status": "candidate"}),
+                    R_B_TRIAL, status="candidate")) == 1
+    # 撤一次改成生效: 回到试用 → 不补
+    assert undo(_edit(1, R_B_TRIAL, before={"status": "candidate"}, after={"status": "confirmed"}),
+                R_B_TRIAL, status="confirmed") == []
+    # 撤一次改停用日子: 撤完还停着 → 不补
+    assert undo(_edit(1, R_B_MUTED, before={"muted_until": FAR}, after={"muted_until": LATER}),
+                R_B_MUTED, muted_until=LATER) == []
+
+
+def test_undo_does_not_kick_when_the_rule_was_already_live(db, env, monkeypatch):
+    monkeypatch.setattr(core, "sb", lambda: object())
+    live = {"status": "confirmed", "muted_until": None}
+    db.rpc_impl["deskcore_rule_undo"] = lambda a: [{"edit_id": 5, "before": live, "after": live}]
+    assert core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo", edit_id=1) == "undone"
+    assert not env
+
+
+def test_a_failing_compile_kick_after_undo_does_not_change_the_result(db, monkeypatch, caplog):
+    monkeypatch.setattr(core, "sb", lambda: object())
+
+    def boom(*_a, **_k):
+        raise RuntimeError("合成的补编报错原文")
+    monkeypatch.setattr(core, "_kick_rule_compile", boom)
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    _set_rule(db, R_B, muted_until=LATER)
+    with caplog.at_level(logging.DEBUG):
+        got = core.rules_page_edit(db, PROJ, viewer_user_id=WRITER_B, editor=_editor(), op="undo", edit_id=1)
+    assert got == "undone"
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "合成的补编报错原文" not in logged and "compile kick failed: RuntimeError" in logged
+
+
+# ── 22. doctor: 027 那一段多探一次 8 参的 deskcore_rule_undo ─────────────────────────────────────
+
+_027_UNDO = "deskcore_rule_undo(8 参, 含 _team_id / _team_rule_admin; via 为空的探测, 不写行)"
+
+
+def test_doctor_probes_the_8_arg_rule_undo_with_null_named_args():
+    from tests.test_migration_doctor import _ALL_RPCS, _TABLES, _rule_fn_guard, _states
+    sb = FakeClient(rows=_TABLES, rpc_impl=_ALL_RPCS)
+    report = core.migration_state(sb)
+    row = next(c for c in report["checks"] if c["probe"] == _027_UNDO)
+    assert row["state"] == "applied" and row["migration"] == core.MIGRATION_WRITER_LAYERS
+    assert row["impact"] == core.RULE_EDITS_IMPACT
+    eight = [a for n, a in sb.rpc_calls if n == "deskcore_rule_undo" and "_team_rule_admin" in a]
+    assert len(eight) == 1 and list(eight[0]) == list(store.RULE_UNDO_ARGS)
+    assert all(v is None for v in eight[0].values())
+    assert report["ok"] is True
+
+    def only_025(args):         # 只跑过 025 的库: PostgREST 找不到带 _team_id 的签名
+        if "_team_id" in args or "_team_rule_admin" in args:
+            raise RuntimeError("PGRST202 Could not find the function autowriter.deskcore_rule_undo(_team_id)")
+        return _rule_fn_guard(args)
+    rep = core.migration_state(FakeClient(rows=_TABLES, rpc_impl={**_ALL_RPCS, "deskcore_rule_undo": only_025}))
+    st = _states(rep)
+    assert st[_027_UNDO] == "missing" and st["deskcore_rule_undo(via 为空的探测, 不写行)"] == "applied"
+    assert rep["missing"] == [core.MIGRATION_WRITER_LAYERS] and rep["errors"] == []
+
+    def other(args):            # 过了第一句、或者别的报错: error, 不是 applied
+        raise _PgError("42501", "permission denied")
+    rep = core.migration_state(FakeClient(rows=_TABLES, rpc_impl={**_ALL_RPCS, "deskcore_rule_undo": other}))
+    assert _states(rep)[_027_UNDO] == "error"
+    assert "撤销" in core.RULE_EDITS_IMPACT and "这次没读到" in core.RULE_EDITS_IMPACT
+
+
+# ── 23. 页面上那一块 ─────────────────────────────────────────────────────────────────────────────
+
+def test_the_recent_block_sits_after_soft_rules_and_its_forms_are_inert(http, db):
+    db.rows["rule_edits"] = [_mute_edit(1)]
+    _set_rule(db, R_B, muted_until=LATER)
+    page = http.get(f"/v/{_v4()}").text
+    assert page.index("<h2>软规则") < page.index("<h2>最近改过的</h2>") < page.index("<h2>交付稿的话题</h2>")
+    assert viewpage.RECENT_HINT in page
+    (form,) = _undo_forms(page)
+    assert form["_attrs"] == {"method": "post", "class": "act"}, "没有 action, 交回这一页"
+    assert [(i["type"], i["name"]) for i in form["_inputs"]] == [("hidden", "op"), ("hidden", "edit_id")]
+    assert {i["name"] for i in form["_inputs"]} == UNDO_FIELDS and form["edit_id"] == "1"
+    assert '<button type="submit">撤销</button>' in page
+    assert ".log .act{" in page, "按钮跟在那一行后面"
+    doc = _Doc(page)
+    assert not doc.named("script") and not doc.named("a") and not doc.named("img")
+    # 页脚照旧
+    assert viewpage.EDIT_FOOT in page
+
+
+def test_names_and_rule_heads_in_the_list_are_escaped(http, db):
+    _set_rule(db, R_B, content=EVIL[1] + " 后面的字")
+    db.rows["rule_edits"] = [_mute_edit(1, by=EVIL[0]), _mute_edit(2, R_B_DIR, by=EVIL[2])]
+    page = http.get(f"/v/{_v4()}").text
+    for e in EVIL[:3]:
+        assert e not in page, e
+    doc = _Doc(page)
+    assert not doc.named("script") and not doc.named("a") and not doc.named("img")
+    items = [t for tag, t in doc.text if tag == "li"]
+    assert any(EVIL[0] in t and EVIL[1][:30] in t for t in items), items
+    out = viewpage._recent_block({"unread": False, "rows": [_row(by=EVIL[3], head=EVIL[2], mid8=EVIL[0],
+                                                                  edit_id=3, can_undo=True)]})
+    assert EVIL[2] not in out and EVIL[0] not in out and "' onfocus='z" not in out
+    out = viewpage._recent_block({"unread": False, "rows": [_row(edit_id="1\"><script>", can_undo=True),
+                                                            _row(edit_id=True, can_undo=True)]})
+    assert "<form" not in out, "编号不是正整数的不出按钮"
+
+
+def test_every_new_writer_facing_string_passes_the_wording_checks():
+    new = ([viewpage.EDIT_RESULTS[k] for k in ("muted", "unmuted", "undone", "changed_again", "outside_log",
+                                                "already_undone", "moved", "unsupported")]
+           + [viewpage.RECENT_TITLE, viewpage.RECENT_HINT, viewpage.RECENT_UNREAD, viewpage.RECENT_EMPTY,
+              viewpage.RECENT_UNDO_LABEL, viewpage.RECENT_UNDO_PREFIX, core.RULE_EDITS_IMPACT]
+           + list(viewpage.RECENT_VIA.values()) + list(viewpage.RECENT_WHAT.values())
+           + list(viewpage.RECENT_WHAT_NO_DAY.values()))
+    for t in new:
+        assert not [f for f in FORBIDDEN if f in t], t
+        assert not re.search(r"(?<!其)[他她]", t), t
+        assert not [f for f in ("SQL", "RPC", "rule_edits", "PT409", "DESKCORE_", "HINT", "edit_id") if f in t], t
+
+
+def test_the_whole_v4_page_with_a_list_passes_the_forbidden_list(http, db):
+    db.rows["rule_edits"] = [_mute_edit(1), _edit(2, R_B_DIR, before={"status": "candidate"}, after={"status": "confirmed"},
+                                                 via="chat"), _mute_edit(3, R_B_MUTED, undoes=1)]
+    for code in viewpage.EDIT_RESULTS:
+        r = http.get(f"/v/{_v4()}?r={code}")
+        words = "\n".join(text for tag, text in _Doc(r.text).text if tag not in ("style", "script", "title"))
+        assert not [f for f in FORBIDDEN if f in words], code
+
+
+# ── 24. 日志 ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_undo_logs_one_line_without_the_edit_id_names_or_ids(http, db, caplog):
+    db.rows["rule_edits"] = [_mute_edit(4321)]
+    _set_rule(db, R_B, muted_until=LATER)
+    token = _v4()
+    with caplog.at_level(logging.DEBUG):
+        http.get(f"/v/{token}")
+        _post(http, token, op="undo", edit_id="4321")
+        _post(http, token, op="undo", edit_id="4321")              # 撤过了
+        _post(http, token, op="undo", edit_id="0")                 # 表单不对
+    logged = "\n".join(rec.getMessage() for rec in caplog.records if rec.name != "httpx")
+    assert f"rules page edit: project={PROJ[:8]} op=undo result=undone" in logged
+    assert f"rules page edit: project={PROJ[:8]} op=undo result=already_undone (_PgError code=PT409)" in logged
+    for secret in ("4321", token, PROJ, R_B, WRITER_B, TEAM, NAME_B, _fp(KEY_B), "写手乙的个人规则"):
+        assert secret not in logged, secret
