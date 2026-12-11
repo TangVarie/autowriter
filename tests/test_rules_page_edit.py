@@ -1582,7 +1582,7 @@ def test_every_new_result_code_shows_its_line_on_v4(http, db):
     assert viewpage.EDIT_RESULTS["undone"] == "撤销好了, 这条规则回到了那次改动之前的样子。"
     assert viewpage.EDIT_RESULTS["changed_again"] == \
         "撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。"
-    assert viewpage.EDIT_RESULTS["outside_log"] == ("撤销不了: 那次之后这条规则在别处被改过(比如在写作台的对话里)。"
+    assert viewpage.EDIT_RESULTS["outside_log"] == ("撤销不了: 那次之后这条规则被改过, 那次改动没记在这里。"
                                                     "要改, 直接在这条规则下面点停用或恢复。")
     assert viewpage.EDIT_RESULTS["already_undone"] == "这一次已经撤销过了, 不用再点。"
     assert viewpage.EDIT_RESULTS["moved"] == \

@@ -1792,7 +1792,9 @@ def reembed_my_rules(batch: int = 50, _user_id: str | None = None,
 def set_rule_state(memory_id: str, action: str, days: int = 90,
                    direction: str = "", _user_id: str | None = None,
                    _team_id: str | None = None,
-                   _team_rule_admin: bool | None = None) -> dict:
+                   _team_rule_admin: bool | None = None,
+                   _caller_name: str | None = None,
+                   _caller_key_fp: str | None = None) -> dict:
     """改一条规则的档位 —— 停用 / 恢复 / 升降档 / 设方向。**不改内容**。
 
     memory_id 从 my_rules 的返回里拿。
@@ -1815,11 +1817,14 @@ def set_rule_state(memory_id: str, action: str, days: int = 90,
     _require_caller(_user_id, "set_rule_state", "拒绝改动规则")
     # 故意不包 _safe: 写。静默失败 = 用户以为关掉了的规则还在每一份简报里,
     # 或者以为留下的规则其实没生效 —— 两个方向都是无声的。
+    # 2026-12-11(docs/deskcore.md §3.52): 改动走 027 留痕(via='chat'), 留痕里的名字和钥匙指纹是 app 注入的
+    # _caller_name / _caller_key_fp(调用方自己传的一律被 app 摘掉), 不进工具说明、不出现在入参里。
     with _core_value_errors_as_input():
         return core.set_rule_state(core.sb(), memory_id, action,
                                    user_id=_user_id, team_id=_team_id,
                                    team_rule_admin=_team_rule_admin,
-                                   days=days, direction=direction)
+                                   days=days, direction=direction,
+                                   by_name=_caller_name, by_key=_caller_key_fp)
 
 
 def set_comment_mix(project_id: str, mix: dict, _user_id: str | None = None,
