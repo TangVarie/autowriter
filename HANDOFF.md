@@ -6,12 +6,14 @@
 ## 线上跑着什么
 
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
-- **12-08 新上的**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、迁移 026（读 TV 当前策略版本，只读摘要），两份都已在生产跑过；项目背景卡（`project_context`，**暗着**，等 D-193 试做，另一个会话跟）；W-62 ②③（北京日的留出、读者评论数、曝光版本）。
+- **12-08 新上的**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、迁移 026（读 TV 当前策略版本，只读摘要），两份都已在生产跑过；项目背景卡（`project_context`，**暗着**：12-11 起资料由运营面板上传（TangVarie/autowriter#211），owner 看过首批卡再开 `DESKCORE_CONTEXT_CARD=1`，TV D-193、D-213）；W-62 ②③（北京日的留出、读者评论数、曝光版本）。
 - 写手端：WorkBuddy 或 DSH 桌面插件，协议改动要写手重导 skill 的只有值得每人重装一次才做。
 
-## 手上做到一半的（2026-12-10）
+## 12-10～12-11 做完的（都已合、已上线）
 
-**规定页 5 条自查疑点**（TangVarie/autowriter#201 12-09 合了以后留下的；本 PR 修）：每条都用真的 `check_rules` 跑一遍再看页面（假 Jev 照 `write=true` 落账本），测试在 `tests/test_rules_page_use.py` 的 `test_doubt1`～`test_doubt5`。
+这一阶段 12-14 收口（TV D-213），写作台 12-14 以后只修补。下面几段原来是「手上做到一半的」，12-13 核过都合了，改成各自的 PR 号；还开着的只有两样：`DESKCORE_CONTEXT_CARD` 等 owner 看过首批卡再开；CLI `context-submit` 那一处（见「运营面板传文件」那一段末尾）。
+
+**规定页 5 条自查疑点**（TangVarie/autowriter#201 12-09 合了以后留下的；TangVarie/autowriter#205 修，12-10 合）：每条都用真的 `check_rules` 跑一遍再看页面（假 Jev 照 `write=true` 落账本），测试在 `tests/test_rules_page_use.py` 的 `test_doubt1`～`test_doubt5`。
 
 1. ~~某条规则的题这一版没判回来时，页面跳过这一版~~：**成立，修了**。一版算不算「判完了」看落这条答案的那一次或更晚发的所有题（哪条规则的都算；更早那几次的旧题不算，Codex 提的），判完了、只是这条的题没判出来的算查了、不算守住。
 2. ~~`check_rules` 超时没判完的版本，Jev 补完写进账本后页面照算守住~~：**情况属实，工程定成照账本数，不改**（owner 12-10 让工程接着修这 5 条；要改口径再说）。那一篇 Jev 确实判完了，后台补查也当它查过了、不会再查；不照账本数，这一版不算，「查了几篇」又少数。`check_rules` 那一次说「没判完」只是那一次没等到。docs §3.46 写明了。
@@ -21,21 +23,21 @@
 
 复核时另看到一条以前就有的、没改：处方药项目在 `tv_project_map` 里有行、Jev 不放行的，页面当它接上了（docs §3.46「没做到的」里记着）。
 
-**规定页上直接停用 / 恢复**（W-73 / W-76 PR 2 第一步，本地分支 `awpage-edit`，`docs/deskcore.md` §3.50）：`my_rules` 拿到调用者的钥匙指纹时发 v4 链接，页面上写手能改的本项目规则有「停用 90 天」/「恢复」两个按钮，`POST /v/{令牌}` 只走 027 的 `deskcore_rule_set_state`，每次打开、每次点都查现在的 `DESKCORE_KEYS`；不用跑 SQL，开关 `DESKCORE_RULES_PAGE_EDIT`（可选，默认开）。第二步见下一段。
+**规定页上直接停用 / 恢复**（W-73 / W-76 PR 2 第一步，TangVarie/autowriter#206，12-11 合，`docs/deskcore.md` §3.50）：`my_rules` 拿到调用者的钥匙指纹时发 v4 链接，页面上写手能改的本项目规则有「停用 90 天」/「恢复」两个按钮，`POST /v/{令牌}` 只走 027 的 `deskcore_rule_set_state`，每次打开、每次点都查现在的 `DESKCORE_KEYS`；不用跑 SQL，开关 `DESKCORE_RULES_PAGE_EDIT`（可选，默认开）。第二步见下一段。
 
-**规定页上的「最近改过的」和撤销**（W-73 / W-76 PR 2 第二步，本地分支 `awpage-undo`，在第一步之上，`docs/deskcore.md` §3.51）：**做完了**。v4 页面在软规则后面多一块「最近改过的」：这个人在这一页看得到的规则最近 20 次改动（读 `rule_edits` 只取 JSON 路径上的几个状态字段，不取整列 `before` / `after`；读挂了页面照出，写「这次没读到」），每一次档位改动能撤销一次，`POST` 的 `op=undo` 只走 027 的 `deskcore_rule_undo`（8 个具名参数，名字、钥匙、团队、管理员标记照旧从现在的钥匙记录拿），撤销也算每把钥匙每小时 30 次；`doctor` 的 027 那一段多探一次 8 参的 `deskcore_rule_undo`。不用跑 SQL，同一个开关把清单和撤销一起关。接下来：① 改字 / 删除等负责人三个回答——删除是停掉、能找回，还是真删，能不能撤回；改字放不放到页面上；不是团队规则管理员的写手能不能只对自己停用一条团队规则；~~② 对话里的改动也走这个 RPC（`_via='chat'`），这样对话里改的也留痕、也出现在「最近改过的」里（现在那一块的提示写着对话里改的还不记在这里）~~——做完了，见下一段。
+**规定页上的「最近改过的」和撤销**（W-73 / W-76 PR 2 第二步，TangVarie/autowriter#207，12-11 合，`docs/deskcore.md` §3.51）：**做完了**。v4 页面在软规则后面多一块「最近改过的」：这个人在这一页看得到的规则最近 20 次改动（读 `rule_edits` 只取 JSON 路径上的几个状态字段，不取整列 `before` / `after`；读挂了页面照出，写「这次没读到」），每一次档位改动能撤销一次，`POST` 的 `op=undo` 只走 027 的 `deskcore_rule_undo`（8 个具名参数，名字、钥匙、团队、管理员标记照旧从现在的钥匙记录拿），撤销也算每把钥匙每小时 30 次；`doctor` 的 027 那一段多探一次 8 参的 `deskcore_rule_undo`。不用跑 SQL，同一个开关把清单和撤销一起关。接下来：① 改字 / 删除等负责人三个回答（owner 12-11：12-14 以后再说，这一阶段不做，TV D-213）——删除是停掉、能找回，还是真删，能不能撤回；改字放不放到页面上；不是团队规则管理员的写手能不能只对自己停用一条团队规则；~~② 对话里的改动也走这个 RPC（`_via='chat'`），这样对话里改的也留痕、也出现在「最近改过的」里（现在那一块的提示写着对话里改的还不记在这里）~~——做完了，见下一段。
 
-**对话里改档位也留痕**（W-73 / W-76 PR 2 第三步，本地分支 `awchat-log`，在第二步之上，`docs/deskcore.md` §3.52）：**做完了**。对话里的 `set_rule_state` 过了原来那几道检查之后只走 027 的 `deskcore_rule_set_state`（10 个具名参数，`_via='chat'`、`_expect` 为空，名字和钥匙指纹是服务端注入的 `_caller_name` / `_caller_key_fp`），真改了就在 `rule_edits` 里记一行，规定页「最近改过的」里也列出来；库里拒了按错误码换成三句固定的话（PT404 / 42501 / 22023），别的原样上抛；只有没跑 027 时退回原来的直写（日志一行警告）。工具说明、MCP 入参、`protocol_version` 都没变，写手不用重导 skill；不用跑 SQL。规定页每把钥匙每小时 30 次只数页面上的（`via='page'`），「最近改过的」那一块的提示改成页面上点的和对话里改的都在。还没留痕的：~~`record_rule` 新记 / 合并的规则~~（做完了，见下一段）和改字，等上面 ① 的三个回答。
+**对话里改档位也留痕**（W-73 / W-76 PR 2 第三步，TangVarie/autowriter#208，12-11 合，`docs/deskcore.md` §3.52）：**做完了**。对话里的 `set_rule_state` 过了原来那几道检查之后只走 027 的 `deskcore_rule_set_state`（10 个具名参数，`_via='chat'`、`_expect` 为空，名字和钥匙指纹是服务端注入的 `_caller_name` / `_caller_key_fp`），真改了就在 `rule_edits` 里记一行，规定页「最近改过的」里也列出来；库里拒了按错误码换成三句固定的话（PT404 / 42501 / 22023），别的原样上抛；只有没跑 027 时退回原来的直写（日志一行警告）。工具说明、MCP 入参、`protocol_version` 都没变，写手不用重导 skill；不用跑 SQL。规定页每把钥匙每小时 30 次只数页面上的（`via='page'`），「最近改过的」那一块的提示改成页面上点的和对话里改的都在。还没留痕的：~~`record_rule` 新记 / 合并的规则~~（做完了，见下一段）和改字，等上面 ① 的三个回答。
 
-**`record_rule` 新记 / 合并也留痕**（W-73 / W-76 PR 2 第四步，本地分支 `awrecord-log`，在第三步之上，`docs/deskcore.md` §3.53）：**做完了**。按 025 文件头的约定不另建函数：`upsert_memory` 一回来、方向和 check 那两次写之前，写作台直接往 `rule_edits` 插一行（`frequency` 是 1 记 `create`、别的记 `merge`，`before` 为空，`after` 是回来的那一行去掉向量，`via='chat'`，名字和钥匙指纹同第三步）；插不进只记一行警告、规则照存、回包一字不变。工具说明、MCP 入参、`protocol_version` 都没变；不用跑 SQL。接受 025 写明的那种误拒（这一行不拿行锁，中间插进一次页面改动时撤那次改动会被拒成 `changed_again`，窗口一个请求来回）。
+**`record_rule` 新记 / 合并也留痕**（W-73 / W-76 PR 2 第四步，TangVarie/autowriter#209，12-11 合，`docs/deskcore.md` §3.53）：**做完了**。按 025 文件头的约定不另建函数：`upsert_memory` 一回来、方向和 check 那两次写之前，写作台直接往 `rule_edits` 插一行（`frequency` 是 1 记 `create`、别的记 `merge`，`before` 为空，`after` 是回来的那一行去掉向量，`via='chat'`，名字和钥匙指纹同第三步）；插不进只记一行警告、规则照存、回包一字不变。工具说明、MCP 入参、`protocol_version` 都没变；不用跑 SQL。接受 025 写明的那种误拒（这一行不拿行锁，中间插进一次页面改动时撤那次改动会被拒成 `changed_again`，窗口一个请求来回）。
 
-**规定页顶上「这个项目多久没更新」**（飞轮第 5 步，TV D-212；本地分支 `aw-rules-staleness`，`docs/deskcore.md` §3.54）：**做完了**。页头下面一行：团队规则最后新记约哪天（超过 30 天标黄）、共享基线有没有、背景卡有没有（只算 `ready` 的）、本周方向「还没接上」。只读，读不到就写「这次没读到」，页面照常出；不动 MCP 工具、文档串、协议版本和写稿路径。
+**规定页顶上「这个项目多久没更新」**（飞轮第 5 步，TV D-212；TangVarie/autowriter#210，12-11 合，`docs/deskcore.md` §3.54）：**做完了**。页头下面一行：团队规则最后新记约哪天（超过 30 天标黄）、共享基线有没有、背景卡有没有（只算 `ready` 的）、本周方向「还没接上」。只读，读不到就写「这次没读到」，页面照常出；不动 MCP 工具、文档串、协议版本和写稿路径。
 
-**运营面板传文件 → 背景卡资料；评论工具带卡**（owner 12-11；本 PR，`docs/deskcore.md` §3.55，runbook §1.20 末尾「运营面板接写作台」）：**做完了，暗着**。新路由 `POST` / `GET /ops/context` 只给监控服务的运营面板用（`DESKCORE_OPS_TOKEN` 没设就 404）：抽字（md / txt / docx / pdf；pdf 用新钉的 `pypdf==7.3.1`，只在 `deskcore/requirements.txt`），按代号存进近 30 天在写的项目的背景卡资料（`source=ops`，一个项目一次上传 = 一版 = 一次整理）；`comments_for` 回包多 `project_card`（卡上的方向和红线，同 `DESKCORE_CONTEXT_CARD` 一个开关）。不用跑 SQL；工具说明多一行，协议版本没动，写手不用重导 skill。上线要写作台设 `DESKCORE_OPS_TOKEN`、监控服务设同一串 `OPS_DESK_TOKEN`，再照 runbook 的顺序开。一份文件切出的几段一次写进同一版（`store.insert_context_batch`，Codex 复审的 P1）；**还没改的**：CLI `context-submit` 仍一段一段调 `insert_context_part`，同一份里和上一版一字不差的段可能被同一份后几段挤掉，下次用到时改走 `insert_context_batch`。
+**运营面板传文件 → 背景卡资料；评论工具带卡**（owner 12-11；TangVarie/autowriter#211，12-11 合，`docs/deskcore.md` §3.55，runbook §1.20 末尾「运营面板接写作台」）：**做完了，暗着**。新路由 `POST` / `GET /ops/context` 只给监控服务的运营面板用（`DESKCORE_OPS_TOKEN` 没设就 404）：抽字（md / txt / docx / pdf；pdf 用新钉的 `pypdf==7.3.1`，只在 `deskcore/requirements.txt`），按代号存进近 30 天在写的项目的背景卡资料（`source=ops`，一个项目一次上传 = 一版 = 一次整理）；`comments_for` 回包多 `project_card`（卡上的方向和红线，同 `DESKCORE_CONTEXT_CARD` 一个开关）。不用跑 SQL；工具说明多一行，协议版本没动，写手不用重导 skill。上线要写作台设 `DESKCORE_OPS_TOKEN`、监控服务设同一串 `OPS_DESK_TOKEN`，再照 runbook 的顺序开（12-11 两边都设好了，值不进仓）。一份文件切出的几段一次写进同一版（`store.insert_context_batch`，Codex 复审的 P1）；**还没改的**：CLI `context-submit` 仍一段一段调 `insert_context_part`，同一份里和上一版一字不差的段可能被同一份后几段挤掉，下次用到时改走 `insert_context_batch`。
 
-**运营面板选写作台代号 + 只抽字**（owner 12-11 自测：面板把自己的项目名当代号发过来，一律 400；`docs/deskcore.md` §3.55）：**做完了，同一把钥匙**。`GET /ops/codes` 回写作台认得的代号（`tv_project_map` 第一个 `_` 前面那段），每个代号下是在写的项目名和不在写的个数，面板拿来给每个项目建议、挑「写作台代号」；`POST /ops/extract` 收一个文件只回抽出来的字（前 4 万字，不碰库、不存），给面板的 AI 起草节点和指标。不用跑 SQL、不加变量，写手不用重导 skill。
+**运营面板选写作台代号 + 只抽字**（owner 12-11 自测：面板把自己的项目名当代号发过来，一律 400；TangVarie/autowriter#212，12-11 合；`docs/deskcore.md` §3.55）：**做完了，同一把钥匙**。`GET /ops/codes` 回写作台认得的代号（`tv_project_map` 第一个 `_` 前面那段），每个代号下是在写的项目名和不在写的个数，面板拿来给每个项目建议、挑「写作台代号」；`POST /ops/extract` 收一个文件只回抽出来的字（前 4 万字，不碰库、不存），给面板的 AI 起草节点和指标。不用跑 SQL、不加变量，写手不用重导 skill。
 
-**TangVarie/autowriter#197**（另一个会话）：tv-sync 复查 TV 改指向之前生成的写作台链接，默认 dry，15:00 UTC 以后合。
+**TangVarie/autowriter#197**（另一个会话）：tv-sync 复查 TV 改指向之前生成的写作台链接，默认 dry，12-10 16:43 UTC 合了。
 
 ## 怎么测、怎么合
 
