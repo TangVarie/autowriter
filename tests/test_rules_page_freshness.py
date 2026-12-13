@@ -4,10 +4,13 @@
   1. 读库那一步(core.rules_page_data 的 ``freshness``): 团队规则最后新记取本项目、团队层、现在在用(生效中 / 方向不符)的
      规则里最晚的 created_at, 按北京日期(个人规则、所有项目通用的、试用的、停着的不算); 合并同一条规则不挪日子; 一条
      都没有是 None; 几天前按北京日算; 共享基线看项目行上的 calibration_notes(那一列不在就不给这一项); 背景卡看有没有一版
-     ready(退掉的、攒着的、失败的不算), 读挂了 / 表没建 / 慢了 / 截止过了是 None, 日志里没有报错原文; 本周方向写死
-     「还没接上」; 整个算挂了是 ``{"error": True}``, 页面照出; 只读不写;
+     ready(退掉的、攒着的、失败的不算), 读挂了 / 表没建 / 慢了 / 截止过了是 None, 日志里没有报错原文; 整个算挂了是
+     ``{"error": True}``, 页面照出; 只读不写;
   2. 页面: 一行在页头下面、别的块前面, 读法同例句; 过了 30 天那一段标黄(30 天整不标); 没有规则写「还没有」; 读挂了写
      「这次没读到」; 不带 ``freshness`` 的页面数据不出这一行、不加样式; 字都转义; 新字过 FORBIDDEN;
+  2a. 2026-12-13(WD-4): 本周方向原来写死「还没接上」, 现在只在这一页的团队规则里有一条在用的、以「评论区：本周方向」开头
+     的规则时写「本周方向：见团队规则里「评论区：本周方向」那条」, 没有就不出这一段(不另读库); 背景卡进简报的开关关着时那一段写「背景卡：还没给写手
+     打开」, 不写「有」, 开着照旧有 / 没有; 「共享基线」改叫「项目底稿（共享基线）」; 页面上哪里都没有「还没接上」;
   3. 别处一个字没动: 工具说明、MCP 入参、``protocol_version``, my_rules 的回包不多键;
   4. 路由: 页面照常 200 带这一行, 整个算挂了也 200、别的照出。
 所有文本都是合成的。
@@ -42,6 +45,7 @@ SECRET_DETAIL = "合成规则第九条的原文不该进日志"
 def _setup(monkeypatch):
     monkeypatch.setattr(core, "_utcnow", lambda: NOW)
     monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
+    monkeypatch.delenv(core.CONTEXT_CARD_ENV, raising=False)         # 背景卡进简报的开关: 默认关, 不受机器上的环境变量影响
 
 
 def _rule(i: int, created_at: str, **kw) -> dict:
@@ -95,7 +99,8 @@ def test_the_latest_active_team_rule_of_this_project_sets_the_date():
     for viewer in (None, ME):                                                   # v2(只看团队)和带写手的页面一样
         got = _fresh(db, viewer_user_id=viewer)
         assert got == {"team_rule_last_added": "2026-09-07", "days_since": 95, "has_shared_baseline": True,
-                       "has_background_card": False, "weekly_direction": "还没接上"}, viewer
+                       "has_background_card": False, "card_in_brief": False}, viewer
+        assert "weekly_direction" not in got, "团队规则里没有「评论区：本周方向」那条: 不给这一项(12-13 前写死「还没接上」)"
 
 
 def test_a_rule_for_the_other_direction_still_counts_and_an_expired_mute_counts_again():
@@ -142,7 +147,7 @@ def test_the_shared_baseline_is_the_projects_calibration_notes():
     db.rows["projects"][0].pop("calibration_notes")
     got = _fresh(db)
     assert "has_shared_baseline" not in got, "项目行上没有这一列就不给, 不编一个"
-    assert "共享基线" not in _line(_html(db))
+    assert "共享基线" not in _line(_html(db)) and "项目底稿" not in _line(_html(db))
 
 
 def test_the_background_card_counts_only_a_ready_version():
@@ -174,6 +179,7 @@ def _raise(message: str, code: str | None = None):
     (f"connection reset while reading {SECRET_DETAIL}", None, "读失败"),
 ])
 def test_a_failed_card_read_is_none_and_the_log_has_no_detail(monkeypatch, caplog, message, code, why):
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")                  # 开关开着才写有 / 没有 / 这次没读到(WD-4)
     monkeypatch.setattr(store, "context_ready_exists", _raise(message, code))
     db = _db([_rule(1, "2026-09-06T17:30:00+00:00")])
     with caplog.at_level(logging.WARNING):
@@ -248,8 +254,9 @@ def test_the_page_still_only_reads():
 
 def test_the_line_reads_like_the_example_and_sits_right_under_the_header():
     out = _html(_db([_rule(1, "2026-09-06T17:30:00+00:00")]))
-    assert _line(out) == "团队规则最后新记：约 09-07（95 天前） · 共享基线：有 · 背景卡：没有 · 本周方向：还没接上"
+    assert _line(out) == "团队规则最后新记：约 09-07（95 天前） · 项目底稿（共享基线）：有 · 背景卡：还没给写手打开"
     assert _stale(out) == ["团队规则最后新记：约 09-07（95 天前）"], "过了 30 天那一段标黄, 别的不标"
+    assert "还没接上" not in out
     assert out.index("</header>") < out.index("<p class=\"fresh\">") < out.index("<section"), "页头下面、别的块前面"
     css = out.split("<style", 1)[1].split("</style>", 1)[0]
     assert ".fresh .stale{" in css and "--warn-bg" in css and "--warn:" in css
@@ -263,7 +270,7 @@ def test_thirty_days_is_not_yellow_and_thirty_one_is():
 
 def test_no_rules_says_so_and_nothing_is_yellow():
     out = _html(_db(calibration_notes=""))
-    assert _line(out) == "团队规则最后新记：还没有 · 共享基线：没有 · 背景卡：没有 · 本周方向：还没接上"
+    assert _line(out) == "团队规则最后新记：还没有 · 项目底稿（共享基线）：没有 · 背景卡：还没给写手打开"
     assert _stale(out) == []
 
 
@@ -281,7 +288,13 @@ def test_the_line_from_page_data_alone():
     assert line(team_rule_last_added="不是日期", days_since=3)[0].startswith("团队规则最后新记：这次没读到")
     assert line(error=True) == (viewpage.FRESH_ERROR, [])
     assert line(has_background_card=["怪值"], has_shared_baseline="怪值")[0] == (
-        "团队规则最后新记：还没有 · 共享基线：这次没读到 · 背景卡：这次没读到")
+        "团队规则最后新记：还没有 · 项目底稿（共享基线）：这次没读到 · 背景卡：这次没读到")
+    # 开关(WD-4): 明说关着(False)才写「还没给写手打开」, 卡有没有、读没读到都一样; 开着、没有这一项、怪值照旧有 / 没有
+    for card in (True, False, None):
+        assert line(has_background_card=card, card_in_brief=False)[0] == "团队规则最后新记：还没有 · 背景卡：还没给写手打开"
+    assert line(has_background_card=True, card_in_brief=True)[0] == "团队规则最后新记：还没有 · 背景卡：有"
+    assert line(has_background_card=False, card_in_brief=True)[0] == "团队规则最后新记：还没有 · 背景卡：没有"
+    assert line(has_background_card=True, card_in_brief="怪值")[0] == "团队规则最后新记：还没有 · 背景卡：有"
 
 
 def test_the_direction_text_is_escaped():
@@ -312,12 +325,81 @@ def test_the_v4_page_shows_the_line_too():
 
 def test_new_words_pass_the_forbidden_list():
     words = [viewpage.FRESH_LAST, viewpage.FRESH_NONE, viewpage.FRESH_TODAY, viewpage.FRESH_BASELINE,
-             viewpage.FRESH_CARD, viewpage.FRESH_DIRECTION, viewpage.FRESH_UNREAD, viewpage.FRESH_ERROR,
-             core.RULES_PAGE_WEEKLY_DIRECTION]
+             viewpage.FRESH_CARD, viewpage.FRESH_CARD_OFF, viewpage.FRESH_DIRECTION, viewpage.FRESH_UNREAD,
+             viewpage.FRESH_ERROR, core.RULES_PAGE_WEEKLY_DIRECTION, *core.RULES_PAGE_WEEKLY_RULE_HEADS]
     for t in words:
         assert not [f for f in FORBIDDEN if f in t], t
         assert not re.search(r"(?<!其)[他她]", t), t
         assert "期" not in t and not [f for f in ("SQL", "RPC", "project_context", "calibration") if f in t], t
+
+
+# ── 2a. 2026-12-13(WD-4): 本周方向、背景卡的开关 ───────────────────────────────────────────────────────
+
+WEEKLY = "评论区：本周方向：示例方向第一条, 评论多聊使用场景"
+READY = {"id": "cccccccc-0000-4000-8000-000000000001", "project_id": PROJ, "version": 2, "status": "ready"}
+
+
+def test_weekly_direction_points_to_the_team_rule_only_when_there_is_one():
+    plain = _db([_rule(1, "2026-09-06T17:30:00+00:00")])
+    assert "weekly_direction" not in _fresh(plain)
+    out = _html(plain)
+    assert "本周方向" not in _line(out) and "还没接上" not in out, "没有那条就不出这一段"
+    db = _db([_rule(1, "2026-09-06T17:30:00+00:00"), _rule(2, "2026-12-01T03:00:00+00:00", content=WEEKLY)])
+    for viewer in (None, ME):                                                   # v2(只看团队)和带写手的页面一样
+        assert _fresh(db, viewer_user_id=viewer)["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION, viewer
+        out = _html(db, viewer_user_id=viewer)
+        assert _line(out).endswith(" · 本周方向：" + core.RULES_PAGE_WEEKLY_DIRECTION) and "还没接上" not in out
+        assert WEEKLY in out, "那条规则就在这一页的团队规则里"
+    # 开头有空白的、半角冒号的、方向不符(还在用)的、所有项目通用的团队规则也认
+    for content, kw in ((" \n" + WEEKLY, {}), ("评论区:本周方向：示例方向第二条", {}), (WEEKLY, {"applicability": "流量向"}),
+                        (WEEKLY, {"scope": "global", "project_id": None})):
+        got = _fresh(_db([_rule(2, "2026-12-01T03:00:00+00:00", content=content, **kw)]))
+        assert got["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION, (content, kw)
+
+
+@pytest.mark.parametrize("kw", [
+    {"layer": "personal"},                                               # 个人规则不算
+    {"status": "candidate"},                                             # 试用的不算
+    {"muted_until": "2099-01-01T00:00:00+00:00"},                        # 停着的不算
+    {"content": "示例规则：评论区：本周方向不在开头的不算"},
+    {"content": "评论区：本周热点"},                                       # 开头不一样的不算
+    {"project_id": PROJ_ELSE},                                           # 别的项目的不算
+])
+def test_weekly_direction_is_left_out_for_rules_that_do_not_count(kw):
+    row = _rule(2, "2026-12-01T03:00:00+00:00", content=WEEKLY)
+    row.update(kw)
+    db = _db([row])
+    for viewer in (None, ME):
+        assert "weekly_direction" not in _fresh(db, viewer_user_id=viewer), (kw, viewer)
+        out = _html(db, viewer_user_id=viewer)
+        assert "本周方向" not in _line(out) and "还没接上" not in out
+
+
+def test_weekly_direction_needs_no_extra_read():
+    plain = _db([_rule(1, "2026-09-06T17:30:00+00:00"), _rule(2, "2026-12-01T03:00:00+00:00")])
+    weekly = _db([_rule(1, "2026-09-06T17:30:00+00:00"), _rule(2, "2026-12-01T03:00:00+00:00", content=WEEKLY)])
+    assert "weekly_direction" not in _fresh(plain) and _fresh(weekly)["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION
+    shape = lambda db: [(c["table"], c["op"]) for c in db.calls]          # noqa: E731
+    assert shape(plain) == shape(weekly) and {op for _t, op in shape(weekly)} == {"select"}, "用的是本来就读到的那份台账"
+
+
+def test_with_the_card_switch_off_the_card_part_says_it_is_not_open_to_writers_yet(monkeypatch):
+    assert core.context_card_on() is False
+    for contexts in ([READY], []):
+        db = _db([_rule(1, "2026-09-06T17:30:00+00:00")], contexts=contexts)
+        got = _fresh(db)
+        assert got["card_in_brief"] is False and got["has_background_card"] is bool(contexts), "卡照样读, 只是页面不写有"
+        line = _line(_html(db))
+        assert line.endswith(" · 背景卡：还没给写手打开"), line
+        assert "背景卡：有" not in line and "背景卡：没有" not in line
+    for off in ("0", "off", "false", "no"):                               # 开关怎么关都一样
+        monkeypatch.setenv(core.CONTEXT_CARD_ENV, off)
+        assert _line(_html(_db(contexts=[READY]))).endswith(" · 背景卡：还没给写手打开"), off
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
+    got = _fresh(_db(contexts=[READY]))
+    assert got["card_in_brief"] is True and got["has_background_card"] is True
+    assert _line(_html(_db(contexts=[READY]))).endswith(" · 背景卡：有")
+    assert _line(_html(_db())).endswith(" · 背景卡：没有")
 
 
 # ── 3. 别处一个字没动 ─────────────────────────────────────────────────────────────────────────────
@@ -390,6 +472,7 @@ def test_the_route_shows_the_line_and_a_total_failure_still_answers_200(monkeypa
     token = viewpage.make_rules_token(PROJ, int(time.time()) + 3600, viewpage.derive_key(secret))
     r = http.get(f"/v/{token}")
     assert r.status_code == 200 and _line(r.text).startswith("团队规则最后新记：约 09-07（95 天前）")
+    assert "背景卡：还没给写手打开" in _line(r.text) and "还没接上" not in r.text
     assert {c["op"] for c in db.calls} == {"select"}
     monkeypatch.setattr(core, "_rules_page_last_added", _raise("boom"))
     r = http.get(f"/v/{token}")

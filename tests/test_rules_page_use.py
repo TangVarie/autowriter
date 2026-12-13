@@ -19,10 +19,13 @@
   5. 所有项目通用的规则写「所有项目通用, 要改找负责人」; 「项目总要求」那一块改了名;
   6. 12-09 自查留下的五条疑点: 真跑 check_rules(假 Jev 照 write=true 落账本), 页面数的和 check_rules 自己数的对得上;
      疑点 2(check_rules 没等到回包、Jev 后来照样判完落了账本)页面照账本数, 同后台补查(当它查过了、不再查)。
+  7. 2026-12-13(WD-3) 先看到规则本身: 页头下面只有一句「每条下面写着: …」(天数跟着页面数据); 状态和「用没用上」的两段长
+     说明一字不少, 收进两块规则后面一个默认关着的 <details>(第一条规则总在它们前面); 两块规则的小字只留短的那半句。
 规则原文、题目、稿子、编号全是合成的。
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -936,3 +939,63 @@ def test_doubt5_a_broken_title_or_body_part_is_not_called_comments_only(monkeypa
     assert uses(client([R_COMMENT], compiles=[stored(R_COMMENT, _questions_result(
         R_COMMENT["id"], _sha(R_COMMENT), Q_COMMENT, Q_COMMENT_2))]))[R_COMMENT["content"]]["check"] == \
         {"none": "comments"}, "题全是问评论的、别的什么都没有的照旧是「只看评论或话题」"
+
+
+# ── 6. 先看到规则本身(2026-12-13, WD-3) ──────────────────────────────────────────────────────────────
+
+def _head_words(out: str) -> list[str]:
+    """页头(</header>)和第一块之间的字(「多久没更新」那一行另算, 不在里面)。"""
+    between = re.sub(r"<p class=\"fresh\">.*?</p>", "", out.split("</header>", 1)[1].split("<section", 1)[0], flags=re.S)
+    return [t for _tag, t in _Doc(between).text if t.strip()]
+
+
+def test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details():
+    """第一次用的写手打开页面先看到规则: 页头下面只有一句; 状态和「用没用上」的两段长说明一字不少, 都在两块规则后面一个
+    默认关着的「这些说法是什么意思」里; 硬约束 / 软规则的小字只留短的那半句。"""
+    db = client(_crowded())
+    pg = page(db)
+    out = viewpage.render_rules(pg, "n0nce")
+    assert _head_words(out) == ["每条下面写着：下一批会不会带上、近 30 天查了几篇、守住几篇。"]
+    use_hint = viewpage._e(viewpage.USE_HINT.format(cap=pg["use"]["cap"], days=pg["use"]["days"]))
+    state_hint = viewpage._e(viewpage._RULE_STATE_HINT)
+    first_rule = out.index("<article class=\"rule")
+    d0, d1 = out.index("<details"), out.index("</details>")
+    assert out.count(use_hint) == 1 and out.count(state_hint) == 1, "说明一字不少、只说一次"
+    assert first_rule < out.index(use_hint), "第一条规则在 USE_HINT 全文前面"
+    assert first_rule < d0 < out.index(state_hint) < d1 and d0 < out.index(use_hint) < d1, "两段长说明都在 <details> 里"
+    assert out.index("<h2>软规则") < d0, "放在两块规则后面"
+    doc = _Doc(out)
+    (details,) = doc.named("details")
+    assert "open" not in details, "默认关着"
+    assert [t for tag, t in doc.text if tag == "summary"] == [viewpage.MORE_SUMMARY] == ["这些说法是什么意思"]
+    hard_hint = re.search(r"<h2>硬约束\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", out).group(1)
+    soft_hint = re.search(r"<h2>软规则\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", out).group(1)
+    assert hard_hint == viewpage.HARD_HINT == "不能违反的要求。"
+    assert soft_hint == viewpage.SOFT_HINT == ("调性和习惯上的偏好, 适用的时候用。"
+                                               "每条前面那几个词是什么意思, 点开所有规则下面的「这些说法是什么意思」。")
+    assert "每条前面那几个词的意思同上" not in out, "说明挪走了, 不留指向上面的那半句"
+    # 复审: 指向的说明挪到了规则后面, 软规则那半句改成指过去 —— 指的名字就是那个框的标题, 框在这句后面, 写手往下找得到
+    assert f"「{viewpage.MORE_SUMMARY}」" in viewpage.SOFT_HINT
+    assert out.index(viewpage._e(viewpage.SOFT_HINT)) < d0
+    assert viewpage.MORE_SUMMARY not in viewpage.HARD_HINT, "硬约束那句照条目只留短的"
+    css = out.split("<style", 1)[1].split("</style>", 1)[0]
+    assert ".more summary{" in css and ".more summary:focus-visible{" in css
+
+
+def test_with_no_hard_rule_the_first_soft_rule_still_comes_first():
+    out = viewpage.render_rules(page(client([rule(1, "规则丁：只有软规则")])), "n0nce")
+    assert "硬约束(0 条)" in out
+    assert out.index("<article class=\"rule") < out.index("<details") < out.index(viewpage._e(viewpage._RULE_STATE_HINT))
+
+
+def test_the_head_sentence_follows_the_days_and_only_shows_with_the_use_line():
+    base = {"project": "示例项目丙", "rules": [{"content": "合成规则", "state": "生效中", "severity": "soft",
+                                              "scope": "project", "use": {"next": "carried", "check": {"checked": 1, "held": 1}}}]}
+    out = viewpage.render_rules(dict(base, use={"cap": 8, "days": 7}), "n")
+    assert _head_words(out) == ["每条下面写着：下一批会不会带上、近 7 天查了几篇、守住几篇。"]
+    assert "近 7 天(北京时间)查过的稿子" in out.split("<details", 1)[1]
+    # 没有「用没用上」那一行(12-09 之前的页面数据): 页头下面什么都不加, 「这些说法是什么意思」里只有状态那段
+    old = viewpage.render_rules({"project": "示例项目丙", "rules": [dict(base["rules"][0], use=None)]}, "n")
+    assert _head_words(old) == [] and "<p class=\"use\">" not in old and "每条下面写着" not in old
+    details = old.split("<details", 1)[1].split("</details>", 1)[0]
+    assert viewpage._e(viewpage._RULE_STATE_HINT) in details and viewpage.USE_HINT[:20] not in details
