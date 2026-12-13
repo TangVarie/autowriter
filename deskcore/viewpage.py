@@ -704,7 +704,11 @@ _RULES_CSS = _CSS + """
 .kv,.log{margin:0 0 12px;padding:0;list-style:none}
 .kv li{padding:5px 0}
 .log li{padding:3px 0;color:var(--sub);font-size:14px}
-@media (max-width:820px){.rules .blk{padding:16px 16px 4px}}
+.rules .more{padding:14px 24px}
+.more summary{cursor:pointer;color:var(--sub);font-size:15px;font-weight:600}
+.more summary:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
+.more[open] summary{margin-bottom:12px}
+@media (max-width:820px){.rules .blk{padding:16px 16px 4px}.rules .more{padding:12px 16px}}
 """.rstrip()
 
 # 生效中不说「每次写稿都带着」(复审): 软规则多了, 排不进上限的那几条下一批不带, 同一条下面「用没用上」写着「现在挤不进去」。
@@ -712,6 +716,14 @@ _RULES_CSS = _CSS + """
 _RULE_STATE_HINT = ("生效中: 在用; 硬约束每批都带, 软规则多了排不进上限的那几条下一批不带, 看每条下面的「用没用上」。"
                     "方向不符: 标的是另一个方向(产品向 / 流量向), 管的是卡上标了那种贴的稿, 不算没用; 是硬约束的, 卡上没写是哪种贴"
                     "的稿也照守。试用: 还没生效。已停用: 现在停着, 到期自动恢复。")
+# 规定页先看到规则本身(2026-12-13, WD-3): 第一次用的写手打开就是两大段说明, 第一条规则要往下翻才看得到。页头下面只留
+# 一句(USE_LEAD, 有「用没用上」那一行时才出); 上面这段和 USE_HINT 收进一个默认关着的 <details>(MORE_SUMMARY), 放在两块规则
+# 后面, 第一条规则总在它们前面; 两块规则的小字只留短的那半句(软规则那句「每条前面那几个词的意思同上」指向的说明挪走了,
+# 一起去掉)。两段说明一个字没删, 只是挪了地方。
+USE_LEAD = "每条下面写着：下一批会不会带上、近 {days} 天查了几篇、守住几篇。"
+MORE_SUMMARY = "这些说法是什么意思"
+HARD_HINT = "不能违反的要求。"
+SOFT_HINT = "调性和习惯上的偏好, 适用的时候用。"
 _RULE_SCOPES = {"global": "所有项目通用", "project": "只管本项目"}
 _RULE_LAYERS = {"team": "团队规则", "personal": "我的个人规则"}
 SAID_MISSING = "当时没有记"
@@ -928,8 +940,12 @@ FRESH_STALE_DAYS = 30
 FRESH_LAST = "团队规则最后新记："
 FRESH_NONE = "还没有"
 FRESH_TODAY = "今天"
-FRESH_BASELINE = "共享基线："
+# 2026-12-13(WD-4): 「共享基线」写手看不懂, 前面加上「项目底稿」; 背景卡进简报的开关关着(``card_in_brief`` 是 False)时
+# 写手写稿时看不到卡, 那一段写 FRESH_CARD_OFF, 不写「有」(没有这一项的页面数据照旧写有 / 没有); 本周方向那一段只在
+# core 给了 ``weekly_direction`` 时出(团队规则里有「评论区：本周方向」那条, 见 core._rules_page_weekly_rule)。
+FRESH_BASELINE = "项目底稿（共享基线）："
 FRESH_CARD = "背景卡："
+FRESH_CARD_OFF = "还没给写手打开"
 FRESH_DIRECTION = "本周方向："
 FRESH_UNREAD = "这次没读到"
 FRESH_ERROR = "这个项目多久没更新：这次没读到，刷新页面再看。"
@@ -965,13 +981,14 @@ def _fresh_last(iso, days) -> tuple[str, bool]:
 
 
 def _fresh_line(fresh: dict) -> str:
-    """页头下面那一行: 团队规则最后新记 · 共享基线 · 背景卡 · 本周方向。字都过 _e。"""
+    """页头下面那一行: 团队规则最后新记 · 项目底稿（共享基线） · 背景卡 · 本周方向。字都过 _e。"""
     if fresh.get("error"):
         return f"<p class=\"fresh\">{_e(FRESH_ERROR)}</p>"
     parts: list[tuple[str, bool]] = [_fresh_last(fresh.get("team_rule_last_added"), fresh.get("days_since"))]
     if "has_shared_baseline" in fresh:
         parts.append((FRESH_BASELINE + _fresh_yes(fresh["has_shared_baseline"]), False))
-    parts.append((FRESH_CARD + _fresh_yes(fresh.get("has_background_card")), False))
+    card = FRESH_CARD_OFF if fresh.get("card_in_brief") is False else _fresh_yes(fresh.get("has_background_card"))
+    parts.append((FRESH_CARD + card, False))
     direction = str(fresh.get("weekly_direction") or "").strip()
     if direction:
         parts.append((FRESH_DIRECTION + direction, False))
@@ -993,7 +1010,7 @@ def _tags_block(tags) -> str:
     if not isinstance(tags, dict):
         return head + "<p class=\"empty\">这个项目没有交付模板: 话题照上面的规则写。</p></section>"
     if tags.get("broken"):
-        return head + "<p class=\"empty\">交付模板现在读不出来, 请找负责人看一下。</p></section>"
+        return head + "<p class=\"empty\">交付模板现在读不出来, 请截图发 owner。</p></section>"
     if tags.get("unmanaged"):
         return head + "<p class=\"empty\">这个项目的交付模板不管话题: 话题照上面的规则写。</p></section>"
     conds = [c for c in tags.get("conditional") or [] if isinstance(c, dict)]
@@ -1028,7 +1045,8 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     令牌)只读: 没有表单、没有按钮, 和 12-10 之前一个字不差。带 ``edit`` 的(v4, 2026-12-10)多: 顶上那一行换成能在这里改、
     别转给别人, ``edit.result`` 是认识的代号时出一句结果, 能改的那几条下面是停用 / 恢复的表单, 页脚换一句; 带 ``recent``
     的(2026-12-11)在软规则后面、话题前面多「最近改过的」一块。带 ``freshness`` 的(2026-12-11, §3.54)页头下面多「多久没
-    更新」那一行(_fresh_line)和它的样式; 不带的一个字不变。``nonce`` 同 ``render``。库里来的字全部转义。"""
+    更新」那一行(_fresh_line)和它的样式; 不带的一个字不变。2026-12-13(WD-3): 页头下面只留一句 USE_LEAD, 状态和「用没用上」
+    的两段长说明收进软规则后面一个默认关着的 <details>。``nonce`` 同 ``render``。库里来的字全部转义。"""
     nonce = nonce or secrets.token_urlsafe(16)
     project = str(page.get("project") or "").strip() or "写作台"
     rules = [r for r in page.get("rules") or [] if isinstance(r, dict)]
@@ -1046,18 +1064,23 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     chars = int(base.get("chars") or 0)
     use = page.get("use") if isinstance(page.get("use"), dict) else {}
     days = int(use.get("days") or 30)
-    # 「用没用上」怎么算, 整页说一次(只在有规则带着这一行时说)
+    # 「用没用上」怎么算, 整页说一次(只在有规则带着这一行时说): 页头下面一句 USE_LEAD, 长的 USE_HINT 收进两块规则后面
+    # 那个默认关着的「这些说法是什么意思」(WD-3), 和状态那段说明放在一起
+    use_on = bool(use) and any(isinstance(r.get("use"), dict) for r in rules)
+    use_lead = f"<p class=\"hint\">{_e(USE_LEAD.format(days=days))}</p>" if use_on else ""
     use_hint = (f"<p class=\"hint\">{_e(USE_HINT.format(cap=int(use.get('cap') or 0), days=days))}</p>"
-                if use and any(isinstance(r.get("use"), dict) for r in rules) else "")
+                if use_on else "")
+    more = (f"<details class=\"sheet blk more\"><summary>{_e(MORE_SUMMARY)}</summary>"
+            f"<p class=\"hint\">{_e(_RULE_STATE_HINT)}</p>{use_hint}</details>")
     fresh = page.get("freshness") if isinstance(page.get("freshness"), dict) else None
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
             "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
             + (_fresh_line(fresh) if fresh is not None else "")
-            + (f"<p class=\"result\" role=\"status\">{_e(result)}</p>" if result else "") + use_hint,
-            _rules_block("硬约束", "不能违反的要求。" + _RULE_STATE_HINT, hard, days, editing=editing, mute_until=mute_until),
-            _rules_block("软规则", "调性和习惯上的偏好, 适用的时候用。每条前面那几个词的意思同上。", soft, days,
-                         editing=editing, mute_until=mute_until)]
+            + (f"<p class=\"result\" role=\"status\">{_e(result)}</p>" if result else "") + use_lead,
+            _rules_block("硬约束", HARD_HINT, hard, days, editing=editing, mute_until=mute_until),
+            _rules_block("软规则", SOFT_HINT, soft, days, editing=editing, mute_until=mute_until),
+            more]
     if editing and isinstance(page.get("recent"), dict):
         body.append(_recent_block(page["recent"]))
     body += [_tags_block(page.get("tags")),

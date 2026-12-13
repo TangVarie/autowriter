@@ -10732,11 +10732,23 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
 #   · ``has_background_card``: project_context 里有没有一版整理好的卡(ready, 退掉的不算)。另读一次, 只取 id、最多一行, 在
 #     工作线程里跑、最多等 RULES_PAGE_FRESH_BUDGET_SEC 秒、不过「用没用上」那个截止(同 _rules_page_recent)。读挂了、表没建、
 #     到点没回来都是 None, 页面写「这次没读到」。
-#   · ``weekly_direction``: 本周方向还没接进写作台, 写死 RULES_PAGE_WEEKLY_DIRECTION。
+#   · ``card_in_brief``(2026-12-13, WD-4): 背景卡进不进简报的开关(context_card_on())。关着时写手写稿时看不到卡, 页面
+#     那一段写「还没给写手打开」, 不写「有」; 卡照样读(上面那一项不变)。
+#   · ``weekly_direction``: 本周方向还没接进写作台。原来写死「还没接上」, 写手看了以为坏了(2026-12-13, WD-4): 现在只在
+#     这一页的团队规则里有一条现在在用的(生效中 / 方向不符)、以「评论区：本周方向」开头的规则时给 RULES_PAGE_WEEKLY_DIRECTION
+#     (「见团队规则」), 没有就不给这一项(页面不出这一段)。用的是页面本来就读到的那份台账, 不另读。
 #   · 别的出错(本不该有): 整项是 ``{"error": True}``, 页面那一行写「这次没读到」, 别的照出。
 RULES_PAGE_FRESH_BUDGET_SEC = 1.0
-RULES_PAGE_WEEKLY_DIRECTION = "还没接上"
+RULES_PAGE_WEEKLY_DIRECTION = "见团队规则"
+RULES_PAGE_WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
 _RULES_PAGE_FRESH_STATES = ("生效中", "方向不符")
+
+
+def _rules_page_weekly_rule(entries: list[dict]) -> bool:
+    """这一页的团队规则里有没有一条现在在用的、以「评论区：本周方向」开头的(开头的空白不算; 个人规则、试用的、停着的不算)。"""
+    return any((e.get("layer") or "team") == "team" and e.get("state") in _RULES_PAGE_FRESH_STATES
+               and str(e.get("content") or "").lstrip().startswith(RULES_PAGE_WEEKLY_RULE_HEADS)
+               for e in entries)
 
 
 def _rules_page_last_added(entries: list[dict]):
@@ -10785,7 +10797,9 @@ def _rules_page_freshness(client, project: dict, entries: list[dict], *, deadlin
         if "calibration_notes" in project:
             out["has_shared_baseline"] = bool(str(project.get("calibration_notes") or "").strip())
         out["has_background_card"] = _rules_page_card(client, pid, deadline=deadline)
-        out["weekly_direction"] = RULES_PAGE_WEEKLY_DIRECTION
+        out["card_in_brief"] = context_card_on()
+        if _rules_page_weekly_rule(entries):
+            out["weekly_direction"] = RULES_PAGE_WEEKLY_DIRECTION
         return out
     except Exception as exc:  # noqa: BLE001 — 页面照出, 那一行写「这次没读到」
         logger.warning("rules_page_data: 「多久没更新」那一行没读到(%s, project=%s)", _edit_exc_label(exc), pid[:8])

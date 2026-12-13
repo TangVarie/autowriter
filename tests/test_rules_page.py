@@ -386,7 +386,11 @@ def test_a_broken_template_still_gives_a_page(bad, caplog):
     with caplog.at_level(logging.WARNING):
         page = _page(db)
     assert page["tags"] == {"broken": True} and [r["content"] for r in page["rules"]] == ["合成规则第1条"]
-    assert "交付模板现在读不出来, 请找负责人看一下。" in _words(viewpage.render_rules(page, "n"))
+    # 2026-12-13(WD-4): 页面上叫写手做的是截图发 owner, 不再是「请找负责人看一下」
+    out = viewpage.render_rules(page, "n")
+    assert "交付模板现在读不出来, 请截图发 owner。" in _words(out)
+    tags_block = out.split("<h2>交付稿的话题</h2>", 1)[1].split("</section>", 1)[0]
+    assert "请找负责人看一下" not in tags_block
 
 
 def test_a_broken_comment_mix_is_said_plainly():
