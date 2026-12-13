@@ -1522,14 +1522,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # 导出到飞书的目标表(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.45): 存在 projects.default_params.feishu_export,
     # 不加迁移。运维命令, 同 delivery-format 不要 --user; 写手那边没有对应的工具 —— 导到哪张表是负责人定的。
-    p = sub.add_parser("export-target", help="看 / 设 / 清项目导出到飞书的目标表(export_to_feishu 用)")
-    p.add_argument("--project", required=True)
+    p = sub.add_parser("export-target", help="看 / 设 / 清 / 只读核查项目导出到飞书的目标表(export_to_feishu 用)")
+    p.add_argument("--project", default=None, help="写作台项目 uuid(--audit --all 时可省)")
+    p.add_argument("--all", action="store_true", help="配 --audit: 只读汇总全部已配置飞书导出目标(脱敏代号)")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--show", action="store_true", help="打印现在的导出目标(表标识打码)")
     g.add_argument("--set", dest="set_table", default=None,
                    help="目标数据表: 打开它时浏览器地址栏那一串(…/base/xxx?table=tblxxx), 或 app_token:table_id")
     g.add_argument("--clear", action="store_true", help="删掉导出目标(写手再说导出会被告知找负责人)")
+    g.add_argument("--audit", action="store_true", help="只读核查导出目标配置与对外视图状态(默认离线不连飞书)")
     p.add_argument("--content-column", default=None, help="配 --set: 正文写进表里的哪一列(列名, 逐字相同)")
+    p.add_argument("--probe-feishu", action="store_true",
+                   help="配 --audit: 在已授权前提下只读查询飞书列与视图(绝不建列、改视图或写行)")
 
     # 归档(2026-10-30 发布收尾): 标记存在 projects.default_params.archived, 不加迁移; 什么都不自动写它, 只有这个命令。
     # 归档的项目 list_projects 默认不列、跨项目检查不拿它比; open_project 照开, 只多一句让模型跟用户确认是不是这个项目。
