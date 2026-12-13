@@ -971,8 +971,13 @@ def test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_detail
     hard_hint = re.search(r"<h2>硬约束\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", out).group(1)
     soft_hint = re.search(r"<h2>软规则\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", out).group(1)
     assert hard_hint == viewpage.HARD_HINT == "不能违反的要求。"
-    assert soft_hint == viewpage.SOFT_HINT == "调性和习惯上的偏好, 适用的时候用。"
+    assert soft_hint == viewpage.SOFT_HINT == ("调性和习惯上的偏好, 适用的时候用。"
+                                               "每条前面那几个词是什么意思, 点开所有规则下面的「这些说法是什么意思」。")
     assert "每条前面那几个词的意思同上" not in out, "说明挪走了, 不留指向上面的那半句"
+    # 复审: 指向的说明挪到了规则后面, 软规则那半句改成指过去 —— 指的名字就是那个框的标题, 框在这句后面, 写手往下找得到
+    assert f"「{viewpage.MORE_SUMMARY}」" in viewpage.SOFT_HINT
+    assert out.index(viewpage._e(viewpage.SOFT_HINT)) < d0
+    assert viewpage.MORE_SUMMARY not in viewpage.HARD_HINT, "硬约束那句照条目只留短的"
     css = out.split("<style", 1)[1].split("</style>", 1)[0]
     assert ".more summary{" in css and ".more summary:focus-visible{" in css
 

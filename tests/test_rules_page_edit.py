@@ -1376,8 +1376,9 @@ def test_v2_v3_and_a_switched_off_v4_never_read_the_edit_log(http, db, monkeypat
 
 
 # 一份固定的 v3 页面数据(没有 edit): 渲染出来的 sha256, 一个字节都不许变。原来钉的是 12-11 之前(2555d7d)那一版;
-# 2026-12-13(WD-3)有意改过一次: 页头下面只留一句, 状态和「用没用上」的两段长说明收进默认关着的 <details>(见
-# tests/test_rules_page_use.py 的 test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details)
+# 2026-12-13(WD-3)有意改过一次: 页头下面只留一句, 状态和「用没用上」的两段长说明收进默认关着的 <details>, 软规则的
+# 小字改成指向那个框(见 tests/test_rules_page_use.py 的
+# test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details)
 _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "rules": [
     {"content": "团队规则一条", "state": "生效中", "severity": "soft", "scope": "project", "layer": "team",
      "direction": "通用", "created_at": "2026-11-01T03:00:00+00:00", "muted_until": None, "said": "原话一句",
@@ -1394,13 +1395,13 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "6c6ba5439a8ae9fdcc388f8d252c6f5a94191c4b26fe39d120a0bdc678d4ac6f"
+_V3_SHA256 = "ed1dee45b3db0a5847c5729a1e09327a8444aac581f259f06a976a74a9707882"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001")
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 9492
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 9528
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001") == out
