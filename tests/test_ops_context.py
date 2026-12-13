@@ -330,7 +330,8 @@ def test_no_project_is_a_200_that_says_so():
     c = _client()
     out = _upload(c, "正文", code="NOPE")
     assert out == {"status": "no_project", "chars": 2, "projects": [],
-                   "message": "代号 NOPE 还没对上在写的写作台项目，文件先存着；对上以后要重新上传一次"}
+                   "message": "写作台上代号 NOPE 近 30 天没有写过稿的项目，这次没整理（文件在运营面板上存着）；"
+                              "写手在写作台写过一批以后，在这一行点「重新交给写作台」"}
     assert c.rows["project_context"] == []
 
 
@@ -573,7 +574,7 @@ def test_a_ready_card_comes_with_show_gaps_and_the_open_version():
     got = _view(c)["示例项目B" + NAMEMARK]["card"]
     want = context.render(card(), context.SHOW, version=1, built_at="2026-12-01T09:00:00+00:00")
     assert want and got == {"status": "ready", "version": 1, "at": "2026-12-01T09:00:00+00:00", "open": "pending",
-                            "show": want, "gaps": ["价格", "老师的资历"]}
+                            "show": want, "gaps": ["价格", "老师的资历"], "open_at": "2026-12-02T07:00:00+00:00"}
     assert "示例牌的资料" not in json.dumps(_view(c), ensure_ascii=False), "资料原文不进回包"
 
 
@@ -589,6 +590,30 @@ def test_a_failed_version_and_an_invalid_card():
     assert v["示例项目B" + NAMEMARK]["card"]["status"] == "failed"
     bad = v["示例项目A" + NAMEMARK]["card"]
     assert bad["status"] == "invalid" and bad["show"] == "" and bad["gaps"] == [] and bad["version"] == 1
+
+
+def test_a_failed_version_says_why_with_the_class_only():
+    """2026-12-13：运营面板要说清楚为什么没整理成（资料太长 / 账户问题 / 模型忙），不再一律叫人重新交。"""
+    c = _client([_ctx(P1, 1, "failed", error_class="budget"),
+                 _ctx(P2, 1, "failed", error_class="厂商说：余额不足 balance")])
+    v = _view(c)
+    assert v["示例项目B" + NAMEMARK]["card"]["error_class"] == "budget"
+    assert v["示例项目A" + NAMEMARK]["card"]["error_class"] == "other", "不是固定样子的类别一律 other，不回原话"
+    assert "余额不足" not in json.dumps(_view(c), ensure_ascii=False)
+
+
+def test_a_ready_card_with_a_newer_failed_version_says_so():
+    c = _client([_ctx(P1, 1, "ready", card()), _ctx(P1, 2, "failed", error_class="timeout")])
+    got = _view(c)["示例项目B" + NAMEMARK]["card"]
+    assert got["status"] == "ready" and got["newer_failed"] == {"version": 2, "error_class": "timeout"}
+    assert "open_at" not in got and "error_class" not in got
+    older = _client([_ctx(P1, 1, "failed", error_class="timeout"), _ctx(P1, 2, "ready", card())])
+    assert "newer_failed" not in _view(older)["示例项目B" + NAMEMARK]["card"], "比整理好的旧的失败不算"
+
+
+def test_an_open_version_says_when_it_came_in():
+    got = _view(_client([_ctx(P1, 3, "building")]))["示例项目B" + NAMEMARK]["card"]
+    assert (got["status"], got["open"], got["open_at"]) == ("building", "building", "2026-12-03T07:00:00+00:00")
 
 
 def test_a_failed_read_is_unavailable_and_a_missing_table_is_none():
@@ -663,7 +688,7 @@ def test_routes_are_404_until_a_long_enough_token_is_set(http, monkeypatch, valu
         monkeypatch.setenv(opsdoc.OPS_TOKEN_ENV, value)
     for r in (tc.get("/ops/context?code=DEMO", headers=OPS), tc.post("/ops/context", json=_payload(), headers=OPS)):
         assert r.status_code == 404 and r.json() == {"detail": "Not Found"}
-    assert tc.get("/health").json()["config"]["ops_context"] == {"configured": False}
+    assert tc.get("/health").json()["config"]["ops_context"] == {"configured": False, "in_brief": False}
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong-" + "z" * 40},
@@ -687,7 +712,9 @@ def test_the_right_token_passes_and_the_token_may_have_padding(http, monkeypatch
     assert [p["result"] for p in r.json()["projects"]] == ["queued", "queued"]
     r = tc.get("/ops/context", params={"code": " demo "}, headers=OPS)
     assert r.status_code == 200 and [p["card"]["status"] for p in r.json()["projects"]] == ["pending", "pending"]
-    assert tc.get("/health").json()["config"]["ops_context"] == {"configured": True}
+    assert tc.get("/health").json()["config"]["ops_context"] == {"configured": True, "in_brief": False}
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
+    assert tc.get("/health").json()["config"]["ops_context"] == {"configured": True, "in_brief": True}
     assert TOKEN not in tc.get("/health").text
 
 

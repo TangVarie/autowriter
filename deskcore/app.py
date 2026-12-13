@@ -927,7 +927,10 @@ async def _collect_health() -> dict:
             "feishu_export": {"configured": feishuexport.credentials() is not None},
             # 运营面板接写作台(§3.55): DESKCORE_OPS_TOKEN 配好了没有(没设、或者不到 32 个字符都是 false)。只有这一个布尔,
             # 不回值、不回长度。
-            "ops_context": {"configured": _ops_token() is not None},
+            "ops_context": {"configured": _ops_token() is not None,
+                            # 写手的简报带不带背景卡(DESKCORE_CONTEXT_CARD, core.context_card_on): 只回一个布尔。
+                            # 2026-12-13 加: 以前不读变量就核不了开没开, 只有带钥匙的 GET /ops/context 回包里有。
+                            "in_brief": core.context_card_on()},
             # 存档时的判定(score_drafts / commit_drafts 之后发给 judge; D-120 起分数给写手看, 仍不拦)。取值走
             # judge_client 自己那两个函数 —— 与真正发请求的地方同源(docs/deskcore.md §4.2
             # 那条教训: 回显另读一遍 env, 配错时就当场看不见)。只回"接没接"和截止秒数, 不探活:
