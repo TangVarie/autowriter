@@ -67,7 +67,8 @@ TOO_LONG_PARTS_MSG = "文件有 {n} 字，加上开头那行说明切成段以�
 BAD_TYPE_MSG = "只收 PDF、Word（.docx）、MD、TXT；别的格式请另存成这几种再传"
 FILE_TOO_LARGE_MSG = "文件超过 10 MB，请删减或拆开再传"
 BODY_TOO_LARGE_MSG = "请求超过 15 MB，请删减或拆开再传"
-NO_PROJECT_MSG = "代号 {code} 还没对上在写的写作台项目，文件先存着；对上以后要重新上传一次"
+NO_PROJECT_MSG = ("写作台上代号 {code} 近 30 天没有写过稿的项目，这次没整理（文件在运营面板上存着）；"
+                  "写手在写作台写过一批以后，在这一行点「重新交给写作台」")
 NOT_READY_MSG = "写作台的背景卡表还没建，找工程"
 UNAVAILABLE_MSG = "写作台这会儿读不了库，过几分钟重新上传一次"
 QUEUED_MSG = "已交给后台：{n} 个写作台项目，几分钟后整理好（同一个项目一次上传整理一次）"
@@ -457,6 +458,13 @@ def upload(sb, fields: dict, prepared: dict, *, now: datetime | None = None, sle
 # ══════════════════════════════════════════════════════════════════════
 
 _HISTORY_AT = {"ready": "ready_at", "retired": "retired_at"}
+# 失败类别(三省六部写的 error_class)只回这个样子的(小写字母和下划线); 别的一律说 other。不带资料原文、不带厂商的话。
+_ERROR_CLASS = re.compile(r"[a-z_]{1,40}")
+
+
+def _error_class(row: dict | None) -> str:
+    value = str((row or {}).get("error_class") or "")
+    return value if _ERROR_CLASS.fullmatch(value) else "other"
 
 
 def _card(sb, pid: str) -> dict:
@@ -479,6 +487,15 @@ def _card(sb, pid: str) -> dict:
     opened = state.get("open")
     card.update(status=state.get("status") or "none", version=state.get("v"), at=state.get("ready_at"),
                 open=opened if opened in store.CONTEXT_OPEN else None)
+    # 2026-12-13 加(运营面板要说清楚为什么没整理成、等了多久): 失败的那一版的失败类别; 有整理好的、后面又有一版失败的,
+    # 那一版的版本和类别; 攒着 / 整理中的那一版是哪一刻进来的。只有类别和时刻。
+    failed_row, open_row = cur.get("failed"), cur.get("open")
+    if card["status"] == "failed":
+        card["error_class"] = _error_class(failed_row)
+    elif card["status"] == "ready" and isinstance(failed_row, dict):
+        card["newer_failed"] = {"version": failed_row.get("version"), "error_class": _error_class(failed_row)}
+    if isinstance(open_row, dict) and card["open"]:
+        card["open_at"] = open_row.get("created_at")
     body = state.get("card")
     if card["status"] == "ready" and isinstance(body, dict):
         shown = context.render(body, context.SHOW, version=state.get("v"), built_at=state.get("ready_at"))

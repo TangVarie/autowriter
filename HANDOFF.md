@@ -39,6 +39,8 @@
 
 **TangVarie/autowriter#197**（另一个会话）：tv-sync 复查 TV 改指向之前生成的写作台链接，默认 dry，12-10 16:43 UTC 合了。
 
+**运营面板说清楚卡为什么没整理成**（owner 12-13「0 信息的情况也都需要能处理」；TangVarie/autowriter#214，`docs/deskcore.md` §3.55）：`GET /ops/context` 的卡多三样——失败那一版的 `error_class`（只回固定样子的类别，别的一律 `other`）、整理好的后面又失败一版时的 `newer_failed`、攒着 / 整理中那一版进来的时刻 `open_at`，给运营面板翻成人话（资料太长 / 账户问题 / 模型忙 / 等太久）；`no_project` 那句话改成「写作台上代号 X 近 30 天没有写过稿的项目……写过一批以后点『重新交给写作台』」（以前说「还没对上」，可这时代号已经对上了）；`/health` 的 `config.ops_context` 多一个 `in_brief`，不读变量也能核写手看不看得到卡。不改库、不加变量，写手不用重导 skill。
+
 ## 怎么测、怎么合
 
 - venv 里装 `pip install -r requirements.lock -r requirements-dev.txt -r deskcore/requirements.txt httpx`（系统 python 没有 supabase，测试起不来）；`python -m pytest -q`。
