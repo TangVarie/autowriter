@@ -10259,7 +10259,7 @@ def _rules_page_comments(project: dict, tpl: dict | None) -> list[str]:
     lines = []
     cfg, bad = _comment_set(project)
     if bad:
-        lines.append("一组评论的配比现在读不出来, 请找负责人看一下。")
+        lines.append("一组评论的配比现在读不出来, 请截图发 owner。")
     elif cfg:
         if cfg.get("brand_max") is not None and commentstyle._pct(cfg["brand_max"]) < 100:
             lines.append(f"一组评论里提到品牌的最多 {commentstyle._pct(cfg['brand_max'])}%")
@@ -10739,7 +10739,7 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
 #     (「见团队规则」), 没有就不给这一项(页面不出这一段)。用的是页面本来就读到的那份台账, 不另读。
 #   · 别的出错(本不该有): 整项是 ``{"error": True}``, 页面那一行写「这次没读到」, 别的照出。
 RULES_PAGE_FRESH_BUDGET_SEC = 1.0
-RULES_PAGE_WEEKLY_DIRECTION = "见团队规则"
+RULES_PAGE_WEEKLY_DIRECTION = "见团队规则里「评论区：本周方向」那条"
 RULES_PAGE_WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
 _RULES_PAGE_FRESH_STATES = ("生效中", "方向不符")
 

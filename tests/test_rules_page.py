@@ -396,7 +396,7 @@ def test_a_broken_template_still_gives_a_page(bad, caplog):
 def test_a_broken_comment_mix_is_said_plainly():
     params = {**PARAMS, "comment_set": {"brand_max": 7}}
     lines = _page(_db(default_params=json.dumps(params, ensure_ascii=False)))["comments"]
-    assert lines[0] == "一组评论的配比现在读不出来, 请找负责人看一下。" and lines[1].startswith("每篇笔记配 1~3 条评论")
+    assert lines[0] == "一组评论的配比现在读不出来, 请截图发 owner。" and lines[1].startswith("每篇笔记配 1~3 条评论")
 
 
 # ── 4. 路由 ──────────────────────────────────────────────────────────────────────────────────────

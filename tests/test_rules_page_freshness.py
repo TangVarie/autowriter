@@ -9,7 +9,7 @@
   2. 页面: 一行在页头下面、别的块前面, 读法同例句; 过了 30 天那一段标黄(30 天整不标); 没有规则写「还没有」; 读挂了写
      「这次没读到」; 不带 ``freshness`` 的页面数据不出这一行、不加样式; 字都转义; 新字过 FORBIDDEN;
   2a. 2026-12-13(WD-4): 本周方向原来写死「还没接上」, 现在只在这一页的团队规则里有一条在用的、以「评论区：本周方向」开头
-     的规则时写「本周方向：见团队规则」, 没有就不出这一段(不另读库); 背景卡进简报的开关关着时那一段写「背景卡：还没给写手
+     的规则时写「本周方向：见团队规则里「评论区：本周方向」那条」, 没有就不出这一段(不另读库); 背景卡进简报的开关关着时那一段写「背景卡：还没给写手
      打开」, 不写「有」, 开着照旧有 / 没有; 「共享基线」改叫「项目底稿（共享基线）」; 页面上哪里都没有「还没接上」;
   3. 别处一个字没动: 工具说明、MCP 入参、``protocol_version``, my_rules 的回包不多键;
   4. 路由: 页面照常 200 带这一行, 整个算挂了也 200、别的照出。
@@ -346,15 +346,15 @@ def test_weekly_direction_points_to_the_team_rule_only_when_there_is_one():
     assert "本周方向" not in _line(out) and "还没接上" not in out, "没有那条就不出这一段"
     db = _db([_rule(1, "2026-09-06T17:30:00+00:00"), _rule(2, "2026-12-01T03:00:00+00:00", content=WEEKLY)])
     for viewer in (None, ME):                                                   # v2(只看团队)和带写手的页面一样
-        assert _fresh(db, viewer_user_id=viewer)["weekly_direction"] == "见团队规则", viewer
+        assert _fresh(db, viewer_user_id=viewer)["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION, viewer
         out = _html(db, viewer_user_id=viewer)
-        assert _line(out).endswith(" · 本周方向：见团队规则") and "还没接上" not in out
+        assert _line(out).endswith(" · 本周方向：" + core.RULES_PAGE_WEEKLY_DIRECTION) and "还没接上" not in out
         assert WEEKLY in out, "那条规则就在这一页的团队规则里"
     # 开头有空白的、半角冒号的、方向不符(还在用)的、所有项目通用的团队规则也认
     for content, kw in ((" \n" + WEEKLY, {}), ("评论区:本周方向：示例方向第二条", {}), (WEEKLY, {"applicability": "流量向"}),
                         (WEEKLY, {"scope": "global", "project_id": None})):
         got = _fresh(_db([_rule(2, "2026-12-01T03:00:00+00:00", content=content, **kw)]))
-        assert got["weekly_direction"] == "见团队规则", (content, kw)
+        assert got["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION, (content, kw)
 
 
 @pytest.mark.parametrize("kw", [
@@ -378,7 +378,7 @@ def test_weekly_direction_is_left_out_for_rules_that_do_not_count(kw):
 def test_weekly_direction_needs_no_extra_read():
     plain = _db([_rule(1, "2026-09-06T17:30:00+00:00"), _rule(2, "2026-12-01T03:00:00+00:00")])
     weekly = _db([_rule(1, "2026-09-06T17:30:00+00:00"), _rule(2, "2026-12-01T03:00:00+00:00", content=WEEKLY)])
-    assert "weekly_direction" not in _fresh(plain) and _fresh(weekly)["weekly_direction"] == "见团队规则"
+    assert "weekly_direction" not in _fresh(plain) and _fresh(weekly)["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION
     shape = lambda db: [(c["table"], c["op"]) for c in db.calls]          # noqa: E731
     assert shape(plain) == shape(weekly) and {op for _t, op in shape(weekly)} == {"select"}, "用的是本来就读到的那份台账"
 
