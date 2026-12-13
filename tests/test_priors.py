@@ -613,7 +613,8 @@ def fake_store(monkeypatch):
     from deskcore import store
     rows, answers, meta = xiwu_fixture()
     gate = threading.Event()
-    state = {"delay": 0.0, "calls": {}}
+    # release(): 让停在 gate 上的构建立刻往下走(用例自己控制构建什么时候完, 不靠量墙上时钟)
+    state = {"delay": 0.0, "calls": {}, "release": gate.set}
 
     def slow(name, value):
         def f(*a, **k):
@@ -680,12 +681,16 @@ def test_warm_is_fire_and_forget_and_fills_the_cache(fake_store, monkeypatch):
     # 滑出窗口, P(疑问句) 从 0.591 掉到 0.589, 下面那条 0.60 ± 0.01 下午跑就红、上午跑就绿(2026-11-11 下午撞上)。把构建用的
     # 「现在」钉在今天 06:00 UTC: 还是跟着今天走(见 NOW 上面那句), 只是不再看几点跑。缓存的时钟(_NOW)不动。
     monkeypatch.setattr(priors, "_utcnow", lambda: NOW + timedelta(days=7) - timedelta(hours=6))
-    fake_store["delay"] = 0.2
+    # 构建先停在 gate 上(最多 30 秒), 量完再放行: 只投递不等的 warm 立刻回来, 要是它等构建, 这里就会卡满 30 秒。
+    # 原来是「假件慢 0.2 秒、warm 要在 0.1 秒内回来」, 共用的 CI 机器起两个工作线程就用过 0.19～0.21 秒(12-11、12-13 各红过),
+    # 所以上限放宽到 5 秒, 靠「构建还停着」来分辨, 不靠墙上时钟的零头。
+    fake_store["delay"] = 30.0
     t0 = time.monotonic()
     priors.warm(object(), "desk-x")
-    assert time.monotonic() - t0 < 0.1
+    assert time.monotonic() - t0 < 5
     assert priors.cached_profile("desk-x") is None
     assert priors.cache_state("desk-x") == "warming"
+    fake_store["release"]()
     deadline = time.monotonic() + 5
     while priors.cache_state("desk-x") != "ok" and time.monotonic() < deadline:
         time.sleep(0.02)
