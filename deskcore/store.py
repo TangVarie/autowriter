@@ -3188,6 +3188,30 @@ def tv_project_map(sb) -> list[dict]:
                  .order("tv_project_id").execute()).data or [])
 
 
+def projects_by_ids(sb, project_ids: list[str]) -> list[dict]:
+    """按项目 id 批量只读取项目行(只取清点用的四列, CLI 清点用)。"""
+    ids = sorted({str(pid) for pid in (project_ids or ()) if pid})
+    rows: list[dict] = []
+    for i in range(0, len(ids), 100):
+        rows.extend((sb.table("projects").select("id, name, brand, default_params")
+                       .in_("id", ids[i:i + 100]).execute()).data or [])
+    return rows
+
+
+def score_comments_metrics_since(sb, since: str) -> list[dict]:
+    """``since`` 之后 score_comments 的只读调用留痕(``batch_metrics``, CLI 清点评论判定接入范围用)。"""
+    out: list[dict] = []
+    for r in _paged(lambda off, lim: (
+            sb.table("batch_metrics").select("id, project_id, created_at, meta")
+              .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
+              .gte("created_at", since).order("id").range(off, off + lim - 1))):
+        meta = _as_params(r.get("meta"))
+        if meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments":
+            out.append({"id": r.get("id"), "project_id": r.get("project_id"),
+                        "created_at": r.get("created_at"), "meta": meta})
+    return out
+
+
 def projects_written_since(sb, since: str) -> list[dict]:
     """``since`` 之后存过稿子的项目(``batches.created_at``), 每个带这段时间的批次数(core.projects_missing_judge 用)。
 
@@ -3199,11 +3223,7 @@ def projects_written_since(sb, since: str) -> list[dict]:
               .order("id").range(off, off + lim - 1))):
         if r.get("project_id"):
             counts[r["project_id"]] = counts.get(r["project_id"], 0) + 1
-    ids = sorted(counts)
-    rows: list[dict] = []
-    for i in range(0, len(ids), 100):
-        rows.extend((sb.table("projects").select("id, name, brand, default_params")
-                       .in_("id", ids[i:i + 100]).execute()).data or [])
+    rows = projects_by_ids(sb, list(counts))
     for row in rows:
         row["batches"] = counts.get(row["id"], 0)
     rows.sort(key=lambda row: (-row["batches"], str(row.get("name") or "")))
