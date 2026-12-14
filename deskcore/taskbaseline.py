@@ -893,6 +893,7 @@ def compare_paired_replays(
 
     mismatched_pairs: list[str] = []
     by_cache_rows: dict[str, list[dict[str, Any]]] = {"cold": [], "warm": []}
+    cost_rows = []
     costs = {"baseline": 0, "candidate": 0}
     currencies: set[str] = set()
     unpriced = {"baseline": 0, "candidate": 0}
@@ -902,6 +903,7 @@ def compare_paired_replays(
         digest = b_ev.get("output_digest")
         if not isinstance(digest, str) or not digest.strip() or digest != c_ev.get("output_digest"):
             mismatched_pairs.append(f"{pair_id}:{cs}")
+        pair_cost = {"baseline": 0, "candidate": 0}
         for side, event in (("baseline", b_ev), ("candidate", c_ev)):
             kind = event.get("cost_class")
             amount = event.get("amount_minor")
@@ -915,6 +917,9 @@ def compare_paired_replays(
                 continue
             currencies.add(currency)
             costs[side] += amount
+            pair_cost[side] = amount
+        cost_rows.append({cluster_key: b_ev.get(cluster_key) or "default",
+                          "baseline_val": pair_cost["baseline"], "candidate_val": pair_cost["candidate"]})
         if cs in by_cache_rows:
             by_cache_rows[cs].append({
                 cluster_key: b_ev.get(cluster_key) or "default",
@@ -938,6 +943,8 @@ def compare_paired_replays(
             cache_reports[cs] = None
 
     comparable = bool(b_map) and not any(unpriced.values()) and len(currencies) <= 1
+    cost_ci = (cluster_bootstrap_diff_ci(cost_rows, cluster_key=cluster_key, stat="mean", seed=seed)
+               if comparable else None)
     base_cost, cand_cost = costs["baseline"], costs["candidate"]
     cost_rel_change = (round((cand_cost - base_cost) / base_cost, 6)
                        if comparable and base_cost else None)
@@ -958,7 +965,8 @@ def compare_paired_replays(
             and cache_reports[cs]["p95"]["stable_improvement"]
             for cs in ("cold", "warm")
         )
-        cost_pass = cost_rel_change is not None and cost_rel_change <= -P2_TARGET_COST_REL_DROP
+        cost_pass = (cost_rel_change is not None and cost_rel_change <= -P2_TARGET_COST_REL_DROP
+                     and cost_ci is not None and cost_ci["stable_improvement"])
         decision = "eligible_for_scoped_review" if (p95_pass or cost_pass) else "keep_baseline"
 
     return {
@@ -972,6 +980,7 @@ def compare_paired_replays(
             "baseline": base_cost if len(currencies) <= 1 and not unpriced["baseline"] else None,
             "candidate": cand_cost if len(currencies) <= 1 and not unpriced["candidate"] else None,
             "rel_change": cost_rel_change, "comparable": comparable, "unpriced": unpriced,
+            "unit_cost_ci": cost_ci,
         },
         "by_cache": cache_reports,
         "decision": decision,
@@ -1199,7 +1208,20 @@ def stitch_deskcore_writing_tasks(
                 ))
             continue
 
-        cm = commits[0]
+        # 同一交稿既有外层工具耗时又有内层落库结果。前者只参与总耗时，
+        # 在同一会话中逐一匹配重叠区间，独立的失败、重试仍算一次尝试。
+        persisted = [s for s in commits if s["mode"] == "deskcore_commit"]
+        wrappers = [s for s in commits if s["mode"] == "tool_call"]
+        duplicate_count = 0
+        for outcome in persisted:
+            for i, wrapper in enumerate(wrappers):
+                if (wrapper["start_ms"] <= outcome["end_ms"]
+                        and outcome["start_ms"] <= wrapper["end_ms"] + 999):
+                    wrappers.pop(i)
+                    duplicate_count += 1
+                    break
+        results = persisted or commits
+        cm = next((s for s in results if int(s["counters"].get("written") or 0) > 0), results[0])
         written = int((cm["counters"] or {}).get("written") or 0)
         batch_id = str(cm["meta"].get("batch_id") or "")
         adopted = bool(batch_id and batch_id in adopted_set)
@@ -1213,7 +1235,7 @@ def stitch_deskcore_writing_tasks(
             task_id=tid, chain="writing_delivery", version=version, client_type=client_app,
             role_domain=first["role_domain"], cache_state=cache_state,
             started_at_ms=op["start_ms"], completed_at_ms=end_ms,
-            status=final_status, upstream_attempts=len(steps),
+            status=final_status, upstream_attempts=len(steps) - duplicate_count,
             experiment_arm=arm, w62_group=w62_g, project_cluster=p_cluster,
             metrics={
                 "borrow_status": borrow_st, "cards_shown": cards_n,

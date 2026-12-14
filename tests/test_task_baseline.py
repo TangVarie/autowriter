@@ -559,3 +559,26 @@ def test_partial_or_unpriced_costs_cannot_count_as_savings():
         assert report["decision"] == "keep_baseline"
     report = tb.compare_paired_replays(base, [dict(r, amount_minor=0, cost_class="explicit_free") for r in base])
     assert report["confirmed_cost_minor"]["rel_change"] == -1
+
+
+def test_outer_tool_commit_and_persisted_commit_are_one_delivery():
+    rows = [
+        {"meta": {"mode": "tool_call", "tool": "open_project", "called_at": 1796083200}},
+        {"meta": {"mode": "tool_call", "tool": "commit_drafts", "called_at": 1796083227},
+         "phase_ms": {"total": 4000}},
+        {"created_at": "2026-12-01T00:00:30.500Z", "phase_ms": {"total": 2500},
+         "meta": {"mode": "deskcore_commit", "batch_id": "b"}, "counters": {"written": 1}},
+    ]
+    report = tb.stitch_deskcore_writing_tasks(rows, window_end_ms=1796083300000, adopted_batch_ids={"b"})
+    assert report["stitched_chain"]["ok_n"] == report["stitched_chain"]["guardrails"]["adopted_n"] == 1
+    assert report["stitched_events"][0]["upstream_attempts"] == 2
+    assert report["stitched_events"][0]["duration_ms"] == 31000
+
+
+def test_cost_reduction_in_only_one_cluster_does_not_pass():
+    base = _billing_pairs()
+    candidate = [dict(r, amount_minor=0 if r["project_cluster"] == "1" else 100) for r in base]
+    result = tb.compare_paired_replays(base, candidate)
+    assert result["decision"] == "keep_baseline"
+    assert result["confirmed_cost_minor"]["rel_change"] == -0.2
+    assert result["confirmed_cost_minor"]["unit_cost_ci"]["ci_high"] == 0
