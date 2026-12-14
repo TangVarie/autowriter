@@ -881,11 +881,15 @@ def compare_paired_replays(
         if ev.get("role_domain") == PUBLIC_DEMO_DOMAIN:
             continue
         key = (str(ev["pair_id"]), str(ev["cache_state"]))
+        if key in b_map:
+            raise ValueError("基线存在重复的 (pair_id, cache_state)")
         b_map[key] = ev
     for ev in candidate_events:
         if ev.get("role_domain") == PUBLIC_DEMO_DOMAIN:
             continue
         key = (str(ev["pair_id"]), str(ev["cache_state"]))
+        if key in c_map:
+            raise ValueError("候选存在重复的 (pair_id, cache_state)")
         c_map[key] = ev
 
     if set(b_map.keys()) != set(c_map.keys()):
@@ -1084,7 +1088,8 @@ def stitch_deskcore_writing_tasks(
 
     sessions_by_tid: dict[str, list[dict[str, Any]]] = {}
     open_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
-    ambiguous_scopes: set[tuple[str, str]] = set()
+    ambiguous_until: dict[tuple[str, str], int] = {}
+    writing_tools = {"open_project", "borrow_lessons", "check_drafts", "commit_drafts", "check_rules"}
     unlinked_rows: list[dict[str, Any]] = []
 
     for item in normalized:
@@ -1098,11 +1103,17 @@ def stitch_deskcore_writing_tasks(
         explicit_tid = meta.get("task_id") if is_valid_task_id(meta.get("task_id")) else None
         scope = (item["user_scope"], item["project_scope"])
 
+        if item["tool"] not in writing_tools:
+            unlinked_rows.append(_raw_to_unlinked(item))
+            continue
+
         if explicit_tid:
             sessions_by_tid.setdefault(explicit_tid, []).append(item)
             continue
 
-        if scope in ambiguous_scopes:
+        if scope in ambiguous_until and item["start_ms"] < ambiguous_until[scope]:
+            if item["tool"] == "open_project":
+                ambiguous_until[scope] = item["start_ms"] + max_session_gap_ms
             unlinked_rows.append(_raw_to_unlinked(item))
             continue
 
@@ -1110,7 +1121,7 @@ def stitch_deskcore_writing_tasks(
         if item["tool"] == "open_project":
             if cur_open is not None and not cur_open["committed"] and (item["start_ms"] - cur_open["start_ms"]) < max_session_gap_ms:
                 # 同一身份同一项目尚未交稿又重开且无 task_id：标记为并发/重开歧义，退回按工具独立统计
-                ambiguous_scopes.add(scope)
+                ambiguous_until[scope] = item["start_ms"] + max_session_gap_ms
                 prev_tid = cur_open["tid"]
                 for old_item in sessions_by_tid.pop(prev_tid, []):
                     unlinked_rows.append(_raw_to_unlinked(old_item))
@@ -1248,7 +1259,7 @@ def stitch_deskcore_writing_tasks(
         "stitched_chain": summarize_writing_chain(stitched_events) if stitched_events else None,
         "stitched_events": stitched_events,
         "unlinked_fallback": summarize_unlinked_tools(unlinked_rows),
-        "ambiguous_scope_count": len(ambiguous_scopes),
+        "ambiguous_scope_count": len(ambiguous_until),
     }
 
 

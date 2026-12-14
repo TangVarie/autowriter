@@ -582,3 +582,35 @@ def test_cost_reduction_in_only_one_cluster_does_not_pass():
     assert result["decision"] == "keep_baseline"
     assert result["confirmed_cost_minor"]["rel_change"] == -0.2
     assert result["confirmed_cost_minor"]["unit_cost_ci"]["ci_high"] == 0
+
+
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_replay_rejects_duplicate_pair_in_either_input(side):
+    base = _billing_pairs()
+    duplicate = [dict(base[0], output_digest="incorrect"), *base]
+    with pytest.raises(ValueError, match="重复"):
+        tb.compare_paired_replays(duplicate if side == "baseline" else base,
+                                  duplicate if side == "candidate" else base)
+
+
+def _tool_step(tool, offset):
+    return {"meta": {"mode": "tool_call", "tool": tool, "called_at": 1796083200 + offset, "outcome": "ok"},
+            "phase_ms": {"total": 100}}
+
+
+def test_unrelated_tool_does_not_extend_delivery():
+    rows = [_tool_step("open_project", 0), _tool_step("commit_drafts", 1), _tool_step("score_comments", 28800)]
+    report = tb.stitch_deskcore_writing_tasks(rows, window_end_ms=1796183200000)
+    event, = report["stitched_events"]
+    assert event["duration_ms"] == 1100
+    assert event["upstream_attempts"] == 2
+    assert report["unlinked_fallback"]["tools"]["score_comments"]["denominator_n"] == 1
+
+
+def test_overlap_expires_for_next_day_delivery():
+    rows = [_tool_step("open_project", gap) for gap in [0, 1, 2, 86400]]
+    rows.append(_tool_step("commit_drafts", 86401))
+    report = tb.stitch_deskcore_writing_tasks(rows, window_end_ms=1796183200000)
+    event, = report["stitched_events"]
+    assert event["duration_ms"] == 1100
+    assert report["unlinked_fallback"]["tools"]["open_project"]["denominator_n"] == 3
