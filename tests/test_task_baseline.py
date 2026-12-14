@@ -653,4 +653,89 @@ def test_stitch_normalizes_created_at_and_reconciles_commit_telemetry_pairs():
     assert ev["experiment_arm"] == "exploit"
 
 
+def test_cost_savings_gate_requires_cluster_bootstrap_stability():
+    # 1 个项目成本从 10,000 降至 0，其余 5 个项目从 100 升至 200：总成本大幅下降但按项目成组重采样跨 0（ci_high > 0）→ keep_baseline
+    base_skew, cand_skew = [], []
+    for idx in range(36):
+        p_num = (idx % 6) + 1
+        proj = f"P0{p_num}"
+        day = f"2026-12-{(idx // 6) + 7:02d}"
+        b_amt = 10000 if p_num == 1 else 100
+        c_amt = 0 if p_num == 1 else 200
+        for cs in ("cold", "warm"):
+            pid = f"sk_{idx:02d}"
+            base_skew.append({"pair_id": pid, "cache_state": cs, "project_cluster": proj, "beijing_day": day,
+                              "duration_ms": 80.0, "output_digest": pid,
+                              "cost_class": "confirmed_spend", "currency": "CNY", "amount_minor": b_amt})
+            cand_skew.append({"pair_id": pid, "cache_state": cs, "project_cluster": proj, "beijing_day": day,
+                              "duration_ms": 80.0, "output_digest": pid,
+                              "cost_class": "confirmed_spend", "currency": "CNY", "amount_minor": c_amt})
+    rep = tb.compare_paired_replays(base_skew, cand_skew, cluster_key="project_cluster")
+    assert rep["confirmed_cost_minor"]["rel_change"] < -0.10
+    assert rep["confirmed_cost_minor"]["stable_improvement"] is False
+    assert rep["confirmed_cost_minor"]["ci_high"] >= 0.0
+    assert rep["decision"] == "keep_baseline"
+
+
+def test_stitch_excludes_unrelated_post_commit_calls_and_expires_ambiguous_scopes():
+    t0 = 1797134400  # Day 1: 2026-12-13T04:00:00Z
+    day2 = t0 + 24 * 3600  # Day 2 (+24h > 12h max_session_gap_ms)
+    rows = [
+        # 场景 A: open_project(0s) -> commit_drafts(30s, 耗时 1s) -> my_rules(3600s, 耗时 1s)
+        # 无关工具 my_rules 不得把交稿完成耗时从 31s 拉长到 3601s
+        {
+            "user_id": "writer_u1", "project_id": "PROJ_X",
+            "phase_ms": {"total": 2000},
+            "meta": {"mode": "tool_call", "tool": "open_project", "called_at": t0, "outcome": "ok",
+                     "lessons": {"st": "borrowed", "n": 2}},
+        },
+        {
+            "user_id": "writer_u1", "project_id": "PROJ_X",
+            "phase_ms": {"total": 1000}, "counters": {"written": 1},
+            "meta": {"mode": "deskcore_commit", "called_at": t0 + 30, "batch_id": "bx1"},
+        },
+        {
+            "user_id": "writer_u1", "project_id": "PROJ_X",
+            "phase_ms": {"total": 1000},
+            "meta": {"mode": "tool_call", "tool": "my_rules", "called_at": t0 + 3600, "outcome": "ok"},
+        },
+        # 场景 B: Day 1 同一身份同一项目出现并发重开歧义，但 Day 2 (>12h) 独立开项目并交稿必须正常恢复串联
+        {
+            "user_id": "shared_team", "project_id": "PROJ_Y",
+            "phase_ms": {"total": 3000},
+            "meta": {"mode": "tool_call", "tool": "open_project", "called_at": t0 + 10, "outcome": "ok"},
+        },
+        {
+            "user_id": "shared_team", "project_id": "PROJ_Y",
+            "phase_ms": {"total": 3500},
+            "meta": {"mode": "tool_call", "tool": "open_project", "called_at": t0 + 20, "outcome": "ok"},
+        },
+        {
+            "user_id": "shared_team", "project_id": "PROJ_Y",
+            "phase_ms": {"total": 4000},
+            "meta": {"mode": "tool_call", "tool": "open_project", "called_at": day2, "outcome": "ok",
+                     "lessons": {"st": "borrowed", "n": 3}},
+        },
+        {
+            "user_id": "shared_team", "project_id": "PROJ_Y",
+            "phase_ms": {"total": 2500}, "counters": {"written": 2},
+            "meta": {"mode": "deskcore_commit", "called_at": day2 + 60, "batch_id": "by2"},
+        },
+    ]
+    out = tb.stitch_deskcore_writing_tasks(
+        rows,
+        window_end_ms=(day2 + 600) * 1000,
+        adopted_batch_ids={"bx1", "by2"},
+        version="cb26df1",
+        salt="round2_codex_test_salt_16",
+    )
+    assert out["ambiguous_scope_count"] == 1
+    assert out["stitched_chain"]["ok_n"] == 2
+    by_dur = sorted(ev["duration_ms"] for ev in out["stitched_events"])
+    assert by_dur == [31000, 62500]  # 绝非 3,601,000 ms，且 Day 2 的 62,500 ms 成功串联
+    assert out["unlinked_fallback"]["tools"]["my_rules"]["denominator_n"] == 1
+    assert out["unlinked_fallback"]["tools"]["open_project"]["denominator_n"] == 2
+
+
+
 

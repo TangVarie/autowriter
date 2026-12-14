@@ -901,6 +901,7 @@ def compare_paired_replays(
     mismatched_pairs: list[str] = []
     missing_digest_pairs: list[str] = []
     by_cache_rows: dict[str, list[dict[str, Any]]] = {"cold": [], "warm": []}
+    cost_rows: list[dict[str, Any]] = []
     base_cost = 0
     cand_cost = 0
     base_pending_cost = 0
@@ -920,6 +921,7 @@ def compare_paired_replays(
         elif b_dg != c_dg:
             mismatched_pairs.append(f"{pair_id}:{cs}")
 
+        pair_confirmed = {"base": 0, "cand": 0}
         for side, ev in (("base", b_ev), ("cand", c_ev)):
             cls = str(ev.get("cost_class") or "none")
             raw_minor = ev.get("amount_minor", 0)
@@ -930,6 +932,7 @@ def compare_paired_replays(
             if cur and cur != "NONE" and (cls in ("confirmed_spend", "unknown_pending") or raw_minor > 0):
                 explicit_currencies.add(cur)
             if cls == "confirmed_spend":
+                pair_confirmed[side] = raw_minor
                 if side == "base":
                     base_cost += raw_minor
                 else:
@@ -944,6 +947,12 @@ def compare_paired_replays(
             elif raw_minor > 0:
                 # 标为 none / explicit_free 却携带非零扣费金额属于口径不完整，不得计入已核节省
                 invalid_cost_n += 1
+
+        cost_rows.append({
+            cluster_key: b_ev.get(cluster_key) or "default",
+            "baseline_val": float(pair_confirmed["base"]),
+            "candidate_val": float(pair_confirmed["cand"]),
+        })
 
         if cs in by_cache_rows:
             by_cache_rows[cs].append({
@@ -978,6 +987,11 @@ def compare_paired_replays(
         if (not cost_complete or base_cost == 0)
         else round((cand_cost - base_cost) / base_cost, 6)
     )
+    cost_ci = (
+        cluster_bootstrap_diff_ci(cost_rows, cluster_key=cluster_key, stat="mean", seed=seed)
+        if (cost_complete and base_cost > 0 and cost_rows)
+        else None
+    )
     unrelated = dict(unrelated_p95_rel_changes or {})
     regressed_unrelated = sorted(k for k, v in unrelated.items() if v > P2_MAX_UNRELATED_P95_REGRESSION)
 
@@ -999,6 +1013,8 @@ def compare_paired_replays(
             cost_complete
             and cost_rel_change is not None
             and cost_rel_change <= -P2_TARGET_COST_REL_DROP
+            and cost_ci is not None
+            and bool(cost_ci["stable_improvement"])
         )
         decision = "eligible_for_scoped_review" if (p95_pass or cost_pass) else "keep_baseline"
 
@@ -1016,6 +1032,9 @@ def compare_paired_replays(
             "candidate": cand_cost,
             "rel_change": cost_rel_change,
             "cost_complete": cost_complete,
+            "ci_low": cost_ci["ci_low"] if cost_ci is not None else None,
+            "ci_high": cost_ci["ci_high"] if cost_ci is not None else None,
+            "stable_improvement": bool(cost_ci["stable_improvement"]) if cost_ci is not None else False,
         },
         "pending_cost_minor": {
             "baseline": base_pending_cost,
@@ -1253,9 +1272,22 @@ def stitch_deskcore_writing_tasks(
     normalized.sort(key=lambda x: (x["start_ms"], x["idx"]))
     normalized = _reconcile_commit_telemetry(normalized)
 
+    WRITING_CHAIN_TOOLS = frozenset({
+        "open_project",
+        "borrow_lessons",
+        "draw_angles",
+        "check_drafts",
+        "score_drafts",
+        "commit_drafts",
+        "check_rules",
+    })
+    POST_COMMIT_VALIDATION_TOOLS = frozenset({"check_rules", "score_drafts"})
+    post_commit_validation_gap_ms = min(max_session_gap_ms, 15 * 60 * 1000)
+
     sessions_by_tid: dict[str, list[dict[str, Any]]] = {}
     open_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
-    ambiguous_scopes: set[tuple[str, str]] = set()
+    ambiguous_until_ms: dict[tuple[str, str], int] = {}
+    ever_ambiguous_scopes: set[tuple[str, str]] = set()
     unlinked_rows: list[dict[str, Any]] = []
 
     for item in normalized:
@@ -1265,6 +1297,11 @@ def stitch_deskcore_writing_tasks(
                 "status": "ok", "duration_ms": item["elapsed_ms"], "censored": False,
             })
             continue
+        if item["tool"] not in WRITING_CHAIN_TOOLS:
+            # 无关工具（如 my_rules / my_style / list_projects / score_comments 等）绝不并入写作交付完成时间，独立统计
+            unlinked_rows.append(_raw_to_unlinked(item))
+            continue
+
         meta = item["meta"]
         explicit_tid = meta.get("task_id") if is_valid_task_id(meta.get("task_id")) else None
         scope = (item["user_scope"], item["project_scope"])
@@ -1273,15 +1310,21 @@ def stitch_deskcore_writing_tasks(
             sessions_by_tid.setdefault(explicit_tid, []).append(item)
             continue
 
-        if scope in ambiguous_scopes:
-            unlinked_rows.append(_raw_to_unlinked(item))
-            continue
+        amb_until = ambiguous_until_ms.get(scope)
+        if amb_until is not None:
+            if item["start_ms"] < amb_until:
+                if item["tool"] == "open_project":
+                    ambiguous_until_ms[scope] = max(amb_until, item["start_ms"] + max_session_gap_ms)
+                unlinked_rows.append(_raw_to_unlinked(item))
+                continue
+            ambiguous_until_ms.pop(scope, None)
 
         cur_open = open_by_scope.get(scope)
         if item["tool"] == "open_project":
             if cur_open is not None and not cur_open["committed"] and (item["start_ms"] - cur_open["start_ms"]) < max_session_gap_ms:
-                # 同一身份同一项目尚未交稿又重开且无 task_id：标记为并发/重开歧义，退回按工具独立统计
-                ambiguous_scopes.add(scope)
+                # 同一身份同一项目尚未交稿又重开且无 task_id：仅在当前会话窗口内标记歧义，超过 max_session_gap_ms 后自动解除
+                ever_ambiguous_scopes.add(scope)
+                ambiguous_until_ms[scope] = item["start_ms"] + max_session_gap_ms
                 prev_tid = cur_open["tid"]
                 for old_item in sessions_by_tid.pop(prev_tid, []):
                     unlinked_rows.append(_raw_to_unlinked(old_item))
@@ -1297,23 +1340,70 @@ def stitch_deskcore_writing_tasks(
                 ring=active_ring,
                 salt=salt,
             )
-            open_by_scope[scope] = {"tid": tid, "start_ms": item["start_ms"], "committed": False}
+            open_by_scope[scope] = {
+                "tid": tid,
+                "start_ms": item["start_ms"],
+                "committed": False,
+                "commit_end_ms": None,
+            }
             sessions_by_tid.setdefault(tid, []).append(item)
         elif cur_open is not None and -1000 <= (item["start_ms"] - cur_open["start_ms"]) <= max_session_gap_ms:
+            if cur_open["committed"]:
+                commit_end = int(cur_open["commit_end_ms"] or cur_open["start_ms"])
+                if (
+                    item["tool"] in POST_COMMIT_VALIDATION_TOOLS
+                    and -1000 <= (item["start_ms"] - commit_end) <= post_commit_validation_gap_ms
+                ):
+                    sessions_by_tid[cur_open["tid"]].append(item)
+                else:
+                    unlinked_rows.append(_raw_to_unlinked(item))
+                continue
             sessions_by_tid[cur_open["tid"]].append(item)
             if item["tool"] == "commit_drafts":
-                cur_open["committed"] = True
+                has_counters = item.get("has_commit_counters")
+                delivered = (
+                    int((item.get("counters") or {}).get("written") or 0) > 0
+                    if has_counters
+                    else str((item.get("meta") or {}).get("outcome") or "ok") in ("ok", "")
+                )
+                if delivered:
+                    cur_open["committed"] = True
+                    cur_open["commit_end_ms"] = item["end_ms"]
         else:
             unlinked_rows.append(_raw_to_unlinked(item))
 
     stitched_events: list[dict[str, Any]] = []
-    for tid, steps in sessions_by_tid.items():
-        first = steps[0]
-        opens = [s for s in steps if s["tool"] == "open_project"]
+    for tid, raw_steps in sessions_by_tid.items():
+        opens = [s for s in raw_steps if s["tool"] == "open_project"]
         if not opens:
-            for s in steps:
+            for s in raw_steps:
                 unlinked_rows.append(_raw_to_unlinked(s))
             continue
+
+        def _commit_succeeded(c_item: Mapping[str, Any]) -> bool:
+            if c_item.get("has_commit_counters"):
+                return int((c_item.get("counters") or {}).get("written") or 0) > 0
+            c_out = str((c_item.get("meta") or {}).get("outcome") or "ok")
+            return c_out in ("ok", "")
+
+        # 对显式 task_id 同样收敛交稿完成边界：首份成功交稿之后只纳入紧随其后的规则校验步骤，无关后续调用单独归入 unlinked
+        steps: list[dict[str, Any]] = []
+        delivered_end_ms: int | None = None
+        for s in raw_steps:
+            if delivered_end_ms is not None:
+                if (
+                    s["tool"] in POST_COMMIT_VALIDATION_TOOLS
+                    and -1000 <= (s["start_ms"] - delivered_end_ms) <= post_commit_validation_gap_ms
+                ):
+                    steps.append(s)
+                else:
+                    unlinked_rows.append(_raw_to_unlinked(s))
+                continue
+            steps.append(s)
+            if s["tool"] == "commit_drafts" and _commit_succeeded(s):
+                delivered_end_ms = s["end_ms"]
+
+        first = steps[0]
         op = opens[0]
         op_meta = op["meta"]
         lessons = op_meta.get("lessons") if isinstance(op_meta.get("lessons"), Mapping) else {}
@@ -1379,12 +1469,6 @@ def stitch_deskcore_writing_tasks(
                 ))
             continue
 
-        def _commit_succeeded(c_item: Mapping[str, Any]) -> bool:
-            if c_item.get("has_commit_counters"):
-                return int((c_item.get("counters") or {}).get("written") or 0) > 0
-            c_out = str((c_item.get("meta") or {}).get("outcome") or "ok")
-            return c_out in ("ok", "")
-
         delivered_commits = [c for c in commits if _commit_succeeded(c)]
         cm = delivered_commits[-1] if delivered_commits else commits[-1]
         session_batch_ids = [
@@ -1421,7 +1505,7 @@ def stitch_deskcore_writing_tasks(
         "stitched_chain": summarize_writing_chain(stitched_events) if stitched_events else None,
         "stitched_events": stitched_events,
         "unlinked_fallback": summarize_unlinked_tools(unlinked_rows),
-        "ambiguous_scope_count": len(ambiguous_scopes),
+        "ambiguous_scope_count": len(ever_ambiguous_scopes),
     }
 
 
