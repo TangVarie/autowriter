@@ -456,6 +456,7 @@ def _tv_map(core, sb, args) -> int:
         mark = "← 补录目标" if r.get("ingest_target") else ""
         print(f"  {r['tv_project_id']:16s} → {r['project_id']}  {mark} {r.get('note') or ''}")
     _print_missing_judge(core, sb)
+    _print_comment_judge_scope(core, sb)
     return 0
 
 
@@ -474,6 +475,32 @@ def _print_missing_judge(core, sb) -> None:
     for m in missing:
         print(f"  {m['name']}({m['brand'] or '没填品牌'})  {m['batches']} 批  {m['project_id']}")
     print("  接上: python -m deskcore.cli tv-map add --tv-project <TV项目号> --project <上面的 id>")
+
+
+def _print_comment_judge_scope(core, sb) -> None:
+    """只读清点 score_comments 评论判定的实际状态分布与项目应接入范围(无记录时不额外打字, 不影响既有输出)。"""
+    fn = getattr(core, "comment_judge_scope_report", None)
+    if not callable(fn):
+        return
+    try:
+        rep = fn(sb)
+    except Exception as e:                              # noqa: BLE001 — 清点失败不该影响 tv-map 主输出
+        print(f"\n(没查出评论工具接入范围: {type(e).__name__}: {e})")
+        return
+    if not rep or not rep.get("total_calls"):
+        return
+    by_st = ", ".join(f"{k}={v}" for k, v in sorted((rep.get("by_status") or {}).items()))
+    print(f"\n近 {rep['window_days']} 天 score_comments 调用清点(共 {rep['total_calls']} 次: {by_st}; "
+          f"远端完成判定 {rep['remote_judged_calls']} 次/整组通过 {rep['remote_passed_calls']} 次, "
+          f"纯本地检查(未配置, 不计通过) {rep['local_only_calls']} 次):")
+    for p in rep.get("expected_remote_degraded") or ():
+        print(f"  [预期接入却失效] {p['name']}({p['brand'] or '没填品牌'})  {p['calls']} 次  "
+              f"状态={p['statuses']}  {p['project_id']}")
+    for p in rep.get("unmapped_active") or ():
+        print(f"  [待核实应接入范围·当前纯本地检查] {p['name']}({p['brand'] or '没填品牌'})  "
+              f"{p['calls']} 次  {p['project_id']}")
+    for p in rep.get("expected_local_only") or ():
+        print(f"  [预期纯本地检查] {p['name']}({p['brand'] or '没填品牌'})  {p['calls']} 次  {p['project_id']}")
 
 
 def _tv_resolve(core, sb, args) -> int:
@@ -1516,14 +1543,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # 导出到飞书的目标表(2026-12-02, deskcore/feishuexport.py, docs/deskcore.md §3.45): 存在 projects.default_params.feishu_export,
     # 不加迁移。运维命令, 同 delivery-format 不要 --user; 写手那边没有对应的工具 —— 导到哪张表是负责人定的。
-    p = sub.add_parser("export-target", help="看 / 设 / 清项目导出到飞书的目标表(export_to_feishu 用)")
-    p.add_argument("--project", required=True)
+    p = sub.add_parser("export-target", help="看 / 设 / 清 / 只读核查项目导出到飞书的目标表(export_to_feishu 用)")
+    p.add_argument("--project", default=None, help="写作台项目 uuid(--audit --all 时可省)")
+    p.add_argument("--all", action="store_true", help="配 --audit: 只读汇总全部已配置飞书导出目标(脱敏代号)")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--show", action="store_true", help="打印现在的导出目标(表标识打码)")
     g.add_argument("--set", dest="set_table", default=None,
                    help="目标数据表: 打开它时浏览器地址栏那一串(…/base/xxx?table=tblxxx), 或 app_token:table_id")
     g.add_argument("--clear", action="store_true", help="删掉导出目标(写手再说导出会被告知找负责人)")
+    g.add_argument("--audit", action="store_true", help="只读核查导出目标配置与对外视图状态(默认离线不连飞书)")
     p.add_argument("--content-column", default=None, help="配 --set: 正文写进表里的哪一列(列名, 逐字相同)")
+    p.add_argument("--probe-feishu", action="store_true",
+                   help="配 --audit: 在已授权前提下只读查询飞书列与视图(绝不建列、改视图或写行)")
 
     # 归档(2026-10-30 发布收尾): 标记存在 projects.default_params.archived, 不加迁移; 什么都不自动写它, 只有这个命令。
     # 归档的项目 list_projects 默认不列、跨项目检查不拿它比; open_project 照开, 只多一句让模型跟用户确认是不是这个项目。

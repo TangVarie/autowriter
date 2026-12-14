@@ -93,8 +93,14 @@ AT_MS = 1796198400000
 # ══════════════════════════════════════════════════════════════════════
 
 class FakeFeishu:
-    def __init__(self, columns: dict | None = None):
+    def __init__(self, columns: dict | None = None, *, views: list[dict] | None = None):
         self.columns = dict(columns if columns is not None else {CONTENT: feishu.TYPE_TEXT})    # 列名 → 类型码
+        self.field_ids: dict[str, str] = {}                 # 可选覆盖某列的 field_id(如测空 field_id)
+        self.primary_column: str | None = None              # 可选显式标记 is_primary 的列名; None 时同旧假件(首列即索引列)
+        self.views: list[dict] = [json.loads(json.dumps(v)) for v in (views or [])]
+        self.view_page_size = 100
+        self.patch_payloads: list[tuple[str, dict]] = []
+        self.on_after_patch = None                          # 可选钩子 (view_id, view_dict) -> None, 模拟 PATCH 后并发篡改
         self.records: list[dict] = []
         self.tables = {TABLE_ID}                            # 认的表; 幂等键不分表(同一个键换一张表照样被拦)
         self.seen_tokens: set[str] = set()
@@ -115,6 +121,10 @@ class FakeFeishu:
             step = "token"
         elif parts.path.endswith("/fields"):
             step = "fields" if method == "GET" else "create_field"
+        elif parts.path.endswith("/views") and method == "GET":
+            step = "list_views"
+        elif "/views/" in parts.path and method in ("GET", "PATCH"):
+            step = "get_view" if method == "GET" else "patch_view"
         elif parts.path.endswith("/records/batch_create"):
             step = "batch_create"
         else:
@@ -142,14 +152,44 @@ class FakeFeishu:
             size = min(int(query["page_size"]), self.page_size)
             page = names[start:start + size]
             more = start + size < len(names)
+            items = []
+            for n in page:
+                fid = self.field_ids[n] if n in self.field_ids else f"fld{names.index(n):04d}"
+                item = {"field_id": fid, "field_name": n, "type": self.columns[n]}
+                if self.primary_column is not None:
+                    item["is_primary"] = (n == self.primary_column)
+                items.append(item)
             return 200, {"code": 0, "data": {
-                "items": [{"field_id": f"fld{names.index(n):04d}", "field_name": n, "type": self.columns[n]} for n in page],
+                "items": items,
                 "has_more": more, "page_token": str(start + size) if more else ""}}
         if step == "create_field":
             if payload["field_name"] in self.columns:
                 return 200, {"code": 1254014, "msg": "FieldNameDuplicated"}
             self.columns[payload["field_name"]] = payload["type"]
             return 200, {"code": 0, "data": {"field": {"field_id": "fldNEW", "field_name": payload["field_name"]}}}
+        if step == "list_views":
+            start = int(query.get("page_token") or 0)
+            size = min(int(query.get("page_size") or 100), self.view_page_size)
+            page = self.views[start:start + size]
+            more = start + size < len(self.views)
+            items = [{"view_id": v.get("view_id", ""), "view_name": v.get("view_name", ""),
+                      "view_type": v.get("view_type", "grid")} for v in page]
+            return 200, {"code": 0, "data": {
+                "items": items,
+                "has_more": more, "page_token": str(start + size) if more else ""}}
+        if step in ("get_view", "patch_view"):
+            vid = urllib.parse.unquote(parts.path.rsplit("/views/", 1)[1])
+            view = next((v for v in self.views if v.get("view_id") == vid), None)
+            if view is None:
+                return 200, {"code": 1254042, "msg": "ViewIdNotFound"}
+            if step == "get_view":
+                return 200, {"code": 0, "data": {"view": json.loads(json.dumps(view))}}
+            prop = dict((payload or {}).get("property") or {})
+            self.patch_payloads.append((vid, json.loads(json.dumps(prop))))
+            view["property"] = json.loads(json.dumps(prop))
+            if self.on_after_patch is not None:
+                self.on_after_patch(vid, view)
+            return 200, {"code": 0, "data": {"view": json.loads(json.dumps(view))}}
         token = query.get("client_token") or ""
         assert str(uuid.UUID(token)) == token and uuid.UUID(token).version == 4, "幂等键要是标准 uuidv4"
         if token in self.seen_tokens:
@@ -313,7 +353,7 @@ def test_a_batch_becomes_one_row_per_draft_with_the_note_cell_and_the_six_ids(fs
     assert ledger[VERS[0]] == {"record_id": fs.records[0]["record_id"], "at": AT, "by": "示例写手甲",
                                "target": fx._target8(TARGET)}
     assert "3 篇" in out["message"] and "稿件 ID" in out["message"]
-    assert fs.calls == ["token", "fields", *["create_field"] * 7, "batch_create"], "六个稿件 ID 列和「撰稿人」"
+    assert fs.calls == ["token", "fields", "list_views", *["create_field"] * 7, "batch_create"], "六个稿件 ID 列和「撰稿人」"
     # 别的 batch 参数原样(交付用的那一份不能被台账盖掉)
     assert _batch(db)["params"][core.DELIVERY_PARTS_KEY]["order"] == VERS and _batch(db)["params"]["source"] == "deskcore"
     _no_secrets(json.dumps(out, ensure_ascii=False), caplog.text, json.dumps(_batch(db)["params"], ensure_ascii=False))
@@ -343,7 +383,7 @@ def test_dry_run_reads_the_table_and_writes_nothing(fs):
     assert out["ok"] is True and out["status"] == "dry_run" and out["created"] == 0
     assert out["would_create"] == 3 and out["would_add_columns"] == [*TV_LINEAGE_COLUMNS, fx.WRITER_COLUMN]
     assert [r["outcome"] for r in out["rows"]] == ["would_create"] * 3
-    assert fs.calls == ["token", "fields"] and fs.records == [] and list(fs.columns) == [CONTENT]
+    assert fs.calls == ["token", "fields", "list_views"] and fs.records == [] and list(fs.columns) == [CONTENT]
     assert _ledger(db) == {}, "试跑不记台账"
     assert "什么都没变" in out["message"]
 
@@ -1809,7 +1849,7 @@ def test_a_missing_writer_column_is_created_as_text_after_the_id_columns_and_the
         out = _export(db, batch_id=BATCH)
     assert out["ok"] is True and out["status"] == "exported" and out["created"] == 3
     assert fs.columns[WRITER] == feishu.TYPE_TEXT, "建成文本列"
-    assert fs.calls == ["token", "fields", *["create_field"] * 7, "batch_create"]
+    assert fs.calls == ["token", "fields", "list_views", *["create_field"] * 7, "batch_create"]
     assert out["added_columns"] == [*TV_LINEAGE_COLUMNS, WRITER], "回包里列出来, 排在稿件 ID 列后面"
     assert [r["fields"][WRITER] for r in fs.records] == [NAME] * 3
     assert out["message"] == PLAIN_WITH_WRITER and "writer_not_written" not in out
@@ -2032,3 +2072,383 @@ def test_with_a_cover_text_too_each_cell_follows_its_own_rule_and_the_writer_sen
         assert out["message"] == PLAIN_WITH_WRITER + cover_said
     else:
         assert out["message"] == PLAIN + _writer_said("表里这一列不是文本列") + cover_said
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 14 · 导出前核验对外视图(帖子清单*)与只读核查模板(Task A · P0)
+# ══════════════════════════════════════════════════════════════════════
+
+def _shared_columns(*, with_cover: bool = False, with_writer: bool = True) -> dict:
+    cols = {"序号": feishu.TYPE_TEXT, CONTENT: feishu.TYPE_TEXT}
+    if with_cover:
+        cols[delivery.COVER_LABEL] = feishu.TYPE_TEXT
+    cols.update(ALL_ID_COLUMNS)
+    if with_writer:
+        cols[WRITER] = feishu.TYPE_TEXT
+    return cols
+
+
+def _fid_of(fs: FakeFeishu, name: str) -> str:
+    return fs.field_ids[name] if name in fs.field_ids else f"fld{list(fs.columns).index(name):04d}"
+
+
+def test_brand_view_matching_strips_whitespace_and_skips_form_views():
+    assert exporter.is_brand_view({"view_id": "vew1", "view_name": "帖子清单", "view_type": "grid"}) is True
+    assert exporter.is_brand_view({"view_id": "vew2", "view_name": "  帖子清单 12 月  ", "view_type": "kanban"}) is True
+    assert exporter.is_brand_view({"view_id": "vew3", "view_name": "帖子清单", "view_type": "form"}) is False
+    assert exporter.is_brand_view({"view_id": "vew4", "view_name": "对外帖子清单", "view_type": "grid"}) is False
+    assert exporter.is_brand_view({"view_id": "vew5", "view_name": "全部排期", "view_type": "grid"}) is False
+
+
+def test_shared_view_hides_all_sensitive_columns_merges_existing_hidden_preserves_filters_sorts_and_rereads(fs, caplog):
+    fs.columns = _shared_columns(with_cover=True)
+    filter_before = {
+        "conjunction": "and",
+        "conditions": [{"field_id": "fld0000", "operator": "isNotEmpty", "value": [], "condition_id": "cond01"}],
+    }
+    sort_before = [{"field_id": "fld0000", "desc": True}]
+    fs.views = [
+        {"view_id": "vewAll", "view_name": "全部排期", "view_type": "grid", "property": {"hidden_fields": []}},
+        {"view_id": "vewForm", "view_name": "帖子清单提交表单", "view_type": "form", "property": {}},
+        {
+            "view_id": "vewBrand",
+            "view_name": " 帖子清单 12 月 ",
+            "view_type": "grid",
+            "property": {
+                "hidden_fields": ["fldCustomOld"],
+                "filter_info": filter_before,
+                "sort_info": sort_before,
+                "hierarchy_config": {"field_id": "fld0000"},
+            },
+        },
+    ]
+    parts = [dict(p) for p in PARTS]
+    parts[0][delivery.COVER_FIELD] = "示例封面大字"
+    db = _db(batch_params={"source": "deskcore",
+                           core.DELIVERY_PARTS_KEY: {"order": list(VERS), "parts": dict(zip(VERS, parts))}})
+    with caplog.at_level(logging.DEBUG):
+        out = _export(db, batch_id=BATCH)
+    assert out["ok"] is True and out["status"] == "exported" and out["created"] == 3
+    assert len(fs.records) == 3 and set(_ledger(db)) == set(VERS)
+    # 仅 PATCH 受保护的非表单视图, 且写完立即回读核对一次(before + after 共 2 次 get_view)
+    assert [vid for vid, _ in fs.patch_payloads] == ["vewBrand"]
+    assert fs.n("get_view") == 2 and fs.n("patch_view") == 1 and fs.n("create_field") == 0
+    brand_prop = next(v for v in fs.views if v["view_id"] == "vewBrand")["property"]
+    sensitive_fids = [_fid_of(fs, c) for c in (*TV_LINEAGE_COLUMNS, WRITER)]
+    assert brand_prop["hidden_fields"] == ["fldCustomOld", *sensitive_fids], "保留旧隐藏列并增量加上全部内部敏感列"
+    assert _fid_of(fs, CONTENT) not in brand_prop["hidden_fields"], "正文列保持可见"
+    assert _fid_of(fs, delivery.COVER_LABEL) not in brand_prop["hidden_fields"], "封面文案列保持可见"
+    assert brand_prop["filter_info"] == filter_before and brand_prop["sort_info"] == sort_before
+    assert brand_prop["hierarchy_config"] == {"field_id": "fld0000"}
+    assert next(v for v in fs.views if v["view_id"] == "vewAll")["property"] == {"hidden_fields": []}
+    _no_secrets(json.dumps(out, ensure_ascii=False), caplog.text)
+    # 后续导出(所有敏感列已在对外视图中藏好, 即使调用者无备注名): 不再多余发 PATCH, 仍正常导出
+    db2 = _db()
+    out2 = _export(db2, version_ids=[VERS[0]], by="")
+    assert out2["ok"] is True and out2["status"] == "exported" and fs.n("patch_view") == 1
+
+
+def test_existing_writer_column_is_still_hidden_when_caller_has_no_name_and_content_writer_is_preserved(fs):
+    """表内已有「撰稿人」列而本次调用者无名字(by='')时, 旧列仍可能含历史内部数据, 必须照藏;
+    但若该表把 content_column 配成了「撰稿人」, 则它是合法可见正文列, 不得误藏。"""
+    fs.columns = _shared_columns(with_writer=True)
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid", "property": {"hidden_fields": []}}]
+    out = _export(_db(), version_ids=[VERS[0]], by="")
+    assert out["ok"] is True and out["status"] == "exported"
+    hidden = set(fs.views[0]["property"]["hidden_fields"])
+    assert _fid_of(fs, WRITER) in hidden, "即使本次不写撰稿人, 表内既有撰稿人列仍须隐藏"
+
+    fs2 = FakeFeishu(columns={"序号": feishu.TYPE_TEXT, WRITER: feishu.TYPE_TEXT, **ALL_ID_COLUMNS},
+                     views=[{"view_id": "vewB", "view_name": "帖子清单", "view_type": "grid", "property": {}}])
+    db2 = _db(target={**TARGET, "content_column": WRITER})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(feishu, "send", fs2.send)
+        mp.setattr(feishu, "RETRY_PAUSE_SEC", 0)
+        out2 = _export(db2, version_ids=[VERS[0]])
+    assert out2["ok"] is True and out2["status"] == "exported"
+    hidden2 = set(fs2.views[0]["property"]["hidden_fields"])
+    assert _fid_of(fs2, WRITER) not in hidden2, "正文列恰好叫撰稿人时属于合法可见业务列"
+    assert {_fid_of(fs2, c) for c in TV_LINEAGE_COLUMNS} <= hidden2
+
+
+def test_multipage_fields_and_multipage_views_paginate_completely_before_writing(fs):
+    fs.columns = _shared_columns()
+    fs.page_size = 2
+    fs.view_page_size = 2
+    fs.views = [
+        {"view_id": "vew1", "view_name": "内部一", "view_type": "grid", "property": {}},
+        {"view_id": "vew2", "view_name": "内部二", "view_type": "grid", "property": {}},
+        {"view_id": "vew3", "view_name": "帖子清单表单", "view_type": "form", "property": {}},
+        {"view_id": "vew4", "view_name": "内部三", "view_type": "grid", "property": {}},
+        {"view_id": "vew5", "view_name": "  帖子清单 第3页 ", "view_type": "grid", "property": {"hidden_fields": []}},
+    ]
+    out = _export(_db(), batch_id=BATCH)
+    assert out["ok"] is True and out["status"] == "exported" and len(fs.records) == 3
+    assert fs.n("fields") == 5 and fs.n("list_views") == 3
+    assert [vid for vid, _ in fs.patch_payloads] == ["vew5"]
+    assert set(fs.views[4]["property"]["hidden_fields"]) == {_fid_of(fs, c) for c in (*TV_LINEAGE_COLUMNS, WRITER)}
+
+
+@pytest.mark.parametrize("bad_pages", [
+    [{"code": 0, "data": {"items": [{"view_id": "vew1", "view_name": "内部", "view_type": "grid"}],
+                          "has_more": True, "page_token": ""}}],
+    [
+        {"code": 0, "data": {"items": [{"view_id": "vew1", "view_name": "内部", "view_type": "grid"}],
+                             "has_more": True, "page_token": "tokA"}},
+        {"code": 0, "data": {"items": [{"view_id": "vew2", "view_name": "内部2", "view_type": "grid"}],
+                             "has_more": True, "page_token": "tokB"}},
+        {"code": 0, "data": {"items": [{"view_id": "vew3", "view_name": "内部3", "view_type": "grid"}],
+                             "has_more": True, "page_token": "tokA"}},
+    ],
+])
+def test_incomplete_or_cyclic_view_pagination_refuses_export_with_zero_writes(fs, bad_pages):
+    fs.columns = _shared_columns()
+    fs.script["list_views"] = list(bad_pages)
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "feishu_error" and out["feishu_step"] == "list_views"
+    assert fs.n("batch_create") == 0 and fs.records == [] and _ledger(db) == {} and _pending(db) == []
+
+
+def test_multiple_protected_views_all_hidden_or_refused_if_any_fails_or_races(fs):
+    fs.columns = _shared_columns()
+    fs.views = [
+        {"view_id": "vewNov", "view_name": "帖子清单 11 月", "view_type": "grid", "property": {"hidden_fields": ["fldKeep1"]}},
+        {"view_id": "vewAll", "view_name": "全部", "view_type": "grid", "property": {}},
+        {"view_id": "vewDec", "view_name": "帖子清单 12 月", "view_type": "grid", "property": {"hidden_fields": ["fldKeep2"]}},
+    ]
+    db = _db()
+    out = _export(db, version_ids=[VERS[0]])
+    assert out["ok"] is True and out["status"] == "exported" and len(fs.records) == 1
+    assert [vid for vid, _ in fs.patch_payloads] == ["vewNov", "vewDec"]
+    need = {_fid_of(fs, c) for c in (*TV_LINEAGE_COLUMNS, WRITER)}
+    assert need < set(fs.views[0]["property"]["hidden_fields"]) and "fldKeep1" in fs.views[0]["property"]["hidden_fields"]
+    assert need < set(fs.views[2]["property"]["hidden_fields"]) and "fldKeep2" in fs.views[2]["property"]["hidden_fields"]
+
+    # 第二个保护视图 PATCH 被拒(91403): 整单拒绝写行, 0 行写入、0 台账、0 假待办
+    fs.views[0]["property"]["hidden_fields"] = []
+    fs.views[2]["property"]["hidden_fields"] = []
+    fs.script["patch_view"] = [None, {"code": 91403, "msg": "permission denied"}]
+    denied = _export(db, version_ids=[VERS[1]])
+    assert denied["ok"] is False and denied["status"] == "feishu_error" and denied["feishu_step"] == "patch_view"
+    assert len(fs.records) == 1 and VERS[1] not in _ledger(db) and _pending(db) == []
+
+    # 跨服务并发: PATCH 第二个视图期间, 第一个视图被其他服务改回可见 → 写前终核拦截, 拒绝写行
+    fs.views[0]["property"]["hidden_fields"] = []
+    fs.views[2]["property"]["hidden_fields"] = []
+
+    def race_first_view(vid, _view):
+        if vid == "vewDec":
+            fs.views[0]["property"]["hidden_fields"] = []
+
+    fs.on_after_patch = race_first_view
+    raced = _export(db, version_ids=[VERS[1]])
+    assert raced["ok"] is False and raced["status"] == "brand_view_verify_failed"
+    assert len(fs.records) == 1 and VERS[1] not in _ledger(db) and _pending(db) == []
+
+
+@pytest.mark.parametrize("explicit_primary", [False, True])
+def test_sensitive_column_as_primary_column_is_refused_before_patch_and_write(fs, explicit_primary):
+    if explicit_primary:
+        fs.columns = _shared_columns()
+        fs.primary_column = "_ai_engine"
+    else:
+        # 假件不显式传 is_primary 时, 表的第一列即飞书无法隐藏的索引首列
+        fs.columns = {"_source_autowriter_project_id": feishu.TYPE_TEXT, CONTENT: feishu.TYPE_TEXT,
+                      **{k: v for k, v in ALL_ID_COLUMNS.items() if k != "_source_autowriter_project_id"},
+                      WRITER: feishu.TYPE_TEXT}
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid", "property": {}}]
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "brand_view_primary_column"
+    assert "第一列" in out["message"] and "负责人" in out["message"]
+    assert fs.n("patch_view") == 0 and fs.n("batch_create") == 0
+    assert fs.records == [] and _ledger(db) == {} and _pending(db) == []
+
+
+def test_empty_field_id_on_sensitive_column_is_refused_before_patch_and_write(fs):
+    fs.columns = _shared_columns()
+    fs.field_ids["_ai_engine"] = ""
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid", "property": {}}]
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "brand_view_field_id_missing"
+    assert "字段编号" in out["message"] and fs.n("patch_view") == 0 and fs.n("batch_create") == 0
+    assert fs.records == [] and _ledger(db) == {} and _pending(db) == []
+
+
+@pytest.mark.parametrize("tamper", ["unhide", "drop_filter", "drop_sort"])
+def test_concurrent_reexposure_or_filter_sort_tampering_after_patch_refuses_export(fs, tamper):
+    fs.columns = _shared_columns()
+    fs.views = [{
+        "view_id": "vewBrand",
+        "view_name": "帖子清单",
+        "view_type": "grid",
+        "property": {
+            "hidden_fields": ["fldOld"],
+            "filter_info": {"conjunction": "and",
+                            "conditions": [{"field_id": "fld0000", "operator": "is", "value": ["1"], "condition_id": "c1"}]},
+            "sort_info": [{"field_id": "fld0000", "desc": False}],
+        },
+    }]
+
+    def corrupt(_vid, view):
+        if tamper == "unhide":
+            view["property"]["hidden_fields"] = ["fldOld"]
+        elif tamper == "drop_filter":
+            view["property"]["filter_info"] = None
+        else:
+            view["property"]["sort_info"] = [{"field_id": "fld0000", "desc": True}]
+
+    fs.on_after_patch = corrupt
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "brand_view_verify_failed"
+    assert fs.n("patch_view") == 1 and fs.n("batch_create") == 0
+    assert fs.records == [] and _ledger(db) == {} and _pending(db) == []
+
+
+def test_condition_id_regeneration_passes_reread_and_transient_conflict_rereads_fresh_property(fs):
+    """飞书在 PATCH 后重分配 condition_id 但筛选语义不变时应通过; 写冲突重试前必须重读最新 property 再合并。"""
+    fs.columns = _shared_columns()
+    fs.views = [{
+        "view_id": "vewBrand",
+        "view_name": "帖子清单",
+        "view_type": "grid",
+        "property": {
+            "hidden_fields": ["fldKeepA"],
+            "filter_info": {"conjunction": "and",
+                            "conditions": [{"field_id": "fld0000", "operator": "is", "value": ["甲"], "condition_id": "old_cid"}]},
+        },
+    }]
+    # 第一次 PATCH 遇到写冲突(1254291), 期间另一处给该视图新增了隐藏列 fldConcurrent 与排序 sort_info
+    real_send = fs.send
+    conflict_fired = {"done": False}
+
+    def send_with_conflict(method, url, headers, body, timeout):
+        if method == "PATCH" and "/views/vewBrand" in url and not conflict_fired["done"]:
+            conflict_fired["done"] = True
+            fs.calls.append("patch_view")
+            fs.views[0]["property"]["hidden_fields"].append("fldConcurrent")
+            fs.views[0]["property"]["sort_info"] = [{"field_id": "fld0000", "desc": True}]
+            return 200, {"code": 1254291, "msg": "Write conflict"}
+        return real_send(method, url, headers, body, timeout)
+
+    fs.on_after_patch = lambda _vid, view: view["property"]["filter_info"]["conditions"][0].update(condition_id="new_cid")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(feishu, "send", send_with_conflict)
+        out = _export(_db(), batch_id=BATCH)
+    assert out["ok"] is True and out["status"] == "exported" and len(fs.records) == 3
+    prop = fs.views[0]["property"]
+    assert "fldKeepA" in prop["hidden_fields"] and "fldConcurrent" in prop["hidden_fields"]
+    assert prop["sort_info"] == [{"field_id": "fld0000", "desc": True}]
+
+
+@pytest.mark.parametrize("only_writer_missing", [False, True])
+def test_missing_sensitive_columns_on_protected_view_refuses_before_create_field_and_dry_run_never_mutates(
+        fs, only_writer_missing):
+    fs.columns = {"序号": feishu.TYPE_TEXT, CONTENT: feishu.TYPE_TEXT, **(ALL_ID_COLUMNS if only_writer_missing else {})}
+    before_cols = dict(fs.columns)
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid",
+                 "property": {"hidden_fields": ["fld0001"]}}]
+    db = _db()
+    dry = _export(db, batch_id=BATCH, dry_run=True)
+    assert dry["ok"] is False and dry["status"] == "brand_view_missing_columns"
+    assert fs.n("create_field") == 0 and fs.n("patch_view") == 0 and fs.n("batch_create") == 0
+    assert fs.columns == before_cols
+
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "brand_view_missing_columns"
+    assert fs.n("create_field") == 0 and fs.n("patch_view") == 0 and fs.n("batch_create") == 0
+    assert fs.columns == before_cols and fs.records == [] and _ledger(db) == {} and _pending(db) == []
+
+
+def test_dry_run_on_shared_table_with_existing_visible_columns_never_patches_views_or_writes_rows(fs):
+    fs.columns = _shared_columns()
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid",
+                 "property": {"hidden_fields": ["fld0001"]}}]
+    db = _db()
+    out = _export(db, batch_id=BATCH, dry_run=True)
+    assert out["ok"] is True and out["status"] == "dry_run" and out["would_create"] == 3
+    assert fs.n("list_views") == 1 and fs.n("get_view") == 1
+    assert fs.n("patch_view") == 0 and fs.n("create_field") == 0 and fs.n("batch_create") == 0
+    assert fs.views[0]["property"]["hidden_fields"] == ["fld0001"], "dry_run 绝不改动视图"
+    assert fs.records == [] and _ledger(db) == {}
+
+
+def test_in_doubt_submission_preserves_pending_state_across_view_failure_and_resumes_idempotently(fs):
+    fs.columns = _shared_columns()
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid", "property": {"hidden_fields": []}}]
+    db = _db()
+    _lose_the_reply(fs)
+    first = _export(db, version_ids=[VERS[0], VERS[1]])
+    assert first["ok"] is False and first["status"] == "feishu_error"
+    assert len(fs.records) == 2 and _pending(db) == [_held(VERS[:2])] and _ledger(db) == {}
+
+    # 悬着未核期间换重叠子集: 先被 pending_first 拦下, 绝不盲发新批次
+    overlap = _export(db, version_ids=[VERS[1], VERS[2]])
+    assert overlap["ok"] is False and overlap["status"] == "pending_first"
+    assert overlap["retry_version_ids"] == VERS[:2] and len(fs.records) == 2
+
+    # 原样重试悬着的那一组时恰逢视图被外部改露且 PATCH 无权限: 保留原有 pending 记录、提示先看表、不盲建也不清账
+    fs.views[0]["property"]["hidden_fields"] = []
+    fs.script["patch_view"] = [{"code": 91403, "msg": "permission denied"}]
+    blocked = _export(db, version_ids=VERS[:2])
+    assert blocked["ok"] is False and blocked["status"] == "feishu_error" and blocked["feishu_step"] == "patch_view"
+    assert blocked["message"].endswith(fx.MSG_UNSETTLED) and blocked["next_step"] == fx.LOOK_FIRST_NEXT_STEP
+    assert _pending(db) == [_held(VERS[:2])] and len(fs.records) == 2
+
+    # 视图权限恢复后按同一组幂等续作: 隐藏核对通过 → client_token 命中幂等键 → 清掉 pending 且零重复建行
+    resumed = _export(db, version_ids=VERS[:2])
+    assert resumed["ok"] is True and resumed["status"] == "already_submitted"
+    assert len(fs.records) == 2 and _pending(db) == [] and set(_ledger(db)) == set(VERS[:2])
+
+
+def test_read_only_target_audit_is_offline_by_default_sanitized_and_never_mutates_when_probing(fs, capsys):
+    db = _db()
+    # 新增第二个项目指向第二张目标表, 且第一张表已有导出台账记录
+    t2 = {"app_token": APP_TOKEN, "table_id": TABLE_2, "content_column": CONTENT}
+    db.rows["projects"][1]["default_params"] = json.dumps({fx.TARGET_KEY: t2}, ensure_ascii=False)
+    t1_code, t2_code = fx._target8(TARGET), fx._target8(t2)
+    _batch(db)["params"][fx.LEDGER_KEY] = {"rows": {t1_code: {VERS[0]: {"record_id": "recFAKE0001", "at": AT, "by": "甲"}}}}
+
+    # 1. 默认 probe_feishu=False: 完全离线, 零飞书请求, 脱敏输出且无任何表标识 / 品牌名 / UUID
+    offline = fx.audit_configured_targets(db, lc_codes={t1_code}, at=AT)
+    assert len(offline) == 2 and fs.calls == []
+    by_code = {r["target_code"]: r for r in offline}
+    assert by_code[t1_code]["batch_ledger_covered"] == "已覆盖" and by_code[t1_code]["lc_patrol_registered"] == "已登记"
+    assert by_code[t2_code]["batch_ledger_covered"] == "未见导出记录" and by_code[t2_code]["lc_patrol_registered"] == "未登记"
+    assert all(r["permission"] == "未知" and r["actual_share_scope"] == "未知" and r["conclusion"] == "暂停并核查"
+               for r in offline)
+    md = fx.format_audit_markdown(offline)
+    _no_secrets(md, json.dumps(offline, ensure_ascii=False))
+    for private_text in ("示例项目", "示例品牌", "别人的项目", "别的品牌", PROJ, THEIRS):
+        assert private_text not in md
+
+    # 2. 显式只读探测 probe_feishu=True: 只发 GET(token/fields/list_views/get_view), 绝不建列/PATCH/写行
+    fs.columns = _shared_columns()
+    fs.views = [{"view_id": "vewBrand", "view_name": "帖子清单", "view_type": "grid", "property": {"hidden_fields": []}}]
+    probed = fx.audit_configured_targets(db, project_id=PROJ, probe_feishu=True, at=AT)
+    assert len(probed) == 1
+    row = probed[0]
+    assert row["permission"] == "只读可达" and row["actual_share_scope"] == "未知"
+    assert row["protected_view_count"] == 1 and row["visible_sensitive_count"] == 7
+    assert row["missing_columns"] == "否" and row["is_primary_sensitive"] == "否"
+    assert row["conclusion"] == "需整改"
+    assert set(fs.calls) <= {"token", "fields", "list_views", "get_view"}
+    assert not (set(fs.calls) & {"create_field", "patch_view", "batch_create"})
+
+    # 即便没有帖子清单视图, 也不能仅凭空视图列表自动判定为确认私有/安全
+    fs.views = []
+    no_view = fx.audit_configured_targets(db, project_id=PROJ, probe_feishu=True, at=AT)[0]
+    assert no_view["protected_view_count"] == 0 and no_view["actual_share_scope"] == "未知"
+    assert no_view["conclusion"] == "待核实分享范围"
+
+    # CLI export-target --audit --all 默认离线只读输出
+    fs.calls.clear()
+    from deskcore import cli as cli_mod
+    assert fx.cli(db, SimpleNamespace(audit=True, all=True, project=None, probe_feishu=False)) == 0
+    cli_out = capsys.readouterr().out
+    assert "目标 01" in cli_out and "目标 02" in cli_out and fs.calls == []
+    _no_secrets(cli_out)
+    assert "export-target" in cli_mod.__doc__

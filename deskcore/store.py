@@ -1078,8 +1078,9 @@ def rule_undo(sb, args: dict) -> dict:
 # ── 正负例(个人层, 带向量) ────────────────────────────────────────────────
 
 def labeled_examples(sb, project_id: str, label: str,
-                     user_id: str | None = None, limit: int = 60) -> list[dict]:
-    """取正/负例候选, 带 version embedding。
+                     user_id: str | None = None, limit: int = 60, *,
+                     vectors: bool = True) -> list[dict]:
+    """取正/负例候选。简报只展示反例的标题和正文节选，传 vectors=False 不取向量。
 
     走 PostgREST embedded inner join(``batches!inner(project_id)``) —— 与
     db.list_example_items:2176-2180 同一个做法, 绕开「最近 50 batch 窗口」那个坑
@@ -1092,9 +1093,10 @@ def labeled_examples(sb, project_id: str, label: str,
     这里把这条路堵上。在 Python 里认(同 versions_for_linking: params 在老行 / 假件里可能是字符串), 所以是先取 ``limit``
     条再筛 —— 真有人标了副本, 这一次回的会少几条, 不会多出一条副本。
     """
+    embedding = ", embedding" if vectors else ""
     q = (sb.table("items")
            .select("id, best_version_id, created_at, user_id, "
-                   "versions(id, title, body, version_num, embedding), "
+                   f"versions(id, title, body, version_num{embedding}), "
                    "batches!inner(project_id, params)")
            .eq("batches.project_id", project_id)
            .eq("example_label", label)
@@ -1130,7 +1132,7 @@ def labeled_examples(sb, project_id: str, label: str,
             "body": body,
             # select("*") 之外的显式取列同样会把 pgvector 带回字符串形态,
             # 这里统一归一(同 db.list_memories 的 R-034 处理)。
-            "embedding": db._parse_pgvector(chosen.get("embedding")),
+            "embedding": db._parse_pgvector(chosen.get("embedding")) if vectors else None,
         })
     return out
 
@@ -3188,6 +3190,30 @@ def tv_project_map(sb) -> list[dict]:
                  .order("tv_project_id").execute()).data or [])
 
 
+def projects_by_ids(sb, project_ids: list[str]) -> list[dict]:
+    """按项目 id 批量只读取项目行(只取清点用的四列, CLI 清点用)。"""
+    ids = sorted({str(pid) for pid in (project_ids or ()) if pid})
+    rows: list[dict] = []
+    for i in range(0, len(ids), 100):
+        rows.extend((sb.table("projects").select("id, name, brand, default_params")
+                       .in_("id", ids[i:i + 100]).execute()).data or [])
+    return rows
+
+
+def score_comments_metrics_since(sb, since: str) -> list[dict]:
+    """``since`` 之后 score_comments 的只读调用留痕(``batch_metrics``, CLI 清点评论判定接入范围用)。"""
+    out: list[dict] = []
+    for r in _paged(lambda off, lim: (
+            sb.table("batch_metrics").select("id, project_id, created_at, meta")
+              .eq("meta->>mode", TOOL_CALL_MODE).eq("meta->>tool", "score_comments")
+              .gte("created_at", since).order("id").range(off, off + lim - 1))):
+        meta = _as_params(r.get("meta"))
+        if meta.get("mode") == TOOL_CALL_MODE and meta.get("tool") == "score_comments":
+            out.append({"id": r.get("id"), "project_id": r.get("project_id"),
+                        "created_at": r.get("created_at"), "meta": meta})
+    return out
+
+
 def projects_written_since(sb, since: str) -> list[dict]:
     """``since`` 之后存过稿子的项目(``batches.created_at``), 每个带这段时间的批次数(core.projects_missing_judge 用)。
 
@@ -3199,11 +3225,7 @@ def projects_written_since(sb, since: str) -> list[dict]:
               .order("id").range(off, off + lim - 1))):
         if r.get("project_id"):
             counts[r["project_id"]] = counts.get(r["project_id"], 0) + 1
-    ids = sorted(counts)
-    rows: list[dict] = []
-    for i in range(0, len(ids), 100):
-        rows.extend((sb.table("projects").select("id, name, brand, default_params")
-                       .in_("id", ids[i:i + 100]).execute()).data or [])
+    rows = projects_by_ids(sb, list(counts))
     for row in rows:
         row["batches"] = counts.get(row["id"], 0)
     rows.sort(key=lambda row: (-row["batches"], str(row.get("name") or "")))

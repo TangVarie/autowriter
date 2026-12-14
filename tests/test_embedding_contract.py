@@ -241,3 +241,28 @@ def test_dim_matches_the_schema():
     assert dims == {dedup.EMBEDDING_DIM}, (
         f"schema 里的向量维度是 {sorted(dims)}, 而 dedup.EMBEDDING_DIM="
         f"{dedup.EMBEDDING_DIM} —— 两边必须一致")
+
+
+def test_reuse_identical_payloads_only_inside_one_call(fake, monkeypatch):
+    m = fake()
+    sent = []
+
+    def embed(*, model, contents, config):
+        sent.append(contents)
+        return _FakeResp([[float(i)] * dedup.EMBEDDING_DIM for i in range(len(contents))])
+
+    monkeypatch.setattr(m, "embed_content", embed)
+    long = "长" * 1024
+    rows = [" 甲 ", "", "乙", "甲", long+"1", "乙", long+"2"]
+    out = dedup.embed_texts(rows)
+    assert sent == [["甲", "乙", long]]
+    assert [v[0] if v else None for v in out] == [0, None, 1, 0, 2, 1, 2]
+    out[0][0] = 9
+    assert out[3][0] == 0
+    assert dedup.embed_texts(["甲"])[0][0] == 0
+    assert len(sent) == 2
+
+
+def test_wrong_unique_count_invalidates_duplicate_batch(fake):
+    fake(n=3)
+    assert dedup.embed_texts(["甲", "乙", "甲"]) is None
