@@ -131,7 +131,8 @@ def embed_texts(texts: list[str]) -> Optional[list[Optional[list[float]]]]:
         logger.warning("embed_texts: %d/%d 条输入是空串, 已剔除后再送 —— "
                        "它们的向量位置回 None, 不影响同批其它条",
                        len(texts) - len(keep), len(texts))
-    payload = [safe[i] for i in keep]
+    # 只在本次调用内按实际发给模型的文本复用，不读库里的旧向量，不跨模型或请求。
+    payload = list(dict.fromkeys(safe[i] for i in keep))
     try:
         # google-genai accepts a list of contents and returns parallel embeddings。
         #
@@ -196,8 +197,9 @@ def embed_texts(texts: list[str]) -> Optional[list[Optional[list[float]]]]:
 
     # 映射回原位: 被剔掉的空串那几位留 None。
     aligned: list[Optional[list[float]]] = [None] * len(texts)
-    for pos, i in enumerate(keep):
-        aligned[i] = out[pos]
+    by_text = dict(zip(payload, out))
+    for i in keep:
+        aligned[i] = by_text[safe[i]].copy()
     return aligned
 
 
