@@ -583,7 +583,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
                                    user_id=_user_id, team_id=_team_id, brief=brief)
     # 人在发布前改了什么(D-120 / W-23)。附加信息: 查不到不能把简报弄坏 —— 合规那部分上面已经拿到了。
     try:
-        digest = core.edit_digest(core.sb(), project_id, user_id=_user_id, team_id=_team_id)
+        digest = core.edit_digest(client, project_id, user_id=_user_id, team_id=_team_id)
     except PermissionError:
         raise
     except Exception:  # noqa: BLE001

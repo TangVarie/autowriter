@@ -1055,7 +1055,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     project_rule_count = sum(1 for m in (hard + soft) if isinstance(m, dict) and m.get("scope") != "global")
     pool = store.labeled_examples(client, project_id, "positive", user_id)
     positives, pos_mode = select_positive_examples(pool, brief, project_id=project_id, user_id=user_id)
-    negatives = store.labeled_examples(client, project_id, "negative", user_id)[:MAX_NEGATIVE]
+    negatives = store.labeled_examples(client, project_id, "negative", user_id, vectors=False)[:MAX_NEGATIVE]
 
     shared_calib = (project.get("calibration_notes") or "").strip()
     # strict=False: 简报里这份笔记只是参考, 读不到就不带它接着出简报(和 021 之前一样), 不让一次读超时挡住开写

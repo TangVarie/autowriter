@@ -915,3 +915,16 @@ def test_examples_without_any_copy_come_back_exactly_as_before():
     got = store.labeled_examples(FakeClient(rows={"items": rows}), PID, "positive", ME)
     assert [e["item_id"] for e in got] == [f"i{i}" for i in range(5)]
     assert set(got[0]) == {"item_id", "version_id", "title", "body", "embedding"}
+
+
+def test_brief_keeps_ranking_vectors_and_skips_only_negative_vectors():
+    c = _World().client()
+    c.rows["items"] = [_example("pos", "正例"), _example("neg", "反例", label="negative"),
+                       _example("other", "另一位的反例", label="negative", user="other")]
+    out = core.build_writing_brief(c, PID, user_id=ME)
+    cols = [q["cols"] for q in c.calls if q["table"] == "items" and "versions(" in q.get("cols", "")
+            and "batches!inner(project_id, params)" in q["cols"]]
+    assert len(cols) == 2
+    assert "embedding" in cols[0] and "embedding" not in cols[1]
+    text = json.dumps(out, ensure_ascii=False)
+    assert "反例" in text and "另一位的反例" not in text
