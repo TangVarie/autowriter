@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import urllib.parse
 import uuid
@@ -31,6 +32,9 @@ _CREATE_PROPERTY = {TYPE_DATE: {"date_formatter": "yyyy/MM/dd HH:mm"}}
 
 FIELDS_PAGE = 100                   # 列出字段接口的 page_size 上限(比记录接口低, 超了会被拒)
 FIELDS_MAX_PAGES = 20               # 分页防循环: 上游反复回同一个 page_token 时不能一直翻
+VIEWS_PAGE = 100                    # 列出视图接口的 page_size 上限
+VIEWS_MAX_PAGES = 20                # 视图分页防循环上限
+VIEW_HIDDEN_MAX = 300               # 飞书单视图 hidden_fields 的最大列数
 BATCH_CREATE_MAX = 500              # 一次 batch_create 最多几行(调用方一次最多 feishuexport.MAX_ROWS 行, 不分片)
 
 CONNECT_TIMEOUT = 5.0
@@ -79,6 +83,37 @@ class FeishuError(RuntimeError):
         super().__init__(f"feishu {step}: kind={kind} code={code}")
 
 
+class ViewVerifyError(RuntimeError):
+    """对外视图隐藏核验未通过(PATCH 后回读不一致、筛选/排序变化、并发改动或超出隐藏上限)。"""
+
+    def __init__(self, reason: str, *, detail: str = ""):
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"feishu view verify failed: {reason}")
+
+
+def _filter_shape(filter_info) -> tuple | None:
+    """视图筛选条件的语义形状(连接词 + 排序后的条件三元组), 忽略飞书重分配的 condition_id。"""
+    if not isinstance(filter_info, dict):
+        return None
+    conditions = [c for c in (filter_info.get("conditions") or []) if isinstance(c, dict)]
+    if not conditions:
+        return None
+    return (
+        str(filter_info.get("conjunction") or ""),
+        tuple(sorted(
+            json.dumps([c.get("field_id"), c.get("operator"), c.get("value")],
+                       ensure_ascii=False, sort_keys=True)
+            for c in conditions
+        )),
+    )
+
+
+def _other_view_props(prop: dict) -> dict:
+    """除 hidden_fields 与 filter_info 外的所有非空视图属性(如 sort_info / sorts / group_info / hierarchy_config)。"""
+    return {k: v for k, v in prop.items() if v is not None and k not in ("hidden_fields", "filter_info")}
+
+
 def idempotency_key(seed: str) -> str:
     """任意字符串 → 飞书收得下的 ``client_token``: 标准 uuidv4 的样子, 同样的 seed 永远算出同一个。
 
@@ -109,7 +144,18 @@ def _code(raw) -> int:
 
 
 class Bitable:
-    """一张多维表格。只有四件事: 取 token、列字段、建字段、追加记录。"""
+    """一张多维表格: 取 token、列字段/视图、读/藏对外视图的敏感列、建字段、追加记录。"""
+
+    # 注意: 这里的视图锁仅串行化当前 autowriter 进程内的并发视图读-改-写, 绝不能当作与 linkcheck 等其他服务的跨服务锁;
+    # 跨服务或人工并发改视图由 PATCH 后的强制回读核对(及多视图写前终核)拦住。
+    _VIEW_LOCKS_GUARD = threading.Lock()
+    _VIEW_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+
+    @classmethod
+    def _view_lock(cls, app_token: str, table_id: str, view_id: str) -> threading.Lock:
+        key = (app_token, table_id, view_id)
+        with cls._VIEW_LOCKS_GUARD:
+            return cls._VIEW_LOCKS.setdefault(key, threading.Lock())
 
     def __init__(self, app_id: str, app_secret: str, app_token: str, table_id: str, *, budget_sec: float = BUDGET_SEC):
         self.app_id, self.app_secret = app_id, app_secret
@@ -198,25 +244,152 @@ class Bitable:
             self._token = value
         return self._token
 
-    def fields(self) -> dict[str, dict]:
-        """这张表的全部字段: ``{列名: {"type": 类型码, "field_id": ...}}``, 自动翻页。"""
-        out: dict[str, dict] = {}
-        page_token, seen = "", set()
+    def fields_with_pages(self) -> tuple[dict[str, dict], int]:
+        """这张表的全部字段及完整翻页页数: ``({列名: {"type", "field_id", "is_primary"}}, 页数)``。"""
+        raw_items: list[dict] = []
+        page_token, seen, pages = "", set(), 0
         for _ in range(FIELDS_MAX_PAGES):
             url = self._url(f"fields?page_size={FIELDS_PAGE}")
             if page_token:
                 url += f"&page_token={urllib.parse.quote(page_token, safe='')}"
-            data = self._call("fields", "GET", url, retry=True).get("data") or {}
-            for f in data.get("items") or []:
+            raw_data = self._call("fields", "GET", url, retry=True).get("data")
+            if raw_data is not None and not isinstance(raw_data, dict):
+                raise FeishuError("fields", KIND_OTHER, detail="invalid fields data")
+            data = raw_data or {}
+            items = data.get("items")
+            if items is not None and not isinstance(items, list):
+                raise FeishuError("fields", KIND_OTHER, detail="invalid fields items")
+            pages += 1
+            for f in items or []:
                 if isinstance(f, dict) and f.get("field_name"):
-                    out[str(f["field_name"])] = {"type": f.get("type"), "field_id": str(f.get("field_id") or "")}
+                    raw_items.append(f)
             if not data.get("has_more"):
-                return out
-            page_token = str(data.get("page_token") or "")
+                has_explicit_primary = any("is_primary" in f for f in raw_items)
+                out: dict[str, dict] = {}
+                for idx, f in enumerate(raw_items):
+                    is_primary = bool(f.get("is_primary")) if has_explicit_primary else (idx == 0)
+                    out[str(f["field_name"])] = {
+                        "type": f.get("type"),
+                        "field_id": str(f.get("field_id") or "").strip(),
+                        "is_primary": is_primary,
+                    }
+                return out, pages
+            page_token = str(data.get("page_token") or "").strip()
             if not page_token or page_token in seen:    # 说还有、却不给下一页 / 给了同一页: 半份表头不能当成全部
                 break
             seen.add(page_token)
         raise FeishuError("fields", KIND_OTHER, detail="field list paging did not end")
+
+    def fields(self) -> dict[str, dict]:
+        """这张表的全部字段: ``{列名: {"type": 类型码, "field_id": ..., "is_primary": bool}}``, 自动翻页。"""
+        return self.fields_with_pages()[0]
+
+    def views_with_pages(self) -> tuple[list[dict[str, str]], int]:
+        """这张表的全部视图及完整翻页页数: ``([{"view_id", "view_name", "view_type"}], 页数)``。读不全抛 FeishuError。"""
+        views: list[dict[str, str]] = []
+        page_token, seen, pages = "", set(), 0
+        for _ in range(VIEWS_MAX_PAGES):
+            url = self._url(f"views?page_size={VIEWS_PAGE}")
+            if page_token:
+                url += f"&page_token={urllib.parse.quote(page_token, safe='')}"
+            raw_data = self._call("list_views", "GET", url, retry=True).get("data")
+            if not isinstance(raw_data, dict):
+                raise FeishuError("list_views", KIND_OTHER, detail="missing views data")
+            items = raw_data.get("items")
+            if items is not None and not isinstance(items, list):
+                raise FeishuError("list_views", KIND_OTHER, detail="invalid views items")
+            pages += 1
+            for item in items or []:
+                if not isinstance(item, dict):
+                    raise FeishuError("list_views", KIND_OTHER, detail="invalid view item")
+                views.append({
+                    "view_id": str(item.get("view_id") or "").strip(),
+                    "view_name": str(item.get("view_name") or ""),
+                    "view_type": str(item.get("view_type") or ""),
+                })
+            if not raw_data.get("has_more"):
+                return views, pages
+            page_token = str(raw_data.get("page_token") or "").strip()
+            if not page_token or page_token in seen:
+                break
+            seen.add(page_token)
+        raise FeishuError("list_views", KIND_OTHER, detail="view list paging did not end")
+
+    def list_views(self) -> list[dict[str, str]]:
+        """这张表的全部视图: ``[{"view_id", "view_name", "view_type"}]``, 自动翻页。"""
+        return self.views_with_pages()[0]
+
+    def view_property(self, view_id: str) -> dict:
+        """读取单个视图的 property(含 hidden_fields / filter_info / sort_info 等)。响应缺 view 对象时抛 FeishuError。"""
+        vid = str(view_id or "").strip()
+        if not vid:
+            raise FeishuError("get_view", KIND_OTHER, detail="empty view_id")
+        url = self._url(f"views/{urllib.parse.quote(vid, safe='')}")
+        raw_data = self._call("get_view", "GET", url, retry=True).get("data")
+        if not isinstance(raw_data, dict) or not isinstance(raw_data.get("view"), dict):
+            raise FeishuError("get_view", KIND_OTHER, detail="missing view in reply")
+        prop = raw_data["view"].get("property")
+        if prop is None:
+            return {}
+        if not isinstance(prop, dict):
+            raise FeishuError("get_view", KIND_OTHER, detail="invalid view property")
+        hidden = prop.get("hidden_fields")
+        if hidden is not None and not isinstance(hidden, list):
+            raise FeishuError("get_view", KIND_OTHER, detail="invalid hidden_fields")
+        return dict(prop)
+
+    def hide_fields_in_view(self, view_id: str, field_ids: list[str] | tuple[str, ...]) -> list[str]:
+        """在单个视图中增量隐藏指定列(保留原有 hidden_fields、筛选、排序及其他属性), 并强制回读核对。
+
+        返回本次新增隐藏的 field_id 列表(原本已隐藏的回空列表, 不发 PATCH)。
+        瞬时网络/限流/写冲突重试前重新读取最新 property 再算并集, 绝不重发过期快照。
+        PATCH 后回读若发现任一应藏列未藏上、原有隐藏列丢失、或筛选/排序/其他属性变化, 抛 ViewVerifyError。
+        """
+        vid = str(view_id or "").strip()
+        if not vid:
+            raise ViewVerifyError("empty_view_id", detail="protected view has empty view_id")
+        wanted = [str(fid).strip() for fid in dict.fromkeys(field_ids) if str(fid or "").strip()]
+        if not wanted:
+            return []
+        url = self._url(f"views/{urllib.parse.quote(vid, safe='')}")
+        with self._view_lock(self.app_token, self.table_id, vid):
+            for attempt in (0, 1):
+                before = self.view_property(vid)
+                raw_old = before.get("hidden_fields") or []
+                if any(not isinstance(x, str) or not x.strip() for x in raw_old if x is not None):
+                    raise ViewVerifyError("invalid_existing_hidden_fields", detail="non-string field_id in hidden_fields")
+                old_hidden = [x.strip() for x in raw_old if isinstance(x, str) and x.strip()]
+                added = [fid for fid in wanted if fid not in old_hidden]
+                if not added:
+                    return []
+                merged = old_hidden + added
+                if any(x not in merged for x in old_hidden):
+                    raise ViewVerifyError("lost_hidden_fields", detail="merge would drop existing hidden fields")
+                if len(merged) > VIEW_HIDDEN_MAX:
+                    raise ViewVerifyError("hidden_limit_exceeded",
+                                          detail=f"hidden_fields {len(merged)} > {VIEW_HIDDEN_MAX}")
+                prop = {k: v for k, v in before.items() if v is not None and k != "hidden_fields"}
+                prop["hidden_fields"] = merged
+                try:
+                    self._call("patch_view", "PATCH", url, payload={"property": prop}, retry=False)
+                except FeishuError as exc:
+                    if attempt == 0 and exc.kind in (KIND_BUSY, KIND_NETWORK):
+                        time.sleep(RETRY_PAUSE_SEC)
+                        continue
+                    raise
+                after = self.view_property(vid)
+                now_hidden = {x.strip() for x in (after.get("hidden_fields") or [])
+                              if isinstance(x, str) and x.strip()}
+                missing = [fid for fid in merged if fid not in now_hidden]
+                if missing:
+                    raise ViewVerifyError("missing_after_patch",
+                                          detail=f"{len(missing)} hidden_fields missing on re-read")
+                if _filter_shape(after.get("filter_info")) != _filter_shape(before.get("filter_info")):
+                    raise ViewVerifyError("filter_changed", detail="view filter_info changed during patch")
+                if _other_view_props(after) != _other_view_props(before):
+                    raise ViewVerifyError("property_changed", detail="view sort/property changed during patch")
+                return added
+        raise AssertionError("unreachable")
 
     def create_field(self, name: str, type_code: int) -> None:
         """建一列。``POST .../fields`` 是纯追加: 这张表已有的列一个都不碰。不重发(这个接口没有幂等键)。"""

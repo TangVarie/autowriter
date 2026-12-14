@@ -88,6 +88,42 @@ LINEAGE_COLUMNS: tuple[tuple[str, Optional[str]], ...] = (
 
 LINEAGE_HEADERS: tuple[str, ...] = tuple(name for name, _ in LINEAGE_COLUMNS)
 
+WRITER_HEADER = "撰稿人"
+
+# 对外品牌视图识别规则(与 linkcheck xhsearch/brand_views.py 同口径):
+# 视图名去掉首尾空白后以「帖子清单」开头, 且非表单视图(form), 视为受保护的对外视图。
+BRAND_VIEW_PREFIX = "帖子清单"
+BRAND_VIEW_SKIP_TYPES: tuple[str, ...] = ("form",)
+
+
+def is_brand_view(view: dict) -> bool:
+    """判断飞书多维表格视图是否为受保护的对外视图(``帖子清单*``, 排除表单视图)。"""
+    if not isinstance(view, dict):
+        return False
+    name = str(view.get("view_name") or "").strip()
+    vtype = str(view.get("view_type") or "").strip().lower()
+    return name.startswith(BRAND_VIEW_PREFIX) and vtype not in BRAND_VIEW_SKIP_TYPES
+
+
+def internal_export_headers(
+    existing_fields: Optional[dict] = None,
+    *,
+    content_column: str = "",
+    include_writer: bool = True,
+) -> tuple[str, ...]:
+    """返回飞书导出需在对外视图中严格隐藏的全部内部敏感列名(按固定顺序)。
+
+    包含 6 个 TV lineage 元数据列(4 个 ``_source_autowriter_*`` 来源列、``_ai_engine``、``_exported_at``),
+    以及按表配置出现的 ``撰稿人`` 列: 若该表将 ``content_column`` 设为 ``撰稿人``, 则它属于合法可见正文列,
+    不列入隐藏名单; 否则只要本次计划写入或表内已存在该列, 均须纳入对外视图核验与隐藏。
+    """
+    cols = list(LINEAGE_HEADERS)
+    content_col = (content_column or "").strip()
+    has_existing_writer = isinstance(existing_fields, dict) and WRITER_HEADER in existing_fields
+    if content_col != WRITER_HEADER and (include_writer or has_existing_writer):
+        cols.append(WRITER_HEADER)
+    return tuple(col for col in cols if col != content_col)
+
 
 def _lineage_values(item: dict, exported_at: str) -> list:
     """按 ``LINEAGE_COLUMNS`` 的顺序取一行的 lineage 值。

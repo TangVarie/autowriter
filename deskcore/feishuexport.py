@@ -58,7 +58,7 @@ ENV_APP_SECRET = "DESKCORE_FEISHU_APP_SECRET"
 VERSION_COLUMN = "_source_autowriter_version_id"
 DATE_COLUMNS = frozenset({"_exported_at"})          # lineage 列里飞书那边是日期型的(TV docs/11); 其余五个是文本
 INGEST_SOURCE = "ingest"            # 补录的 batch(从已发的帖抄回来的): 不导出, 导回去就是飞书 → 写作台 → 飞书转一圈
-WRITER_COLUMN = "撰稿人"            # 这一行是谁导出的(钥匙的备注名); 表里缺、钥匙有名字时建成文本列。改叫法只改这一处
+WRITER_COLUMN = exporter.WRITER_HEADER  # 这一行是谁导出的(钥匙的备注名); 表里缺、钥匙有名字时建成文本列。改叫法见 exporter.WRITER_HEADER
 # identity 在单钥匙模式 / 本地免钥匙模式下给的占位名, 不是人名: 不写进那一格(tests 钉着和 identity 对得上)
 _NOT_A_NAME = frozenset({"default", "dev"})
 
@@ -137,6 +137,245 @@ def _target8(target: dict) -> str:
     return hashlib.sha256(f"{target['app_token']}:{target['table_id']}".encode("utf-8")).hexdigest()[:8]
 
 
+def audit_target_table(
+    target: dict | None,
+    *,
+    alias: str = "目标 01",
+    target_code: str | None = None,
+    config_source: str = "projects.default_params.feishu_export",
+    project_count: int = 1,
+    batch_ledger_covered: str = "未知",
+    lc_patrol_registered: str = "未知",
+    table: feishu.Bitable | None = None,
+    probe_feishu: bool = False,
+    owner: str = "待指派",
+    at: str | None = None,
+) -> dict:
+    """对单个飞书导出目标执行**纯只读**核查, 输出脱敏台账行(绝不回显 app_token / table_id / 视图名 / 项目品牌)。
+
+    默认 ``probe_feishu=False`` 完全离线, 不发任何飞书请求, 未观测字段一律记 ``未知``;
+    仅当调用方显式传入 ``probe_feishu=True`` 且提供 ``table`` 时, 才只读调用 ``GET /fields``、``GET /views``
+    与受保护视图的 ``GET /views/:id`` —— 严禁在核查路径中建列、PATCH 视图或写行。
+    注意: 飞书多维表格视图接口看不到链接分享、知识库嵌入或其他非 ``帖子清单*`` 分享入口,
+    因此 ``actual_share_scope`` 恒记为 ``未知``, 须由飞书管理员人工复核确认, 不能仅凭空视图列表推断私有。
+    """
+    checked_at = at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    code = target_code or (_target8(target) if isinstance(target, dict) and target.get("app_token") and target.get("table_id") else "未知")
+    record: dict = {
+        "alias": alias,
+        "target_code": code,
+        "config_source": config_source,
+        "project_count": int(project_count),
+        "batch_ledger_covered": batch_ledger_covered,
+        "lc_patrol_registered": lc_patrol_registered,
+        "permission": "未知",
+        "actual_share_scope": "未知",
+        "complete_pages": "未知",
+        "protected_view_count": "未知",
+        "other_non_form_view_count": "未知",
+        "visible_sensitive_count": "未知",
+        "missing_columns": "未知",
+        "is_primary_sensitive": "未知",
+        "checked_at": checked_at,
+        "conclusion": "暂停并核查",
+        "owner": owner,
+    }
+    if not probe_feishu or table is None or not isinstance(target, dict):
+        return record
+
+    col = str(target.get("content_column") or "").strip()
+    expected = exporter.internal_export_headers(content_column=col, include_writer=(col != WRITER_COLUMN))
+    try:
+        fields, fields_pages = table.fields_with_pages()
+    except feishu.FeishuError as exc:
+        if exc.kind in (feishu.KIND_PERMISSION, feishu.KIND_AUTH):
+            record["permission"] = "无权限"
+        elif exc.kind == feishu.KIND_NOT_FOUND:
+            record["permission"] = "目标不存在"
+        elif "paging did not end" in (exc.detail or ""):
+            record["permission"] = "只读受限"
+            record["complete_pages"] = "残缺"
+        return record
+
+    present = [name for name in expected if name in fields]
+    missing = [name for name in expected if name not in fields]
+    record["missing_columns"] = "是" if missing else "否"
+    record["missing_column_count"] = len(missing)
+    record["is_primary_sensitive"] = "是" if any(fields[n].get("is_primary") for n in present) else "否"
+
+    try:
+        views, views_pages = table.views_with_pages()
+    except feishu.FeishuError as exc:
+        if exc.kind in (feishu.KIND_PERMISSION, feishu.KIND_AUTH):
+            record["permission"] = "无权限"
+        elif exc.kind == feishu.KIND_NOT_FOUND:
+            record["permission"] = "目标不存在"
+        elif "paging did not end" in (exc.detail or ""):
+            record["permission"] = "只读受限"
+            record["complete_pages"] = "残缺"
+        if record["is_primary_sensitive"] == "是":
+            record["conclusion"] = "需整改"
+        return record
+
+    record["complete_pages"] = f"列 {fields_pages} 页 / 视图 {views_pages} 页"
+    record["fields_pages"] = fields_pages
+    record["views_pages"] = views_pages
+    brand_views = [v for v in views if exporter.is_brand_view(v)]
+    other_views = [v for v in views if not exporter.is_brand_view(v)
+                   and str(v.get("view_type") or "").strip().lower() not in exporter.BRAND_VIEW_SKIP_TYPES]
+    record["protected_view_count"] = len(brand_views)
+    record["other_non_form_view_count"] = len(other_views)
+
+    exposed: set[str] = set()
+    for view in brand_views:
+        vid = str(view.get("view_id") or "").strip()
+        if not vid:
+            record["permission"] = "只读受限"
+            record["conclusion"] = "暂停并核查"
+            return record
+        try:
+            prop = table.view_property(vid)
+        except feishu.FeishuError as exc:
+            record["permission"] = "无权限" if exc.kind in (feishu.KIND_PERMISSION, feishu.KIND_AUTH) else "未知"
+            record["conclusion"] = "需整改" if record["is_primary_sensitive"] == "是" else "暂停并核查"
+            return record
+        hidden = {str(x).strip() for x in (prop.get("hidden_fields") or []) if isinstance(x, str) and x.strip()}
+        for name in present:
+            meta = fields[name]
+            fid = str(meta.get("field_id") or "").strip()
+            if meta.get("is_primary") or not fid or fid not in hidden:
+                exposed.add(name)
+
+    record["permission"] = "只读可达"
+    record["visible_sensitive_count"] = len(exposed)
+    if (record["is_primary_sensitive"] == "是"
+            or (brand_views and (exposed or missing))):
+        record["conclusion"] = "需整改"
+    else:
+        # 即便 API 下未见暴露的帖子清单视图, 实际分享范围仍需飞书管理员核实其他入口, 不自动判定为确认私有/安全
+        record["conclusion"] = "待核实分享范围"
+    return record
+
+
+def audit_configured_targets(
+    client,
+    *,
+    project_id: str | None = None,
+    creds: tuple[str, str] | None = None,
+    probe_feishu: bool = False,
+    lc_codes: set[str] | None = None,
+    owner: str = "待指派",
+    at: str | None = None,
+) -> list[dict]:
+    """只读汇总已配置的飞书导出目标(默认 ``probe_feishu=False`` 纯离线盘点配置与批次台账覆盖, 不连飞书)。"""
+    checked_at = at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if project_id is not None:
+        row = store.project_row(client, project_id)
+        if row is None:
+            raise core.ProjectNotFound(f"project not found: {project_id}")
+        projects = [row]
+    else:
+        projects = store._paged(
+            lambda off, lim: client.table("projects").select("id, default_params").order("id").range(off, off + lim - 1)
+        )
+
+    ledger_codes: set[str] | None = set()
+    try:
+        if project_id is not None:
+            batches = store._paged(
+                lambda off, lim: client.table("batches").select("id, params").eq("project_id", project_id)
+                .order("id").range(off, off + lim - 1)
+            )
+        else:
+            batches = store._paged(
+                lambda off, lim: client.table("batches").select("id, params").order("id").range(off, off + lim - 1)
+            )
+        for b in batches:
+            params = b.get("params") if isinstance(b.get("params"), dict) else {}
+            ledger_codes.update(_ledger_tables(params).keys())
+            for pend in _pending(params):
+                ledger_codes.add(pend["target"])
+    except Exception as exc:                            # noqa: BLE001 — 台账读取失败记未知, 不阻断配置盘点
+        logger.warning("audit_configured_targets: 批次台账盘点未完成: %s", _exc_label(exc))
+        ledger_codes = None
+
+    grouped: dict[str, dict] = {}
+    broken_count = 0
+    for proj in projects:
+        try:
+            target = target_of(proj)
+        except (TargetError, delivery.TemplateError):
+            broken_count += 1
+            continue
+        if target is None:
+            continue
+        code = _target8(target)
+        slot = grouped.setdefault(code, {"target": target, "count": 0,
+                                         "source": "projects.default_params.feishu_export"})
+        slot["count"] += 1
+
+    if project_id is None and ledger_codes:
+        for orphan in sorted(ledger_codes - set(grouped)):
+            grouped[orphan] = {"target": None, "count": 0,
+                               "source": "batches.params.feishu_export(仅台账历史)"}
+
+    resolved_creds = credentials() if (probe_feishu and creds is None) else creds
+    records: list[dict] = []
+    for idx, code in enumerate(sorted(grouped), 1):
+        slot = grouped[code]
+        target = slot["target"]
+        covered = "未知" if ledger_codes is None else ("已覆盖" if code in ledger_codes else "未见导出记录")
+        lc_state = "未知" if lc_codes is None else ("已登记" if code in lc_codes else "未登记")
+        tbl = (feishu.Bitable(resolved_creds[0], resolved_creds[1], target["app_token"], target["table_id"])
+               if (probe_feishu and resolved_creds is not None and isinstance(target, dict)) else None)
+        records.append(audit_target_table(
+            target,
+            alias=f"目标 {idx:02d}",
+            target_code=code,
+            config_source=slot["source"],
+            project_count=slot["count"],
+            batch_ledger_covered=covered,
+            lc_patrol_registered=lc_state,
+            table=tbl,
+            probe_feishu=bool(probe_feishu and tbl is not None),
+            owner=owner,
+            at=checked_at,
+        ))
+    for k in range(broken_count):
+        records.append(audit_target_table(
+            None,
+            alias=f"目标异常 {k + 1:02d}",
+            target_code="配置损坏",
+            config_source="projects.default_params.feishu_export(解析失败)",
+            project_count=1,
+            batch_ledger_covered="未知",
+            lc_patrol_registered="未知",
+            probe_feishu=False,
+            owner=owner,
+            at=checked_at,
+        ))
+    return records
+
+
+def format_audit_markdown(records: list[dict]) -> str:
+    """将 ``audit_configured_targets`` 的脱敏结果渲染为《执行手册》Task A 第 1 步标准只读核查表。"""
+    headers = (
+        "| 脱敏代号 | 配置来源 | 项目数 | 批次覆盖 | LC 巡检 | 权限 | 实际分享范围 | 完整页数 | "
+        "保护视图数 | 现存敏感列可见数 | 是否缺列 | 是否首列 | 核验时刻 | 结论 | 责任人 |"
+    )
+    sep = "|---|---|---:|---|---|---|---|---|---|---|---|---|---|---|---|"
+    lines = [headers, sep]
+    for r in records:
+        label = f"{r['alias']} ({r['target_code']})" if r.get("target_code") not in (None, r.get("alias")) else str(r["alias"])
+        lines.append(
+            f"| {label} | {r['config_source']} | {r['project_count']} | {r['batch_ledger_covered']} | "
+            f"{r['lc_patrol_registered']} | {r['permission']} | {r['actual_share_scope']} | {r['complete_pages']} | "
+            f"{r['protected_view_count']} | {r['visible_sensitive_count']} | {r['missing_columns']} | "
+            f"{r['is_primary_sensitive']} | {r['checked_at']} | {r['conclusion']} | {r['owner']} |"
+        )
+    return "\n".join(lines)
+
+
 def export_target(client, project_id: str, *, table: str | None = None, content_column: str | None = None,
                   clear: bool = False) -> dict:
     """运维命令 ``cli export-target``: 看 / 设 / 清一个项目的导出目标(``default_params.feishu_export``)。
@@ -173,6 +412,25 @@ def export_target(client, project_id: str, *, table: str | None = None, content_
 
 def cli(client, args) -> int:
     """``python -m deskcore.cli export-target`` 的那一段。写错了打印原因、退出码 1、一个字不写(同 delivery-format)。"""
+    if getattr(args, "audit", False):
+         audit_all = bool(getattr(args, "all", False))
+         if not audit_all and not getattr(args, "project", None):
+             print("只读核查请给 --project <项目 uuid>, 或带 --all 汇总全部已配置目标")
+             return 1
+         try:
+             records = audit_configured_targets(
+                 client,
+                 project_id=None if audit_all else args.project,
+                 probe_feishu=bool(getattr(args, "probe_feishu", False)),
+             )
+         except core.ProjectNotFound as exc:
+             print(f"项目不存在: {exc}")
+             return 1
+         print(format_audit_markdown(records))
+         return 0
+    if not getattr(args, "project", None):
+        print("没写进去: 请给 --project <项目 uuid>")
+        return 1
     if args.set_table is not None and not (args.content_column or "").strip():
         print("没写进去: --set 要同时给 --content-column(正文写进飞书表的哪一列, 列名)")
         return 1
@@ -301,6 +559,30 @@ COVER_WHY = {"missing": "表里没有这一列", "not_text": "表里这一列不
 MSG_WRITER_NOT_WRITTEN = "这 {n} 行的「" + WRITER_COLUMN + "」没填（{why}）。"
 MSG_WRITER_DRY_NOT = "这 {n} 行的「" + WRITER_COLUMN + "」不会填（{why}）。"
 WRITER_WHY = {**COVER_WHY, "no_name": "写作台不知道这次是谁导出的"}
+MSG_BRAND_VIEW_MISSING_COLUMNS = (
+    "这张飞书表里有对外展示的「帖子清单」视图, 表里还缺登记稿件用的内部列; 为避免新建的内部列在对外视图里露出来, "
+    "这次没有导出, 一行都没建。请找负责人先在暂停分享的受控窗口补齐并隐藏内部列后再导出, 不用重试。"
+)
+MSG_BRAND_VIEW_PRIMARY = (
+    "这张飞书表里有对外展示的「帖子清单」视图, 而登记稿件用的内部列排在表的第一列(第一列在飞书视图里藏不掉), "
+    "这次没有导出, 一行都没建。请找负责人调整表头后再导出, 不用重试。"
+)
+MSG_BRAND_VIEW_FIELD_ID = (
+    "这张飞书表里有对外展示的「帖子清单」视图, 但写作台没拿到内部列的字段编号, 没法确认它们已经隐藏, "
+    "这次没有导出, 一行都没建。请找负责人核对这张表的列和视图设置后再导出, 不用重试。"
+)
+MSG_BRAND_VIEW_VERIFY_FAILED = (
+    "这张飞书表里有对外展示的「帖子清单」视图, 写作台隐藏内部列后回读核对不一致(视图可能正被同时改动或没藏全), "
+    "这次没有导出, 一行都没建。请找负责人到飞书表里确认内部列都已隐藏、筛选和排序正常后再导出, 不用重试。"
+)
+MSG_BRAND_VIEW_PERMISSION = (
+    "写作台的飞书应用没有核验或隐藏对外视图「帖子清单」所需的权限, 为避免内部列对外露出, 这次没有导出, 一行都没建。"
+    "请找负责人检查这张表的视图权限并确认内部列已隐藏后再导出, 不用重试。"
+)
+MSG_BRAND_VIEW_UNVERIFIED = (
+    "这张飞书表的对外视图信息不完整, 没法确认内部列不会对外露出, 这次没有导出, 一行都没建。"
+    "请找负责人核对这张表的视图设置后再导出, 不用重试。"
+)
 
 
 def _fail(status: str, message: str, *, next_step: str | None = None, **extra) -> dict:
@@ -574,6 +856,91 @@ def _stamp_value(mode: str, at: str):
     return int(when.timestamp() * 1000)
 
 
+def _protect_brand_views(
+    table: feishu.Bitable,
+    fields: dict,
+    *,
+    content_column: str,
+    new_columns: list[tuple[str, int]],
+    writer_planned: bool,
+    dry_run: bool,
+    pid: str,
+) -> tuple[str, str] | None:
+    """写行(及自动补列)前核验并保护目标表的对外视图(``帖子清单*``, 非表单视图)。
+
+    不变量:
+      1. 完整翻页枚举全部视图(读不全由 ``list_views`` 抛 ``FeishuError`` 拒写)。
+      2. 若存在受保护视图且当前表缺任何内部敏感列(``new_columns`` 非空), **在 ``create_field`` 之前直接拒绝**,
+         严禁在共享表上「先建敏感列再尝试隐藏」(零暴露窗口)。
+      3. 核对既有及计划写入的全部内部列(6 个 lineage 列 + 按表配置出现的 ``撰稿人`` 列, 保留合法可见的正文列和封面文案列):
+         任一敏感列为首列(无法隐藏)或缺少有效 ``field_id`` 一律拒写。
+      4. ``dry_run=True`` 只读核对受保护视图属性(``GET /views/:id``), 绝不发 ``PATCH``。
+      5. 正式导出时对全部受保护视图增量合并 ``hidden_fields``(保留原有隐藏列、筛选、排序及其他属性)并强制回读核对;
+         多保护视图发生过更新时在 ``batch_create`` 前做终核, 任一视图不符立即拒写。
+    """
+    views = table.list_views()
+    brand_views = [v for v in views if exporter.is_brand_view(v)]
+    if not brand_views:
+        return None
+    if any(not str(v.get("view_id") or "").strip() for v in brand_views):
+        logger.warning("export_to_feishu: 受保护对外视图缺 view_id, 拒绝导出 (project=%s brand_views=%d)",
+                       pid[:8], len(brand_views))
+        return ("brand_view_unprotected", MSG_BRAND_VIEW_UNVERIFIED)
+    if new_columns:
+        logger.warning("export_to_feishu: 目标表含对外视图且缺内部列, 建列前拒绝导出 (project=%s brand_views=%d missing=%d)",
+                       pid[:8], len(brand_views), len(new_columns))
+        return ("brand_view_missing_columns", MSG_BRAND_VIEW_MISSING_COLUMNS)
+
+    sensitive_names = exporter.internal_export_headers(
+        fields, content_column=content_column, include_writer=writer_planned
+    )
+    content_fid = str((fields.get(content_column) or {}).get("field_id") or "").strip()
+    sensitive_ids: list[str] = []
+    for col_name in sensitive_names:
+        meta = fields.get(col_name)
+        if not isinstance(meta, dict):
+            logger.warning("export_to_feishu: 目标表含对外视图且缺内部列, 拒绝导出 (project=%s brand_views=%d)",
+                           pid[:8], len(brand_views))
+            return ("brand_view_missing_columns", MSG_BRAND_VIEW_MISSING_COLUMNS)
+        if meta.get("is_primary"):
+            logger.warning("export_to_feishu: 内部敏感列位于首列无法隐藏, 拒绝导出 (project=%s brand_views=%d)",
+                           pid[:8], len(brand_views))
+            return ("brand_view_primary_column", MSG_BRAND_VIEW_PRIMARY)
+        fid = str(meta.get("field_id") or "").strip()
+        if not fid or (content_fid and fid == content_fid):
+            logger.warning("export_to_feishu: 内部敏感列缺有效 field_id, 拒绝导出 (project=%s brand_views=%d)",
+                           pid[:8], len(brand_views))
+            return ("brand_view_field_id_missing", MSG_BRAND_VIEW_FIELD_ID)
+        sensitive_ids.append(fid)
+
+    if dry_run:
+        for view in brand_views:
+            table.view_property(view["view_id"])
+        return None
+
+    patched_any = False
+    for view in brand_views:
+        if table.hide_fields_in_view(view["view_id"], sensitive_ids):
+            patched_any = True
+
+    if len(brand_views) > 1 and patched_any:
+        latest_brand_views = [v for v in table.list_views() if exporter.is_brand_view(v)]
+        if not latest_brand_views:
+            raise feishu.ViewVerifyError("brand_views_disappeared", detail="protected views vanished on final check")
+        need_set = set(sensitive_ids)
+        for view in latest_brand_views:
+            vid = str(view.get("view_id") or "").strip()
+            if not vid:
+                raise feishu.ViewVerifyError("empty_view_id", detail="protected view missing view_id on final check")
+            prop = table.view_property(vid)
+            hidden_now = {str(x).strip() for x in (prop.get("hidden_fields") or [])
+                          if isinstance(x, str) and x.strip()}
+            if not (need_set <= hidden_now):
+                raise feishu.ViewVerifyError("concurrent_view_exposure",
+                                             detail="sensitive fields re-exposed across multi-view check")
+    return None
+
+
 def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str], *, user_id, batch_id, version_ids,
             invalid: list[str], dry_run: bool, by: str, at: str) -> dict:
     """``export_to_feishu`` 过了入参和配置之后的那一段(调用方持这个项目的导出锁)。"""
@@ -694,12 +1061,12 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
                     for b in info.values() for r in _pending(b["params"]) if r["target"] == t8)
 
     def _stop(status: str, message: str) -> dict:
-        """读了表头、发现建不了的那几个出口(正文列不在 / 列的类型不对)。"""
+        """读了表头或视图、发现不能安全导出的那几个主动拒绝出口。"""
         if unsettled:
             return _fail(status, message + MSG_UNSETTLED, next_step=LOOK_FIRST_NEXT_STEP, **base)
         return _fail(status, message, **base)
 
-    # ── 3. 飞书: 读表头 → 缺的 lineage 列建上 → 建行 ──────────────────────────────────────────────────────
+    # ── 3. 飞书: 读表头 → 核验并保护对外视图 → 缺的 lineage 列建上 → 建行 ──────────────────────────────────
     table = feishu.Bitable(creds[0], creds[1], target["app_token"], target["table_id"])
     col = target["content_column"]
     added: list[str] = []
@@ -722,6 +1089,18 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         # lineage 列后面一起建(2026-12-08): 建列失败同 lineage 列, 一行都不建
         writer, writer_why, writer_new = _writer_cell(fields, col, by)
         new_columns = to_add + ([(WRITER_COLUMN, feishu.TYPE_TEXT)] if writer_new else [])
+        step = "brand_views"
+        refusal = _protect_brand_views(
+            table,
+            fields,
+            content_column=col,
+            new_columns=new_columns,
+            writer_planned=bool(writer is not None or writer_new),
+            dry_run=dry_run,
+            pid=pid,
+        )
+        if refusal is not None:
+            return _stop(*refusal)
         if dry_run:
             dry_extra: dict = {"would_write_writer": writer is not None}
             dry_tail = ""
@@ -771,6 +1150,10 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
         created = table.batch_create(records, client_token=token)
         record_ids = [str(r.get("record_id") or "") or None for r in created]
         via = None
+    except feishu.ViewVerifyError as exc:
+        logger.warning("export_to_feishu: 对外视图隐藏核验未通过, 拒绝导出 (project=%s reason=%s): %s",
+                       pid[:8], exc.reason, exc.detail or "-")
+        return _stop("brand_view_verify_failed", MSG_BRAND_VIEW_VERIFY_FAILED)
     except feishu.FeishuError as exc:
         if exc.kind != feishu.KIND_DUPLICATE or step != "batch_create":
             logger.warning("export_to_feishu: 飞书这一步没成 (project=%s step=%s kind=%s code=%s request_id=%s in_doubt=%s "
@@ -782,12 +1165,15 @@ def _export(client, project: dict, pid: str, target: dict, creds: tuple[str, str
             if in_doubt:
                 _record_pending(client, pid, todo, t8, at)      # 记不上照旧往下走(回的还是下面这个结果)
             odd = exc.kind == feishu.KIND_OTHER and exc.code < 0                        # 回的内容读不懂
+            view_perm = (not in_doubt and exc.kind == feishu.KIND_PERMISSION
+                         and exc.step in ("list_views", "get_view", "patch_view"))
             # 那一句说的是过一会儿再试: 忙 / 连不上; 不确定而最后回的又读不懂。不确定而最后回的是一个明确的错误(权限 / 凭证 /
             # 表找不到 / 列对不上 / 不认识的码)不在此列 —— 过一两分钟再导多半还是它, 说该找谁(2026-12-02 复审(五))
             again = exc.kind in (feishu.KIND_BUSY, feishu.KIND_NETWORK) or (in_doubt and odd)
             msg = (MSG_FEISHU_IN_DOUBT if in_doubt and again else
                    MSG_FEISHU_IN_DOUBT_THEN.format(why=MSG_FEISHU_WHY.get(exc.kind, MSG_FEISHU_WHY[feishu.KIND_OTHER]))
                    if in_doubt else
+                   MSG_BRAND_VIEW_PERMISSION if view_perm else
                    MSG_FEISHU_ODD if odd else
                    MSG_FEISHU.get(exc.kind, MSG_FEISHU[feishu.KIND_OTHER]))
             # 行可能在表里(这一次不确定, 或者上次那一组还悬着)而这次又不是过一会儿再试的: 不说「照旧自己贴」。过一会儿再试
