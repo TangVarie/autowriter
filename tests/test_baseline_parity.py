@@ -75,6 +75,14 @@ FINAL_SOURCE = {
         "026_strategy_current.sql",
         "026 建: 写作台读 TV strategy.v_current 的当前版, 只回摘要(不回原文和文档链接)",
     ),
+    "deskcore_consume_angles": (
+        "028_batch_commit_helpers.sql",
+        "028 建: 存稿时按批给角度台账销账(保留本人角度优先、行锁防并发双销与同 version_id 重试幂等)",
+    ),
+    "deskcore_supersede_snapshots": (
+        "028_batch_commit_helpers.sql",
+        "028 建: 存稿时按批将同项目同 text_fp 的未转正查重底稿标记为已转正并返回逐条计数",
+    ),
 }
 
 

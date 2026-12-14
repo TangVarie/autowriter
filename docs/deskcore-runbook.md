@@ -321,6 +321,14 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.24 `028_batch_commit_helpers` —— 存稿小批写入辅助 RPC（2026-12-14，Card I，**待负责人确认后在生产库执行**）
+
+建 `deskcore_consume_angles(UUID, UUID, JSONB)` 与 `deskcore_supersede_snapshots(UUID, JSONB)` 两个函数（`SECURITY INVOKER`，只授 `service_role`，不改表结构与锁内查重函数），配合应用层批量插入 `items`（直接携带 `best_version_id`）与 `versions`，将 10 篇新稿三段 DB 往返从 `61` 趟降至 `5` 趟。
+
+- **安全降级**：代码先于 `028_batch_commit_helpers.sql` 部署完全安全；生产库尚未执行时，应用层通过 `store.rpc_missing` 自动回退纯 PostgREST / 逐篇路径（且中途失败不重放已成功条目）。
+- **上线核验（待负责人单独确认授权生产库执行后）**：整份执行 `migrations/028_batch_commit_helpers.sql`，运行 `python -m deskcore.cli doctor` 确认 `deskcore_consume_angles` 与 `deskcore_supersede_snapshots` 均为 `applied`。
+- **回滚**：`DROP FUNCTION IF EXISTS autowriter.deskcore_consume_angles(UUID, UUID, JSONB); DROP FUNCTION IF EXISTS autowriter.deskcore_supersede_snapshots(UUID, JSONB);`（应用层自动切回纯 PostgREST 路径，无需回滚代码）。
+
 ### 1.23 `027_writer_layers` —— 多写手团队层 / 个人层隔离（2026-12-09，D-208 / W-76，**生产库 12-09 已执行**）
 
 为多写手团队引入「团队层 + 个人层」隔离：`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'` 列及两条部分索引（存量规则自动归入团队层）；`deskcore_save_style_cas` 升级为 6 参（加 `_team_id DEFAULT NULL`）；`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加 `_team_id` / `_team_rule_admin DEFAULT NULL`），所有函数仍只授 `service_role`。
