@@ -770,7 +770,8 @@ def test_each_error_code_maps_to_one_result(db, code, hint, want):
 def test_every_result_code_is_a_message_and_only_these(db):
     assert set(viewpage.EDIT_RESULTS) == {"muted", "unmuted", "noop", "stale_read", "not_found", "forbidden", "bad",
                                           "rate", "busy", "off", "undone", "changed_again", "outside_log",
-                                          "already_undone", "moved", "unsupported"}
+                                          "already_undone", "moved", "unsupported",
+                                          "card_saved", "card_stale", "card_invalid", "card_audit"}
     assert viewpage.EDIT_RESULTS["muted"] == ("停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, "
                                               "点这条下面的「恢复」, 也可以在下面「最近改过的」里撤销。")
     assert viewpage.EDIT_RESULTS["unmuted"] == ("恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」, "
@@ -1776,3 +1777,130 @@ def test_undo_logs_one_line_without_the_edit_id_names_or_ids(http, db, caplog):
     assert f"rules page edit: project={PROJ[:8]} op=undo result=already_undone (_PgError code=PT409)" in logged
     for secret in ("4321", token, PROJ, R_B, WRITER_B, TEAM, NAME_B, _fp(KEY_B), "写手乙的个人规则"):
         assert secret not in logged, secret
+
+
+@pytest.fixture
+def writer_card(db, monkeypatch):
+    from tests.test_project_context_brief import _ctx_row
+    from tests.test_project_context_card import card
+    monkeypatch.setenv("DESKCORE_CONTEXT_CARD", "1")
+    monkeypatch.setattr(core, "_ctx_memo", {})
+    row = _ctx_row(c=card(), project_id=PROJ)
+    db.rows["project_context"] = [row]
+    return row
+
+
+def _my_card_page(db):
+    return core.rules_page_data(db, PROJ, 2000000000, viewer_user_id=WRITER_B, editor=_editor())["card"]
+
+
+def _card_post(http, db, op, label=None, text="", key=None):
+    page = _my_card_page(db)
+    if label:
+        key = next(row["key"] for row in page["rows"] if row["label"].startswith(label))
+    return _post(http, _v4(), op=op, stamp=page["stamp"], line=key or "", text=text).headers["location"].split("?r=")[1]
+
+
+def test_writer_card_personal_through_all_views(http, db, writer_card):
+    orig = writer_card["card"]["direction"]
+    old = _my_card_page(db)
+    assert "背景卡（只对你）" in http.get(f"/v/{_v4()}").text
+    assert "背景卡（只对你）" not in http.get(f"/v/{_v3()}").text
+    assert _card_post(http, db, "card_change", "策略方向", "从个人经历开始") == "card_saved"
+    r = _post(http, _v4(), op="card_add", stamp=old["stamp"], text="过期提交")
+    assert r.headers["location"].endswith("r=card_stale")
+    assert _card_post(http, db, "card_add", text="最后再讲感受") == "card_saved"
+    assert writer_card["card"]["direction"] == orig
+    for user, raw in ((WRITER_A, KEY_A), (WRITER_B, KEY_B)):
+        own = user == WRITER_B
+        brief, _ = core._ctx_brief_block(db, {"id": PROJ}, 0, user_id=user)
+        shown = core.project_context(db, PROJ, user_id=user, team_id=TEAM)["card"]
+        html = http.get(f"/v/{_v4(user, raw)}").text
+        for output in [brief, shown, html]:
+            assert ("从个人经历开始" in output) == own
+            assert ("最后再讲感受" in output) == own
+        comment = core._ctx_comment_block(db, PROJ, user_id=user)
+        assert comment["direction"] == ("从个人经历开始" if own else orig)
+        assert "最后再讲感受" not in str(comment)
+    assert len(db.rows["rule_edits"]) == 2
+    assert "从个人经历开始" not in str(db.rows["rule_edits"])
+    assert core._ctx_state(db, PROJ)["card"]["direction"] == orig
+    assert _card_post(http, db, "card_off", "策略方向") == "card_saved"
+    assert not core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["direction"]
+    assert _card_post(http, db, "card_on", "策略方向") == "card_saved"
+    assert core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["direction"] == "从个人经历开始"
+    assert _card_post(http, db, "card_reset", "策略方向") == "card_saved"
+    assert core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["direction"] == orig
+
+
+def test_writer_card_red_lines_numbers_limits_and_rate(http, db, writer_card):
+    assert _card_post(http, db, "card_off", "红线") == "card_invalid"
+    assert _card_post(http, db, "card_change", "事实", "每节9999分钟") == "card_invalid"
+    assert _card_post(http, db, "card_change", "事实", "共12节") == "card_saved"
+    assert _card_post(http, db, "card_change", "红线", "写准备步骤") == "card_saved"
+    assert "写准备步骤" in core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["red_lines"][0]
+    assert _card_post(http, db, "card_add", text="甲"*61) == "card_invalid"
+    for word in "甲乙丙丁戊":
+        assert _card_post(http, db, "card_add", text=word) == "card_saved"
+    assert _card_post(http, db, "card_add", text="己") == "card_invalid"
+    key = _my_card_page(db)["extras"][0][0]
+    assert _card_post(http, db, "card_delete", key=key) == "card_saved"
+    assert len(_my_card_page(db)["extras"]) == 4
+    db.rows["rule_edits"] = _edits(30, by_key=_fp(KEY_B), minutes_ago=15)
+    assert _card_post(http, db, "card_add", text="己") == "rate"
+
+
+def test_writer_card_changes_follow_unchanged_lines_only(http, db, writer_card):
+    assert _card_post(http, db, "card_change", "策略方向", "先说感受") == "card_saved"
+    assert _card_post(http, db, "card_off", "背景") == "card_saved"
+    writer_card["version"] += 1
+    writer_card["card"]["direction"] = "最新方向"
+    page = _my_card_page(db)
+    assert any(r["text"] == "最新方向" and not r["changed"] for r in page["rows"])
+    assert any(r["label"] == "背景" and r["off"] for r in page["rows"])
+    assert page["stale"][0][-1] == "先说感受"
+    assert _card_post(http, db, "card_reset", key=page["stale"][0][0]) == "card_saved"
+    assert not _my_card_page(db)["stale"]
+
+
+def test_writer_card_audit_failure_restores_previous_version(http, db, writer_card, monkeypatch):
+    assert _card_post(http, db, "card_change", "策略方向", "我的原方向") == "card_saved"
+    real = db._execute
+
+    def no_audit(query):
+        if query.table_name == "rule_edits" and query.op == "insert":
+            raise RuntimeError("private details not for a response")
+        return real(query)
+
+    monkeypatch.setattr(db, "_execute", no_audit)
+    assert _card_post(http, db, "card_change", "策略方向", "不应保存的方向") == "busy"
+    assert core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["direction"] == "我的原方向"
+    assert len(db.rows["rule_edits"]) == 1
+
+
+def test_writer_card_compact_and_hidden_facts_never_drop_red_lines(http, db, writer_card):
+    assert _card_post(http, db, "card_off", "事实") == "card_saved"
+    assert _card_post(http, db, "card_change", "口吻", "made_up") == "card_invalid"
+    assert _card_post(http, db, "card_change", "口吻", "mixed") == "card_saved"
+    assert _card_post(http, db, "card_add", text="写一写日常") == "card_saved"
+    full, counts = core._ctx_brief_block(db, {"id": PROJ}, 0, user_id=WRITER_B)
+    assert "一对一课程共12节" not in full and "据F1" not in full
+    assert "素人和博主两种口吻都有" in full
+    out = {"project_id": PROJ, "counts": {"context": counts}, "stable": "x" * 9000 + full}
+    fitted = core.fit_context_card(out, client=db, user_id=WRITER_B)
+    assert fitted["counts"]["context"]["level"] == "compact"
+    assert "写一写日常" in fitted["stable"] and "不承诺包过" in fitted["stable"]
+    assert len(fitted["stable"]) <= 9500
+
+
+def test_writer_card_escapes_html_and_requires_enabled_signed_view(http, db, writer_card, monkeypatch):
+    assert _card_post(http, db, "card_change", "背景", "甲<乙 & 丙>丁") == "card_saved"
+    token = _v4()
+    rendered = http.get(f"/v/{token}").text
+    assert "甲&lt;乙 &amp; 丙&gt;丁" in rendered and "甲<乙" not in rendered
+    page = _my_card_page(db)
+    assert _post(http, _v3(), op="card_add", stamp=page["stamp"], text="新内容").status_code == 404
+    monkeypatch.setenv("DESKCORE_CONTEXT_CARD", "0")
+    assert "背景卡（只对你）" not in http.get(f"/v/{token}").text
+    assert _post(http, token, op="card_add", stamp=page["stamp"], text="新内容").headers["location"].endswith("r=off")
+    assert len(db.rows["rule_edits"]) == 1

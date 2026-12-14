@@ -1201,6 +1201,7 @@ async def view_page(token: str, r: str | None = None):
 #      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。
 #   7. 303 回 ./{令牌}?r=<代号>(相对这一页的地址, 挂在路径前缀下也回得来; 同源, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
 _VIEW_EDIT_BODY_MAX = 2048
+_VIEW_CARD_BODY_MAX = 4096  # 仅背景卡改字最多 300 字，表单按 UTF-8 百分号编码
 _VIEW_EDIT_MAX_FIELDS = 10
 _VIEW_EDIT_FORM_TYPE = "application/x-www-form-urlencoded"
 _VIEW_EDIT_SEEN_STATUS = ("", "candidate", "confirmed")
@@ -1238,8 +1239,12 @@ def _edit_form(body: bytes) -> dict | None:
     except (UnicodeDecodeError, ValueError):
         return None
     op = (fields.get("op") or [""])[0]
+    if len(body) > _VIEW_EDIT_BODY_MAX and op != "card_change":
+        return None
     if op not in core.RULES_PAGE_EDIT_OPS:
         return None
+    if op in core.cardprefs.OPS:
+        return {k: (fields.get(k) or [""])[0] for k in ("op", "line", "stamp", "text")}
     if op == "undo":                                    # memory_id / seen_* 不看(可以没有)
         raw = (fields.get("edit_id") or [""])[0]
         if not _VIEW_EDIT_ID.fullmatch(raw) or int(raw) > _VIEW_EDIT_ID_MAX:
@@ -1293,7 +1298,7 @@ async def view_page_edit(token: str, request: Request):
     if not ctype.startswith(_VIEW_EDIT_FORM_TYPE):
         return back("bad")
     try:
-        body = await _read_small_body(request, _VIEW_EDIT_BODY_MAX)
+        body = await _read_small_body(request, _VIEW_CARD_BODY_MAX)
     except _BodyTooLarge:
         return back("bad")
     form = _edit_form(body)
@@ -1308,6 +1313,10 @@ async def view_page_edit(token: str, request: Request):
     def _run() -> str:
         slot.started = True
         try:
+            if form["op"] in core.cardprefs.OPS:
+                return core.rules_page_edit(
+                    _view_client(), rules["project_id"], viewer_user_id=rules["viewer_user_id"], editor=editor,
+                    op=form["op"], seen=form)
             if form["op"] == "undo":
                 return core.rules_page_edit(
                     _view_client(), rules["project_id"], viewer_user_id=rules["viewer_user_id"], editor=editor,
