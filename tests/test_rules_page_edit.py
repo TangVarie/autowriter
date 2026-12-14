@@ -1893,6 +1893,57 @@ def test_writer_card_compact_and_hidden_facts_never_drop_red_lines(http, db, wri
     assert len(fitted["stable"]) <= 9500
 
 
+def test_compact_keeps_red_lines_when_a_long_sixth_fact_moves_up(http, db, writer_card):
+    from deskcore import context
+    card = writer_card["card"]
+    for i in (1, 2):
+        card["facts"][i]["text"] = "乙" * 64
+    for i, word in enumerate("甲丙丁", start=4):
+        card["facts"].append(dict(id=f"F{i}", text=word * 80, quote="所有新学员可以免费试听一次", sayable="careful"))
+    assert not context.validate(card)
+    assert _card_post(http, db, "card_off", "事实") == "card_saved"
+    compact, _ = core._ctx_brief_block(db, {"id": PROJ}, 10, user_id=WRITER_B)
+    assert compact and len(compact) <= context.CAPS[context.COMPACT]
+    assert "一对一课程共12节" not in compact and "丙" * 80 in compact and "丁" * 80 not in compact
+    assert all(line["rule"] in compact for line in card["red_lines"])
+    full, _ = core._ctx_brief_block(db, {"id": PROJ}, 0, user_id=WRITER_B)
+    assert "丁" * 80 in full
+
+
+def test_expired_rules_deadline_skips_writer_card(db, writer_card, monkeypatch):
+    calls = []
+    monkeypatch.setattr(core, "_ctx_read", lambda *args: calls.append(args))
+    page = core.rules_page_data(db, PROJ, EXP, deadline=time.monotonic(), viewer_user_id=WRITER_B, editor=_editor())
+    assert not calls and page["card"] == {"unavailable": True}
+
+
+@pytest.mark.parametrize("slow", ["team", "personal"])
+def test_optional_writer_card_timeout_preserves_rules(http, db, writer_card, monkeypatch, slow):
+    import deskcore.app as app
+    monkeypatch.setattr(app, "_VIEW_TIMEOUT", 1.5)
+    monkeypatch.setattr(app, "_VIEW_RULES_USE_MARGIN", 1.0)
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    target, name = (core, "_ctx_read") if slow == "team" else (core.cardprefs, "page")
+    original = getattr(target, name)
+
+    def delayed(*args):
+        started.set()
+        try:
+            release.wait(5)
+            return original(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(target, name, delayed)
+    try:
+        response = http.get(f"/v/{_v4()}")
+        assert started.is_set() and response.status_code == 200
+        assert "这次没读到背景卡" in response.text and "写手乙的个人规则" in response.text
+    finally:
+        release.set()
+        assert finished.wait(5)
+
+
 def test_writer_card_escapes_html_and_requires_enabled_signed_view(http, db, writer_card, monkeypatch):
     assert _card_post(http, db, "card_change", "背景", "甲<乙 & 丙>丁") == "card_saved"
     token = _v4()

@@ -10810,6 +10810,33 @@ def _rules_page_freshness(client, project: dict, entries: list[dict], *, deadlin
         return {"error": True}
 
 
+def _rules_page_writer_card(client, pid: str, uid: str, *, deadline: float) -> dict | None:
+    """运营卡与个人改动共用规定页的剩余时间。没读完也照常显示规则。"""
+    unavailable = {"unavailable": True}
+
+    def read():
+        if time.monotonic() >= deadline:
+            return unavailable
+        state = _ctx_read(client, pid)
+        if time.monotonic() >= deadline or (state and state.get("status") == "unavailable"):
+            return unavailable
+        if state and state.get("status") == "ready":
+            return cardprefs.page(client, pid, uid, state)
+        return None
+
+    if time.monotonic() >= deadline:
+        return unavailable
+    ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-writer-card")
+    try:
+        fut = ex.submit(contextvars.copy_context().run, read)
+        return fut.result(timeout=max(0.0, deadline - time.monotonic()))
+    except Exception as exc:
+        logger.warning("writer card unavailable (%s)", type(exc).__name__)
+        return unavailable
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
 def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
                     viewer_user_id: str | None = None, team_rule_admin: bool | None = None,
                     editor: "identity.Caller | None" = None, result: str | None = None) -> dict:
@@ -10909,16 +10936,9 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
                                        + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat(timespec="seconds")}
         page["recent"] = recent
         if context_card_on():
-            try:
-                pid = str(project["id"])
-                state = _ctx_read(client, pid)
-                if state and state.get("status") == "ready":
-                    page["card"] = cardprefs.page(client, pid, editor.user_id, state)
-                elif state and state.get("status") == "unavailable":
-                    page["card"] = {"unavailable": True}
-            except Exception as exc:
-                logger.warning("writer card unavailable (%s)", type(exc).__name__)
-                page["card"] = {"unavailable": True}
+            card = _rules_page_writer_card(client, str(project["id"]), editor.user_id, deadline=use_deadline)
+            if card is not None:
+                page["card"] = card
     return page
 
 
