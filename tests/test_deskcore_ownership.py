@@ -311,6 +311,9 @@ UNGATED_WITH_REASON = {
     "_ctx_meta":              "只被 _commit_side_meta 调: 读进程内存里这个项目最近那次简报带的卡的 {v, level}, 不读写库",
     "_ctx_mapping_from_memo": "只被 _borrow_for_brief_bounded 调(open_project / borrow_lessons 先过了 assert_project_access): "
                               "读进程内存里 W-62 那份接没接 TV 的备忘, 不读写库, 只定发给馆员的那一行给不给",
+    # 标题向量同授权短时缓存(2026-12-14, Card I): 只读写进程内存 + 调 dedup.embed_texts, 不碰数据库
+    "_embed_titles_scoped":   "只被已过 assert_project_access 的 check_drafts 和 commit_drafts 调: 不读写库, "
+                              "project_id 与 (team_id, user_id, 模型名, 维度) 共同构成进程内短时缓存隔离键; 缺 project_id 或 user_id 时不读写缓存",
 }
 
 

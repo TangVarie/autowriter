@@ -137,10 +137,31 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
 CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE
   AS $x$ SELECT NULL::uuid $x$;
 
--- pgvector 的最小替身。**向量那一路因此不算验过**。
+-- pgvector 替身: 解析 '[x1,x2,...]' JSON 数组真算余弦距离 1 - cos(a, b), 让标题向量那一路在真 PG 上也被逐例核验。
 CREATE DOMAIN extensions.vector AS text;
-CREATE FUNCTION extensions."<=>"(extensions.vector, extensions.vector)
-  RETURNS float8 LANGUAGE sql IMMUTABLE AS $x$ SELECT 1.0::float8 $x$;
+CREATE FUNCTION extensions."<=>"(a extensions.vector, b extensions.vector)
+  RETURNS float8 LANGUAGE plpgsql IMMUTABLE AS $x$
+DECLARE
+  dot  float8 := 0.0;
+  na   float8 := 0.0;
+  nb   float8 := 0.0;
+BEGIN
+  IF a IS NULL OR b IS NULL THEN
+    RETURN NULL;
+  END IF;
+  SELECT COALESCE(sum((va.val)::float8 * (vb.val)::float8), 0.0),
+         COALESCE(sum((va.val)::float8 * (va.val)::float8), 0.0),
+         COALESCE(sum((vb.val)::float8 * (vb.val)::float8), 0.0)
+    INTO dot, na, nb
+    FROM jsonb_array_elements_text(a::text::jsonb) WITH ORDINALITY AS va(val, ord)
+    JOIN jsonb_array_elements_text(b::text::jsonb) WITH ORDINALITY AS vb(val, ord)
+      ON va.ord = vb.ord;
+  IF na <= 0.0 OR nb <= 0.0 THEN
+    RETURN 1.0::float8;
+  END IF;
+  RETURN (1.0::float8 - (dot / (sqrt(na) * sqrt(nb))));
+END;
+$x$;
 CREATE OPERATOR extensions.<=> (
   LEFTARG = extensions.vector, RIGHTARG = extensions.vector,
   FUNCTION = extensions."<=>");
@@ -241,7 +262,9 @@ def main() -> int:
                "deskcore_tv_notes", "deskcore_tv_backfill_lineage",
                "deskcore_ingest_lock", "deskcore_ingest_unlock",     # 009
                "deskcore_tv_clear_lineage",                          # 017
-               "deskcore_strategy_current"):                         # 026
+               "deskcore_strategy_current",                          # 026
+               "deskcore_consume_angles",                            # 028
+               "deskcore_supersede_snapshots"):                      # 028
         n = sql("SELECT count(*) FROM pg_proc p JOIN pg_namespace ns "
                 "ON ns.oid = p.pronamespace "
                 f"WHERE ns.nspname='autowriter' AND p.proname='{fn}';")
@@ -698,6 +721,7 @@ def main() -> int:
     bad += _check_rule_edits(None, "完整链条(含第二遍)", lock_case=True)
     bad += _check_rule_edits_prod_shape()
     bad += _check_writer_layers()
+    bad += _check_card_i_batch_and_dedup_counterexamples(None, "完整链条(含第二遍)")
     bad += _check_dedup_no_seqscan(None, "完整链条(含第二遍)")
     bad += _check_no_stale_overloads(files[0])
 
@@ -2286,6 +2310,338 @@ def _check_no_stale_overloads(baseline) -> int:
     # 025: 只跑基线的新库走的是基线那一份建表语句, 行为和目录里的东西都要和完整链条一样
     bad += _check_rule_edits(db, "只跑基线的库")
     bad += _same_rule_edits_catalog(db, "只跑基线的库")
+    bad += _check_card_i_batch_and_dedup_counterexamples(db, "只跑基线的库")
+    return bad
+
+
+def _check_card_i_batch_and_dedup_counterexamples(db: str | None, label: str) -> int:
+    """Card I (migrations/028 + 查重反例真库核验):
+      1. 028 两个批量辅助函数最小权限(service_role 可执行, PUBLIC / anon / authenticated 均不可执行);
+      2. 实际向量余弦分支 + 008 模型隔离 + 负余弦钳零: SQL 与 Python dedup.cosine_similarity 逐例一致;
+      3. 同标题异正文反例: 无向量时 pass, 有向量时 reject(['title']) —— 证明底稿快照绝不可跳过锁内最终语义查重;
+      4. 并发插入较小 UUID v4 反例 + 原地改指纹反例: max(id) 不变时 deskcore_check_drafts / deskcore_commit_fingerprints 均 100% 命中;
+      5. 跨项目隔离与 items/versions/batches 外键级联引用核验;
+      6. deskcore_consume_angles / deskcore_supersede_snapshots 10 篇批量回执与 Python store 逐篇结果完全一致(含本人优先、转交、同批重 key、超时同版幂等)。
+    """
+    from deskcore import store as _store
+    import dedup as _dedup
+    from tests.fakes import FakeClient as _FakeClient
+
+    bad = 0
+    # ① 028 函数最小权限核验
+    for fn_sig in (
+        "autowriter.deskcore_consume_angles(UUID, UUID, JSONB)",
+        "autowriter.deskcore_supersede_snapshots(UUID, JSONB)",
+    ):
+        privs = sql(
+            "SELECT string_agg(r || '=' || has_function_privilege(r, '" + fn_sig + "', 'EXECUTE')::text, ',' ORDER BY r) "
+            "FROM unnest(array['anon','authenticated','service_role']) r"
+            + ", (SELECT has_function_privilege('public', '" + fn_sig + "', 'EXECUTE') AS pub) x;",
+            db=db,
+        )
+        pub_exec = sql(f"SELECT has_function_privilege('public', '{fn_sig}', 'EXECUTE');", db=db)
+        if privs != "anon=false,authenticated=false,service_role=true" or pub_exec != "f":
+            print(f"  [FAIL] {label}: {fn_sig} 权限不符: {privs!r} public={pub_exec!r}")
+            bad += 1
+
+    p_main = "77777777-1111-4111-8111-111111111111"
+    p_other = "77777777-2222-4222-8222-222222222222"
+    u_me = "88888888-1111-4111-8111-111111111111"
+    u_mate = "88888888-2222-4222-8222-222222222222"
+
+    run_sql_text(f"""
+        DELETE FROM autowriter.projects WHERE id IN ('{p_main}', '{p_other}');
+        INSERT INTO autowriter.projects (id, owner_id, name) VALUES
+            ('{p_main}', '{u_me}', 'card-i-main'),
+            ('{p_other}', '{u_me}', 'card-i-other');
+    """, f"Card I 项目准备({label})", db=db)
+
+    try:
+        # ② 实际向量余弦分支 + 模型隔离 + 负余弦钳零 + ③ 同标题异正文反例
+        rng = random.Random(20261214)
+        body_hist = doc(rng, 45)
+        body_disjoint = ("完全不重合的另一套独立汉字序列甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥" * 8)
+        v_hist = [0.6, 0.8, 0.0, 0.0]
+        v_same = [0.6, 0.8, 0.0, 0.0]
+        v_near = [0.8, 0.6, 0.0, 0.0]      # cos = 0.96
+        v_neg = [-0.6, -0.8, 0.0, 0.0]     # cos = -1.0 -> SQL & Py 均钳为 0
+        run_sql_text(f"""
+            INSERT INTO autowriter.draft_fingerprints
+                (project_id, title, opening_hash, ngram_hashes, title_embedding, embedding_model)
+            VALUES
+                ('{p_main}', '同标题历史稿', 'oh_vec_1', '{pg_array(fp.ngram_hashes(body_hist))}',
+                 '{json.dumps(v_hist)}', 'gemini-embedding-001'),
+                ('{p_main}', '旧模型噪音稿', 'oh_vec_old', '{{}}',
+                 '[0.0, 0.0, 1.0, 0.0]', 'retired-other-model'),
+                ('{p_main}', '无模型标记稿', 'oh_vec_null', '{{}}',
+                 '[0.0, 0.0, 1.0, 0.0]', NULL),
+                ('{p_other}', '跨项目同向量稿', 'oh_vec_cross', '{{}}',
+                 '[0.0, 0.0, 1.0, 0.0]', 'gemini-embedding-001');
+        """, f"Card I 向量夹具({label})", db=db)
+
+        d_grams = sorted(fp.ngram_hashes(body_disjoint))
+        check_rows = json.dumps([
+            # idx 0: 同标题异正文, 无向量 -> best_sim=0, pass
+            {"opening_hash": fp.opening_hash(body_disjoint), "ngram_hashes": d_grams,
+             "title_embedding": None, "embedding_model": None},
+            # idx 1: 同标题异正文, 完全同向量 -> best_sim=1.0, reject(['title'])
+            {"opening_hash": fp.opening_hash(body_disjoint), "ngram_hashes": d_grams,
+             "title_embedding": json.dumps(v_same), "embedding_model": "gemini-embedding-001"},
+            # idx 2: 相近向量 cos=0.96 -> 与 Python cosine_similarity 对齐
+            {"opening_hash": "oh_none", "ngram_hashes": [],
+             "title_embedding": json.dumps(v_near), "embedding_model": "gemini-embedding-001"},
+            # idx 3: 全负余弦 -> 钳为 0, sim_title 为空
+            {"opening_hash": "oh_none", "ngram_hashes": [],
+             "title_embedding": json.dumps(v_neg), "embedding_model": "gemini-embedding-001"},
+            # idx 4: 撞向与 v_hist 正交的 [0,0,1,0] —— 旧模型、NULL 模型、跨项目均必须被过滤, best_sim=0
+            {"opening_hash": "oh_none", "ngram_hashes": [],
+             "title_embedding": "[0.0, 0.0, 1.0, 0.0]", "embedding_model": "gemini-embedding-001"},
+        ], ensure_ascii=False)
+        vec_out = sql(
+            "SELECT idx || '|' || round(best_sim, 6) || '|' || coalesce(sim_title, '-') || '|' || round(best_j, 6) || '|' || open_exact::text "
+            f"FROM autowriter.deskcore_check_drafts('{p_main}'::uuid, '{check_rows}'::jsonb, {fp.CONTAIN_MIN_SAMPLE}) ORDER BY idx;",
+            db=db,
+        ).splitlines()
+        parsed_vec = [ln.split("|") for ln in vec_out if ln.strip()]
+        py_cos_near = _dedup.cosine_similarity(v_hist, v_near)
+        if len(parsed_vec) != 5:
+            print(f"  [FAIL] {label}: 向量分支返回行数异常: {parsed_vec}")
+            bad += 1
+        else:
+            s0 = float(parsed_vec[0][1])
+            s1 = float(parsed_vec[1][1])
+            s2 = float(parsed_vec[2][1])
+            s3 = float(parsed_vec[3][1])
+            s4 = float(parsed_vec[4][1])
+            v_no_emb = fp.deciding_signals(s0, parsed_vec[0][4] in ("t", "true"), float(parsed_vec[0][3]), 0.0, 0)
+            v_with_emb = fp.deciding_signals(s1, parsed_vec[1][4] in ("t", "true"), float(parsed_vec[1][3]), 0.0, 0)
+            if not (s0 == 0.0 and v_no_emb[0] == "pass"
+                    and abs(s1 - 1.0) < 1e-5 and parsed_vec[1][2] == "同标题历史稿" and v_with_emb[0] == "reject" and v_with_emb[2] == ["title"]
+                    and abs(s2 - py_cos_near) < 1e-5 and parsed_vec[2][2] == "同标题历史稿"
+                    and s3 == 0.0 and parsed_vec[3][2] == "-"
+                    and s4 == 0.0 and parsed_vec[4][2] == "-"):
+                print(f"  [FAIL] {label}: 实际向量分支或同标题异正文反例对不上: {parsed_vec}, py_near={py_cos_near}")
+                bad += 1
+
+        # ④ 并发插入较小 UUID v4 反例 + 原地改指纹反例
+        sql(f"DELETE FROM autowriter.draft_fingerprints WHERE project_id='{p_main}';", db=db)
+        big_uuid = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        small_uuid = "00000000-0000-4000-8000-000000000001"
+        body_old = doc(rng, 40)
+        body_race = doc(rng, 42)
+        body_mutated = doc(rng, 44)
+        run_sql_text(f"""
+            INSERT INTO autowriter.draft_fingerprints (id, project_id, title, opening_hash, ngram_hashes)
+            VALUES ('{big_uuid}', '{p_main}', '早先大UUID稿', 'oh_big', '{pg_array(fp.ngram_hashes(body_old))}');
+            -- 后插入的一行随机分配到更小的 UUID v4, max(id::text) 仍等于 big_uuid
+            INSERT INTO autowriter.draft_fingerprints (id, project_id, title, opening_hash, ngram_hashes)
+            VALUES ('{small_uuid}', '{p_main}', '并发小UUID稿', 'oh_small', '{pg_array(fp.ngram_hashes(body_race))}');
+        """, f"Card I 小UUID夹具({label})", db=db)
+        max_id = sql(f"SELECT max(id::text) FROM autowriter.draft_fingerprints WHERE project_id='{p_main}';", db=db)
+        race_payload = json.dumps([{
+            "title": "撞上并发小UUID的新稿", "opening": "x", "opening_hash": "oh_new_1",
+            "ngram_hashes": sorted(fp.ngram_hashes(body_race)),
+            "title_embedding": None, "version_id": "", "angle_key": "",
+        }], ensure_ascii=False)
+        race_commit = sql(
+            "SELECT status || '|' || coalesce(collided_with, '-') FROM "
+            f"autowriter.deskcore_commit_fingerprints('{p_main}'::uuid, '{race_payload}'::jsonb, '{u_me}'::uuid, "
+            f"{fp.NGRAM_JACCARD_HARD}, {fp.NGRAM_CONTAIN_HARD}, {fp.CONTAIN_MIN_SAMPLE});",
+            db=db,
+        )
+        if max_id != big_uuid or race_commit != "rejected|并发小UUID稿":
+            print(f"  [FAIL] {label}: 并发较小 UUID v4 反例未拦住: max_id={max_id} res={race_commit!r}")
+            bad += 1
+
+        # 原地改指纹(id 不变, UPDATE 现有行的 ngram_hashes / opening_hash)
+        run_sql_text(f"""
+            UPDATE autowriter.draft_fingerprints
+               SET opening_hash = 'oh_mutated',
+                   ngram_hashes = '{pg_array(fp.ngram_hashes(body_mutated))}'
+             WHERE id = '{big_uuid}';
+        """, f"Card I 原地改指纹({label})", db=db)
+        mut_payload = json.dumps([{
+            "title": "撞上原地更新指纹的新稿", "opening": "y", "opening_hash": "oh_mutated",
+            "ngram_hashes": [], "title_embedding": None, "version_id": "", "angle_key": "",
+        }], ensure_ascii=False)
+        mut_commit = sql(
+            "SELECT status || '|' || coalesce(collided_with, '-') FROM "
+            f"autowriter.deskcore_commit_fingerprints('{p_main}'::uuid, '{mut_payload}'::jsonb, '{u_me}'::uuid, "
+            f"{fp.NGRAM_JACCARD_HARD}, {fp.NGRAM_CONTAIN_HARD}, {fp.CONTAIN_MIN_SAMPLE});",
+            db=db,
+        )
+        if mut_commit != "rejected|早先大UUID稿":
+            print(f"  [FAIL] {label}: 原地修改指纹后未拦住: {mut_commit!r}")
+            bad += 1
+
+        # ⑤ batches → items → versions 引用与项目级联核验 + ⑥ 028 两个批量 RPC 与 Python store 10 篇逐项比对
+        p_cascade = "77777777-3333-4333-8333-333333333333"
+        b_cascade = "77777777-3333-4333-8333-333333333334"
+        i_cascade = "77777777-3333-4333-8333-333333333335"
+        v_cascade = "77777777-3333-4333-8333-333333333336"
+        run_sql_text(f"""
+            DELETE FROM autowriter.projects WHERE id = '{p_cascade}';
+            INSERT INTO autowriter.projects (id, owner_id, name) VALUES ('{p_cascade}', '{u_me}', 'cascade-test');
+            INSERT INTO autowriter.batches (id, project_id, user_id, tactic) VALUES ('{b_cascade}', '{p_cascade}', '{u_me}', '');
+            INSERT INTO autowriter.items (id, batch_id, user_id, status, best_version_id)
+            VALUES ('{i_cascade}', '{b_cascade}', '{u_me}', 'pending', '{v_cascade}');
+            INSERT INTO autowriter.versions (id, item_id, version_num, ai_engine, title, body)
+            VALUES ('{v_cascade}', '{i_cascade}', 1, 'deskcore', 't', 'b');
+            DELETE FROM autowriter.projects WHERE id = '{p_cascade}';
+        """, f"Card I 引用级联({label})", db=db)
+        rem_ver = sql(f"SELECT count(*) FROM autowriter.versions WHERE id = '{v_cascade}';", db=db)
+        if rem_ver != "0":
+            print(f"  [FAIL] {label}: 删除项目后 versions 未经 batches→items 外键级联清理: {rem_ver}")
+            bad += 1
+
+        # ⑥ 10 项混合场景比对 deskcore_consume_angles vs Python store.consume_angle:
+        #   0..5: 既有队友更早抽的行(P), 又有本人较晚抽的行(T/Q) → 必须优先销本人行!
+        #   6:    只有队友抽的行(J) → 坐标转交, 销队友最早行
+        #   7, 8: 同一个 key(只有 1 张未销牌 P) → 第 7 篇销成, 第 8 篇回 consumed=false
+        #   9:    台账不存在的 key → 回 consumed=false
+        ledger_seed: list[dict] = []
+        for k in range(6):
+            akey = f"{(900 + k):020x}"
+            ledger_seed.append({
+                "id": f"90000000-0000-4000-8000-0000000000{k:02d}",
+                "project_id": p_main, "angle_key": akey, "drawn_by": u_mate,
+                "drawn_at": f"2026-12-01T00:{k:02d}:00+00:00",
+                "dims": {"_draw": {"ly": "P"}}, "consumed_version_id": None, "consumed_at": None,
+            })
+            ledger_seed.append({
+                "id": f"90000000-0000-4000-8000-0000000001{k:02d}",
+                "project_id": p_main, "angle_key": akey, "drawn_by": u_me,
+                "drawn_at": f"2026-12-05T00:{k:02d}:00+00:00",
+                "dims": {"_draw": {"ly": "T" if k % 2 == 0 else "Q"}}, "consumed_version_id": None, "consumed_at": None,
+            })
+        ledger_seed.append({
+            "id": "90000000-0000-4000-8000-000000000206",
+            "project_id": p_main, "angle_key": f"{906:020x}", "drawn_by": u_mate,
+            "drawn_at": "2026-12-02T00:00:00+00:00",
+            "dims": {"_draw": {"ly": "J"}}, "consumed_version_id": None, "consumed_at": None,
+        })
+        ledger_seed.append({
+            "id": "90000000-0000-4000-8000-000000000207",
+            "project_id": p_main, "angle_key": f"{907:020x}", "drawn_by": u_me,
+            "drawn_at": "2026-12-03T00:00:00+00:00",
+            "dims": {"_draw": {"ly": "P"}}, "consumed_version_id": None, "consumed_at": None,
+        })
+        # 跨项目同名 key: 绝不可被 p_main 销掉
+        ledger_seed.append({
+            "id": "90000000-0000-4000-8000-000000000299",
+            "project_id": p_other, "angle_key": f"{999:020x}", "drawn_by": u_me,
+            "drawn_at": "2026-12-01T00:00:00+00:00",
+            "dims": {"_draw": {"ly": "T"}}, "consumed_version_id": None, "consumed_at": None,
+        })
+
+        ins_lines = []
+        for r in ledger_seed:
+            ins_lines.append(
+                f"('{r['id']}', '{r['project_id']}', '{r['angle_key']}', "
+                f"'{json.dumps(r['dims'])}'::jsonb, '{r['drawn_by']}', '{r['drawn_at']}')"
+            )
+        run_sql_text(
+            "INSERT INTO autowriter.angle_ledger (id, project_id, angle_key, dims, drawn_by, drawn_at) VALUES "
+            + ",\n".join(ins_lines) + ";",
+            f"Card I 台账夹具({label})", db=db,
+        )
+
+        req_10 = [
+            *[{"idx": k, "angle_key": f"{(900 + k):020x}", "version_id": f"91000000-0000-4000-8000-0000000000{k:02d}"}
+              for k in range(6)],
+            {"idx": 6, "angle_key": f"{906:020x}", "version_id": "91000000-0000-4000-8000-000000000006"},
+            {"idx": 7, "angle_key": f"{907:020x}", "version_id": "91000000-0000-4000-8000-000000000007"},
+            {"idx": 8, "angle_key": f"{907:020x}", "version_id": "91000000-0000-4000-8000-000000000008"},
+            {"idx": 9, "angle_key": f"{999:020x}", "version_id": "91000000-0000-4000-8000-000000000009"},
+        ]
+
+        # Python 逐篇基线参照
+        fake_py = _FakeClient(rows={"angle_ledger": [dict(r) for r in ledger_seed]})
+        py_expected = []
+        for item in req_10:
+            hit: dict = {}
+            ok = _store.consume_angle(fake_py, p_main, item["angle_key"], item["version_id"], user_id=u_me, row=hit)
+            py_expected.append((item["idx"], ok, hit.get("id") if ok else "-", hit.get("layer") or "-"))
+
+        sql_rows = sql(
+            "SELECT idx || '|' || consumed::text || '|' || coalesce(ledger_id::text, '-') || '|' || coalesce(layer, '-') "
+            f"FROM autowriter.deskcore_consume_angles('{p_main}'::uuid, '{u_me}'::uuid, '{json.dumps(req_10)}'::jsonb) "
+            "ORDER BY idx;",
+            db=db,
+        ).splitlines()
+        sql_got = [
+            (int(p[0]), p[1] in ("t", "true"), p[2], p[3])
+            for p in (ln.split("|") for ln in sql_rows if ln.strip())
+        ]
+        if sql_got != py_expected:
+            print(f"  [FAIL] {label}: deskcore_consume_angles 与 Python 逐篇结果不一致:\n    SQL={sql_got}\n     Py={py_expected}")
+            bad += 1
+
+        # 超时重试幂等: 对 idx=0 同一个 (project_id, angle_key, version_id) 重放, 应返回原台账行且不误销队友未销行!
+        retry_one = json.dumps([req_10[0]])
+        retry_res = sql(
+            "SELECT consumed::text || '|' || coalesce(ledger_id::text, '-') || '|' || reused_same_version::text "
+            f"FROM autowriter.deskcore_consume_angles('{p_main}'::uuid, '{u_me}'::uuid, '{retry_one}'::jsonb);",
+            db=db,
+        )
+        mate_still_open = sql(
+            "SELECT consumed_version_id IS NULL FROM autowriter.angle_ledger WHERE id = '90000000-0000-4000-8000-000000000000';",
+            db=db,
+        )
+        cross_still_open = sql(
+            "SELECT consumed_version_id IS NULL FROM autowriter.angle_ledger WHERE id = '90000000-0000-4000-8000-000000000299';",
+            db=db,
+        )
+        if retry_res != "true|90000000-0000-4000-8000-000000000100|true" or mate_still_open != "t" or cross_still_open != "t":
+            print(f"  [FAIL] {label}: 超时重试幂等或跨项目隔离失守: retry={retry_res!r} mate_open={mate_still_open} cross_open={cross_still_open}")
+            bad += 1
+
+        # deskcore_supersede_snapshots 10 项批量回执与 Python store 比对(含同一 text_fp 两行底稿、已转正底稿不覆盖、跨项目不碰)
+        cid = "92000000-0000-4000-8000-000000000001"
+        snap_values = []
+        for k in range(10):
+            snap_values.append(f"('{p_main}', '{u_me}', '{cid}', 'fp_card_i_{k:02d}', NULL, NULL)")
+            if k == 0:
+                snap_values.append(f"('{p_main}', '{u_me}', '{cid}', 'fp_card_i_{k:02d}', NULL, NULL)")
+        # 已转正过的一行 + 跨项目的一行: 均不得被改写
+        old_vid = "93000000-0000-4000-8000-000000000099"
+        snap_values.append(f"('{p_main}', '{u_me}', '{cid}', 'fp_card_i_01', '{old_vid}', '2026-12-01T00:00:00+00:00')")
+        snap_values.append(f"('{p_other}', '{u_me}', '{cid}', 'fp_card_i_02', NULL, NULL)")
+        run_sql_text(
+            "INSERT INTO autowriter.draft_snapshots (project_id, user_id, check_id, text_fp, version_id, promoted_at) VALUES "
+            + ",\n".join(snap_values) + ";",
+            f"Card I 底稿夹具({label})", db=db,
+        )
+        pairs_10 = [
+            {"text_fp": f"fp_card_i_{k:02d}", "version_id": f"94000000-0000-4000-8000-0000000000{k:02d}"}
+            for k in range(10)
+        ]
+        sup_rows = sql(
+            "SELECT text_fp || '|' || updated_count::text "
+            f"FROM autowriter.deskcore_supersede_snapshots('{p_main}'::uuid, '{json.dumps(pairs_10)}'::jsonb) "
+            "ORDER BY text_fp;",
+            db=db,
+        ).splitlines()
+        sup_map = {ln.split("|")[0]: int(ln.split("|")[1]) for ln in sup_rows if ln.strip()}
+        kept_old = sql(
+            f"SELECT count(*) FROM autowriter.draft_snapshots WHERE project_id='{p_main}' AND version_id='{old_vid}';",
+            db=db,
+        )
+        other_unpromoted = sql(
+            f"SELECT count(*) FROM autowriter.draft_snapshots WHERE project_id='{p_other}' AND promoted_at IS NULL;",
+            db=db,
+        )
+        want_sup = {f"fp_card_i_{k:02d}": (2 if k == 0 else 1) for k in range(10)}
+        if sup_map != want_sup or kept_old != "1" or other_unpromoted != "1":
+            print(f"  [FAIL] {label}: deskcore_supersede_snapshots 结果不符: got={sup_map} kept_old={kept_old} other={other_unpromoted}")
+            bad += 1
+
+    finally:
+        run_sql_text(f"DELETE FROM autowriter.projects WHERE id IN ('{p_main}', '{p_other}');",
+                     f"Card I 清理({label})", db=db)
+
+    if not bad:
+        print(f"  ✓ {label}: Card I 实际向量分支、同标题异正文、并发较小 UUID v4、原地改指纹、跨项目引用级联及 028 批量 RPC 与 Python 逐篇一致")
     return bad
 
 

@@ -2476,3 +2476,240 @@ REVOKE ALL ON FUNCTION autowriter.deskcore_strategy_current(UUID) FROM PUBLIC;
 REVOKE ALL ON FUNCTION autowriter.deskcore_strategy_current(UUID) FROM anon;
 REVOKE ALL ON FUNCTION autowriter.deskcore_strategy_current(UUID) FROM authenticated;
 GRANT EXECUTE ON FUNCTION autowriter.deskcore_strategy_current(UUID) TO service_role;
+
+-- ══════════════════════════════════════════════════════════════════════
+-- 存稿小批写入辅助 RPC (migrations/028_batch_commit_helpers.sql, 2026-12-14, Card I):
+-- 角度批量销账与查重底稿批量转正标记。下面两块与 028 字节级相同(tests/test_baseline_parity.py 守着)。
+-- ══════════════════════════════════════════════════════════════════════
+CREATE OR REPLACE FUNCTION autowriter.deskcore_consume_angles(
+    _project_id UUID,
+    _user_id    UUID,
+    _items      JSONB
+)
+RETURNS TABLE(
+    idx                 INT,
+    consumed            BOOLEAN,
+    ledger_id           UUID,
+    layer               TEXT,
+    drawn_by            UUID,
+    reused_same_version BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, autowriter
+AS $$
+DECLARE
+    entry    JSONB;
+    _pos     INT := -1;
+    _idx     INT;
+    _key     TEXT;
+    _vid_raw TEXT;
+    _vid     UUID;
+    _lid     UUID;
+    _ly      TEXT;
+    _who     UUID;
+    _now     TIMESTAMPTZ := pg_catalog.now();
+BEGIN
+    IF _items IS NULL
+       OR pg_catalog.jsonb_typeof(_items) <> 'array'
+       OR pg_catalog.jsonb_array_length(_items) = 0 THEN
+        RETURN;
+    END IF;
+
+    FOR entry IN SELECT value FROM pg_catalog.jsonb_array_elements(_items) LOOP
+        _pos := _pos + 1;
+        BEGIN
+            _idx := COALESCE((entry->>'idx')::INT, _pos);
+        EXCEPTION WHEN invalid_text_representation THEN
+            _idx := _pos;
+        END;
+        _key := NULLIF(entry->>'angle_key', '');
+        _vid_raw := NULLIF(entry->>'version_id', '');
+
+        IF _project_id IS NULL OR _key IS NULL OR _vid_raw IS NULL THEN
+            idx := _idx;
+            consumed := FALSE;
+            ledger_id := NULL;
+            layer := NULL;
+            drawn_by := NULL;
+            reused_same_version := FALSE;
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+
+        BEGIN
+            _vid := _vid_raw::UUID;
+        EXCEPTION WHEN invalid_text_representation THEN
+            idx := _idx;
+            consumed := FALSE;
+            ledger_id := NULL;
+            layer := NULL;
+            drawn_by := NULL;
+            reused_same_version := FALSE;
+            RETURN NEXT;
+            CONTINUE;
+        END;
+
+        _lid := NULL;
+        _ly := NULL;
+        _who := NULL;
+
+        -- ① 超时重试幂等: 已销给同一个 version_id 时直接回原台账行, 不重复销第二张牌
+        SELECT a.id,
+               CASE
+                   WHEN pg_catalog.jsonb_typeof(a.dims) = 'object'
+                    AND pg_catalog.jsonb_typeof(a.dims->'_draw') = 'object'
+                    AND (a.dims->'_draw'->>'ly') IN ('P', 'T', 'Q', 'J')
+                   THEN a.dims->'_draw'->>'ly'
+                   ELSE NULL
+               END,
+               a.drawn_by
+          INTO _lid, _ly, _who
+          FROM autowriter.angle_ledger a
+         WHERE a.project_id = _project_id
+           AND a.angle_key = _key
+           AND a.consumed_version_id = _vid
+         ORDER BY a.consumed_at ASC NULLS LAST, a.drawn_at ASC, a.id ASC
+         LIMIT 1;
+
+        IF FOUND THEN
+            idx := _idx;
+            consumed := TRUE;
+            ledger_id := _lid;
+            layer := _ly;
+            drawn_by := _who;
+            reused_same_version := TRUE;
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+
+        -- ② 本人角度优先、按 drawn_at 最早优先(id 仅作同时间戳确定性次序), 行锁跳过并发占用行
+        SELECT a.id,
+               CASE
+                   WHEN pg_catalog.jsonb_typeof(a.dims) = 'object'
+                    AND pg_catalog.jsonb_typeof(a.dims->'_draw') = 'object'
+                    AND (a.dims->'_draw'->>'ly') IN ('P', 'T', 'Q', 'J')
+                   THEN a.dims->'_draw'->>'ly'
+                   ELSE NULL
+               END,
+               a.drawn_by
+          INTO _lid, _ly, _who
+          FROM autowriter.angle_ledger a
+         WHERE a.project_id = _project_id
+           AND a.angle_key = _key
+           AND a.consumed_version_id IS NULL
+         ORDER BY CASE WHEN _user_id IS NOT NULL AND a.drawn_by = _user_id THEN 0 ELSE 1 END,
+                  a.drawn_at ASC,
+                  a.id ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1;
+
+        IF NOT FOUND OR _lid IS NULL THEN
+            idx := _idx;
+            consumed := FALSE;
+            ledger_id := NULL;
+            layer := NULL;
+            drawn_by := NULL;
+            reused_same_version := FALSE;
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+
+        UPDATE autowriter.angle_ledger a
+           SET consumed_version_id = _vid,
+               consumed_at = _now
+         WHERE a.id = _lid
+           AND a.consumed_version_id IS NULL;
+
+        IF NOT FOUND THEN
+            idx := _idx;
+            consumed := FALSE;
+            ledger_id := NULL;
+            layer := NULL;
+            drawn_by := NULL;
+            reused_same_version := FALSE;
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+
+        idx := _idx;
+        consumed := TRUE;
+        ledger_id := _lid;
+        layer := _ly;
+        drawn_by := _who;
+        reused_same_version := FALSE;
+        RETURN NEXT;
+    END LOOP;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION autowriter.deskcore_consume_angles(UUID, UUID, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_consume_angles(UUID, UUID, JSONB) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_consume_angles(UUID, UUID, JSONB) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_consume_angles(UUID, UUID, JSONB) TO service_role;
+
+
+CREATE OR REPLACE FUNCTION autowriter.deskcore_supersede_snapshots(
+    _project_id UUID,
+    _pairs      JSONB
+)
+RETURNS TABLE(
+    text_fp       TEXT,
+    updated_count INT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, autowriter
+AS $$
+DECLARE
+    entry    JSONB;
+    _fp      TEXT;
+    _vid_raw TEXT;
+    _vid     UUID;
+    _cnt     INT;
+    _now     TIMESTAMPTZ := pg_catalog.now();
+BEGIN
+    IF _pairs IS NULL
+       OR pg_catalog.jsonb_typeof(_pairs) <> 'array'
+       OR pg_catalog.jsonb_array_length(_pairs) = 0 THEN
+        RETURN;
+    END IF;
+
+    FOR entry IN SELECT value FROM pg_catalog.jsonb_array_elements(_pairs) LOOP
+        _fp := NULLIF(entry->>'text_fp', '');
+        _vid_raw := NULLIF(entry->>'version_id', '');
+        IF _project_id IS NULL OR _fp IS NULL OR _vid_raw IS NULL THEN
+            text_fp := COALESCE(entry->>'text_fp', '');
+            updated_count := 0;
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+
+        BEGIN
+            _vid := _vid_raw::UUID;
+        EXCEPTION WHEN invalid_text_representation THEN
+            text_fp := _fp;
+            updated_count := 0;
+            RETURN NEXT;
+            CONTINUE;
+        END;
+
+        UPDATE autowriter.draft_snapshots s
+           SET version_id = _vid,
+               promoted_at = _now
+         WHERE s.project_id = _project_id
+           AND s.text_fp = _fp
+           AND s.promoted_at IS NULL;
+
+        GET DIAGNOSTICS _cnt = ROW_COUNT;
+        text_fp := _fp;
+        updated_count := _cnt;
+        RETURN NEXT;
+    END LOOP;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION autowriter.deskcore_supersede_snapshots(UUID, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION autowriter.deskcore_supersede_snapshots(UUID, JSONB) FROM anon;
+REVOKE ALL ON FUNCTION autowriter.deskcore_supersede_snapshots(UUID, JSONB) FROM authenticated;
+GRANT EXECUTE ON FUNCTION autowriter.deskcore_supersede_snapshots(UUID, JSONB) TO service_role;

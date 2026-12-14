@@ -2280,6 +2280,97 @@ def _rpc_missing_telemetry(name: str, project_id: str) -> None:
         pass
 
 
+TITLE_EMBED_CACHE_TTL_SEC = 300.0
+TITLE_EMBED_CACHE_MAX = 512
+_TITLE_EMBED_LOCK = threading.Lock()
+_TITLE_EMBED_CACHE: dict[tuple[str, str, str, str, int, str], tuple[float, list[float]]] = {}
+_TITLE_EMBED_FN_REF: list[object | None] = [None]
+
+
+def _reset_title_embedding_cache() -> None:
+    """清空进程内标题向量短时缓存(单测与离线冷暖重放用)。"""
+    with _TITLE_EMBED_LOCK:
+        _TITLE_EMBED_CACHE.clear()
+        _TITLE_EMBED_FN_REF[0] = None
+
+
+def _embed_titles_scoped(
+    titles: list[str],
+    *,
+    project_id: str | None,
+    user_id: str | None,
+    team_id: str | None = None,
+) -> list[list[float] | None] | None:
+    """同项目、同团队/写手授权、同规范化标题输入、同模型版本与维度的纯计算标题向量短时复用(Card I)。
+
+    严格红线:
+      1. 缺少明确 user_id 或 project_id 时绝不读写缓存, 防止跨授权共享;
+      2. 仅复用标题向量的纯计算结果, check_drafts 与 commit_drafts 仍完整执行 _gate 及锁内最终查重,
+         绝不用底稿快照跳过最终比较;
+      3. 调用失败(返回 None)绝不缓存; 返回前复制列表防止调用方原地修改污染缓存。
+    """
+    if not titles:
+        return []
+    if not user_id or not project_id:
+        return dedup.embed_texts(titles)
+
+    norms = [(t or "").strip()[:1024] for t in titles]
+    if not any(norms):
+        return dedup.embed_texts(titles)
+
+    fn_now = dedup.embed_texts
+    model_name = str(dedup.EMBEDDING_MODEL)
+    model_dim = int(dedup.EMBEDDING_DIM)
+    p_scope = str(project_id)
+    t_scope = str(team_id or "")
+    u_scope = str(user_id)
+    now_m = time.monotonic()
+
+    hits: dict[str, list[float]] = {}
+    unique_misses: list[str] = []
+    seen_miss: set[str] = set()
+
+    with _TITLE_EMBED_LOCK:
+        if _TITLE_EMBED_FN_REF[0] is not fn_now:
+            _TITLE_EMBED_CACHE.clear()
+            _TITLE_EMBED_FN_REF[0] = fn_now
+        for norm in norms:
+            if not norm or norm in hits or norm in seen_miss:
+                continue
+            ck = (p_scope, t_scope, u_scope, model_name, model_dim, norm)
+            cached = _TITLE_EMBED_CACHE.get(ck)
+            if cached is not None:
+                exp, vec = cached
+                if exp > now_m:
+                    _TITLE_EMBED_CACHE.pop(ck, None)
+                    _TITLE_EMBED_CACHE[ck] = (exp, vec)
+                    hits[norm] = list(vec)
+                    continue
+                _TITLE_EMBED_CACHE.pop(ck, None)
+            seen_miss.add(norm)
+            unique_misses.append(norm)
+
+    if unique_misses:
+        fetched = dedup.embed_texts(unique_misses)
+        if fetched is None or len(fetched) != len(unique_misses):
+            return None
+        exp_new = time.monotonic() + TITLE_EMBED_CACHE_TTL_SEC
+        with _TITLE_EMBED_LOCK:
+            if _TITLE_EMBED_FN_REF[0] is fn_now:
+                for norm, vec in zip(unique_misses, fetched):
+                    if isinstance(vec, list) and vec:
+                        ck = (p_scope, t_scope, u_scope, model_name, model_dim, norm)
+                        _TITLE_EMBED_CACHE.pop(ck, None)
+                        _TITLE_EMBED_CACHE[ck] = (exp_new, list(vec))
+                        while len(_TITLE_EMBED_CACHE) > TITLE_EMBED_CACHE_MAX:
+                            _TITLE_EMBED_CACHE.pop(next(iter(_TITLE_EMBED_CACHE)), None)
+            for norm, vec in zip(unique_misses, fetched):
+                if isinstance(vec, list):
+                    hits[norm] = list(vec)
+
+    return [list(hits[norm]) if (norm and norm in hits) else None for norm in norms]
+
+
 def check_drafts(client, project_id: str, drafts: list[dict],
                  *, user_id: str | None = None, team_id: str | None = None,
                  record_snapshot: bool = False) -> dict:
@@ -2308,7 +2399,8 @@ def check_drafts(client, project_id: str, drafts: list[dict],
     try:
         titles = [(d.get("title") or "").strip() for d in drafts]
         bodies = [d.get("body") or "" for d in drafts]
-        new_vecs = dedup.embed_texts(titles) if dedup.embeddings_available() else None
+        new_vecs = (_embed_titles_scoped(titles, project_id=project_id, user_id=user_id, team_id=team_id)
+                    if dedup.embeddings_available() else None)
         # 没有改稿的批次一次多余的查询都不加(下推路径的 CI 守着"不拉指纹行")
         replace, bad_ref = ({}, {})
         if any(isinstance(d, dict) and d.get("replaces_version_id") for d in drafts):
@@ -7186,7 +7278,8 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             #  写的稿子根本不在 autowriter.versions 里"。下面建身份那一步之后不再成立:
             #  这些稿子现在有真的 versions 行, backfill 扫得到。)
             embed_configured = dedup.embeddings_available()
-            vecs = dedup.embed_texts(titles) if embed_configured else None
+            vecs = (_embed_titles_scoped(titles, project_id=project_id, user_id=user_id, team_id=team_id)
+                    if embed_configured else None)
             embed_failed = embed_configured and not vecs
             bodies = [d.get("body") or "" for d in drafts]
             lap = _lap(commit_parts, "embed", lap)
@@ -7435,8 +7528,9 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             attempted = 0
             unminted_angles = 0      # 身份没建成、所以**没销账**的角度(见下面那段)
             missed_keys: dict[int, str] = {}     # 送去销账却没销成的: 下标 → key(W-31, 下面分清是不是 key 本身错了)
-            # 销成了的: 下标 → 销的那一行卡上标的贴型(没标是 None)。consume_angle 销账时一并回的, 查规则就用它, 不再按版本读一次
+            # 销成了的: 下标 → 销的那一行卡上标的贴型(没标是 None)。consume_angles 销账时一并回的, 查规则就用它, 不再按版本读一次
             consumed_layers: dict[int, str | None] = {}
+            to_consume: list[dict] = []
             for i, d in enumerate(drafts):
                 if i not in inserted_idx or i in replace:   # 替换: 旧版入库时已经销过
                     continue
@@ -7458,14 +7552,17 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                     unminted_angles += 1
                     continue
                 attempted += 1
+                to_consume.append({"idx": i, "angle_key": key, "version_id": vid})
+            if to_consume:
                 # user_id 传下去: 同一坐标占坑过期后会被重新发牌, 台账里可能有两条
                 # 未消耗行, 销账要销自己那一条(codex review on #86)。
-                hit: dict = {}
-                if store.consume_angle(client, project_id, key, vid, user_id=user_id, row=hit):
-                    consumed += 1
-                    consumed_layers[i] = hit.get("layer")
-                else:
-                    missed_keys[i] = str(key)
+                for receipt in store.consume_angles(client, project_id, to_consume, user_id=user_id):
+                    i = int(receipt["idx"])
+                    if receipt.get("consumed"):
+                        consumed += 1
+                        consumed_layers[i] = receipt.get("layer")
+                    else:
+                        missed_keys[i] = str(drafts[i].get("angle_key"))
             lap = _lap(commit_parts, "consume", lap)
 
             # W-38: 存了档的稿子, 同样文字的查重底稿记成已转正 —— 它有版本了, 发出去以后主索引对得上, 底稿不用再等飞书。
@@ -8651,6 +8748,8 @@ _MIGRATION_027_RULE_UNDO_ARGS = {
     "_edit_id": None, "_project_id": None, "_user_id": None, "_via": None, "_by_name": None,
     "_by_key": None, "_team_id": None, "_team_rule_admin": None,
 }
+# 028 建存稿批量辅助 RPC(deskcore_consume_angles / deskcore_supersede_snapshots, Card I)。空数组入参在触表前即返回 0 行。
+MIGRATION_BATCH_COMMIT_HELPERS = "028_batch_commit_helpers.sql"
 # 020 给 tv_note_links 加回流闸的四列(origin / gate / gate_reasons / gate_at)。列探得到。
 MIGRATION_TV_LINK_GATE = "020_tv_link_gate.sql"
 MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
@@ -9195,6 +9294,23 @@ def migration_state(client) -> dict:
                 raise
         state, note = _probe_ok(_rule_fn_027)
         _add(MIGRATION_WRITER_LAYERS, label, state, note, RULE_EDITS_IMPACT)
+
+    # ── 028: 存稿小批写入辅助 RPC(Card I: 角度批量销账 + 查重底稿批量转正标记)。空数组入参在触表前即返回空集, 一行不写 ──
+    batch_commit_impact = (
+        "可降级(先后都行): 函数不在时角度销账与底稿转正自动回退纯 PostgREST / 逐篇路径(结论与台账状态完全一致, "
+        "只是 10 篇批量存稿多几次数据库往返); 生产库执行前需负责人单独确认"
+    )
+    state, note = _probe_ok(lambda: client.rpc("deskcore_consume_angles", {
+        "_project_id": _PROBE_NIL_UUID,
+        "_user_id": _PROBE_NIL_UUID,
+        "_items": [],
+    }).execute())
+    _add(MIGRATION_BATCH_COMMIT_HELPERS, "deskcore_consume_angles", state, note, batch_commit_impact)
+    state, note = _probe_ok(lambda: client.rpc("deskcore_supersede_snapshots", {
+        "_project_id": _PROBE_NIL_UUID,
+        "_pairs": [],
+    }).execute())
+    _add(MIGRATION_BATCH_COMMIT_HELPERS, "deskcore_supersede_snapshots", state, note, batch_commit_impact)
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑

@@ -87,6 +87,9 @@ _ALL_RPCS = {
     "deskcore_rule_undo": lambda a: _rule_fn_guard(a),
     # 026: 写作台读 TV 的策略当前版(全零 UUID 对不上项目 → 空)
     "deskcore_strategy_current": lambda a: [],
+    # 028: 存稿小批写入辅助 RPC(空数组入参 → 0 行, 不触表)
+    "deskcore_consume_angles": lambda a: [],
+    "deskcore_supersede_snapshots": lambda a: [],
 }
 
 
@@ -175,6 +178,7 @@ def test_bare_001_db_reports_every_later_migration_missing():
         "025_rule_edits.sql",         # 改档位 / 撤销的两个函数不在 → 025 没跑
         "026_strategy_current.sql",   # 读策略当前版的 RPC 不在 → 026 没跑
         "027_writer_layers.sql",      # memories.layer 列 + 6 参 style_cas 都不在 → 027 没跑
+        "028_batch_commit_helpers.sql",   # 存稿批量辅助 RPC 不在 → 028 没跑
     ]
     st = _states(report)
     assert st["表 draft_fingerprints"] == "applied"      # 001 在
@@ -312,6 +316,10 @@ def test_probes_never_write():
         if name in ("deskcore_rule_set_state", "deskcore_rule_undo"):
             # 第一句就拒(via 为空), 其余也全是 NULL: 没有一个编号对得上任何一行
             assert all(v is None for v in args.values()), f"025 的探测只许传 NULL: {args}"
+        if name == "deskcore_consume_angles":
+            assert args["_items"] == [], f"028 consume 探测必须传空 _items: {args}"
+        if name == "deskcore_supersede_snapshots":
+            assert args["_pairs"] == [], f"028 supersede 探测必须传空 _pairs: {args}"
 
 
 def test_the_insert_probe_really_cannot_write():

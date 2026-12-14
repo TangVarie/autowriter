@@ -1461,6 +1461,308 @@ def consume_angle(sb, project_id: str, angle_key: str, version_id: str,
     return True
 
 
+_DEFAULT_CONSUME_ANGLE = consume_angle
+BATCH_CONSUME_RPC = "deskcore_consume_angles"
+
+
+def _consume_angles_pure_store(
+    sb,
+    project_id: str,
+    pending: list[tuple[int, dict]],
+    *,
+    user_id: str | None,
+    out: list[dict | None],
+    done_pos: set[int],
+) -> None:
+    """RPC 未部署时的纯 PostgREST 批量读 + 按行 CAS 更新路径(异常时仅对未完成项退回逐篇 consume_angle, 不重放已成功项)。"""
+    safe_keys = sorted({
+        str(it.get("angle_key") or "")
+        for _pos, it in pending
+        if _LEDGER_LOOKUP_KEY.fullmatch(str(it.get("angle_key") or ""))
+    })
+    # 不合法形状的 key 台账里不可能存在(见 _LEDGER_LOOKUP_KEY 说明), 0 次查询直接标未销
+    for pos, it in pending:
+        akey = str(it.get("angle_key") or "")
+        vid = str(it.get("version_id") or "")
+        if not akey or not vid or not _LEDGER_LOOKUP_KEY.fullmatch(akey):
+            if akey:
+                logger.warning(
+                    "angle %s (project=%s) had no unconsumed ledger row to mark; "
+                    "cross-batch avoidance will not see it as used", akey, project_id)
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": False,
+                "id": None,
+                "layer": None,
+            }
+            done_pos.add(pos)
+
+    rem = [(pos, it) for pos, it in pending if pos not in done_pos]
+    if not rem:
+        return
+
+    try:
+        rows: list[dict] = []
+        for k_chunk in db._in_chunks(safe_keys, 100):
+            cap = max(199, len(k_chunk) * 10 - 1)
+            part = (sb.table("angle_ledger").select("id, angle_key, drawn_by, drawn_at, dims")
+                      .eq("project_id", project_id).in_("angle_key", k_chunk)
+                      .is_("consumed_version_id", "null")
+                      .order("drawn_at", desc=False).order("id", desc=False)
+                      .range(0, cap).execute()).data or []
+            rows.extend(part)
+    except Exception:
+        logger.warning("batch angle lookup failed (project=%s), falling back to per-item consume_angle",
+                       project_id, exc_info=True)
+        for pos, it in rem:
+            if pos in done_pos:
+                continue
+            hit: dict = {}
+            akey = str(it.get("angle_key") or "")
+            vid = str(it.get("version_id") or "")
+            ok = consume_angle(sb, project_id, akey, vid, user_id=user_id, row=hit)
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": ok,
+                "id": hit.get("id") if ok else None,
+                "layer": hit.get("layer") if ok else None,
+            }
+            done_pos.add(pos)
+        return
+
+    # 极简替身若没回 angle_key 字段, 退回逐篇以保持与旧假件完全兼容
+    if rows and any("angle_key" not in r for r in rows):
+        for pos, it in rem:
+            if pos in done_pos:
+                continue
+            hit = {}
+            akey = str(it.get("angle_key") or "")
+            vid = str(it.get("version_id") or "")
+            ok = consume_angle(sb, project_id, akey, vid, user_id=user_id, row=hit)
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": ok,
+                "id": hit.get("id") if ok else None,
+                "layer": hit.get("layer") if ok else None,
+            }
+            done_pos.add(pos)
+        return
+
+    by_key: dict[str, list[dict]] = {}
+    for r in rows:
+        by_key.setdefault(str(r.get("angle_key") or ""), []).append(r)
+
+    def _find_already_consumed(akey: str, vid: str) -> dict | None:
+        try:
+            arows = (sb.table("angle_ledger")
+                       .select("id, angle_key, consumed_version_id, dims")
+                       .eq("project_id", project_id)
+                       .eq("angle_key", akey)
+                       .eq("consumed_version_id", vid)
+                       .limit(1).execute()).data or []
+            for ar in arows:
+                if (isinstance(ar, dict)
+                        and str(ar.get("angle_key") or "") == akey
+                        and str(ar.get("consumed_version_id") or "") == vid):
+                    return ar
+        except Exception:
+            logger.debug("idempotent angle lookup failed (project=%s, key=%s)", project_id, akey, exc_info=True)
+        return None
+
+    now_s = iso_now()
+    for pos, it in rem:
+        if pos in done_pos:
+            continue
+        akey = str(it.get("angle_key") or "")
+        vid = str(it.get("version_id") or "")
+        pool = by_key.get(akey) or []
+        mine_idx = next((j for j, r in enumerate(pool) if user_id and r.get("drawn_by") == user_id), None)
+        if not pool or mine_idx is None:
+            already = _find_already_consumed(akey, vid)
+            if already is not None:
+                out[pos] = {
+                    "idx": int(it.get("idx", pos)),
+                    "angle_key": akey,
+                    "version_id": vid,
+                    "consumed": True,
+                    "id": already.get("id"),
+                    "layer": _draw_layer(already.get("dims")),
+                }
+                done_pos.add(pos)
+                continue
+        if not pool:
+            logger.warning(
+                "angle %s (project=%s) had no unconsumed ledger row to mark; "
+                "cross-batch avoidance will not see it as used", akey, project_id)
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": False,
+                "id": None,
+                "layer": None,
+            }
+            done_pos.add(pos)
+            continue
+
+        pick_idx = mine_idx if mine_idx is not None else 0
+        target = pool.pop(pick_idx)
+        if mine_idx is None and user_id:
+            logger.info("angle %s (project=%s) 销的是别人抽的那一行(%s) —— 坐标转交, "
+                        "不是本人发的牌", akey, project_id, target.get("drawn_by"))
+        try:
+            res = (sb.table("angle_ledger")
+                     .update({"consumed_version_id": vid, "consumed_at": now_s})
+                     .eq("id", target["id"])
+                     .is_("consumed_version_id", "null").execute())
+        except Exception:
+            logger.exception("mark angle consumed failed: %s", akey)
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": False,
+                "id": None,
+                "layer": None,
+            }
+            done_pos.add(pos)
+            continue
+
+        if not (res.data or []):
+            # 该行刚被并发抢先销掉: 仅对当前这一条走单条重查尝试替补未销行, 已成功的绝不重放
+            hit = {}
+            ok = consume_angle(sb, project_id, akey, vid, user_id=user_id, row=hit)
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": ok,
+                "id": hit.get("id") if ok else None,
+                "layer": hit.get("layer") if ok else None,
+            }
+            done_pos.add(pos)
+            continue
+
+        out[pos] = {
+            "idx": int(it.get("idx", pos)),
+            "angle_key": akey,
+            "version_id": vid,
+            "consumed": True,
+            "id": target.get("id"),
+            "layer": _draw_layer(target.get("dims")),
+        }
+        done_pos.add(pos)
+
+
+def consume_angles(sb, project_id: str, items: list[dict],
+                   *, user_id: str | None = None) -> list[dict]:
+    """按批将角度台账标为已消耗, 逐篇返回结构化回执:
+    ``[{"idx", "angle_key", "version_id", "consumed", "id", "layer"}, ...]``。
+
+    保留本人角度优先、同 key 多篇按序逐行消耗、超时重试同 version_id 幂等;
+    若单测 monkeypatch 了 ``store.consume_angle``、仅单篇、或 ``028`` RPC 未部署/中途失败,
+    自动切回纯 PostgREST / 逐篇路径且**绝不重放已成功条目**。
+    """
+    if not items:
+        return []
+
+    if consume_angle is not _DEFAULT_CONSUME_ANGLE or len(items) == 1:
+        res_single: list[dict] = []
+        for pos, it in enumerate(items):
+            hit: dict = {}
+            akey = str(it.get("angle_key") or "")
+            vid = str(it.get("version_id") or "")
+            ok = bool(akey and vid and consume_angle(sb, project_id, akey, vid, user_id=user_id, row=hit))
+            res_single.append({
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": ok,
+                "id": hit.get("id") if ok else None,
+                "layer": hit.get("layer") if ok else None,
+            })
+        return res_single
+
+    out: list[dict | None] = [None] * len(items)
+    done_pos: set[int] = set()
+    rpc_payload: list[dict] = []
+    for pos, it in enumerate(items):
+        akey = str(it.get("angle_key") or "")
+        vid = str(it.get("version_id") or "")
+        if not akey or not vid:
+            out[pos] = {
+                "idx": int(it.get("idx", pos)),
+                "angle_key": akey,
+                "version_id": vid,
+                "consumed": False,
+                "id": None,
+                "layer": None,
+            }
+            done_pos.add(pos)
+        else:
+            rpc_payload.append({"idx": pos, "angle_key": akey, "version_id": vid})
+
+    if rpc_payload and hasattr(sb, "rpc"):
+        try:
+            rpc_rows = (sb.rpc(BATCH_CONSUME_RPC, {
+                "_project_id": project_id,
+                "_user_id": user_id,
+                "_items": rpc_payload,
+            }).execute()).data or []
+            for r in rpc_rows:
+                pos = r.get("idx")
+                if not isinstance(pos, int) or not (0 <= pos < len(items)) or pos in done_pos:
+                    continue
+                it = items[pos]
+                akey = str(it.get("angle_key") or "")
+                vid = str(it.get("version_id") or "")
+                ok = bool(r.get("consumed"))
+                drawn_by = r.get("drawn_by")
+                if not ok:
+                    logger.warning(
+                        "angle %s (project=%s) had no unconsumed ledger row to mark; "
+                        "cross-batch avoidance will not see it as used", akey, project_id)
+                elif user_id and drawn_by and str(drawn_by) != str(user_id) and not r.get("reused_same_version"):
+                    logger.info("angle %s (project=%s) 销的是别人抽的那一行(%s) —— 坐标转交, "
+                                "不是本人发的牌", akey, project_id, drawn_by)
+                ly = r.get("layer")
+                out[pos] = {
+                    "idx": int(it.get("idx", pos)),
+                    "angle_key": akey,
+                    "version_id": vid,
+                    "consumed": ok,
+                    "id": r.get("ledger_id") if ok else None,
+                    "layer": (ly if ly in vocab.LAYERS else None) if ok else None,
+                }
+                done_pos.add(pos)
+        except Exception as exc:
+            if not rpc_missing(exc):
+                logger.warning("deskcore_consume_angles RPC failed (project=%s), falling back for %d remaining items: %s",
+                               project_id, len(items) - len(done_pos), f"{type(exc).__name__}: {exc}"[:200])
+
+    remaining = [(pos, items[pos]) for pos in range(len(items)) if pos not in done_pos]
+    if remaining:
+        _consume_angles_pure_store(sb, project_id, remaining, user_id=user_id, out=out, done_pos=done_pos)
+
+    return [
+        r if r is not None else {
+            "idx": int(items[pos].get("idx", pos)),
+            "angle_key": str(items[pos].get("angle_key") or ""),
+            "version_id": str(items[pos].get("version_id") or ""),
+            "consumed": False,
+            "id": None,
+            "layer": None,
+        }
+        for pos, r in enumerate(out)
+    ]
+
+
 # 送去台账查状态的 key 只收这种形状(W-31)。postgrest-py 的 in_() 遇到 , : ( ) 只给值套一层双引号, 不转义里面的
 # " 和 \ —— 模型编出来的 key 什么字符都可能有, 一个坏 key 就让整条查询报错。台账里的 key 全是
 # fingerprint.angle_key 出来的 20 位十六进制(10-27 查生产库 1,619 行无一例外), 不是这个形状的本来就不可能在台账里。
@@ -2504,7 +2806,7 @@ def mint_draft_identity(sb, project_id: str, user_id: str, tactic: str,
             params=params,
             ai_engines=[DESKCORE_AI_ENGINE])
         batch_id = batch["id"]
-        _mint_entries(sb, batch_id, user_id, entries, minted)
+        _mint_entries(sb, batch_id, user_id, entries, minted, project_id=project_id)
     except Exception as exc:                    # noqa: BLE001
         logger.exception("mint draft identity failed (project=%s, batch=%s, "
                          "已建成 %d/%d)", project_id, batch_id,
@@ -2514,66 +2816,169 @@ def mint_draft_identity(sb, project_id: str, user_id: str, tactic: str,
     return {"batch_id": batch_id, "versions": minted, "error": None}
 
 
-def _mint_entries(sb, batch_id: str, user_id: str, entries: list[dict],
-                  minted: dict[str, str]) -> None:
-    """逐条建 item + version, 建成一条就往 ``minted`` 里记一条。
+MINT_BATCH_CHUNK = 100
 
-    ``minted`` 是**传进来的**而不是返回的 —— 中途抛异常时, 上面那层要拿到已经
-    建成的那部分。
-    """
-    for e in entries:
-        # created_at 只有 tv-sync 把查重底稿转成版本时带(W-38): 记那篇稿第一次查重的时刻, 不是转正这一刻 —— 对照的
-        # lag_days、改稿差异(lag < 0 不算)和以后的重对都按它判; 不带就是库的默认 now()。
-        when = {"created_at": e["created_at"]} if e.get("created_at") else {}
-        item = (sb.table("items").insert({
-            "batch_id": batch_id,
-            "user_id": user_id,
-            "status": DESKCORE_ITEM_STATUS,
+
+def _mint_entry_single(sb, batch_id: str, user_id: str, e: dict,
+                       minted: dict[str, str], *,
+                       project_id: str | None = None) -> None:
+    """单条建 item + version(回退路径与单篇路径共用); 超时重试撞上同 version_id 主键冲突时校验项目/写手/内容一致后幂等复用。"""
+    vid = e["version_id"]
+    if vid in minted:
+        return
+    when = {"created_at": e["created_at"]} if e.get("created_at") else {}
+    item = (sb.table("items").insert({
+        "batch_id": batch_id,
+        "user_id": user_id,
+        "status": DESKCORE_ITEM_STATUS,
+        "best_version_id": vid,
+        **when,
+    }).execute().data or [{}])[0]
+    item_id = item.get("id")
+    if not item_id:
+        raise RuntimeError(
+            f"建 item 之后没拿到 id(batch={batch_id}) —— PostgREST 没回插入行, "
+            "多半是 service client 的 returning 行为变了")
+
+    try:
+        sb.table("versions").insert({
+            "id": vid,
+            "item_id": item_id,
+            "version_num": 1,
+            "ai_engine": e.get("ai_engine") or DESKCORE_AI_ENGINE,
+            "title": e.get("title") or "",
+            "body": e.get("body") or "",
+            "keywords": e.get("keywords") or [],
             **when,
-        }).execute().data or [{}])[0]
-        item_id = item.get("id")
-        if not item_id:
-            # 不往下走: versions.item_id 是可空的 FK, 带 NULL 插进去**不会报错**,
-            # 只会留下一条挂不到任何 item 上的版本 —— 导出时 item_id 那一列是空的,
-            # TV 那边归因到一半断掉, 而这里一路都是"成功"。
-            raise RuntimeError(
-                f"建 item 之后没拿到 id(batch={batch_id}) —— PostgREST 没回插入行, "
-                "多半是 service client 的 returning 行为变了")
-
-        # ⚠️ item 建完、version 没建成的话, 那个 item 会**留在审核页上**: 一条没有
-        #    任何版本的空待审稿, 谁也不知道它是什么。所以这一步失败要把刚建的
-        #    item 收掉再上抛。(codex review P1 的残留部分)
-        #
-        #    没有做成事务 RPC: 那要新加一条迁移 + 一个 plpgsql 函数, 而这里真正会
-        #    留下垃圾的只有"item 建了 version 没建"这一种中间态, 补一次回收就够。
-        #    batch 本身留着是**有意的** —— 它是已经建成的那几条的归属, 上一层要靠
-        #    batch_id 把它们交回给调用方。
+        }).execute()
+    except Exception as exc:
         try:
-            sb.table("versions").insert({
-                # ⚠️ 显式 id: 指纹行里写的就是它, 让数据库另发一个就等于两边对不上。
-                "id": e["version_id"],
-                "item_id": item_id,
-                "version_num": 1,     # 新建的 item, 不可能有并发的第二版
-                "ai_engine": e.get("ai_engine") or DESKCORE_AI_ENGINE,
-                "title": e.get("title") or "",
-                "body": e.get("body") or "",
-                "keywords": e.get("keywords") or [],
-                **when,
-            }).execute()
-
-            # best_version_id 指向唯一那一版 —— 导出和"挑代表版本"都按它取。
-            sb.table("items").update(
-                {"best_version_id": e["version_id"]}).eq("id", item_id).execute()
+            db.delete_items(sb, [item_id])
         except Exception:
+            logger.exception("orphan item %s cleanup failed", item_id)
+        msg = str(exc).lower()
+        if user_id and ("23505" in msg or "duplicate key" in msg):
             try:
-                db.delete_items(sb, [item_id])
+                vrows = (sb.table("versions").select("id, item_id, title, body")
+                           .eq("id", vid).limit(1).execute()).data or []
+                vrow = vrows[0] if vrows and isinstance(vrows[0], dict) else None
+                ex_item_id = vrow.get("item_id") if vrow else None
+                same_text = (
+                    vrow is not None
+                    and (vrow.get("title") or "") == (e.get("title") or "")
+                    and (vrow.get("body") or "") == (e.get("body") or "")
+                )
+                if ex_item_id and same_text:
+                    irows = (sb.table("items").select("id, user_id, batch_id")
+                               .eq("id", ex_item_id).limit(1).execute()).data or []
+                    irow = irows[0] if irows and isinstance(irows[0], dict) else None
+                    if irow and str(irow.get("user_id") or "") == str(user_id):
+                        proj_ok = True
+                        if project_id:
+                            ex_bid = irow.get("batch_id")
+                            brows = ((sb.table("batches").select("id, project_id")
+                                        .eq("id", ex_bid).limit(1).execute()).data or []) if ex_bid else []
+                            proj_ok = bool(
+                                brows
+                                and isinstance(brows[0], dict)
+                                and str(brows[0].get("project_id") or "") == str(project_id)
+                            )
+                        if proj_ok:
+                            minted[vid] = str(ex_item_id)
+                            return
             except Exception:
-                # 回收失败只记一行 —— 真正要往上报的是原始异常, 别被它顶掉。
-                logger.exception("orphan item %s cleanup failed", item_id)
-            raise
+                logger.debug("idempotent version lookup after 23505 failed for %s", vid, exc_info=True)
+        raise
 
-        # 三次写全成了才记 —— minted 是"真的有这一行"的凭据。
-        minted[e["version_id"]] = item_id
+    minted[vid] = item_id
+
+
+def _mint_entries(sb, batch_id: str, user_id: str, entries: list[dict],
+                  minted: dict[str, str], *,
+                  project_id: str | None = None) -> None:
+    """按批建 items(直接携带 best_version_id) + versions; 中途失败先清理未挂接版本的临时 item,
+    再仅对尚未建成的条目回退逐条创建, 绝不重放已成功条目。
+    """
+    first_exc: Exception | None = None
+    for start in range(0, len(entries), MINT_BATCH_CHUNK):
+        chunk = [e for e in entries[start:start + MINT_BATCH_CHUNK] if e["version_id"] not in minted]
+        if not chunk:
+            continue
+        if len(chunk) == 1:
+            try:
+                _mint_entry_single(sb, batch_id, user_id, chunk[0], minted, project_id=project_id)
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+            continue
+
+        any_created = any(e.get("created_at") for e in chunk)
+        fallback_now = iso_now() if any_created else None
+        item_payloads = []
+        for e in chunk:
+            when = {"created_at": e.get("created_at") or fallback_now} if any_created else {}
+            item_payloads.append({
+                "batch_id": batch_id,
+                "user_id": user_id,
+                "status": DESKCORE_ITEM_STATUS,
+                "best_version_id": e["version_id"],
+                **when,
+            })
+
+        created_item_ids: list[str] = []
+        try:
+            items_data = sb.table("items").insert(item_payloads).execute().data or []
+            created_item_ids = [str(r["id"]) for r in items_data if isinstance(r, dict) and r.get("id")]
+            if len(created_item_ids) != len(chunk):
+                raise RuntimeError(
+                    f"批量建 item 返回行数不符(期望 {len(chunk)}, 实际 {len(created_item_ids)}, batch={batch_id})")
+
+            by_best = {
+                str(r.get("best_version_id")): str(r["id"])
+                for r in items_data
+                if isinstance(r, dict) and r.get("best_version_id") and r.get("id")
+            }
+            if len(by_best) == len(chunk) and all(e["version_id"] in by_best for e in chunk):
+                ordered_item_ids = [by_best[e["version_id"]] for e in chunk]
+            else:
+                ordered_item_ids = list(created_item_ids)
+
+            version_payloads = []
+            for k, e in enumerate(chunk):
+                when = {"created_at": e.get("created_at") or fallback_now} if any_created else {}
+                version_payloads.append({
+                    "id": e["version_id"],
+                    "item_id": ordered_item_ids[k],
+                    "version_num": 1,
+                    "ai_engine": e.get("ai_engine") or DESKCORE_AI_ENGINE,
+                    "title": e.get("title") or "",
+                    "body": e.get("body") or "",
+                    "keywords": e.get("keywords") or [],
+                    **when,
+                })
+
+            sb.table("versions").insert(version_payloads).execute()
+            for k, e in enumerate(chunk):
+                minted[e["version_id"]] = ordered_item_ids[k]
+        except Exception as batch_exc:
+            if created_item_ids:
+                try:
+                    db.delete_items(sb, created_item_ids)
+                except Exception:
+                    logger.exception("orphan batch items (%d) cleanup failed", len(created_item_ids))
+            logger.warning("batch mint entries failed (batch=%s, n=%d), falling back per-item: %s",
+                           batch_id, len(chunk), f"{type(batch_exc).__name__}: {batch_exc}"[:200])
+            for e in chunk:
+                if e["version_id"] in minted:
+                    continue
+                try:
+                    _mint_entry_single(sb, batch_id, user_id, e, minted, project_id=project_id)
+                except Exception as item_exc:
+                    if first_exc is None:
+                        first_exc = item_exc
+
+    if first_exc is not None:
+        raise first_exc
 
 
 # ── 改稿替换旧版(2026-09-18, 交付即入库的配套) ─────────────────────────
@@ -4234,14 +4639,102 @@ def snapshotted_angle_keys(sb, project_id: str, user_id: str | None, days: int) 
     return {k: at for k, (at, status) in latest.items() if status in ("pass", "warn")}
 
 
-def supersede_snapshots(sb, project_id: str, by_fp: dict[str, str]) -> int:
+BATCH_SUPERSEDE_RPC = "deskcore_supersede_snapshots"
+
+
+def supersede_snapshots(sb, project_id: str, by_fp: dict[str, str],
+                        *, receipts: dict[str, int] | None = None) -> int:
     """存了档的稿子(``{text_fp: version_id}``), 同一个项目里同样文字的底稿记成已转正(W-38 复审): 它已经有版本了, 发出去
-    以后主索引对得上; 底稿留着没用, 还可能在那一版不再是 best 之后被另转一份。调用方吞异常。"""
+    以后主索引对得上; 底稿留着没用, 还可能在那一版不再是 best 之后被另转一份。调用方吞异常。
+
+    多版不同 version_id 时优先走 ``deskcore_supersede_snapshots`` 单趟批量 RPC 并记录逐项回执;
+    单版(或仅 1 篇)直接走单条 PostgREST UPDATE; RPC 未部署或中途异常时仅对未完成项回退逐条执行, 不重放已成功项。
+    """
+    if not by_fp:
+        return 0
+
     done = 0
+    done_fps: set[str] = set()
+    by_vid: dict[str, list[str]] = {}
     for text_fp, vid in by_fp.items():
-        res = (sb.table("draft_snapshots").update({"version_id": vid, "promoted_at": iso_now()})
-               .eq("project_id", project_id).eq("text_fp", text_fp).is_("promoted_at", "null").execute())
-        done += len(res.data or [])
+        if text_fp and vid:
+            by_vid.setdefault(str(vid), []).append(str(text_fp))
+
+    if not by_vid:
+        return 0
+
+    if len(by_vid) == 1:
+        vid, fps = next(iter(by_vid.items()))
+        now_s = iso_now()
+        if len(fps) == 1:
+            res = (sb.table("draft_snapshots").update({"version_id": vid, "promoted_at": now_s})
+                   .eq("project_id", project_id).eq("text_fp", fps[0]).is_("promoted_at", "null").execute())
+            cnt = len(res.data or [])
+            if receipts is not None:
+                receipts[fps[0]] = cnt
+            return cnt
+        try:
+            for chunk in db._in_chunks(fps, 100):
+                res = (sb.table("draft_snapshots").update({"version_id": vid, "promoted_at": now_s})
+                       .eq("project_id", project_id).in_("text_fp", chunk).is_("promoted_at", "null").execute())
+                rows = res.data or []
+                done += len(rows)
+                if receipts is not None:
+                    per_fp: dict[str, int] = {f: 0 for f in chunk}
+                    for r in rows:
+                        rf = r.get("text_fp") if isinstance(r, dict) else None
+                        if rf in per_fp:
+                            per_fp[rf] += 1
+                    receipts.update(per_fp)
+                done_fps.update(chunk)
+            return done
+        except Exception:
+            logger.warning("batch single-version supersede_snapshots failed (project=%s), falling back per-item",
+                           project_id, exc_info=True)
+
+    if len(by_vid) >= 2 and hasattr(sb, "rpc"):
+        pairs = [{"text_fp": str(tfp), "version_id": str(vid)}
+                 for tfp, vid in by_fp.items() if tfp and vid and str(tfp) not in done_fps]
+        for start in range(0, len(pairs), 100):
+            chunk_pairs = [p for p in pairs[start:start + 100] if p["text_fp"] not in done_fps]
+            if not chunk_pairs:
+                continue
+            try:
+                rpc_rows = (sb.rpc(BATCH_SUPERSEDE_RPC, {
+                    "_project_id": project_id,
+                    "_pairs": chunk_pairs,
+                }).execute()).data or []
+                for r in rpc_rows:
+                    if not isinstance(r, dict):
+                        continue
+                    tfp = str(r.get("text_fp") or "")
+                    if not tfp or tfp in done_fps:
+                        continue
+                    cnt = int(r.get("updated_count") or 0)
+                    done += cnt
+                    if receipts is not None:
+                        receipts[tfp] = cnt
+                    done_fps.add(tfp)
+            except Exception as exc:
+                if not rpc_missing(exc):
+                    logger.warning(
+                        "deskcore_supersede_snapshots RPC failed (project=%s), falling back for %d remaining items: %s",
+                        project_id, len(by_fp) - len(done_fps), f"{type(exc).__name__}: {exc}"[:200])
+                break
+
+    now_s = iso_now()
+    for text_fp, vid in by_fp.items():
+        s_fp = str(text_fp or "")
+        s_vid = str(vid or "")
+        if not s_fp or not s_vid or s_fp in done_fps:
+            continue
+        res = (sb.table("draft_snapshots").update({"version_id": s_vid, "promoted_at": now_s})
+               .eq("project_id", project_id).eq("text_fp", s_fp).is_("promoted_at", "null").execute())
+        cnt = len(res.data or [])
+        done += cnt
+        if receipts is not None:
+            receipts[s_fp] = cnt
+        done_fps.add(s_fp)
     return done
 
 
