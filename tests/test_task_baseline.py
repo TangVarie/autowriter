@@ -511,3 +511,51 @@ def test_unstable_ci_keeps_baseline_while_cost_drop_allows_scoped_review():
     cost_rep = tb.compare_paired_replays(base_cost, cand_cost)
     assert cost_rep["confirmed_cost_minor"]["rel_change"] == -0.15
     assert cost_rep["decision"] == "eligible_for_scoped_review"
+
+
+def test_commit_uses_persisted_created_at_as_completion():
+    rows = [
+        {"user_id": "u", "project_id": "p", "phase_ms": {"total": 1000},
+         "meta": {"mode": "tool_call", "tool": "open_project", "called_at": 1796083200}},
+        {"user_id": "u", "project_id": "p", "phase_ms": {"total": 2500}, "counters": {"written": 1},
+         "created_at": "2026-12-01T08:00:30.500+08:00", "meta": {"mode": "deskcore_commit", "batch_id": "b"}},
+    ]
+    report = tb.stitch_deskcore_writing_tasks(rows, window_end_ms=1796083300000, adopted_batch_ids={"b"})
+    chain = report["stitched_chain"]
+    assert chain["ok_n"] == 1 and chain["unfinished_n"] == 0
+    assert chain["guardrails"]["adopted_n"] == 1
+
+
+def test_candidate_week_cannot_skip_a_week():
+    result = tb.check_beijing_window(
+        [f"2026-12-{d:02d}" for d in range(6, 13)],
+        [f"2026-12-{d:02d}" for d in [13, 14, 15, 16, 17, 18, 26]], comparable_tasks_n=100)
+    assert result["same_weekday_structure"]
+    assert not result["full_7_beijing_days"] and not result["p95_promotion_eligible"]
+
+
+def _billing_pairs():
+    return [dict(pair_id=str(i), cache_state=cache, duration_ms=100, project_cluster=str(i % 5),
+                 output_digest="same", cost_class="confirmed_spend", amount_minor=100, currency="CNY")
+            for cache in ("cold", "warm") for i in range(30)]
+
+
+def test_replay_requires_nonempty_output_digests():
+    rows = _billing_pairs()
+    for i, row in enumerate(rows):
+        row["output_digest"] = [None, "", "  "][i % 3]
+    report = tb.compare_paired_replays(rows, [dict(r, duration_ms=40) for r in rows])
+    assert not report["output_parity"] and report["decision"] == "stop_correctness_mismatch"
+
+
+def test_partial_or_unpriced_costs_cannot_count_as_savings():
+    base = _billing_pairs()
+    for patch in ({"cost_class":"unknown_pending"}, {"amount_minor":None}, {"currency":"USD"},
+                  {"cost_class":"none"}):
+        candidate = [dict(r, amount_minor=0) for r in base]
+        candidate[0].update(patch)
+        report = tb.compare_paired_replays(base, candidate)
+        assert report["confirmed_cost_minor"]["rel_change"] is None
+        assert report["decision"] == "keep_baseline"
+    report = tb.compare_paired_replays(base, [dict(r, amount_minor=0, cost_class="explicit_free") for r in base])
+    assert report["confirmed_cost_minor"]["rel_change"] == -1

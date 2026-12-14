@@ -840,20 +840,24 @@ def check_beijing_window(
     b_weekdays = Counter(d.weekday() for d in b_dates)
     c_weekdays = Counter(d.weekday() for d in c_dates)
 
-    b_contiguous_7 = len(b_dates) >= MIN_ONLINE_DAYS and all(
-        (b_dates[i] - b_dates[i - 1]).days == 1 for i in range(1, len(b_dates))
-    )
+
+    def contiguous(days: list[date]) -> bool:
+        return len(days) >= MIN_ONLINE_DAYS and all(
+            (later - earlier).days == 1 for earlier, later in zip(days, days[1:])
+        )
+
+    full_windows = contiguous(b_dates) and contiguous(c_dates)
     same_weekday_structure = b_weekdays == c_weekdays and len(b_dates) == len(c_dates)
     enough_for_p95 = comparable_tasks_n >= MIN_ONLINE_P95_SAMPLES
 
     return {
         "baseline_days_n": len(b_dates),
         "candidate_days_n": len(c_dates),
-        "full_7_beijing_days": b_contiguous_7,
+        "full_7_beijing_days": full_windows,
         "same_weekday_structure": same_weekday_structure,
         "comparable_tasks_n": comparable_tasks_n,
-        "p95_promotion_eligible": b_contiguous_7 and same_weekday_structure and enough_for_p95,
-        "action_if_ineligible": None if (b_contiguous_7 and same_weekday_structure and enough_for_p95) else "extend_window_and_report_ci",
+        "p95_promotion_eligible": full_windows and same_weekday_structure and enough_for_p95,
+        "action_if_ineligible": None if (full_windows and same_weekday_structure and enough_for_p95) else "extend_window_and_report_ci",
     }
 
 
@@ -889,17 +893,28 @@ def compare_paired_replays(
 
     mismatched_pairs: list[str] = []
     by_cache_rows: dict[str, list[dict[str, Any]]] = {"cold": [], "warm": []}
-    base_cost = 0
-    cand_cost = 0
+    costs = {"baseline": 0, "candidate": 0}
+    currencies: set[str] = set()
+    unpriced = {"baseline": 0, "candidate": 0}
 
     for (pair_id, cs), b_ev in sorted(b_map.items()):
         c_ev = c_map[(pair_id, cs)]
-        if b_ev.get("output_digest") != c_ev.get("output_digest"):
+        digest = b_ev.get("output_digest")
+        if not isinstance(digest, str) or not digest.strip() or digest != c_ev.get("output_digest"):
             mismatched_pairs.append(f"{pair_id}:{cs}")
-        if b_ev.get("cost_class") == "confirmed_spend":
-            base_cost += int(b_ev.get("amount_minor") or 0)
-        if c_ev.get("cost_class") == "confirmed_spend":
-            cand_cost += int(c_ev.get("amount_minor") or 0)
+        for side, event in (("baseline", b_ev), ("candidate", c_ev)):
+            kind = event.get("cost_class")
+            amount = event.get("amount_minor")
+            if kind == "explicit_free" and amount in (None, 0):
+                continue
+            # 与费用汇总相同，旧重放记录省略币种时默认人民币。未计价和已确认零元分开。
+            currency = event.get("currency", "CNY")
+            if (kind != "confirmed_spend" or type(amount) is not int or amount < 0
+                    or currency not in ("CNY", "USD")):
+                unpriced[side] += 1
+                continue
+            currencies.add(currency)
+            costs[side] += amount
         if cs in by_cache_rows:
             by_cache_rows[cs].append({
                 cluster_key: b_ev.get(cluster_key) or "default",
@@ -922,7 +937,10 @@ def compare_paired_replays(
         else:
             cache_reports[cs] = None
 
-    cost_rel_change = None if base_cost == 0 else round((cand_cost - base_cost) / base_cost, 6)
+    comparable = bool(b_map) and not any(unpriced.values()) and len(currencies) <= 1
+    base_cost, cand_cost = costs["baseline"], costs["candidate"]
+    cost_rel_change = (round((cand_cost - base_cost) / base_cost, 6)
+                       if comparable and base_cost else None)
     unrelated = dict(unrelated_p95_rel_changes or {})
     regressed_unrelated = sorted(k for k, v in unrelated.items() if v > P2_MAX_UNRELATED_P95_REGRESSION)
 
@@ -950,7 +968,11 @@ def compare_paired_replays(
         "output_parity": len(mismatched_pairs) == 0,
         "mismatched_pairs": mismatched_pairs,
         "regressed_unrelated_paths": regressed_unrelated,
-        "confirmed_cost_minor": {"baseline": base_cost, "candidate": cand_cost, "rel_change": cost_rel_change},
+        "confirmed_cost_minor": {
+            "baseline": base_cost if len(currencies) <= 1 and not unpriced["baseline"] else None,
+            "candidate": cand_cost if len(currencies) <= 1 and not unpriced["candidate"] else None,
+            "rel_change": cost_rel_change, "comparable": comparable, "unpriced": unpriced,
+        },
         "by_cache": cache_reports,
         "decision": decision,
     }
@@ -1021,8 +1043,19 @@ def stitch_deskcore_writing_tasks(
         called_sec = meta.get("called_at")
         if isinstance(called_sec, int) and not isinstance(called_sec, bool) and called_sec > 0:
             start_ms = called_sec * 1000
-        elif isinstance(row.get("started_at_ms"), int):
-            start_ms = int(row["started_at_ms"])
+        elif type(row.get("started_at_ms")) is int:
+            start_ms = row["started_at_ms"]
+        elif mode == "deskcore_commit":
+            # batch_metrics 在交稿结束时写入。历史记录只有数据库时间和阶段总耗时。
+            stamp = row.get("created_at")
+            try:
+                end = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(
+                    str(stamp).replace("Z", "+00:00"))
+                if end.tzinfo is None:
+                    end = end.replace(tzinfo=timezone.utc)
+                start_ms = round(end.timestamp() * 1000) - max(0, elapsed)
+            except (ValueError, OverflowError, OSError):
+                continue
         else:
             continue
         normalized.append({
