@@ -834,7 +834,7 @@ def check_beijing_window(
     *,
     comparable_tasks_n: int,
 ) -> dict[str, Any]:
-    """核验线上对比窗口：7 个完整北京日 + 相同星期结构 + 每条关键路径 >= 100 次可比任务才把 P95 用作推广依据。"""
+    """核验线上对比窗口：基线与候选均须满 7 个连续完整北京日 + 相同星期结构 + 每条关键路径 >= 100 次可比任务才把 P95 用作推广依据。"""
     b_dates = sorted({date.fromisoformat(d) for d in baseline_days})
     c_dates = sorted({date.fromisoformat(d) for d in candidate_days})
     b_weekdays = Counter(d.weekday() for d in b_dates)
@@ -843,18 +843,29 @@ def check_beijing_window(
     b_contiguous_7 = len(b_dates) >= MIN_ONLINE_DAYS and all(
         (b_dates[i] - b_dates[i - 1]).days == 1 for i in range(1, len(b_dates))
     )
+    c_contiguous_7 = len(c_dates) >= MIN_ONLINE_DAYS and all(
+        (c_dates[i] - c_dates[i - 1]).days == 1 for i in range(1, len(c_dates))
+    )
+    both_contiguous_7 = b_contiguous_7 and c_contiguous_7
     same_weekday_structure = b_weekdays == c_weekdays and len(b_dates) == len(c_dates)
     enough_for_p95 = comparable_tasks_n >= MIN_ONLINE_P95_SAMPLES
+    eligible = both_contiguous_7 and same_weekday_structure and enough_for_p95
 
     return {
         "baseline_days_n": len(b_dates),
         "candidate_days_n": len(c_dates),
-        "full_7_beijing_days": b_contiguous_7,
+        "baseline_contiguous_7_days": b_contiguous_7,
+        "candidate_contiguous_7_days": c_contiguous_7,
+        "full_7_beijing_days": both_contiguous_7,
         "same_weekday_structure": same_weekday_structure,
         "comparable_tasks_n": comparable_tasks_n,
-        "p95_promotion_eligible": b_contiguous_7 and same_weekday_structure and enough_for_p95,
-        "action_if_ineligible": None if (b_contiguous_7 and same_weekday_structure and enough_for_p95) else "extend_window_and_report_ci",
+        "p95_promotion_eligible": eligible,
+        "action_if_ineligible": None if eligible else "extend_window_and_report_ci",
     }
+
+
+def _has_nonempty_digest(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def compare_paired_replays(
@@ -867,9 +878,9 @@ def compare_paired_replays(
 ) -> dict[str, Any]:
     """离线冷暖配对重放评估（《执行手册》G + P2 门槛）：
     1. 同一 pair_id + cache_state 严格配对，冷、暖各自至少 30 对；
-    2. 先核对 output_digest 关键正确性，任一不等立即停止（``decision = 'stop_correctness_mismatch'``）；
+    2. 先核对非空 output_digest 关键正确性，任一缺失或不等立即停止（``decision = 'stop_correctness_mismatch'``）；
     3. 检查无关路径 P95 恶化是否 > 5%（超过则 ``decision = 'pause_unrelated_regression'``）；
-    4. 按项目或北京日做成组重采样，目标 P95 下降 >= 20% 或确认单位成本下降 >= 10% 且置信区间稳定才建议推进，否则维持原状。
+    4. 按项目或北京日做成组重采样，目标 P95 下降 >= 20% 或（费用分类完整且无待核 unknown_pending 时）确认单位成本下降 >= 10% 才建议推进，否则维持原状。
     """
     b_map: dict[tuple[str, str], Mapping[str, Any]] = {}
     c_map: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -888,18 +899,52 @@ def compare_paired_replays(
         raise ValueError("基线与候选的 (pair_id, cache_state) 配对集合不一致")
 
     mismatched_pairs: list[str] = []
+    missing_digest_pairs: list[str] = []
     by_cache_rows: dict[str, list[dict[str, Any]]] = {"cold": [], "warm": []}
     base_cost = 0
     cand_cost = 0
+    base_pending_cost = 0
+    cand_pending_cost = 0
+    base_pending_n = 0
+    cand_pending_n = 0
+    invalid_cost_n = 0
+    explicit_currencies: set[str] = set()
 
     for (pair_id, cs), b_ev in sorted(b_map.items()):
         c_ev = c_map[(pair_id, cs)]
-        if b_ev.get("output_digest") != c_ev.get("output_digest"):
+        b_dg = b_ev.get("output_digest")
+        c_dg = c_ev.get("output_digest")
+        if not _has_nonempty_digest(b_dg) or not _has_nonempty_digest(c_dg):
+            missing_digest_pairs.append(f"{pair_id}:{cs}")
             mismatched_pairs.append(f"{pair_id}:{cs}")
-        if b_ev.get("cost_class") == "confirmed_spend":
-            base_cost += int(b_ev.get("amount_minor") or 0)
-        if c_ev.get("cost_class") == "confirmed_spend":
-            cand_cost += int(c_ev.get("amount_minor") or 0)
+        elif b_dg != c_dg:
+            mismatched_pairs.append(f"{pair_id}:{cs}")
+
+        for side, ev in (("base", b_ev), ("cand", c_ev)):
+            cls = str(ev.get("cost_class") or "none")
+            raw_minor = ev.get("amount_minor", 0)
+            if isinstance(raw_minor, bool) or not isinstance(raw_minor, int) or raw_minor < 0 or cls not in COST_CLASSES:
+                invalid_cost_n += 1
+                continue
+            cur = str(ev.get("currency") or "").strip().upper()
+            if cur and cur != "NONE" and (cls in ("confirmed_spend", "unknown_pending") or raw_minor > 0):
+                explicit_currencies.add(cur)
+            if cls == "confirmed_spend":
+                if side == "base":
+                    base_cost += raw_minor
+                else:
+                    cand_cost += raw_minor
+            elif cls == "unknown_pending":
+                if side == "base":
+                    base_pending_n += 1
+                    base_pending_cost += raw_minor
+                else:
+                    cand_pending_n += 1
+                    cand_pending_cost += raw_minor
+            elif raw_minor > 0:
+                # 标为 none / explicit_free 却携带非零扣费金额属于口径不完整，不得计入已核节省
+                invalid_cost_n += 1
+
         if cs in by_cache_rows:
             by_cache_rows[cs].append({
                 cluster_key: b_ev.get(cluster_key) or "default",
@@ -922,7 +967,17 @@ def compare_paired_replays(
         else:
             cache_reports[cs] = None
 
-    cost_rel_change = None if base_cost == 0 else round((cand_cost - base_cost) / base_cost, 6)
+    cost_complete = (
+        base_pending_n == 0
+        and cand_pending_n == 0
+        and invalid_cost_n == 0
+        and len(explicit_currencies) <= 1
+    )
+    cost_rel_change = (
+        None
+        if (not cost_complete or base_cost == 0)
+        else round((cand_cost - base_cost) / base_cost, 6)
+    )
     unrelated = dict(unrelated_p95_rel_changes or {})
     regressed_unrelated = sorted(k for k, v in unrelated.items() if v > P2_MAX_UNRELATED_P95_REGRESSION)
 
@@ -940,7 +995,11 @@ def compare_paired_replays(
             and cache_reports[cs]["p95"]["stable_improvement"]
             for cs in ("cold", "warm")
         )
-        cost_pass = cost_rel_change is not None and cost_rel_change <= -P2_TARGET_COST_REL_DROP
+        cost_pass = (
+            cost_complete
+            and cost_rel_change is not None
+            and cost_rel_change <= -P2_TARGET_COST_REL_DROP
+        )
         decision = "eligible_for_scoped_review" if (p95_pass or cost_pass) else "keep_baseline"
 
     return {
@@ -949,8 +1008,22 @@ def compare_paired_replays(
         "meets_min_30_pairs": sufficient_pairs,
         "output_parity": len(mismatched_pairs) == 0,
         "mismatched_pairs": mismatched_pairs,
+        "missing_digest_pairs": missing_digest_pairs,
         "regressed_unrelated_paths": regressed_unrelated,
-        "confirmed_cost_minor": {"baseline": base_cost, "candidate": cand_cost, "rel_change": cost_rel_change},
+        "cost_complete": cost_complete,
+        "confirmed_cost_minor": {
+            "baseline": base_cost,
+            "candidate": cand_cost,
+            "rel_change": cost_rel_change,
+            "cost_complete": cost_complete,
+        },
+        "pending_cost_minor": {
+            "baseline": base_pending_cost,
+            "candidate": cand_pending_cost,
+            "baseline_pending_n": base_pending_n,
+            "candidate_pending_n": cand_pending_n,
+            "invalid_cost_n": invalid_cost_n,
+        },
         "by_cache": cache_reports,
         "decision": decision,
     }
@@ -986,6 +1059,124 @@ def evaluate_variant_progression(
     }
 
 
+_SHORT_TZ_RE = re.compile(r"([+-]\d{2})(?::?(\d{2}))?$")
+
+
+def _parse_created_at_ms(raw: Any) -> int | None:
+    """将 ``autowriter.batch_metrics.created_at``（ISO-8601 字符串或 ``datetime``）解析为 UTC 毫秒整数。"""
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        return int(round(dt.timestamp() * 1000.0))
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        else:
+            m = _SHORT_TZ_RE.search(text)
+            if m and not m.group(2):
+                text = text[:m.start()] + f"{m.group(1)}:00"
+            elif m and ":" not in m.group(0):
+                text = text[:m.start()] + f"{m.group(1)}:{m.group(2)}"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(round(dt.timestamp() * 1000.0))
+    return None
+
+
+def _reconcile_commit_telemetry(items: Sequence[dict[str, Any]], pair_slack_ms: int = 15_000) -> list[dict[str, Any]]:
+    """合并同一次 ``commit_drafts`` 产生的两条既有留痕（``deskcore_commit`` 明细行 + ``calllog`` 的 ``tool_call`` 行）。
+
+    现网 ``core._record_commit_metrics()`` 落一行 ``meta.mode='deskcore_commit'``（带 ``counters.written``、
+    ``meta.batch_id``、``created_at``，无 ``meta.called_at``），而 ``calllog.build()`` 另落一行
+    ``meta.mode='tool_call', meta.tool='commit_drafts'``（带 ``meta.called_at``、``meta.outcome``，但 ``counters={}``）。
+    在同授权同项目窗口内将成对记录对齐为单次逻辑提交，既避免丢弃 ``created_at`` 明细行，也避免误取空 ``counters`` 行。
+    """
+    dc_indices: list[int] = []
+    tc_indices: list[int] = []
+    for pos, item in enumerate(items):
+        if item["role_domain"] == PUBLIC_DEMO_DOMAIN or item["tool"] != "commit_drafts":
+            continue
+        if item["mode"] == "deskcore_commit":
+            dc_indices.append(pos)
+        elif item["mode"] == "tool_call":
+            tc_indices.append(pos)
+
+    if not dc_indices or not tc_indices:
+        return list(items)
+
+    matched_tc: set[int] = set()
+    merged_by_dc: dict[int, dict[str, Any]] = {}
+
+    for dc_pos in dc_indices:
+        dc = items[dc_pos]
+        dc_tid = dc["meta"].get("task_id") if is_valid_task_id(dc["meta"].get("task_id")) else None
+        best_tc_pos: int | None = None
+        best_gap: int | None = None
+        for tc_pos in tc_indices:
+            if tc_pos in matched_tc:
+                continue
+            tc = items[tc_pos]
+            if (tc["role_domain"], tc["user_scope"], tc["project_scope"]) != (
+                dc["role_domain"], dc["user_scope"], dc["project_scope"]
+            ):
+                continue
+            tc_tid = tc["meta"].get("task_id") if is_valid_task_id(tc["meta"].get("task_id")) else None
+            if dc_tid and tc_tid and dc_tid != tc_tid:
+                continue
+            if not (
+                tc["start_ms"] <= dc["end_ms"] + pair_slack_ms
+                and dc["start_ms"] <= tc["end_ms"] + pair_slack_ms
+            ):
+                continue
+            gap = abs(dc["end_ms"] - tc["end_ms"])
+            if best_gap is None or gap < best_gap:
+                best_gap = gap
+                best_tc_pos = tc_pos
+
+        if best_tc_pos is not None:
+            matched_tc.add(best_tc_pos)
+            tc = items[best_tc_pos]
+            merged_meta = dict(tc["meta"])
+            merged_meta.update(dc["meta"])
+            if not is_valid_task_id(merged_meta.get("task_id")):
+                if is_valid_task_id(tc["meta"].get("task_id")):
+                    merged_meta["task_id"] = tc["meta"]["task_id"]
+                elif is_valid_task_id(dc["meta"].get("task_id")):
+                    merged_meta["task_id"] = dc["meta"]["task_id"]
+            if "outcome" not in dc["meta"] and "outcome" in tc["meta"]:
+                merged_meta["outcome"] = tc["meta"]["outcome"]
+            start_ms = (
+                tc["start_ms"]
+                if tc["ts_source"] in ("called_at", "started_at_ms")
+                else min(dc["start_ms"], tc["start_ms"])
+            )
+            end_ms = max(dc["end_ms"], tc["end_ms"], start_ms)
+            merged_by_dc[dc_pos] = {
+                **dc,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "elapsed_ms": dc["elapsed_ms"] or tc["elapsed_ms"] or max(0, end_ms - start_ms),
+                "meta": merged_meta,
+                "counters": dc["counters"] if dc["counters"] else tc["counters"],
+                "has_commit_counters": dc["has_commit_counters"] or tc["has_commit_counters"],
+                "row_batch_id": dc["row_batch_id"] or tc["row_batch_id"],
+            }
+
+    reconciled: list[dict[str, Any]] = []
+    for pos, item in enumerate(items):
+        if pos in matched_tc:
+            continue
+        reconciled.append(merged_by_dc.get(pos, item))
+    reconciled.sort(key=lambda x: (x["start_ms"], x["idx"]))
+    return reconciled
+
+
 def stitch_deskcore_writing_tasks(
     metric_rows: Sequence[Mapping[str, Any]],
     *,
@@ -999,6 +1190,9 @@ def stitch_deskcore_writing_tasks(
     """只读复用既有 ``autowriter.batch_metrics``（``tool_call`` + ``deskcore_commit``）与归因批次列表，串联链 1 任务。
 
     串联纪律（《执行手册》Task G）：
+      · 兼容 ``batch_metrics`` 现网结构：优先取 ``meta.called_at`` / ``started_at_ms``，缺失时（如 ``deskcore_commit``
+        与早期 ``tool_call`` 行）按行级 ``created_at`` 与 ``phase_ms.total`` 还原起止毫秒，并将同一次提交的
+        ``deskcore_commit`` 明细与 ``calllog`` ``tool_call`` 对齐合并；
       · 若事件已带合法 ``meta.task_id``（``t_<16hex>``），严格按该代号串联；
       · 若无 ``meta.task_id``，仅在同授权主体、同项目且同一会话窗口（默认 12 小时）内无并发歧义时，
         生成可轮换不可逆 ``t_<16hex>`` 串联 ``open_project → [borrow_lessons] → [check_drafts] → commit_drafts → [check_rules]``；
@@ -1009,22 +1203,37 @@ def stitch_deskcore_writing_tasks(
     adopted_set = {str(b) for b in adopted_batch_ids if b}
     active_ring = ring if ring is not None else EphemeralSaltRing()
 
-    # 按开始时刻排序
+    # 1. 归一化时间戳（兼容 called_at / started_at_ms / created_at）并排序
     normalized: list[dict[str, Any]] = []
     for idx, row in enumerate(metric_rows):
         meta = row.get("meta") if isinstance(row.get("meta"), Mapping) else {}
         phase = row.get("phase_ms") if isinstance(row.get("phase_ms"), Mapping) else {}
+        counters = row.get("counters") if isinstance(row.get("counters"), Mapping) else {}
         mode = str(meta.get("mode") or "")
         if mode not in ("tool_call", "deskcore_commit"):
             continue
-        elapsed = int(phase.get("total") if phase.get("total") is not None else (meta.get("elapsed_ms") or 0))
+        raw_elapsed = phase.get("total") if phase.get("total") is not None else (meta.get("elapsed_ms") or 0)
+        elapsed = max(0, int(raw_elapsed or 0))
         called_sec = meta.get("called_at")
+        started_raw = row.get("started_at_ms")
+        created_ms = _parse_created_at_ms(row.get("created_at"))
         if isinstance(called_sec, int) and not isinstance(called_sec, bool) and called_sec > 0:
             start_ms = called_sec * 1000
-        elif isinstance(row.get("started_at_ms"), int):
-            start_ms = int(row["started_at_ms"])
+            end_ms = start_ms + elapsed
+            ts_source = "called_at"
+        elif isinstance(started_raw, int) and not isinstance(started_raw, bool) and started_raw >= 0:
+            start_ms = int(started_raw)
+            end_ms = start_ms + elapsed
+            ts_source = "started_at_ms"
+        elif created_ms is not None and created_ms >= 0:
+            # batch_metrics.created_at 为执行完毕落库时刻，起点按 created_at - elapsed 还原
+            end_ms = created_ms
+            start_ms = max(0, created_ms - elapsed)
+            ts_source = "created_at"
         else:
             continue
+
+        has_commit_counters = (mode == "deskcore_commit") or ("written" in counters)
         normalized.append({
             "idx": idx,
             "mode": mode,
@@ -1032,13 +1241,17 @@ def stitch_deskcore_writing_tasks(
             "user_scope": str(row.get("user_id") or "anon"),
             "project_scope": str(row.get("project_id") or meta.get("project8") or "unmatched"),
             "start_ms": start_ms,
-            "end_ms": start_ms + max(0, elapsed),
-            "elapsed_ms": max(0, elapsed),
+            "end_ms": end_ms,
+            "elapsed_ms": elapsed,
+            "ts_source": ts_source,
             "meta": meta,
-            "counters": row.get("counters") if isinstance(row.get("counters"), Mapping) else {},
+            "counters": counters,
+            "has_commit_counters": has_commit_counters,
+            "row_batch_id": str(row.get("batch_id") or ""),
             "role_domain": str(row.get("role_domain") or "writer"),
         })
     normalized.sort(key=lambda x: (x["start_ms"], x["idx"]))
+    normalized = _reconcile_commit_telemetry(normalized)
 
     sessions_by_tid: dict[str, list[dict[str, Any]]] = {}
     open_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1086,7 +1299,7 @@ def stitch_deskcore_writing_tasks(
             )
             open_by_scope[scope] = {"tid": tid, "start_ms": item["start_ms"], "committed": False}
             sessions_by_tid.setdefault(tid, []).append(item)
-        elif cur_open is not None and (item["start_ms"] - cur_open["start_ms"]) <= max_session_gap_ms:
+        elif cur_open is not None and -1000 <= (item["start_ms"] - cur_open["start_ms"]) <= max_session_gap_ms:
             sessions_by_tid[cur_open["tid"]].append(item)
             if item["tool"] == "commit_drafts":
                 cur_open["committed"] = True
@@ -1138,11 +1351,11 @@ def stitch_deskcore_writing_tasks(
         p_cluster = "P_" + hashlib.sha256(first["project_scope"].encode("utf-8")).hexdigest()[:6]
 
         if not commits:
-            if op_meta.get("outcome") in ("failed", "refused", "error_result"):
+            if op_meta.get("outcome") in ("failed", "refused", "error_result", "exception"):
                 stitched_events.append(build_task_event(
                     task_id=tid, chain="writing_delivery", version=version, client_type=client_app,
                     role_domain=first["role_domain"], cache_state=cache_state,
-                    started_at_ms=op["start_ms"], completed_at_ms=op["end_ms"],
+                    started_at_ms=op["start_ms"], completed_at_ms=max(op["start_ms"], op["end_ms"]),
                     status="failed", upstream_attempts=1 + len(followups),
                     w62_group=w62_g, project_cluster=p_cluster,
                     metrics={
@@ -1166,12 +1379,27 @@ def stitch_deskcore_writing_tasks(
                 ))
             continue
 
-        cm = commits[0]
-        written = int((cm["counters"] or {}).get("written") or 0)
-        batch_id = str(cm["meta"].get("batch_id") or "")
-        adopted = bool(batch_id and batch_id in adopted_set)
-        end_ms = max(s["end_ms"] for s in steps)
-        final_status = "ok" if written > 0 else ("timeout" if borrow_st == "timeout" else "failed")
+        def _commit_succeeded(c_item: Mapping[str, Any]) -> bool:
+            if c_item.get("has_commit_counters"):
+                return int((c_item.get("counters") or {}).get("written") or 0) > 0
+            c_out = str((c_item.get("meta") or {}).get("outcome") or "ok")
+            return c_out in ("ok", "")
+
+        delivered_commits = [c for c in commits if _commit_succeeded(c)]
+        cm = delivered_commits[-1] if delivered_commits else commits[-1]
+        session_batch_ids = [
+            str(c["meta"].get("batch_id") or c.get("row_batch_id") or "")
+            for c in commits
+        ]
+        adopted = any(bool(bid and bid in adopted_set) for bid in session_batch_ids)
+
+        fl_side = cm["meta"].get("flywheel_lessons")
+        if isinstance(fl_side, Mapping):
+            if cards_n == 0 and int(fl_side.get("shown_max") or 0) > 0:
+                cards_n = int(fl_side.get("shown_max") or 0)
+
+        end_ms = max(op["start_ms"], *(s["end_ms"] for s in steps))
+        final_status = "ok" if delivered_commits else ("timeout" if borrow_st == "timeout" else "failed")
         arm = str(cm["meta"].get("flywheel_arm") or "off")
         if not is_safe_token(arm):
             arm = "off"
@@ -1203,6 +1431,8 @@ def _raw_to_unlinked(item: Mapping[str, Any]) -> dict[str, Any]:
     outcome = str(meta.get("outcome") or "ok")
     if lessons.get("st") in ("timeout", "followup_timeout"):
         st = "timeout"
+    elif item.get("has_commit_counters"):
+        st = "ok" if int((item.get("counters") or {}).get("written") or 0) > 0 else "failed"
     elif outcome in ("ok", ""):
         st = "ok"
     else:

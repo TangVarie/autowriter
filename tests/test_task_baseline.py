@@ -513,3 +513,144 @@ def test_unstable_ci_keeps_baseline_while_cost_drop_allows_scoped_review():
     assert cost_rep["decision"] == "eligible_for_scoped_review"
 
 
+def test_paired_replays_reject_missing_digests_and_withhold_pending_costs():
+    # 反例 A: 双方均省略或留空 output_digest 时，即使耗时下降 > 30% 也必须拒绝判定等价
+    base_no_dg, cand_no_dg = [], []
+    for idx in range(36):
+        proj = f"P0{(idx % 6) + 1}"
+        day = f"2026-12-{(idx // 6) + 7:02d}"
+        for cs in ("cold", "warm"):
+            pid = f"nd_{idx:02d}"
+            base_no_dg.append({"pair_id": pid, "cache_state": cs, "project_cluster": proj, "beijing_day": day,
+                               "duration_ms": 100.0})
+            cand_no_dg.append({"pair_id": pid, "cache_state": cs, "project_cluster": proj, "beijing_day": day,
+                               "duration_ms": 60.0})
+    no_dg_rep = tb.compare_paired_replays(base_no_dg, cand_no_dg)
+    assert no_dg_rep["output_parity"] is False
+    assert len(no_dg_rep["missing_digest_pairs"]) == 72
+    assert no_dg_rep["decision"] == "stop_correctness_mismatch"
+
+    # 反例 B: 基线为 confirmed_spend 而候选为 unknown_pending（待核）时，不得当成零花费节省放行
+    base_conf, cand_pend = [], []
+    for idx in range(36):
+        proj = f"P0{(idx % 6) + 1}"
+        day = f"2026-12-{(idx // 6) + 7:02d}"
+        for cs in ("cold", "warm"):
+            pid = f"pc_{idx:02d}"
+            base_conf.append({"pair_id": pid, "cache_state": cs, "project_cluster": proj, "beijing_day": day,
+                              "duration_ms": 80.0, "output_digest": pid,
+                              "cost_class": "confirmed_spend", "currency": "CNY", "amount_minor": 1000})
+            cand_pend.append({"pair_id": pid, "cache_state": cs, "project_cluster": proj, "beijing_day": day,
+                              "duration_ms": 80.0, "output_digest": pid,
+                              "cost_class": "unknown_pending", "currency": "CNY", "amount_minor": 1000})
+    pend_rep = tb.compare_paired_replays(base_conf, cand_pend)
+    assert pend_rep["output_parity"] is True
+    assert pend_rep["cost_complete"] is False
+    assert pend_rep["confirmed_cost_minor"]["rel_change"] is None
+    assert pend_rep["pending_cost_minor"]["candidate_pending_n"] == 72
+    assert pend_rep["decision"] == "keep_baseline"
+
+    # 反例 C: 跨币种混入或 none 携带非零金额亦视为费用口径不完整
+    cand_usd = [dict(e, cost_class="confirmed_spend", currency="USD", amount_minor=500) for e in cand_pend]
+    mixed_cur_rep = tb.compare_paired_replays(base_conf, cand_usd)
+    assert mixed_cur_rep["cost_complete"] is False
+    assert mixed_cur_rep["decision"] == "keep_baseline"
+
+
+def test_check_beijing_window_requires_candidate_continuity():
+    baseline_7 = [f"2026-12-{d:02d}" for d in range(7, 14)]
+    scattered_same_weekdays = [
+        "2026-12-14",  # Mon
+        "2026-12-22",  # Tue
+        "2026-12-30",  # Wed
+        "2027-01-07",  # Thu
+        "2027-01-15",  # Fri
+        "2027-01-23",  # Sat
+        "2027-01-31",  # Sun
+    ]
+    bad_win = tb.check_beijing_window(baseline_7, scattered_same_weekdays, comparable_tasks_n=120)
+    assert bad_win["same_weekday_structure"] is True
+    assert bad_win["baseline_contiguous_7_days"] is True
+    assert bad_win["candidate_contiguous_7_days"] is False
+    assert bad_win["full_7_beijing_days"] is False
+    assert bad_win["p95_promotion_eligible"] is False
+    assert bad_win["action_if_ineligible"] == "extend_window_and_report_ci"
+
+    good_win = tb.check_beijing_window(
+        baseline_7,
+        [f"2026-12-{d:02d}" for d in range(14, 21)],
+        comparable_tasks_n=120,
+    )
+    assert good_win["full_7_beijing_days"] is True
+    assert good_win["p95_promotion_eligible"] is True
+
+
+def test_stitch_normalizes_created_at_and_reconciles_commit_telemetry_pairs():
+    # 模拟真实 batch_metrics 行：
+    #   · open_project 走 calllog (meta.called_at = 1765598400 = 2026-12-13T04:00:00Z)
+    #   · deskcore_commit 仅带行级 created_at（无 meta.called_at、无 started_at_ms）
+    #   · 同时在场景 2 提供对应的 calllog commit_drafts 行（counters 为空且整秒 called_at 早于 created_at - total）
+    t0 = 1797134400  # 2026-12-13T04:00:00Z
+    rows_only_detail = [
+        {
+            "user_id": "writer_real_1", "project_id": "PROJ_R1",
+            "phase_ms": {"total": 4200},
+            "created_at": "2026-12-13T04:00:04.500000+00:00",
+            "meta": {
+                "mode": "tool_call", "tool": "open_project", "called_at": t0, "outcome": "ok",
+                "w62": {"g": "give"}, "lessons": {"st": "borrowed", "n": 3},
+            },
+        },
+        {
+            "user_id": "writer_real_1", "project_id": "PROJ_R1",
+            "phase_ms": {"total": 5412, "dedup": 900, "commit": 3100, "judge": 1412},
+            "counters": {"drafts": 2, "written": 2, "rejected": 0},
+            "created_at": "2026-12-13 04:03:05.412+00",
+            "meta": {
+                "mode": "deskcore_commit", "batch_id": "batch_real_1", "flywheel_arm": "exploit",
+                "flywheel_lessons": {"borrows": 1, "shown": 3, "shown_max": 3, "status": "borrowed"},
+            },
+        },
+    ]
+    out_detail = tb.stitch_deskcore_writing_tasks(
+        rows_only_detail,
+        window_end_ms=(t0 + 600) * 1000,
+        adopted_batch_ids={"batch_real_1"},
+        version="cb26df1",
+        salt="real_schema_test_salt_16b",
+    )
+    assert out_detail["stitched_chain"]["ok_n"] == 1
+    assert out_detail["stitched_chain"]["unfinished_n"] == 0
+    assert out_detail["stitched_chain"]["guardrails"]["adopted_n"] == 1
+    assert out_detail["stitched_events"][0]["duration_ms"] == 185412
+
+    # 场景 2: 同时给出 calllog 的 commit_drafts 行（counters={}、called_at=t0+180）与 deskcore_commit 明细行
+    rows_paired = [
+        rows_only_detail[0],
+        {
+            "user_id": "writer_real_1", "project_id": "PROJ_R1",
+            "phase_ms": {"total": 5430},
+            "counters": {},
+            "created_at": "2026-12-13T04:03:05.500Z",
+            "meta": {
+                "mode": "tool_call", "tool": "commit_drafts", "called_at": t0 + 180,
+                "outcome": "ok", "elapsed_ms": 5430,
+            },
+        },
+        rows_only_detail[1],
+    ]
+    out_paired = tb.stitch_deskcore_writing_tasks(
+        rows_paired,
+        window_end_ms=(t0 + 600) * 1000,
+        adopted_batch_ids={"batch_real_1"},
+        version="cb26df1",
+        salt="real_schema_test_salt_16b",
+    )
+    ev = out_paired["stitched_events"][0]
+    assert ev["status"] == "ok"
+    assert ev["upstream_attempts"] == 2  # open_project + 单次合并后的 commit_drafts，不重复计数
+    assert ev["metrics"]["adopted"] is True
+    assert ev["experiment_arm"] == "exploit"
+
+
+
