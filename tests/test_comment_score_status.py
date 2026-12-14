@@ -321,8 +321,9 @@ def test_context_lookup_exception_pool_full_timeout_and_blank_downstream_status_
     assert out_short["check_scope"] == "local_only" and out_short["remote_judged"] is False
     assert out_short["local_check"]["counts_as_pass"] is False
 
-    # 6. calllog.build 兜底: 即使外部直接构造了 judge_status=None 或 "" 的回包, 留痕也不留空状态
-    for raw in (None, ""):
+    # 6. calllog.build 兜底: 即使外部直接构造了 judge_status=None / "" / 纯空白 的回包, 留痕也不留空状态;
+    # 非 _WORD 字符串被 _clean 过滤后 comment_call_status 同样确定性兜底为非空状态
+    for raw in (None, "", "   "):
         built = calllog.build({
             "tool": "score_comments", "channel": "mcp", "user_id": ME,
             "args": {"comments": [{"text": "a"}]}, "sink": {"n": 1}, "elapsed_ms": 5,
@@ -330,6 +331,52 @@ def test_context_lookup_exception_pool_full_timeout_and_blank_downstream_status_
         })
         assert built["meta"]["comments"]["judge_status"] == "unknown_status"
         assert calllog.comment_call_status(built["meta"]) == "unknown_status"
+        built_unres = calllog.build({
+            "tool": "score_comments", "channel": "mcp", "user_id": ME,
+            "args": {"comments": [{"text": "a"}]}, "sink": {"n": 1}, "elapsed_ms": 5,
+            "result": {"resolved": False, "need": ["link"], "judge_status": raw},
+        })
+        assert built_unres["meta"]["comments"]["judge_status"] == "unresolved_post"
+        assert calllog.comment_call_status(built_unres["meta"]) == "unresolved_post"
+
+
+def test_mapped_timeout_project_is_included_in_expected_remote_degraded(capsys, monkeypatch):
+    """已关联项目若仅出现 judge_status='timeout'(或其它远端未完成状态), 必须被列入 expected_remote_degraded 并在 tv-map list 可见。"""
+    ts = "2026-12-10T08:00:00+00:00"
+    client = FakeClient(rows={
+        "projects": [
+            {"id": P_MAPPED, "name": "合成项目-连续超时", "brand": "合成品T", "default_params": "{}"},
+        ],
+        "tv_project_map": [
+            {"tv_project_id": "SYNTH_timeout", "project_id": P_MAPPED, "ingest_target": False, "note": ""},
+        ],
+        "batches": [],
+        "batch_metrics": [{
+            "id": "to-1", "project_id": P_MAPPED, "created_at": ts,
+            "meta": {"mode": "tool_call", "v": 1, "tool": "score_comments", "outcome": "ok",
+                     "comments": {"resolved": True, "post8": "p0000001", "n": 4, "judge_status": "timeout"}},
+        }],
+    })
+    rep = core.comment_judge_scope_report(client, days=7, now=NOW)
+    assert rep["by_status"] == {"timeout": 1}
+    assert rep["legacy_reclassified_calls"] == 0
+    assert [p["project_id"] for p in rep["expected_remote_degraded"]] == [P_MAPPED]
+    assert rep["expected_remote_degraded"][0]["statuses"] == {"timeout": 1}
+
+    monkeypatch.setattr(core, "projects_missing_judge", lambda sb: [])
+    real_rep = core.comment_judge_scope_report
+    monkeypatch.setattr(core, "comment_judge_scope_report", lambda sb: real_rep(sb, days=7, now=NOW))
+
+    class Args:
+        action = "list"
+        tv_project = None
+        project = None
+        ingest_target = False
+        note = ""
+
+    assert cli._tv_map(core, client, Args()) == 0
+    printed = capsys.readouterr().out
+    assert "[预期接入却失效] 合成项目-连续超时" in printed and "timeout" in printed
 
 
 def test_online_243_distribution_replay_and_scope_audit_report(capsys, monkeypatch):

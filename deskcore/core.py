@@ -14483,8 +14483,11 @@ def comment_judge_scope_report(client, *, days: int = MISSING_JUDGE_DAYS, now: d
     for r in rows:
         meta = r.get("meta") if isinstance(r.get("meta"), dict) else {}
         com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
-        raw_js = com.get("judge_status")
-        if not (isinstance(raw_js, str) and raw_js.strip()):
+        has_explicit_js = bool(
+            calllog._valid_word_status(com.get("judge_status"))
+            or calllog._valid_word_status(meta.get("judge_status"))
+        )
+        if not has_explicit_js:
             legacy_reclassified += 1
         st = calllog.comment_call_status(meta)
         by_status[st] = by_status.get(st, 0) + 1
@@ -14503,10 +14506,13 @@ def comment_judge_scope_report(client, *, days: int = MISSING_JUDGE_DAYS, now: d
     expected_local_only: list[dict] = []
     unmapped_active: list[dict] = []
     expected_remote_degraded: list[dict] = []
-    degraded_keys = frozenset({
-        judge_client.JUDGE_NOT_CONFIGURED, judge_client.JUDGE_UNAVAILABLE,
-        judge_client.JUDGE_ERROR, judge_client.JUDGE_JEV_FAILED,
-        judge_client.JUDGE_POLICY_BLOCKED, judge_client.JUDGE_BAD_REQUEST,
+    # 已关联或约定 remote 的项目: 除 ok 及调用方入参未定位/被拒(unresolved_post / refused)外,
+    # 凡出现 timeout / not_configured / unavailable / error / jev_failed / policy_blocked / bad_request /
+    # failed / interrupted / error_result / unknown_status 均属远端判定未正常完成, 必须进 expected_remote_degraded 单列排查。
+    non_degraded_remote_keys = frozenset({
+        judge_client.JUDGE_OK,
+        JUDGE_UNRESOLVED_POST,
+        "refused",
     })
     for pid, st_counts in per_proj.items():
         p = proj_rows.get(pid) or {"id": pid, "name": "", "brand": "", "default_params": "{}"}
@@ -14528,7 +14534,7 @@ def comment_judge_scope_report(client, *, days: int = MISSING_JUDGE_DAYS, now: d
             continue
         is_expected_remote = (pid in mapped) or (mode == "remote")
         if is_expected_remote:
-            if any(k in degraded_keys for k in st_counts):
+            if any(k not in non_degraded_remote_keys for k in st_counts):
                 expected_remote_degraded.append(entry)
         else:
             unmapped_active.append(entry)

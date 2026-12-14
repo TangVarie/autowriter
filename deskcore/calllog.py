@@ -197,24 +197,36 @@ COMMENT_UNRESOLVED_STATUS = "unresolved_post"
 COMMENT_STATUS_FALLBACK = "unknown_status"
 
 
+def _valid_word_status(value) -> str:
+    if isinstance(value, str):
+        s = value.strip()
+        if s and _WORD.fullmatch(s):
+            return s
+    return ""
+
+
 def comment_call_status(meta: dict | None) -> str:
     """score_comments 调用留痕(含旧行)的确定性非空状态: 优先读 meta.comments.judge_status, 其次按 resolved=false /
     顶层 judge_status / outcome 兜底, 绝不回空串或 None。"""
     if not isinstance(meta, dict):
         return COMMENT_STATUS_FALLBACK
     com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
-    st = com.get("judge_status")
-    if isinstance(st, str) and st.strip() and _WORD.fullmatch(st.strip()):
-        return st.strip()
+    st = _valid_word_status(com.get("judge_status"))
+    if st:
+        return st
     if com.get("resolved") is False:
         return COMMENT_UNRESOLVED_STATUS
-    top = meta.get("judge_status")
-    if isinstance(top, str) and top.strip() and _WORD.fullmatch(top.strip()):
-        return top.strip()
+    top = _valid_word_status(meta.get("judge_status"))
+    if top:
+        return top
     outcome = meta.get("outcome")
     if isinstance(outcome, str) and outcome in ("refused", "failed", "interrupted", "error_result"):
         return outcome
     return COMMENT_STATUS_FALLBACK
+
+
+def _is_blank_status(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
 
 
 def _comment_block(tool: str, res: dict, notes: dict) -> dict:
@@ -237,7 +249,7 @@ def _comment_block(tool: str, res: dict, notes: dict) -> dict:
             if notes.get(key) is not None:
                 block[key] = _int(notes[key])
         raw_st = res.get("judge_status")
-        block["judge_status"] = COMMENT_UNRESOLVED_STATUS if raw_st in (None, "") else raw_st
+        block["judge_status"] = COMMENT_UNRESOLVED_STATUS if _is_blank_status(raw_st) else raw_st.strip() if isinstance(raw_st, str) else raw_st
         scope = notes.get("check_scope") if notes.get("check_scope") is not None else res.get("check_scope")
         if scope is not None:
             block["check_scope"] = scope
@@ -251,12 +263,12 @@ def _comment_block(tool: str, res: dict, notes: dict) -> dict:
         if notes.get(key) is not None:
             block[key] = _int(notes[key])
     raw_st = res.get("judge_status")
-    if raw_st in (None, ""):
+    if _is_blank_status(raw_st):
         block["judge_status"] = (
             "error_result" if (res.get("error") or res.get("status") == "error") else COMMENT_STATUS_FALLBACK
         )
     else:
-        block["judge_status"] = raw_st
+        block["judge_status"] = raw_st.strip() if isinstance(raw_st, str) else raw_st
     for key in ("check_scope", "nc_reason"):
         if notes.get(key) is not None:
             block[key] = notes[key]
