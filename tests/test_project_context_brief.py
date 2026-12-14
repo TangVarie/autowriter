@@ -347,7 +347,7 @@ def test_a_long_reply_takes_the_compact_card_so_nothing_is_pruned(librarian, mon
     换成精简版: 回包不到 8192, 五张经验卡都看得见; 计数和存档指标记 compact。"""
     big = _big_card()
     real_fit = core.fit_context_card
-    monkeypatch.setattr(core, "fit_context_card", lambda out: out)
+    monkeypatch.setattr(core, "fit_context_card", lambda out, **kwargs: out)
     before = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", big)])
     assert before["counts"]["context"]["level"] == "full"
     assert len(_wire(before)) > DSH_PRUNE_AT, "这个场景里 full 卡会把回包推过裁剪线(不然测不到东西)"

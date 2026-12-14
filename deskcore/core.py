@@ -61,7 +61,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import context, identity, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
+from . import cardprefs, context, identity, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -721,17 +721,16 @@ def _ctx_state(client, project_id) -> dict | None:
     return state
 
 
-def _ctx_brief_block(client, project: dict, project_rule_count: int) -> tuple[str, dict | None]:
+def _ctx_brief_block(client, project: dict, project_rule_count: int, *, user_id=None) -> tuple[str, dict | None]:
     """简报里那段卡和 counts.context。(渲染好的卡 | "", counts.context | None)。开关关着 / 一版都没有 → ("", None)。
     顺手记下(或清掉)这一场简报带的是哪一版、哪一档, 给存档那一行指标(_ctx_meta)。"""
     pid = str(project.get("id") or "")
     text, counts = "", None
-    state = _ctx_state(client, pid) if context_card_on() else None
+    state = cardprefs.personal(client, pid, user_id, _ctx_state(client, pid)) if context_card_on() else None
     if state:
         level = context.level_for(project_rule_count)
         if state.get("status") == "ready":
-            text = context.render(state.get("card"), level, version=state.get("v"),
-                                  built_at=state.get("ready_at")) or ""
+            text = cardprefs.render(state, level) or ""
         counts = {"status": state.get("status"), "v": state.get("v"), "level": level if text else None}
     with _ctx_lock:
         if text:
@@ -753,7 +752,7 @@ def _one_line(value) -> str:
     return " ".join(str(value or "").split())
 
 
-def _ctx_comment_block(client, pid) -> dict | None:
+def _ctx_comment_block(client, pid, *, user_id=None) -> dict | None:
     """comments_for 回包里的 ``project_card``: 开关开着、这个项目有一版整理好(合格)的卡时, ``{version, direction, red_lines,
     note}``; ``red_lines`` 是「不能说的 → 换成」(没有换成就只写不能说的), 最多 COMMENT_CARD_RED_LINES_MAX 条。方向和红线都
     空、别的状态、开关关着 → None。读卡走 _ctx_state(10 分钟备忘、验过卡、不抛)。**不抛**: 出了意外只记异常类型、回 None,
@@ -761,7 +760,7 @@ def _ctx_comment_block(client, pid) -> dict | None:
     if not context_card_on():
         return None
     try:
-        state = _ctx_state(client, pid)
+        state = cardprefs.personal(client, pid, user_id, _ctx_state(client, pid))
         card = (state or {}).get("card")
         if not state or state.get("status") != "ready" or not isinstance(card, dict):
             return None
@@ -878,7 +877,7 @@ def _reply_wire_chars(out) -> int | None:
         return None
 
 
-def fit_context_card(out):
+def fit_context_card(out, *, client=None, user_id=None):
     """open_project 的回包拼完之后调(tools 层, 见 CONTEXT_FULL_REPLY_MAX 那段): 简报里带的是 full 卡、整个回包按线上的样子量
     超过 CONTEXT_FULL_REPLY_MAX, 就把 stable 末尾那段卡换成精简版, counts.context.level 和存档那一行指标(_ctx_shown)跟着改成
     compact。卡从进程里的备忘重新渲染(简报那一步读的那份); 备忘里的已经不是这一版(并发的另一次刚读到新的一版)、渲染出来和
@@ -896,9 +895,9 @@ def fit_context_card(out):
         if not state or state.get("status") != "ready" or state.get("v") != ctx.get("v"):
             logger.info("context card kept full: memo moved on (project=%s reply=%d)", pid, size)
             return out
-        kw = {"version": state.get("v"), "built_at": state.get("ready_at")}
-        full = context.render(state.get("card"), context.FULL, **kw)
-        compact = context.render(state.get("card"), context.COMPACT, **kw)
+        state = cardprefs.personal(client, pid, user_id, state)
+        full = cardprefs.render(state, context.FULL)
+        compact = cardprefs.render(state, context.COMPACT)
         stable = out.get("stable")
         if not (full and compact and isinstance(stable, str) and stable.endswith(full)):
             logger.info("context card kept full: stable does not end with it (project=%s reply=%d)", pid, size)
@@ -1010,6 +1009,11 @@ def project_context(client, project_id: str, *, materials: str = "", direction: 
         # 和简报同一个口径: 出处要是这一版资料里的原文; 校验和渲染都不抛, 怪卡就是 invalid
         shown = context.render(card, context.SHOW, version=ready.get("version"), built_at=ready.get("ready_at"),
                                materials=ready.get("materials"))
+        if shown and context_card_on() and user_id:
+            state = cardprefs.personal(client, pid, user_id, _ctx_state_of(cur, pid))
+            if state.get("personalized"):
+                card = state["card"]
+                shown = cardprefs.render(state, context.SHOW)
         if shown:
             out["status"] = "ready"
             out["card"] = shown
@@ -1109,7 +1113,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     soft_shown, soft_noted = _annotate_direction_rules(soft)
     hard_shown, hard_noted = _annotate_direction_rules(hard)
     # 项目背景卡(§3.47): 接在项目原来的 system_prompt 后面进 stable(注入防护那句之后)。没有卡就是 "", stable 和以前一字不差
-    ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count)
+    ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count, user_id=user_id)
     base_prompt = "\n\n".join(x for x in ((project.get("system_prompt") or "").strip(), ctx_text) if x)
     layers = memory.build_layered_system_prompt(
         base_prompt=base_prompt,
@@ -5738,7 +5742,7 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
             out["next_step"] += (f"existing_comments 里 source 是「{column}」的, 是这条帖子那一格里已经有的维护评论: "
                                  "里面用过的说法也别再用; 它们是按以前的规矩写的(提品牌多、短评少), 只拿来避开重复, "
                                  "配比照 comment_set。")
-    card_block = _ctx_comment_block(client, project["id"])     # §3.55: 卡上的策略方向和红线(开关开着、有整理好的卡才有)
+    card_block = _ctx_comment_block(client, project["id"], user_id=user_id)     # §3.55: 卡上的策略方向和红线(开关开着、有整理好的卡才有)
     if card_block:
         out["project_card"] = card_block
     _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
@@ -10806,6 +10810,33 @@ def _rules_page_freshness(client, project: dict, entries: list[dict], *, deadlin
         return {"error": True}
 
 
+def _rules_page_writer_card(client, pid: str, uid: str, *, deadline: float) -> dict | None:
+    """运营卡与个人改动共用规定页的剩余时间。没读完也照常显示规则。"""
+    unavailable = {"unavailable": True}
+
+    def read():
+        if time.monotonic() >= deadline:
+            return unavailable
+        state = _ctx_read(client, pid)
+        if time.monotonic() >= deadline or (state and state.get("status") == "unavailable"):
+            return unavailable
+        if state and state.get("status") == "ready":
+            return cardprefs.page(client, pid, uid, state)
+        return None
+
+    if time.monotonic() >= deadline:
+        return unavailable
+    ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-writer-card")
+    try:
+        fut = ex.submit(contextvars.copy_context().run, read)
+        return fut.result(timeout=max(0.0, deadline - time.monotonic()))
+    except Exception as exc:
+        logger.warning("writer card unavailable (%s)", type(exc).__name__)
+        return unavailable
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
 def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
                     viewer_user_id: str | None = None, team_rule_admin: bool | None = None,
                     editor: "identity.Caller | None" = None, result: str | None = None) -> dict:
@@ -10904,6 +10935,10 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
                         "mute_until": (datetime.now(timezone.utc)
                                        + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat(timespec="seconds")}
         page["recent"] = recent
+        if context_card_on():
+            card = _rules_page_writer_card(client, str(project["id"]), editor.user_id, deadline=use_deadline)
+            if card is not None:
+                page["card"] = card
     return page
 
 
@@ -10930,7 +10965,7 @@ RULES_PAGE_EDIT_ENV = viewpage.EDIT_SWITCH_ENV
 RULE_MUTE_DEFAULT_DAYS = 90                         # 同对话里 set_rule_state 的默认天数
 RULES_PAGE_EDIT_RATE = 30                           # 每把钥匙每小时最多改几次(025 文件头)
 RULES_PAGE_EDIT_WINDOW_SEC = 3600
-RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo")
+RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo", *cardprefs.OPS)
 _EDIT_ID_MAX = 9223372036854775807                  # rule_edits.id 是 BIGINT
 # 撤销被拒(PT409)时 HINT 是一个固定的词(025 文件头), 照它挑给写手的话; 别的 HINT 当没确认(busy)
 _RULE_EDIT_409_HINTS = frozenset({"stale_read", "changed_again", "outside_log", "already_undone", "moved"})
@@ -11053,7 +11088,10 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     if op not in RULES_PAGE_EDIT_OPS:
         return "bad"
     mid = None
-    if op == "undo":
+    if op in cardprefs.OPS:
+        if not context_card_on():
+            return "off"
+    elif op == "undo":
         if not isinstance(edit_id, int) or isinstance(edit_id, bool) or not 1 <= edit_id <= _EDIT_ID_MAX:
             return "bad"
     else:
@@ -11068,6 +11106,12 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
         since = (datetime.now(timezone.utc) - timedelta(seconds=RULES_PAGE_EDIT_WINDOW_SEC)).isoformat()
         if store.rule_edits_count_by_key(client, editor.key_fp, since, RULES_PAGE_EDIT_RATE) >= RULES_PAGE_EDIT_RATE:
             return "rate"
+        if op in cardprefs.OPS:
+            result = cardprefs.edit(client, pid, editor, _editor_by_name(editor), _ctx_read(client, pid), op, seen)
+            if result in ("card_saved", "card_audit"):
+                with _ctx_lock:
+                    _ctx_memo.pop(pid, None)
+            return result
         if op == "undo":
             got = store.rule_undo(client, {
                 "_edit_id": edit_id,

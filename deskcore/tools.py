@@ -578,7 +578,8 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
              "tone": tone, "extra_instructions": extra_instructions}
     # 故意不包 _safe: 见 _safe 文档「合规读」。P0 拿不到必须停, 不能给一份
     # p0 为空却看起来正常的简报。
-    out = core.build_writing_brief(core.sb(), project_id,
+    client = core.sb()
+    out = core.build_writing_brief(client, project_id,
                                    user_id=_user_id, team_id=_team_id, brief=brief)
     # 人在发布前改了什么(D-120 / W-23)。附加信息: 查不到不能把简报弄坏 —— 合规那部分上面已经拿到了。
     try:
@@ -599,7 +600,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
     out = covernote.move_last(out, "lessons_cover_note")
     # 项目背景卡(§3.47): 回包到这里才拼完。带的是 full 卡、按线上的样子(indent=2)量太长就换成精简版, 免得 DSH 把中间那一段裁掉
-    return core.fit_context_card(out)
+    return core.fit_context_card(out, client=client, user_id=_user_id)
 
 
 def draw_angles(project_id: str, n: int, avoid_days: int = 30,

@@ -446,7 +446,7 @@ def test_submit_prints_only_numbers_and_splits_long_files(cli_client, capsys, tm
     assert cli.main(["context-submit", "--project", PID, "--file", str(p), "--direction-file", str(d)]) == 0
     out = capsys.readouterr().out
     assert CANARY not in out and CANARY not in caplog.text
-    assert "v1: 第 1 段" in out and "v1: 第 2 段" in out and "90 秒" in out
+    assert "v1: 本次一起存入 2 段" in out and "90 秒" in out
     [row] = cli_client.rows["project_context"]
     assert len(row["parts"]) == 2 and all(p_["src"] == "cli" for p_ in row["parts"])
     assert all(p_["chars"] <= store.CONTEXT_PART_MAX_CHARS for p_ in row["parts"])
@@ -476,7 +476,7 @@ def test_submit_keeps_a_new_direction_for_materials_it_already_has(cli_client, c
     d = _outside(tmp_path_factory, "先讲适合谁", "方向.txt")
     assert cli.main(["context-submit", "--project", PID, "--file", str(p), "--direction-file", str(d)]) == 0
     out = capsys.readouterr().out
-    assert "已经收到过了" in out and "策略方向(5 字)记下了" in out and CANARY not in out
+    assert "策略方向(5 字)记下了" in out and CANARY not in out
     [row] = cli_client.rows["project_context"]
     assert row["direction"] == "先讲适合谁"
 
@@ -503,7 +503,7 @@ def test_submit_refuses_oversized_files_unknown_projects_and_says_when_the_table
 
     def missing(*a, **k):
         raise RuntimeError("PGRST205 Could not find the table 'autowriter.project_context' in the schema cache")
-    monkeypatch.setattr(store, "insert_context_part", missing)
+    monkeypatch.setattr(store, "insert_context_batch", missing)
     monkeypatch.setattr(store, "list_contexts", missing)
     monkeypatch.setattr(store, "context_row", missing)
     monkeypatch.setattr(store, "retire_context", missing)
@@ -579,3 +579,15 @@ def test_the_guard_itself_catches_a_brand_and_a_uuid():
     assert brands, "品牌表空了, 上面那条守不住东西"
     import uuid
     assert len(set(str(uuid.uuid4()).replace("-", ""))) > 3, "随机的 UUID 认得出不是合成的"
+
+def test_cli_batch_protects_repeated_first_part(cli_client, tmp_path_factory, monkeypatch):
+    first = "甲" * store.CONTEXT_PART_MAX_CHARS
+    for part in [first, "乙", "丙", "丁"]:
+        store.insert_context_part(cli_client, PID, part, now=T0)
+    cli_client.rows["project_context"][0]["status"] = "ready"
+    p = _outside(tmp_path_factory, first + "\n新增的末段")
+    monkeypatch.setattr(store, "insert_context_part", lambda *a, **kw: pytest.fail("不能分次写同一份文件"))
+    assert cli.main(["context-submit", "--project", PID, "--file", str(p)]) == 0
+    latest = max(_rows(cli_client, PID), key=lambda row: row["version"])
+    assert first in latest["materials"] and "新增的末段" in latest["materials"]
+    assert sum(not part["carried"] for part in latest["parts"]) == 2

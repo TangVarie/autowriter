@@ -11,7 +11,7 @@
 
 ## 12-10～12-11 做完的（都已合、已上线）
 
-这一阶段 12-14 收口（TV D-213），写作台 12-14 以后只修补。下面几段原来是「手上做到一半的」，12-13 核过都合了，改成各自的 PR 号；还开着的只有两样：`DESKCORE_CONTEXT_CARD` 等 owner 看过首批卡再开；CLI `context-submit` 那一处（见「运营面板传文件」那一段末尾）。
+这一阶段 12-14 收口（TV D-213），写作台 12-14 以后只修补。下面几段原来是「手上做到一半的」，12-13 核过都合了，改成各自的 PR 号；12-14 本地完成背景卡个人编辑和 CLI 整批提交，部署前看 [§3.57](docs/deskcore.md#357-写手个人背景卡d-221)。生产开关仍待发布后核验。
 
 **规定页 5 条自查疑点**（TangVarie/autowriter#201 12-09 合了以后留下的；TangVarie/autowriter#205 修，12-10 合）：每条都用真的 `check_rules` 跑一遍再看页面（假 Jev 照 `write=true` 落账本），测试在 `tests/test_rules_page_use.py` 的 `test_doubt1`～`test_doubt5`。
 
@@ -33,7 +33,7 @@
 
 **规定页顶上「这个项目多久没更新」**（飞轮第 5 步，TV D-212；TangVarie/autowriter#210，12-11 合，`docs/deskcore.md` §3.54）：**做完了**。页头下面一行：团队规则最后新记约哪天（超过 30 天标黄）、共享基线有没有、背景卡有没有（只算 `ready` 的）、本周方向「还没接上」。只读，读不到就写「这次没读到」，页面照常出；不动 MCP 工具、文档串、协议版本和写稿路径。
 
-**运营面板传文件 → 背景卡资料；评论工具带卡**（owner 12-11；TangVarie/autowriter#211，12-11 合，`docs/deskcore.md` §3.55，runbook §1.20 末尾「运营面板接写作台」）：**做完了，暗着**。新路由 `POST` / `GET /ops/context` 只给监控服务的运营面板用（`DESKCORE_OPS_TOKEN` 没设就 404）：抽字（md / txt / docx / pdf；pdf 用新钉的 `pypdf==7.3.1`，只在 `deskcore/requirements.txt`），按代号存进近 30 天在写的项目的背景卡资料（`source=ops`，一个项目一次上传 = 一版 = 一次整理）；`comments_for` 回包多 `project_card`（卡上的方向和红线，同 `DESKCORE_CONTEXT_CARD` 一个开关）。不用跑 SQL；工具说明多一行，协议版本没动，写手不用重导 skill。上线要写作台设 `DESKCORE_OPS_TOKEN`、监控服务设同一串 `OPS_DESK_TOKEN`，再照 runbook 的顺序开（12-11 两边都设好了，值不进仓）。一份文件切出的几段一次写进同一版（`store.insert_context_batch`，Codex 复审的 P1）；**还没改的**：CLI `context-submit` 仍一段一段调 `insert_context_part`，同一份里和上一版一字不差的段可能被同一份后几段挤掉，下次用到时改走 `insert_context_batch`。
+**运营面板传文件 → 背景卡资料；评论工具带卡**（owner 12-11；TangVarie/autowriter#211，12-11 合，`docs/deskcore.md` §3.55，runbook §1.20 末尾「运营面板接写作台」）：**做完了，暗着**。新路由 `POST` / `GET /ops/context` 只给监控服务的运营面板用（`DESKCORE_OPS_TOKEN` 没设就 404）：抽字（md / txt / docx / pdf；pdf 用新钉的 `pypdf==7.3.1`，只在 `deskcore/requirements.txt`），按代号存进近 30 天在写的项目的背景卡资料（`source=ops`，一个项目一次上传 = 一版 = 一次整理）；`comments_for` 回包多 `project_card`（卡上的方向和红线，同 `DESKCORE_CONTEXT_CARD` 一个开关）。不用跑 SQL；工具说明多一行，协议版本没动，写手不用重导 skill。上线要写作台设 `DESKCORE_OPS_TOKEN`、监控服务设同一串 `OPS_DESK_TOKEN`，再照 runbook 的顺序开（12-11 两边都设好了，值不进仓）。一份文件切出的几段一次写进同一版（`store.insert_context_batch`，Codex 复审的 P1）；本分支的 CLI `context-submit` 也已改走 `insert_context_batch`，同一份内重复的段只存一次。
 
 **运营面板选写作台代号 + 只抽字**（owner 12-11 自测：面板把自己的项目名当代号发过来，一律 400；TangVarie/autowriter#212，12-11 合；`docs/deskcore.md` §3.55）：**做完了，同一把钥匙**。`GET /ops/codes` 回写作台认得的代号（`tv_project_map` 第一个 `_` 前面那段），每个代号下是在写的项目名和不在写的个数，面板拿来给每个项目建议、挑「写作台代号」；`POST /ops/extract` 收一个文件只回抽出来的字（前 4 万字，不碰库、不存），给面板的 AI 起草节点和指标。不用跑 SQL、不加变量，写手不用重导 skill。
 

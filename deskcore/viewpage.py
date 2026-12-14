@@ -737,6 +737,10 @@ PERSONAL_GLOBAL_NOTE = "我的个人跨项目规则，可在写作台对话里�
 # 库里还会再核一遍。v2 / v3 的页面一个字不变(rules_page_data 不给 ``edit``)。
 # 2026-12-11(§3.51): 多「最近改过的」那一块和里面的「撤销」, 结果代号多 undone 和撤销被拒的那几种。
 EDIT_RESULTS = {
+    "card_saved": "背景卡改好了，只有你用的这一份会变。",
+    "card_stale": "背景卡刚刚有更新。请看最新内容，再改一次。",
+    "card_invalid": "这次没改。请核对字数、原文里的数字和红线，补充最多五行。",
+    "card_audit": "个人卡的改动记录没写成，请刷新核对当前内容并截图发 owner。",
     "muted": ("停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, 点这条下面的「恢复」, "
               "也可以在下面「最近改过的」里撤销。"),
     "unmuted": "恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」, 也可以在下面「最近改过的」里撤销。",
@@ -1083,6 +1087,8 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
             more]
     if editing and isinstance(page.get("recent"), dict):
         body.append(_recent_block(page["recent"]))
+    if editing and page.get("card"):
+        body.append(_writer_card(page["card"]))
     body += [_tags_block(page.get("tags")),
              "<section class=\"sheet blk\"><h2>评论</h2>"
              + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
@@ -1097,6 +1103,16 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
               "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
              + "</main>"]
     css = _RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS
+    if editing and page.get("card"):
+        css += """
+        .writer-card details {border-bottom:1px solid #dadfdd;padding:.8rem 0}
+        .writer-card summary {cursor:pointer;overflow-wrap:anywhere}
+        .writer-card select {max-width:100%;font:inherit}
+        .writer-card p {overflow-wrap:anywhere}
+        .writer-card .act {display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0}
+        .writer-card textarea {width:100%;box-sizing:border-box;padding:.6rem;font:inherit;
+            border:1px solid #adb9b3;border-radius:6px;resize:vertical}
+        """
     return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
                 css=css + _FRESH_CSS if fresh is not None else css)
 
@@ -1137,3 +1153,46 @@ def headers(nonce: str, *, forms: bool = False) -> dict[str, str]:
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
     }
+
+
+def _writer_card(data: dict) -> str:
+    """v4 only. All changes use the existing signed POST path without script."""
+    parts = ['<section class="sheet blk writer-card"><h2>背景卡（只对你）</h2>']
+    if data.get("unavailable"):
+        return parts[0] + '<p class="hint">这次没读到背景卡，请稍后刷新。</p></section>'
+
+    def form(op, label, key="", value="", cap=0, choices=()):
+        fields = {"op": op, "line": key, "stamp": data["stamp"]}
+        hidden = "".join(f'<input type="hidden" name="{k}" value="{_e(v)}">' for k, v in fields.items())
+        area = (f'<textarea name="text" rows="2" maxlength="{cap}" aria-label="{_e(label)}" required>'
+                f'{_e(value)}</textarea>') if cap else ""
+        if choices:
+            options = "".join(f'<option value="{_e(code)}"{" selected" if code == value else ""}>{_e(title)}</option>'
+                              for code, title in choices)
+            area = f'<select name="text" aria-label="{_e(label)}">{options}</select>'
+        return f'<form method="post" class="act">{hidden}{area}<button type="submit">{_e(label)}</button></form>'
+
+    parts.append(f'<p class="hint">团队第 {_e(data["version"])} 版。修改只用于你自己的写作，不影响运营和同事。'
+                 '红线必须保留，只能改建议说法。事实中的数字要与原文一致。</p>')
+    for row in data["rows"]:
+        key = row["key"]
+        status = " · 已停用" if row["off"] else " · 已改" if row["changed"] else ""
+        display = dict(row["choices"]).get(row["text"], row["text"])
+        parts.append(f'<details><summary>{_e(row["label"])}{status} · {_e(display)}</summary>')
+        if not row["off"]:
+            parts.append(form("card_change", "改字", key, row["text"], row["cap"], row["choices"]))
+        if not row["locked"]:
+            parts.append(form("card_on" if row["off"] else "card_off", "恢复" if row["off"] else "停用", key))
+        if row["changed"]:
+            parts.append(form("card_reset", "改回团队的", key))
+        parts.append("</details>")
+    if data["stale"]:
+        parts.append("<h3>团队这一版改了的</h3><p>这些旧改动已不生效。请对照新内容，再决定要不要重新改。</p>")
+        for key, old, new in data["stale"]:
+            parts.append(f'<p>{_e(old)} → {_e(new or "已停用")}</p>' + form("card_reset", "移除旧改动", key))
+    parts.append('<h3>我的补充</h3><p class="hint">最多五行，每行 60 字。评论工具不使用这里的内容。</p>')
+    for key, text in data["extras"]:
+        parts.append(f'<p>{_e(text)}</p>' + form("card_delete", "删掉", key))
+    if data["remaining"]:
+        parts.append(form("card_add", "加一行", cap=data["max_text"]))
+    return "".join(parts) + "</section>"
