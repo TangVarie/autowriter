@@ -291,7 +291,7 @@ def audit_configured_targets(
                 lambda off, lim: client.table("batches").select("id, params").order("id").range(off, off + lim - 1)
             )
         for b in batches:
-            params = b.get("params") if isinstance(b.get("params"), dict) else {}
+            params = store._as_params(b.get("params"))
             ledger_codes.update(_ledger_tables(params).keys())
             for pend in _pending(params):
                 ledger_codes.add(pend["target"])

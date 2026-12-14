@@ -296,18 +296,27 @@ class Bitable:
             if not isinstance(raw_data, dict):
                 raise FeishuError("list_views", KIND_OTHER, detail="missing views data")
             items = raw_data.get("items")
-            if items is not None and not isinstance(items, list):
-                raise FeishuError("list_views", KIND_OTHER, detail="invalid views items")
+            if not isinstance(items, list):
+                raise FeishuError("list_views", KIND_OTHER, detail="missing or invalid views items")
+            has_more = raw_data.get("has_more")
+            if not isinstance(has_more, bool):
+                raise FeishuError("list_views", KIND_OTHER, detail="missing or invalid views has_more")
             pages += 1
-            for item in items or []:
+            for item in items:
                 if not isinstance(item, dict):
                     raise FeishuError("list_views", KIND_OTHER, detail="invalid view item")
+                raw_name = item.get("view_name")
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raise FeishuError("list_views", KIND_OTHER, detail="missing view_name")
+                raw_type = item.get("view_type")
+                if not isinstance(raw_type, str) or not raw_type.strip():
+                    raise FeishuError("list_views", KIND_OTHER, detail="missing view_type")
                 views.append({
                     "view_id": str(item.get("view_id") or "").strip(),
-                    "view_name": str(item.get("view_name") or ""),
-                    "view_type": str(item.get("view_type") or ""),
+                    "view_name": raw_name,
+                    "view_type": raw_type,
                 })
-            if not raw_data.get("has_more"):
+            if not has_more:
                 return views, pages
             page_token = str(raw_data.get("page_token") or "").strip()
             if not page_token or page_token in seen:
@@ -342,7 +351,8 @@ class Bitable:
         """在单个视图中增量隐藏指定列(保留原有 hidden_fields、筛选、排序及其他属性), 并强制回读核对。
 
         返回本次新增隐藏的 field_id 列表(原本已隐藏的回空列表, 不发 PATCH)。
-        瞬时网络/限流/写冲突重试前重新读取最新 property 再算并集, 绝不重发过期快照。
+        瞬时网络/限流/写冲突重试前重新读取最新 property 再算并集, 绝不重发过期快照;
+        若首次 PATCH 因超时/网络不明失败而在服务端已生效, 重试回读时仍对照首次 PATCH 前基线核对旧隐藏列、筛选及排序。
         PATCH 后回读若发现任一应藏列未藏上、原有隐藏列丢失、或筛选/排序/其他属性变化, 抛 ViewVerifyError。
         """
         vid = str(view_id or "").strip()
@@ -353,15 +363,45 @@ class Bitable:
             return []
         url = self._url(f"views/{urllib.parse.quote(vid, safe='')}")
         with self._view_lock(self.app_token, self.table_id, vid):
+            initial_before: dict | None = None
+            initial_hidden: list[str] = []
+            initial_added: list[str] = []
+            uncertain_patch = False
             for attempt in (0, 1):
                 before = self.view_property(vid)
                 raw_old = before.get("hidden_fields") or []
                 if any(not isinstance(x, str) or not x.strip() for x in raw_old if x is not None):
                     raise ViewVerifyError("invalid_existing_hidden_fields", detail="non-string field_id in hidden_fields")
                 old_hidden = [x.strip() for x in raw_old if isinstance(x, str) and x.strip()]
+                if initial_before is None:
+                    initial_before = before
+                    initial_hidden = list(old_hidden)
                 added = [fid for fid in wanted if fid not in old_hidden]
+                if initial_before is before:
+                    initial_added = list(added)
                 if not added:
+                    if attempt > 0 and initial_before is not None:
+                        now_hidden = set(old_hidden)
+                        expected_hidden = list(dict.fromkeys([*initial_hidden, *wanted]))
+                        missing = [fid for fid in expected_hidden if fid not in now_hidden]
+                        if missing:
+                            raise ViewVerifyError("missing_after_patch",
+                                                  detail=f"{len(missing)} hidden_fields missing after uncertain patch")
+                        if _filter_shape(before.get("filter_info")) != _filter_shape(initial_before.get("filter_info")):
+                            raise ViewVerifyError("filter_changed", detail="view filter_info changed during uncertain patch")
+                        if _other_view_props(before) != _other_view_props(initial_before):
+                            raise ViewVerifyError("property_changed", detail="view sort/property changed during uncertain patch")
+                        return initial_added
                     return []
+                if uncertain_patch and initial_before is not None:
+                    now_hidden = set(old_hidden)
+                    if any(fid not in now_hidden for fid in initial_hidden):
+                        raise ViewVerifyError("missing_after_patch",
+                                              detail="existing hidden_fields lost during uncertain patch")
+                    if _filter_shape(before.get("filter_info")) != _filter_shape(initial_before.get("filter_info")):
+                        raise ViewVerifyError("filter_changed", detail="view filter_info changed during uncertain patch")
+                    if _other_view_props(before) != _other_view_props(initial_before):
+                        raise ViewVerifyError("property_changed", detail="view sort/property changed during uncertain patch")
                 merged = old_hidden + added
                 if any(x not in merged for x in old_hidden):
                     raise ViewVerifyError("lost_hidden_fields", detail="merge would drop existing hidden fields")
@@ -374,21 +414,24 @@ class Bitable:
                     self._call("patch_view", "PATCH", url, payload={"property": prop}, retry=False)
                 except FeishuError as exc:
                     if attempt == 0 and exc.kind in (KIND_BUSY, KIND_NETWORK):
+                        uncertain_patch = bool(exc.in_doubt)
                         time.sleep(RETRY_PAUSE_SEC)
                         continue
                     raise
                 after = self.view_property(vid)
                 now_hidden = {x.strip() for x in (after.get("hidden_fields") or [])
                               if isinstance(x, str) and x.strip()}
-                missing = [fid for fid in merged if fid not in now_hidden]
+                verify_base = initial_before if uncertain_patch and initial_before is not None else before
+                required_hidden = list(dict.fromkeys([*(initial_hidden if uncertain_patch else []), *merged]))
+                missing = [fid for fid in required_hidden if fid not in now_hidden]
                 if missing:
                     raise ViewVerifyError("missing_after_patch",
                                           detail=f"{len(missing)} hidden_fields missing on re-read")
-                if _filter_shape(after.get("filter_info")) != _filter_shape(before.get("filter_info")):
+                if _filter_shape(after.get("filter_info")) != _filter_shape(verify_base.get("filter_info")):
                     raise ViewVerifyError("filter_changed", detail="view filter_info changed during patch")
-                if _other_view_props(after) != _other_view_props(before):
+                if _other_view_props(after) != _other_view_props(verify_base):
                     raise ViewVerifyError("property_changed", detail="view sort/property changed during patch")
-                return added
+                return initial_added if (attempt > 0 and uncertain_patch and initial_added) else added
         raise AssertionError("unreachable")
 
     def create_field(self, name: str, type_code: int) -> None:

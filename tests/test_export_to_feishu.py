@@ -2453,3 +2453,85 @@ def test_read_only_target_audit_is_offline_by_default_sanitized_and_never_mutate
     _no_secrets(cli_out)
     assert "export-target" in cli_mod.__doc__
 
+
+@pytest.mark.parametrize("bad_view_reply", [
+    {"code": 0, "data": {}},
+    {"code": 0, "data": {"items": None, "has_more": False}},
+    {"code": 0, "data": {"items": []}},
+    {"code": 0, "data": {"items": [{"view_id": "vew1", "view_type": "grid"}], "has_more": False}},
+    {"code": 0, "data": {"items": [{"view_id": "vew1", "view_name": "   ", "view_type": "grid"}], "has_more": False}},
+    {"code": 0, "data": {"items": [{"view_id": "vew1", "view_name": "帖子清单", "view_type": ""}], "has_more": False}},
+])
+def test_incomplete_view_list_payloads_refuse_export_instead_of_assuming_no_views(fs, bad_view_reply):
+    """list_views 返回缺 items / items=null / 缺 has_more / 缺 view_name 或 view_type 时必须拒写, 严禁当成无对外视图放行。"""
+    fs.columns = _shared_columns()
+    fs.script["list_views"] = [bad_view_reply]
+    db = _db()
+    out = _export(db, batch_id=BATCH)
+    assert out["ok"] is False and out["status"] == "feishu_error" and out["feishu_step"] == "list_views"
+    assert fs.n("create_field") == 0 and fs.n("batch_create") == 0
+    assert fs.records == [] and _ledger(db) == {} and _pending(db) == []
+
+
+@pytest.mark.parametrize("tamper", ["none", "drop_old_hidden", "drop_filter", "change_sort"])
+def test_uncertain_timed_out_patch_verifies_original_pre_patch_properties_on_retry(fs, tamper):
+    """首次 PATCH 已在服务端生效但响应超时时, 重试重读发现目标列已隐藏仍须核对首次 PATCH 前的旧隐藏列、筛选和排序。"""
+    fs.columns = _shared_columns()
+    fs.views = [{
+        "view_id": "vewBrand",
+        "view_name": "帖子清单",
+        "view_type": "grid",
+        "property": {
+            "hidden_fields": ["fldLegacyHidden"],
+            "filter_info": {"conjunction": "and",
+                            "conditions": [{"field_id": "fld0000", "operator": "is", "value": ["1"], "condition_id": "c1"}]},
+            "sort_info": [{"field_id": "fld0000", "desc": False}],
+        },
+    }]
+    real_send = fs.send
+    timed_out = {"done": False}
+
+    def send_apply_then_timeout(method, url, headers, body, timeout):
+        if method == "PATCH" and "/views/vewBrand" in url and not timed_out["done"]:
+            timed_out["done"] = True
+            real_send(method, url, headers, body, timeout)
+            prop = fs.views[0]["property"]
+            if tamper == "drop_old_hidden":
+                prop["hidden_fields"] = [fid for fid in prop["hidden_fields"] if fid != "fldLegacyHidden"]
+            elif tamper == "drop_filter":
+                prop["filter_info"] = None
+            elif tamper == "change_sort":
+                prop["sort_info"] = [{"field_id": "fld0000", "desc": True}]
+            raise TimeoutError("simulated patch response timeout after apply")
+        return real_send(method, url, headers, body, timeout)
+
+    db = _db()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(feishu, "send", send_apply_then_timeout)
+        out = _export(db, batch_id=BATCH)
+
+    if tamper == "none":
+        assert out["ok"] is True and out["status"] == "exported" and len(fs.records) == 3
+    else:
+        assert out["ok"] is False and out["status"] == "brand_view_verify_failed"
+        assert fs.n("batch_create") == 0 and fs.records == [] and _ledger(db) == {}
+
+
+def test_audit_configured_targets_normalizes_json_string_batch_params():
+    """历史批次的 batches.params 为 JSON 字符串时, audit_configured_targets 仍须准确识别已导出台账和仅历史台账目标。"""
+    db = _db()
+    t1_code = fx._target8(TARGET)
+    orphan_code = "deadbeef"
+    db.rows["batches"][0]["params"] = json.dumps({
+        "source": "deskcore",
+        fx.LEDGER_KEY: {
+            "rows": {t1_code: {VERS[0]: {"record_id": "recFAKE0001", "at": AT, "by": "甲"}}},
+            "pending": [{"target": orphan_code, "token": "tok", "versions": [VERS[1]], "at": AT}],
+        },
+    }, ensure_ascii=False)
+    audited = fx.audit_configured_targets(db, at=AT)
+    by_code = {r["target_code"]: r for r in audited}
+    assert by_code[t1_code]["batch_ledger_covered"] == "已覆盖"
+    assert orphan_code in by_code and by_code[orphan_code]["batch_ledger_covered"] == "已覆盖"
+
+
