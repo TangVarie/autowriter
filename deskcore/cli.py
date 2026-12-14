@@ -456,6 +456,7 @@ def _tv_map(core, sb, args) -> int:
         mark = "← 补录目标" if r.get("ingest_target") else ""
         print(f"  {r['tv_project_id']:16s} → {r['project_id']}  {mark} {r.get('note') or ''}")
     _print_missing_judge(core, sb)
+    _print_comment_judge_scope(core, sb)
     return 0
 
 
@@ -474,6 +475,32 @@ def _print_missing_judge(core, sb) -> None:
     for m in missing:
         print(f"  {m['name']}({m['brand'] or '没填品牌'})  {m['batches']} 批  {m['project_id']}")
     print("  接上: python -m deskcore.cli tv-map add --tv-project <TV项目号> --project <上面的 id>")
+
+
+def _print_comment_judge_scope(core, sb) -> None:
+    """只读清点 score_comments 评论判定的实际状态分布与项目应接入范围(无记录时不额外打字, 不影响既有输出)。"""
+    fn = getattr(core, "comment_judge_scope_report", None)
+    if not callable(fn):
+        return
+    try:
+        rep = fn(sb)
+    except Exception as e:                              # noqa: BLE001 — 清点失败不该影响 tv-map 主输出
+        print(f"\n(没查出评论工具接入范围: {type(e).__name__}: {e})")
+        return
+    if not rep or not rep.get("total_calls"):
+        return
+    by_st = ", ".join(f"{k}={v}" for k, v in sorted((rep.get("by_status") or {}).items()))
+    print(f"\n近 {rep['window_days']} 天 score_comments 调用清点(共 {rep['total_calls']} 次: {by_st}; "
+          f"远端完成判定 {rep['remote_judged_calls']} 次/整组通过 {rep['remote_passed_calls']} 次, "
+          f"纯本地检查(未配置, 不计通过) {rep['local_only_calls']} 次):")
+    for p in rep.get("expected_remote_degraded") or ():
+        print(f"  [预期接入却失效] {p['name']}({p['brand'] or '没填品牌'})  {p['calls']} 次  "
+              f"状态={p['statuses']}  {p['project_id']}")
+    for p in rep.get("unmapped_active") or ():
+        print(f"  [待核实应接入范围·当前纯本地检查] {p['name']}({p['brand'] or '没填品牌'})  "
+              f"{p['calls']} 次  {p['project_id']}")
+    for p in rep.get("expected_local_only") or ():
+        print(f"  [预期纯本地检查] {p['name']}({p['brand'] or '没填品牌'})  {p['calls']} 次  {p['project_id']}")
 
 
 def _tv_resolve(core, sb, args) -> int:

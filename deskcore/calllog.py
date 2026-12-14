@@ -193,6 +193,40 @@ def _rules_block(res: dict) -> dict:
 _COMMENT_NOTES = ("source", "post8")                                            # core 记的词
 _SCORE_NOTES = ("earlier", "no_slot", "existing")                               # core 记的数
 _SCORE_CHECKS = ("brand_over", "repeats", "endings_over", "short_by", "neutral_by")
+COMMENT_UNRESOLVED_STATUS = "unresolved_post"
+COMMENT_STATUS_FALLBACK = "unknown_status"
+
+
+def _valid_word_status(value) -> str:
+    if isinstance(value, str):
+        s = value.strip()
+        if s and _WORD.fullmatch(s):
+            return s
+    return ""
+
+
+def comment_call_status(meta: dict | None) -> str:
+    """score_comments 调用留痕(含旧行)的确定性非空状态: 优先读 meta.comments.judge_status, 其次按 resolved=false /
+    顶层 judge_status / outcome 兜底, 绝不回空串或 None。"""
+    if not isinstance(meta, dict):
+        return COMMENT_STATUS_FALLBACK
+    com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
+    st = _valid_word_status(com.get("judge_status"))
+    if st:
+        return st
+    if com.get("resolved") is False:
+        return COMMENT_UNRESOLVED_STATUS
+    top = _valid_word_status(meta.get("judge_status"))
+    if top:
+        return top
+    outcome = meta.get("outcome")
+    if isinstance(outcome, str) and outcome in ("refused", "failed", "interrupted", "error_result"):
+        return outcome
+    return COMMENT_STATUS_FALLBACK
+
+
+def _is_blank_status(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
 
 
 def _comment_block(tool: str, res: dict, notes: dict) -> dict:
@@ -208,6 +242,17 @@ def _comment_block(tool: str, res: dict, notes: dict) -> dict:
             block[key] = notes[key]
     if res.get("resolved") is False:
         block["need"] = _count(res.get("need"))
+        if tool == "comments_for":
+            return block
+        block["n"] = _int(notes.get("n"))
+        for key in _SCORE_NOTES:
+            if notes.get(key) is not None:
+                block[key] = _int(notes[key])
+        raw_st = res.get("judge_status")
+        block["judge_status"] = COMMENT_UNRESOLVED_STATUS if _is_blank_status(raw_st) else raw_st.strip() if isinstance(raw_st, str) else raw_st
+        scope = notes.get("check_scope") if notes.get("check_scope") is not None else res.get("check_scope")
+        if scope is not None:
+            block["check_scope"] = scope
         return block
     if tool == "comments_for":
         block.update(existing=_count(res.get("existing_comments")), comment_rules=_count(res.get("comment_rules")),
@@ -217,7 +262,18 @@ def _comment_block(tool: str, res: dict, notes: dict) -> dict:
     for key in _SCORE_NOTES:
         if notes.get(key) is not None:
             block[key] = _int(notes[key])
-    block["judge_status"] = res.get("judge_status")
+    raw_st = res.get("judge_status")
+    if _is_blank_status(raw_st):
+        block["judge_status"] = (
+            "error_result" if (res.get("error") or res.get("status") == "error") else COMMENT_STATUS_FALLBACK
+        )
+    else:
+        block["judge_status"] = raw_st.strip() if isinstance(raw_st, str) else raw_st
+    for key in ("check_scope", "nc_reason"):
+        if notes.get(key) is not None:
+            block[key] = notes[key]
+    if notes.get("expected_remote") is True:
+        block["expected_remote"] = True
     if isinstance(res.get("passed"), bool):
         block["passed"] = res["passed"]                                         # 整组过没过
     summary = res.get("summary") if isinstance(res.get("summary"), dict) else {}
@@ -301,6 +357,8 @@ def build(job: dict) -> dict:
             meta["rules"] = _rules_block(res)
         elif tool in COMMENT_TOOLS:
             meta["comments"] = _comment_block(tool, res, notes)
+    elif tool == "score_comments":
+        meta["judge_status"] = outcome
     if notes.get("skill") is not None:
         meta["skill"] = notes["skill"]                  # 入口工具这次报上来的 skill 版本: up_to_date / outdated / unknown
     if isinstance(notes.get("view"), bool):

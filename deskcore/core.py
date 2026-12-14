@@ -4283,6 +4283,27 @@ def _cross_project_shadow_bounded(client, project_id, user_id, drafts, vectors, 
         return {"status": "unavailable", "flags": [], "note": "跨项目检查不可用；入库结果不变"}
 
 
+COMMENT_JUDGE_MODE_KEY = "comment_judge_mode"
+COMMENT_JUDGE_MODES = ("local_only", "remote")
+COMMENT_SCOPE_FULL = "full"
+COMMENT_SCOPE_LOCAL_ONLY = "local_only"
+COMMENT_SCOPE_LOCAL_STYLE_ONLY = "local_style_only"
+JUDGE_UNRESOLVED_POST = "unresolved_post"
+NC_REASON_SERVICE = "service_not_configured"
+NC_REASON_PROJECT_LOCAL_ONLY = "project_local_only"
+NC_REASON_PROJECT_UNMAPPED = "project_not_mapped"
+_VALID_COMMENT_JUDGE_STATUSES = frozenset((*judge_client.STATUSES, JUDGE_UNRESOLVED_POST))
+
+
+def _normalize_comment_judge_status(value, *, default: str = judge_client.JUDGE_ERROR) -> str:
+    """评论判定结局必须是固定的非空 ASCII 状态码: 空值、空串或未定义取值统一兜底为 error, 绝不留空白状态。"""
+    if isinstance(value, str):
+        s = value.strip()
+        if s in _VALID_COMMENT_JUDGE_STATUSES:
+            return s
+    return default
+
+
 def _comment_tool_call(client, project_id: str, path: str, payload: dict, *,
                        started: float | None = None) -> dict:
     """``started``: 调用方已经花掉的时间也算进同一个截止(score_comments 先查帖子再判, codex review on aw#107)。"""
@@ -4290,22 +4311,34 @@ def _comment_tool_call(client, project_id: str, path: str, payload: dict, *,
     budget = judge_client.tool_timeout_sec()
     head = {"project": None, "category": None, "elapsed_ms": 0, "note": COMMENT_TOOL_NOTE}
     if not judge_client.configured():
-        return {**head, "judge_status": judge_client.JUDGE_NOT_CONFIGURED, "detail": "评论判定服务未配置"}
+        return {**head, "judge_status": judge_client.JUDGE_NOT_CONFIGURED,
+                "not_configured_reason": NC_REASON_SERVICE, "detail": "评论判定服务未配置"}
 
     def run():
         ctx = _judge_project_context(client, project_id)
         mapped = {**head, "project": ctx["project"], "category": ctx["category"]}
         if ctx["project"] is None:
-            return {**mapped, "judge_status": ctx["status"], "detail": ctx["detail"], "elapsed_ms": _ms_since(started)}
+            st = _normalize_comment_judge_status(ctx.get("status"), default=judge_client.JUDGE_ERROR)
+            reason = (
+                {"not_configured_reason": NC_REASON_PROJECT_UNMAPPED}
+                if st == judge_client.JUDGE_NOT_CONFIGURED else {}
+            )
+            detail = ctx.get("detail") or "评论判定上下文不可用"
+            return {**mapped, "judge_status": st, **reason, "detail": detail, "elapsed_ms": _ms_since(started)}
         left = budget - (time.monotonic() - started)
         if left <= 0.5:
             return {**mapped, "judge_status": judge_client.JUDGE_TIMEOUT,
                     "elapsed_ms": _ms_since(started), "detail": "项目查询耗尽判定预算，未发送评论判定"}
         request = {**payload, "project": ctx["project"], "category": ctx["category"]}
         res = judge_client.judge_comment_tool(path, request, timeout=left)
-        out = {**mapped, "judge_status": res["judge_status"], "elapsed_ms": _ms_since(started)}
-        if res["judge_status"] != judge_client.JUDGE_OK:
-            return {**out, "detail": res.get("detail"), "http_status": res.get("http_status")}
+        st = _normalize_comment_judge_status(
+            res.get("judge_status") if isinstance(res, dict) else None, default=judge_client.JUDGE_ERROR
+        )
+        out = {**mapped, "judge_status": st, "elapsed_ms": _ms_since(started)}
+        if st != judge_client.JUDGE_OK:
+            detail = (res.get("detail") if isinstance(res, dict) else None) or "远端评论判定未返回有效结果"
+            http_status = res.get("http_status") if isinstance(res, dict) else None
+            return {**out, "detail": detail, "http_status": http_status}
         return {**(res.get("response") or {}), **out}
 
     try:
@@ -4320,7 +4353,7 @@ def _comment_tool_call(client, project_id: str, path: str, payload: dict, *,
                 "elapsed_ms": _ms_since(started), "detail": "评论判定超过总截止，未取得完整结果"}
     except Exception as exc:
         return {**head, "judge_status": judge_client.JUDGE_ERROR, "elapsed_ms": _ms_since(started),
-                "detail": judge_client.mask_secrets(str(exc))[:300]}
+                "detail": judge_client.mask_secrets(str(exc))[:300] or type(exc).__name__}
 
 
 def comment_repair_plan_for(client, project_id: str, post_title: str, post_body: str, text: str, slot: dict, *,
@@ -4480,11 +4513,59 @@ COMMENT_SCORE_NOTE = ("评论检查: 只判不写库。passed=true 且 needs_rev
                       "照 fix、hints 改都不是要加长: 补一件具体的事就够, 不为凑字数加话。"
                       "没过的按这些改一轮再调一次 score_comments, 不要循环。"
                       "needs_review=true 交人工核实, 不能改成伪造的亲历: 那几条在 review_list 里, 跟用户说时逐条照 text 写全文"
-                      "(不缩写、不省略、不用「…」代替), 后面跟上 why 里的疑点。judge_status 不是 ok 就说这次没判成, 不能说通过。")
+                      "(不缩写、不省略、不用「…」代替), 后面跟上 why 里的疑点。judge_status 不是 ok 就说这次没判成, 不能说通过; "
+                      "其中 judge_status=not_configured(check_scope=local_only)表示当前仅做纯本地检查, 未跑远端判定, 未配置绝不算通过。")
 REVIEW_NEXT_STEP = ("review_list 里的几条要交人工核实: 跟用户说的时候每条照 text 原样写全文(不缩写、不省略、不用「…」或「同上」"
                     "代替), 标上 label, 后面跟上 why 里的疑点(why 是空的就说判定拿不准、要人看一眼); 不要为了消掉疑点反复改写, "
                     "具体经历、效果和数字依提供素材, 不编造。")
 _REVIEW_GATE_NAMES = {"speech_act": "主要行为", "names_brand": "点名品牌", "echoes_post": "接住帖子", "detail_level": "细节"}
+
+
+def _comment_judge_mode(project: dict | None) -> str | None:
+    """项目在 default_params 里显式约定的评论判定模式(可选: ``local_only`` 或 ``remote``, 缺省或认不出回 None, 不新增必填项)。"""
+    try:
+        raw = delivery.parse_params((project or {}).get("default_params")).get(COMMENT_JUDGE_MODE_KEY)
+    except Exception:                                   # noqa: BLE001
+        return None
+    if isinstance(raw, str) and raw.strip() in COMMENT_JUDGE_MODES:
+        return raw.strip()
+    return None
+
+
+def _not_configured_comment_detail(reason: str, *, expected_remote: bool = False) -> str:
+    """未配置远端评论判定时给写手的人话说明: 明确标示「当前仅做纯本地检查」且未配置不计为通过, 不带任何运维命令或环境变量名。"""
+    if reason == NC_REASON_PROJECT_LOCAL_ONLY:
+        return ("当前仅做纯本地检查：该项目按预期只跑本地代码写法底线与项目配比检查，未调用远端评论判定服务，"
+                "未配置不计为判定通过。")
+    if reason == NC_REASON_PROJECT_UNMAPPED:
+        if expected_remote:
+            return ("当前仅做纯本地检查：该项目预期接入评论判定服务但尚未完成项目关联，本次只跑了本地代码写法底线与项目配比检查，"
+                    "未调用远端评论判定，不能算判定通过；请告知负责人核对项目关联。")
+        return ("当前仅做纯本地检查：该项目尚未接入评论判定服务，本次只跑了本地代码写法底线与项目配比检查，"
+                "未调用远端评论判定，未配置不计为判定通过。")
+    if expected_remote:
+        return ("当前仅做纯本地检查：该项目预期接入评论判定服务但服务当前未开启，本次只跑了本地代码写法底线与项目配比检查，"
+                "未调用远端评论判定，不能算判定通过；请告知负责人核对服务状态。")
+    return ("当前仅做纯本地检查：评论判定服务当前未开启，本次只跑了本地代码写法底线与项目配比检查，"
+            "未调用远端评论判定，未配置不计为判定通过。")
+
+
+def _local_check_summary(cands: list[dict], style: list[list[str]], checks: dict | None = None, *,
+                         project_mix_checked: bool) -> dict:
+    """纯本地检查覆盖摘要: 如实给出已查条数、是否跑了项目配比、是否发现本地问题, ``counts_as_pass`` 恒为 False(防误当成远端通过)。"""
+    style_flagged = sum(1 for issues in style if issues)
+    short_deficit = int(((checks or {}).get("short") or {}).get("short_by") or 0) if checks else 0
+    neutral_checked = bool(((checks or {}).get("neutral") or {}).get("checked")) if checks else False
+    return {
+        "ran": True,
+        "project_mix_checked": bool(project_mix_checked),
+        "neutral_checked": neutral_checked,
+        "comments": len(cands),
+        "style_flagged": style_flagged,
+        "short_deficit": short_deficit,
+        "has_issues": bool(style_flagged or short_deficit),
+        "counts_as_pass": False,
+    }
 
 
 # ── 评论的写法底线, 所有项目都管(2026-11-03, 见 deskcore/commentstyle.py) ──────────────────────────────
@@ -6017,16 +6098,47 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
         client, user_id=user_id, link=link, project_id=project_id, post_title=post_title, post_body=post_body,
         team_id=team_id))
     if fut is None:
-        return {"judge_status": judge_client.JUDGE_TIMEOUT, "note": COMMENT_SCORE_NOTE,
-                "detail": "评论判定线程占满, 这次没判", **_style_block(cands, style)}
+        calllog.note(check_scope=COMMENT_SCOPE_LOCAL_STYLE_ONLY)
+        return {"judge_status": judge_client.JUDGE_TIMEOUT,
+                "check_scope": COMMENT_SCOPE_LOCAL_STYLE_ONLY,
+                "remote_judged": False,
+                "local_check": _local_check_summary(cands, style, project_mix_checked=False),
+                "note": COMMENT_SCORE_NOTE,
+                "detail": "评论判定线程占满, 当前仅检查单条评论基础写法底线, 这次没判远端评论, 不能算判定通过。",
+                **_style_block(cands, style)}
     try:
         ctx = fut.result(timeout=budget)
     except cf.TimeoutError:
         fut.cancel()
-        return {"judge_status": judge_client.JUDGE_TIMEOUT, "note": COMMENT_SCORE_NOTE,
-                "detail": f"查帖子(链接 / 项目 / 归属)在 {budget:g}s 内没查完, 这次没判", **_style_block(cands, style)}
+        calllog.note(check_scope=COMMENT_SCOPE_LOCAL_STYLE_ONLY)
+        return {"judge_status": judge_client.JUDGE_TIMEOUT,
+                "check_scope": COMMENT_SCOPE_LOCAL_STYLE_ONLY,
+                "remote_judged": False,
+                "local_check": _local_check_summary(cands, style, project_mix_checked=False),
+                "note": COMMENT_SCORE_NOTE,
+                "detail": f"查帖子(链接 / 项目 / 归属)在 {budget:g}s 内没查完, 这次没判",
+                **_style_block(cands, style)}
+    except (PermissionError, ProjectNotFound, CommentInputError):
+        raise
+    except Exception as exc:                            # noqa: BLE001 — 查库故障降级为明确 error 状态 + 本地单条检查
+        logger.warning("score_comments: 查帖子或项目上下文出错 (%s)", type(exc).__name__)
+        calllog.note(check_scope=COMMENT_SCOPE_LOCAL_STYLE_ONLY)
+        return {"judge_status": judge_client.JUDGE_ERROR,
+                "check_scope": COMMENT_SCOPE_LOCAL_STYLE_ONLY,
+                "remote_judged": False,
+                "local_check": _local_check_summary(cands, style, project_mix_checked=False),
+                "note": COMMENT_SCORE_NOTE,
+                "detail": "查询帖子或项目信息时出错, 当前仅检查单条评论基础写法底线, 这次没判远端评论, 不能算判定通过。",
+                **_style_block(cands, style)}
     if ctx["missing"] is not None:
-        return ctx["missing"]
+        calllog.note(check_scope=COMMENT_SCOPE_LOCAL_STYLE_ONLY)
+        return {**ctx["missing"],
+                "judge_status": JUDGE_UNRESOLVED_POST,
+                "check_scope": COMMENT_SCOPE_LOCAL_STYLE_ONLY,
+                "remote_judged": False,
+                "local_check": _local_check_summary(cands, style, project_mix_checked=False),
+                "detail": "未定位到目标帖子或项目, 当前仅检查单条评论基础写法底线, 未执行项目配比与远端评论判定, 不能算判定通过。",
+                **_style_block(cands, style)}
     project, title, body, _note, cfg = ctx["project"], ctx["title"], ctx["body"], ctx["note"], ctx["cfg"]
     calllog.note(source=_post_source(_note), post8=_post8(_note, body), existing=len(ctx["existing"]))
     # 整组那几样(2026-11-09 品牌收尾, 11-10 配比和重复): 拿到项目才知道品牌叫法和配比。只读文字, 不调模型; 判定服务没判成时照样回
@@ -6043,26 +6155,57 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
     extra.update(_delivery_column(cfg, cands))
     hints_extra = [EXISTING_UNREAD_HINT] if ctx["existing_unread"] else []
     payload_comments = _comment_payload(cands)
-    res = _comment_tool_call(client, project["id"], "/judge_thread",
-                             {"post_title": title, "post_body": body[:_POST_BODY_CHARS], "comments": payload_comments,
-                              "kind": kind, "points": None, "max_named": send_max}, started=started)
-    head = {"judge_status": res.get("judge_status"), "project_id": project["id"],
+    judge_mode = _comment_judge_mode(project)
+    expected_remote = judge_mode == "remote"
+    if judge_mode == "local_only":
+        res = {"judge_status": judge_client.JUDGE_NOT_CONFIGURED,
+               "not_configured_reason": NC_REASON_PROJECT_LOCAL_ONLY,
+               "detail": _not_configured_comment_detail(NC_REASON_PROJECT_LOCAL_ONLY, expected_remote=False)}
+    else:
+        res = _comment_tool_call(client, project["id"], "/judge_thread",
+                                 {"post_title": title, "post_body": body[:_POST_BODY_CHARS], "comments": payload_comments,
+                                  "kind": kind, "points": None, "max_named": send_max}, started=started)
+    status = _normalize_comment_judge_status(
+        res.get("judge_status") if isinstance(res, dict) else None, default=judge_client.JUDGE_ERROR
+    )
+    head = {"judge_status": status, "project_id": project["id"],
             "note": COMMENT_SCORE_NOTE}
     if _note is not None and _note.get(TV_VANISHED_FLAG) and not _note.get(TV_BY_TEXT_FLAG):
         # 按正文对上的笔记只拿来查重复, 回包不变(已删那句是说链接的)
         head["tv_note_vanished"] = True
         head["tv_note_vanished_note"] = TV_VANISHED_NOTE
-    if res.get("judge_status") != judge_client.JUDGE_OK:
-        out = {**head, "detail": res.get("detail"), **_style_block(cands, style, checks), **extra}
+    if status != judge_client.JUDGE_OK:
+        style_out = _style_block(cands, style, checks)
+        local_summary = _local_check_summary(cands, style, checks, project_mix_checked=True)
+        detail = res.get("detail") if isinstance(res, dict) else None
+        nc_fields: dict = {}
+        if status == judge_client.JUDGE_NOT_CONFIGURED:
+            reason = (res.get("not_configured_reason") if isinstance(res, dict) else None) or (
+                NC_REASON_SERVICE if not judge_client.configured() else NC_REASON_PROJECT_UNMAPPED
+            )
+            detail = _not_configured_comment_detail(reason, expected_remote=expected_remote)
+            nc_fields["not_configured_reason"] = reason
+            if expected_remote:
+                nc_fields["expected_remote"] = True
+            calllog.note(nc_reason=reason, **({"expected_remote": True} if expected_remote else {}))
+        elif not isinstance(detail, str) or not detail.strip():
+            detail = "远端评论判定未完成, 当前仅返回本地代码写法与配比检查结果, 不能算判定通过。"
+        calllog.note(check_scope=COMMENT_SCOPE_LOCAL_ONLY)
+        out = {**head, "check_scope": COMMENT_SCOPE_LOCAL_ONLY, "remote_judged": False,
+               **nc_fields, "local_check": local_summary, "detail": detail, **style_out, **extra}
         if hints_extra:
             out["thread_hints"] = (out.get("thread_hints") or []) + hints_extra
         return out
     per_comment = res.get("comments") or []
     if len(per_comment) != len(cands):
         # 少回了几条: zip 会悄悄丢掉没回的那几条, 摘要就成了"这几条评论不存在"(codex review on aw#107)
+        style_out = _style_block(cands, style, checks)
+        local_summary = _local_check_summary(cands, style, checks, project_mix_checked=True)
+        calllog.note(check_scope=COMMENT_SCOPE_LOCAL_ONLY)
         out = {**head, "judge_status": judge_client.JUDGE_ERROR,
+               "check_scope": COMMENT_SCOPE_LOCAL_ONLY, "remote_judged": False, "local_check": local_summary,
                "detail": f"判定服务回了 {len(per_comment)} 条单条结果, 送去的是 {len(cands)} 条 —— 版本对不上?"
-                         "这次不算判过", **_style_block(cands, style, checks), **extra}
+                         "这次不算判过", **style_out, **extra}
         if hints_extra:
             out["thread_hints"] = (out.get("thread_hints") or []) + hints_extra
         return out
@@ -6099,7 +6242,8 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
     thread_fix = ([set_line] if set_line else []) + plan_lines
     ends = checks["ends"]
     thread_hints = ([ends["thread_hint"]] if ends["thread_hint"] else []) + hints_extra + _thread_lines(res.get("hints"))
-    out = {**head, "passed": bool(res.get("passed")) and not any(style) and not set_fail,
+    out = {**head, "check_scope": COMMENT_SCOPE_FULL, "remote_judged": True,
+           "passed": bool(res.get("passed")) and not any(style) and not set_fail,
            "needs_review": bool(res.get("needs_review")),
            "summary": {"comments": len(rows), "passed": passed,
                        "needs_review": sum(1 for r in rows if r["needs_review"])},
@@ -14377,6 +14521,99 @@ def projects_missing_judge(client, *, days: int = MISSING_JUDGE_DAYS, now: datet
     return [{"project_id": p["id"], "name": p.get("name") or "", "brand": p.get("brand") or "", "batches": p["batches"]}
             for p in store.projects_written_since(client, since)
             if p["id"] not in mapped and not project_archived(p)]
+
+
+def comment_judge_scope_report(client, *, days: int = MISSING_JUDGE_DAYS, now: datetime | None = None) -> dict:
+    """只读清点近 ``days`` 天 ``score_comments`` 的实际状态分布与各项目预期接入范围:
+      · 每一条留痕行均经 ``calllog.comment_call_status`` 归为确定性非空状态(消除空状态行);
+      · ``not_configured`` 统一归为纯本地检查(``local_only_calls``), **绝不计入通过**(``remote_passed_calls`` 只数 ``ok`` 且 ``passed=true``);
+      · 项目单列三类: ``expected_local_only``(配置为纯本地检查)、``unmapped_active``(在用未关联项目, 待核实应接入范围, 不自动扩大付费接入)、
+        ``expected_remote_degraded``(已关联或显式约定 ``remote`` 却出现未配置 / 远端失效, 单列排查修复)。"""
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat()
+    mapped = {str(m["project_id"]) for m in store.tv_project_map(client) if m.get("project_id")}
+    rows = store.score_comments_metrics_since(client, since)
+    by_status: dict[str, int] = {}
+    per_proj: dict[str, dict[str, int]] = {}
+    remote_judged = 0
+    remote_passed = 0
+    local_only = 0
+    legacy_reclassified = 0
+    for r in rows:
+        meta = r.get("meta") if isinstance(r.get("meta"), dict) else {}
+        com = meta.get("comments") if isinstance(meta.get("comments"), dict) else {}
+        has_explicit_js = bool(
+            calllog._valid_word_status(com.get("judge_status"))
+            or calllog._valid_word_status(meta.get("judge_status"))
+        )
+        if not has_explicit_js:
+            legacy_reclassified += 1
+        st = calllog.comment_call_status(meta)
+        by_status[st] = by_status.get(st, 0) + 1
+        if st == judge_client.JUDGE_OK:
+            remote_judged += 1
+            if com.get("passed") is True:
+                remote_passed += 1
+        elif st == judge_client.JUDGE_NOT_CONFIGURED:
+            local_only += 1
+        pid = r.get("project_id")
+        if isinstance(pid, str) and pid.strip():
+            bucket = per_proj.setdefault(pid.strip(), {})
+            bucket[st] = bucket.get(st, 0) + 1
+
+    proj_rows = {str(p["id"]): p for p in store.projects_by_ids(client, list(per_proj)) if p.get("id")}
+    expected_local_only: list[dict] = []
+    unmapped_active: list[dict] = []
+    expected_remote_degraded: list[dict] = []
+    # 已关联或约定 remote 的项目: 除 ok 及调用方入参未定位/被拒(unresolved_post / refused)外,
+    # 凡出现 timeout / not_configured / unavailable / error / jev_failed / policy_blocked / bad_request /
+    # failed / interrupted / error_result / unknown_status 均属远端判定未正常完成, 必须进 expected_remote_degraded 单列排查。
+    non_degraded_remote_keys = frozenset({
+        judge_client.JUDGE_OK,
+        JUDGE_UNRESOLVED_POST,
+        "refused",
+    })
+    for pid, st_counts in per_proj.items():
+        p = proj_rows.get(pid) or {"id": pid, "name": "", "brand": "", "default_params": "{}"}
+        if project_archived(p):
+            continue
+        mode = _comment_judge_mode(p)
+        total = sum(st_counts.values())
+        entry = {
+            "project_id": pid,
+            "name": p.get("name") or "",
+            "brand": p.get("brand") or "",
+            "calls": total,
+            "statuses": dict(sorted(st_counts.items())),
+            "mapped": pid in mapped,
+            "configured_mode": mode,
+        }
+        if mode == "local_only":
+            expected_local_only.append(entry)
+            continue
+        is_expected_remote = (pid in mapped) or (mode == "remote")
+        if is_expected_remote:
+            if any(k not in non_degraded_remote_keys for k in st_counts):
+                expected_remote_degraded.append(entry)
+        else:
+            unmapped_active.append(entry)
+
+    key_fn = lambda item: (-item["calls"], item["name"], item["project_id"])
+    expected_local_only.sort(key=key_fn)
+    unmapped_active.sort(key=key_fn)
+    expected_remote_degraded.sort(key=key_fn)
+    return {
+        "window_days": days,
+        "total_calls": len(rows),
+        "by_status": dict(sorted(by_status.items())),
+        "remote_judged_calls": remote_judged,
+        "remote_passed_calls": remote_passed,
+        "local_only_calls": local_only,
+        "blank_status_calls": 0,
+        "legacy_reclassified_calls": legacy_reclassified,
+        "expected_local_only": expected_local_only,
+        "unmapped_active": unmapped_active,
+        "expected_remote_degraded": expected_remote_degraded,
+    }
 
 
 # 项目名里只当分隔用的符号: 去掉它们之后「TUGE-D8」「TUGE D8」「TUGE·D8」是一个名字。不用 fingerprint.normalize(复审
