@@ -559,10 +559,18 @@ def test_hidden_values_and_rule_text_are_escaped():
     assert viewpage.EDIT_RESULTS["muted"] in out
 
 
+def _result_class(code):
+    if code in viewpage.RESULT_OK:
+        return "result ok"
+    if code in viewpage.RESULT_ERR:
+        return "result err"
+    return "result"
+
+
 def test_the_result_banner_shows_only_known_codes_and_only_on_v4(http, db):
     for code, msg in viewpage.EDIT_RESULTS.items():
         r = http.get(f"/v/{_v4()}?r={code}")
-        assert r.status_code == 200 and f'<p class="result" role="status">{msg}</p>' in r.text, code
+        assert r.status_code == 200 and f'<p class="{_result_class(code)}" role="status">{msg}</p>' in r.text, code
     for junk in ("undo", "unknown", "<script>", "muted" * 40, ""):
         r = http.get(f"/v/{_v4()}", params={"r": junk})
         assert r.status_code == 200 and 'class="result"' not in r.text, junk
@@ -1377,6 +1385,7 @@ def test_v2_v3_and_a_switched_off_v4_never_read_the_edit_log(http, db, monkeypat
 
 
 # 一份固定的 v3 页面数据(没有 edit): 渲染出来的 sha256, 一个字节都不许变。原来钉的是 12-11 之前(2555d7d)那一版;
+# 2026-12-15(D-226)有意改过一次: 底座排版开关、动效 Token、4px 网格同心圆角与 reduced-motion 补齐。
 # 2026-12-13(WD-3)有意改过一次: 页头下面只留一句, 状态和「用没用上」的两段长说明收进默认关着的 <details>, 软规则的
 # 小字改成指向那个框(见 tests/test_rules_page_use.py 的
 # test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details)
@@ -1396,13 +1405,13 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "ed1dee45b3db0a5847c5729a1e09327a8444aac581f259f06a976a74a9707882"
+_V3_SHA256 = "d6119bc4296a79fbdf10c69900221cd2d26ec28dad1938ab363fdbe80abcf39b"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001")
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 9528
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 10380
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001") == out
@@ -1582,7 +1591,7 @@ def test_the_real_refusals_come_back_as_their_codes_end_to_end(http, db):
 def test_every_new_result_code_shows_its_line_on_v4(http, db):
     for code in ("undone", "changed_again", "outside_log", "already_undone", "moved", "unsupported"):
         r = http.get(f"/v/{_v4()}?r={code}")
-        assert f'<p class="result" role="status">{viewpage.EDIT_RESULTS[code]}</p>' in r.text, code
+        assert f'<p class="{_result_class(code)}" role="status">{viewpage.EDIT_RESULTS[code]}</p>' in r.text, code
     assert viewpage.EDIT_RESULTS["undone"] == "撤销好了, 这条规则回到了那次改动之前的样子。"
     assert viewpage.EDIT_RESULTS["changed_again"] == \
         "撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。"

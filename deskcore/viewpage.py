@@ -495,12 +495,17 @@ def _beijing(value) -> datetime | None:
 _CSS = """
 :root{--bg:#f5f6f8;--card:#fff;--line:#e3e6ec;--text:#1f2329;--sub:#5f6672;--faint:#7a818d;
 --pill-bg:#e1eeff;--pill:#1456c8;--badge-bg:#fde8e6;--badge:#b3261e;--mark:#cf2f27;--tag:#1565c0;
---head-bg:#eef1f6;--cmt-bg:#f3f5f8;--reader:#3370ff;--author:#98a0ad;--btn:#fff;--btn-line:#c9cfd9;--btn-text:#3c4350;--ok:#16713f}
+--head-bg:#eef1f6;--cmt-bg:#f3f5f8;--reader:#3370ff;--author:#98a0ad;--btn:#fff;--btn-line:#c9cfd9;--btn-text:#3c4350;--ok:#16713f;
+--ease-out:cubic-bezier(0,0,.58,1);--ease-strong:cubic-bezier(.22,1,.36,1);--err:#b3261e}
 @media (prefers-color-scheme:dark){:root{--bg:#131519;--card:#1c1f24;--line:#2f343d;--text:#e7e9ec;--sub:#a9b0bb;--faint:#8c94a1;
 --pill-bg:#18305a;--pill:#a3c7ff;--badge-bg:#4a1f1c;--badge:#ffada6;--mark:#ff8a82;--tag:#7db8ff;
---head-bg:#23272e;--cmt-bg:#252930;--reader:#5b8dff;--author:#747c8a;--btn:#262a31;--btn-line:#444b57;--btn-text:#d8dce2;--ok:#62d59b}}
+--head-bg:#23272e;--cmt-bg:#252930;--reader:#5b8dff;--author:#747c8a;--btn:#262a31;--btn-line:#444b57;--btn-text:#d8dce2;--ok:#62d59b;--err:#ff8a82}}
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
+:lang(zh){text-autospace:normal;text-spacing-trim:trim-start}
+button,.sub,.count,.badge,.chip,.say{text-autospace:no-autospace}
+h1,h2,h3{text-wrap:balance}
+p,li{text-wrap:pretty}
 body{margin:0;background:var(--bg);color:var(--text);overflow-wrap:anywhere;
 font:16px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif}
 .wrap{max-width:1200px;margin:0 auto;padding:36px 20px 72px}
@@ -508,7 +513,7 @@ font:16px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB"
 .top{text-align:center;margin-bottom:26px}
 .pill{display:inline-block;max-width:100%;padding:4px 14px;border-radius:999px;background:var(--pill-bg);color:var(--pill);font-size:14px;font-weight:600}
 h1{margin:16px 0 6px;font-size:28px;line-height:1.3}
-.sub{margin:0;color:var(--sub);font-size:14px}
+.sub{margin:0;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
 .sub span{display:inline-block}
 .sub span+span::before{content:"·";margin:0 6px}
 .top .copy{margin-top:16px;padding:6px 16px;font-size:14px}
@@ -523,19 +528,19 @@ h1{margin:16px 0 6px;font-size:28px;line-height:1.3}
 .post,.side{padding:24px 24px 22px}
 .side{border-left:1px solid var(--line)}
 .meta,.side-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
-.badge{display:inline-block;padding:2px 10px;border-radius:6px;background:var(--badge-bg);color:var(--badge);font-size:13px;font-weight:600;line-height:1.7}
+.badge{display:inline-block;padding:2px 10px;border-radius:4px;background:var(--badge-bg);color:var(--badge);font-size:13px;font-weight:600;line-height:1.7;font-variant-numeric:tabular-nums}
 h2{margin:0 0 12px;font-size:19px;line-height:1.5;font-weight:700}
 .mk{color:var(--mark);margin-right:6px}
 .body p{margin:0 0 14px}
 .tags{margin:2px 0 0;color:var(--tag);font-size:15px}
-.count{margin:12px 0 0;color:var(--faint);font-size:13px}
+.count{margin:12px 0 0;color:var(--faint);font-size:13px;font-variant-numeric:tabular-nums}
 .count::before,.side-head span::before,.none::before{content:attr(data-t)}
 .side-head{align-items:center;color:var(--sub);font-size:13px}
 .cmt{margin:0 0 12px;padding:11px 14px;background:var(--cmt-bg);border-left:3px solid var(--reader);border-radius:0 8px 8px 0;font-size:15px}
 .cmt.author{border-left-color:var(--author)}
 .cmt b{margin-right:4px}
 .none{margin:0;color:var(--faint);font-size:14px}
-.copy{display:none;flex:none;align-items:center;-webkit-user-select:none;user-select:none;padding:3px 12px;border:1px solid var(--btn-line);border-radius:6px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:13px;line-height:1.6;white-space:nowrap;cursor:pointer}
+.copy{display:none;flex:none;align-items:center;justify-content:center;-webkit-user-select:none;user-select:none;padding:3px 12px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:13px;line-height:1.6;white-space:nowrap;cursor:pointer;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
 .js .copy{display:inline-flex}
 .copy:hover{border-color:var(--pill);color:var(--pill)}
 .copy.done{border-color:var(--ok);color:var(--ok)}
@@ -549,6 +554,8 @@ h2{margin:0 0 12px;font-size:19px;line-height:1.5;font-weight:700}
 .row{grid-template-columns:minmax(0,1fr)}.post,.side{padding:20px 16px 16px}
 .side{border-left:0;border-top:1px dashed var(--line)}
 .sub span{display:block}.sub span+span::before{content:none}}
+@supports (corner-shape:superellipse(1.25)){.sheet,.msg,.fresh,.copy,.act button,.say,.writer-card textarea,.badge,.chip{corner-shape:superellipse(1.25)}.pill{corner-shape:round}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important}}
 """.strip()
 
 # 封面文案那一行(2026-12-02): 字由 content:attr(data-t) 画(同 .count), 换行照显示
@@ -565,9 +572,11 @@ function old(t){return new Promise(function(ok,no){var a=d.createElement('textar
 a.setAttribute('readonly','');d.body.appendChild(a);a.select();var g=false;try{g=d.execCommand('copy')}catch(e){}
 d.body.removeChild(a);g?ok():no()})}
 function put(t){if(navigator.clipboard&&window.isSecureContext){return navigator.clipboard.writeText(t).catch(function(){return old(t)})}return old(t)}
-function say(b,s,c){b.textContent=s;if(c)b.classList.add('done');clearTimeout(b._t);
-b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.classList.remove('done')},1800)}
+function say(b,s,c){if(c){if(b._w)b.style.minWidth=b._w+'px';b.classList.add('done')}else{b.style.minWidth='';b.classList.remove('done')}
+b.textContent=s;clearTimeout(b._t);
+b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.style.minWidth='';b.classList.remove('done')},1800)}
 d.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
+if(!b._w&&b.offsetWidth)b._w=b.offsetWidth;
 var t=b.getAttribute('data-copy');
 if(t===null){t=[].map.call(d.querySelectorAll('button.copy[data-kind="post"]'),function(x){return x.getAttribute('data-copy')}).join('\\n\\n')}
 put(t).then(function(){say(b,'已复制',1)},function(){say(b,'没复制上, 请手动选中',0)})})})();
@@ -693,13 +702,13 @@ _RULES_CSS = _CSS + """
 .rule .body p{margin:0 0 6px}
 .rule.off .body{color:var(--sub)}
 .marks{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
-.chip{display:inline-block;padding:2px 10px;border-radius:6px;background:var(--head-bg);color:var(--sub);font-size:13px;line-height:1.7}
+.chip{display:inline-block;padding:2px 10px;border-radius:4px;background:var(--head-bg);color:var(--sub);font-size:13px;line-height:1.7;font-variant-numeric:tabular-nums}
 .chip.on{background:var(--pill-bg);color:var(--pill);font-weight:600}
 .said{margin:8px 0 0;padding:9px 14px;background:var(--cmt-bg);border-left:3px solid var(--author);border-radius:0 8px 8px 0;font-size:14px}
 .said b,.kv b{margin-right:8px;font-weight:600}
 .ask{margin:10px 0 4px;color:var(--faint);font-size:13px}
-.say{margin:0;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:6px;font-size:14px;-webkit-user-select:all;user-select:all}
-.use{margin:8px 0 0;color:var(--sub);font-size:14px}
+.say{margin:0;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:8px;font-size:14px;-webkit-user-select:all;user-select:all}
+.use{margin:8px 0 0;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
 .use b{margin-right:8px;font-weight:600;color:var(--text)}
 .kv,.log{margin:0 0 12px;padding:0;list-style:none}
 .kv li{padding:5px 0}
@@ -760,6 +769,11 @@ EDIT_RESULTS = {
     "busy": "这会儿没确认改没改成。刷新页面看看这条现在的样子, 再决定要不要再点。",
     "off": "这个链接现在不能改规则, 只能看。要改, 在写作台的对话里说。",
 }
+# 结果横幅左边框色按语义分三类（D-226）：成功 / 没成功或告警 / 中性（没变、已撤过）；标签与文案不变
+RESULT_OK = frozenset({"card_saved", "muted", "unmuted", "undone"})
+RESULT_ERR = frozenset({"card_stale", "card_invalid", "card_audit", "stale_read", "changed_again",
+                        "outside_log", "moved", "unsupported", "not_found", "forbidden", "bad", "rate",
+                        "busy", "off"})
 EDIT_SUB = ("本项目里你能改的规则可以在这里停用、恢复; 别的照旧在写作台的对话里改", "这个链接能改你的规则, 别转给别人")
 EDIT_MUTE_LABEL = "停用 90 天"
 EDIT_UNMUTE_LABEL = "恢复"
@@ -785,8 +799,10 @@ RECENT_WHAT = {"mute": "停用到 {month} 月 {day} 日", "unmute": "恢复", "r
 RECENT_WHAT_NO_DAY = {"mute": "停用", "remute": "改了停用的日子"}   # 停到哪天读不出来时
 _RULES_EDIT_CSS = """
 .result{margin:0 0 18px;padding:12px 16px;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--pill);border-radius:0 8px 8px 0;font-size:15px}
+.result.err{border-left-color:var(--err)}
+.result.ok{border-left-color:var(--ok)}
 .act{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:10px 0 4px}
-.act button{padding:3px 14px;border:1px solid var(--btn-line);border-radius:6px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer}
+.act button{padding:3px 14px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer;min-height:34px;white-space:nowrap;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
 .act button:hover{border-color:var(--pill);color:var(--pill)}
 .act button:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
 .act span{color:var(--sub);font-size:13px}
@@ -956,7 +972,7 @@ FRESH_ERROR = "这个项目多久没更新：这次没读到，刷新页面再�
 _FRESH_CSS = """
 :root{--warn-bg:#fff3d6;--warn:#7a4f00}
 @media (prefers-color-scheme:dark){:root{--warn-bg:#3d2f0b;--warn:#f2c35a}}
-.fresh{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px;text-align:center}
+.fresh{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px;text-align:center;font-variant-numeric:tabular-nums}
 .fresh .stale{padding:1px 8px;border-radius:6px;background:var(--warn-bg);color:var(--warn);font-weight:600}""".rstrip()
 
 
@@ -1062,7 +1078,10 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     mute_until = (edit or {}).get("mute_until")
     sub = (list(EDIT_SUB) if editing else ["只能看, 不能在这里改"]) \
         + ([f"链接到 {until.month} 月 {until.day} 日前有效"] if until else [])
-    result = EDIT_RESULTS.get(str((edit or {}).get("result") or "")) if editing else None
+    result_code = str((edit or {}).get("result") or "")
+    result = EDIT_RESULTS.get(result_code) if editing else None
+    result_class = ("result ok" if result_code in RESULT_OK else "result err" if result_code in RESULT_ERR
+                    else "result")
     comments = [str(x) for x in page.get("comments") or [] if str(x).strip()]
     base = page.get("baseline") if isinstance(page.get("baseline"), dict) else {}
     chars = int(base.get("chars") or 0)
@@ -1081,7 +1100,7 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
             "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
             + (_fresh_line(fresh) if fresh is not None else "")
-            + (f"<p class=\"result\" role=\"status\">{_e(result)}</p>" if result else "") + use_lead,
+            + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "") + use_lead,
             _rules_block("硬约束", HARD_HINT, hard, days, editing=editing, mute_until=mute_until),
             _rules_block("软规则", SOFT_HINT, soft, days, editing=editing, mute_until=mute_until),
             more]
@@ -1107,11 +1126,11 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
         css += """
         .writer-card details {border-bottom:1px solid #dadfdd;padding:.8rem 0}
         .writer-card summary {cursor:pointer;overflow-wrap:anywhere}
-        .writer-card select {max-width:100%;font:inherit}
+        .writer-card select {max-width:100%;font:inherit;min-height:34px;padding:4px 8px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text)}
         .writer-card p {overflow-wrap:anywhere}
         .writer-card .act {display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0}
         .writer-card textarea {width:100%;box-sizing:border-box;padding:.6rem;font:inherit;
-            border:1px solid #adb9b3;border-radius:6px;resize:vertical}
+            border:1px solid #adb9b3;border-radius:8px;resize:vertical}
         """
     return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
                 css=css + _FRESH_CSS if fresh is not None else css)

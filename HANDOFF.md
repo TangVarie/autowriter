@@ -18,6 +18,13 @@
 - **改稿归档断链防护与模型输出预算收紧**（TangVarie/autowriter#222，`e99b634`）：改稿新指纹入库后若挂接版本行异常，在项目写锁内向所属 batch 记 `revision_gap:{item}`，`tv-sync` 据此跳过把已被替换的旧版指纹误补回库；同时按模型精确钉死 `get_max_output_tokens` 输出预算（`SUP-006`）。
 - **12-09 分层前存量老稿同团队替换放开**（W-76 收口，`docs/deskcore.md` §3.58）：以生产多写手拆分时刻 `2026-12-09T15:43:00Z` 为界，此前入库的本团队存量老稿（含挂在旧写手编号或团队共享 `team_id` 下的记录）允许同团队任意写手通过 `replaces_version_id` 查重 / 替换升版及 `check_rules` 单查；此后新建的稿件继续严格按个人 `items.user_id` 隔离。无迁移、无新增变量、`protocol_version` 不变。
 
+## 12-15 交付页与规定页底座升级（D-226，最新）
+
+- **`deskcore/viewpage.py`**：交付页 `_CSS` 与规定页 `_RULES_CSS` / `_RULES_EDIT_CSS` 统一动效 Token（`--ease-out` / `--ease-strong`）、`scrollbar-gutter:stable`、`:lang(zh)` 中西文自动留白与标点修剪、标题均衡换行 / 段落孤字抑制、等宽数字（`.sub/.count/.badge/.chip/.use/.fresh`）；圆角归入 4px 网格（`.badge/.chip` 6→4，`.copy/.say/.act button/.writer-card textarea` 6→8），追加 `@supports (corner-shape:superellipse(1.25))` 与 `prefers-reduced-motion` 降级；`.writer-card select` 与 `.act button` 补足触屏高度与不折行。
+- **交付页复制按钮**：`_JS` 点击 `button.copy` 前记录原宽并写 `minWidth`，成功态「已复制」不缩宽、失败长文案临时放开、1.8s 恢复原标签时清掉锁宽；服务端输出仍 0 内联 `style`、标签白名单与单段脚本守卫不变。
+- **规定页 v4 结果横幅**：成功类（`card_saved` / `muted` / `unmuted` / `undone`）渲染 `class="result ok"`（`--ok` 左边框），未成功 / 告警类渲染 `class="result err"`（`--err` 左边框），中性类（`noop` / `already_undone`）保持 `class="result"`；`<p>` 标签与文案一字不改；对应更新 `tests/test_rules_page_edit.py` 断言与 v3 页面字节快照哈希（D-226 有意改 CSS）。规定页 v2/v3 仍 0 脚本 / 0 `<svg>` / 0 内联样式，CSP 未动。
+- `deskcore/protocol.md`、`tools.py` 与 `protocol_version`（`00ff79b30fcc`）未改动；0 数据库迁移、0 新依赖、0 新增外部付费请求。其余两仓见 DECISIONS D-226（truth-vault/dashboard F1、linkcheck F3）。
+
 ## 12-15 工作流缺口补齐（D-225）
 
 - **规定页本周方向并轨背景卡**：无在用的「评论区：本周方向」团队规则时，若 `DESKCORE_CONTEXT_CARD=1` 且当前项目有 ready 背景卡且卡内 `direction` 非空，规定页顶栏显示「已随项目背景卡同步（见本页下方背景卡方向）」；复用同一次有截止时间的卡片读，不增加慢查询。
