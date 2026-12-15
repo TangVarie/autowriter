@@ -65,6 +65,21 @@ CLAUDE_MODELS: dict[str, str] = {
     "claude-opus-5-5-thinking":            "Opus 5.5 Thinking（深度推理）",
 }
 
+# Synchronous Messages output, independent of context window. The thinking
+# alias routes to Opus. https://platform.claude.com/docs/en/about-claude/models/overview
+CLAUDE_OUTPUT_LIMITS = {
+    "claude-haiku-5-5": 128_000,
+    "claude-sonnet-5-5": 128_000,
+    "claude-opus-5-5": 128_000,
+    "claude-opus-5-5-thinking": 128_000,
+}
+
+
+def get_max_output_tokens(model: str) -> int:
+    """Only allow a small output budget for unverified relay aliases."""
+    return CLAUDE_OUTPUT_LIMITS.get(model, 8192)
+
+
 # Default model (can be overridden via env var)
 # Sonnet 5.5: 写稿和 backend utility calls(memory merger / calibration / compliance)都用它 ——
 # 官方价 $2/$10, 比 Sonnet 4.6($3/$15)便宜且更强; Opus 5.5 留给面板上手动选。

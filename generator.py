@@ -866,11 +866,9 @@ class ClaudeEngine:
         # proxy, not via the `thinking` API parameter. The flag is kept in the
         # signature only for call-site compatibility.
         # Budget: 2500 tokens per piece covers rich structured schemas (anchors,
-        # body, hashtags, comments_plan, media_brief, self_check). The proxy
-        # doesn't enforce Anthropic's per-model output caps — if a stricter
-        # backend rejects the request, surface the API error; if output is
-        # truncated, stop_reason=="max_tokens" catches it downstream.
-        return {"model": model, "max_tokens": max(2048, count * 2500)}
+        # body, hashtags, comments_plan, media_brief, self_check).
+        budget = min(max(2048, count * 2500), config.get_max_output_tokens(model))
+        return {"model": model, "max_tokens": budget}
 
     @staticmethod
     def _normalize_prior_for_claude(prior_messages) -> list[dict]:

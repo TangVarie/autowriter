@@ -7457,6 +7457,14 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                     replaced_ok[i] = ctx["item_id"]
                 except Exception as exc:                    # noqa: BLE001
                     logger.exception("commit_drafts: 替换旧版失败(index=%d, item=%s)", i, ctx["item_id"])
+                    # 若版本行没落地，同步时无法从 versions 找到它。只在失败路径
+                    # 建立关联，交付文本和原有 best 指针都不改。此处仍持项目写锁。
+                    try:
+                        item = ctx["item_id"]
+                        batch = store.batch_ids_of_items(client, [item])[item]
+                        store.merge_batch_params(client, batch, {f"revision_gap:{item}": minted_ids[i]})
+                    except Exception:
+                        logger.exception("commit_drafts: 改稿指纹关联未保存 (item=%s)", ctx["item_id"])
                     replace_error = replace_error or f"{type(exc).__name__}: {exc}"
             # 改稿重存时要把原来那一整批拼回来(2026-10-30): 新的那一版的话题 / 评论 / 方向并进旧 batch 记的那一份。在锁里做
             # (读-并-写), 不抛
@@ -15810,7 +15818,7 @@ def _promote_snapshot_groups(client, project_id: str, groups: list[dict], *, own
 # 补回的行没有 angle_key(原来那行的坐标跟着删了), 写手记 item 的 user_id。
 # 复审(同日): 定稿版本没有指纹行不一定是进程被杀。改稿的新指纹入了库、挂到旧 item 上那一步失败(commit_drafts 的 replace_error)
 # 时, best 还指着旧版、旧版的行是故意撤掉的, 新的文字在同一个 item 的新版下 —— 再把旧稿的文字补回去, 一篇帖的新旧两版就都在
-# 查重里了。所以同一个 item 别的版本还有指纹行的不补(只数 skipped)。新版连 versions 行都没建成的那种从库里认不出来, 照补;
+# 查重里了。所以同一个 item 别的版本还有指纹行的不补(只数 skipped)。版本行未建成的改稿另核对批次里的指纹关联;
 # 日志也就不猜原因。
 # codex review on #146: (1) 锁外看到的缺口只是"可能缺" —— 改稿正摘着旧版的行时 tv-sync 看了一眼, 等它拿到锁, 那次改稿可能已经
 # 把新版和新指纹写进库(best 没挪)。补哪几版只按【锁里】重读的指纹行、同 item 的版本、item 的定稿版本来定。(2) 点名的那几版按 id
@@ -15839,10 +15847,21 @@ def _replaced_on_item(client, pid: str, vids: dict[str, str | None], gap: list[s
         # 自己那一版没取到(不该有): 照原来的口径, 兄弟版本都算
         return [s["id"] for s in sibs if s["id"] != v and (own is None or s["version_num"] > own)]
 
+    # 未成功挂到 item 的新稿只留下指纹。仅在同一批、同一 item 的
+    # 关联仍指向本项目真实存在的指纹时跳过，旧标记不阻止正常修复。
+    batch_ids = store.batch_ids_of_items(client, items) if items else {}
+    params = store.batch_params(client, list(batch_ids.values())) if batch_ids else {}
+    candidates = {}
+    for v in gap:
+        item = str(vids.get(v))
+        pending = params.get(batch_ids.get(item), {}).get(f"revision_gap:{item}")
+        candidates[v] = newer(v)
+        if isinstance(pending, str) and pending and pending != v:
+            candidates[v].append(pending)
     if have is None:
-        sib_ids = {s for v in gap for s in newer(v)}
+        sib_ids = {s for ids in candidates.values() for s in ids}
         have = store.fingerprinted_version_ids(client, pid, sib_ids) if sib_ids else set()
-    return {v for v in gap if any(s in have for s in newer(v))}
+    return {v for v, ids in candidates.items() if any(s in have for s in ids)}
 
 
 def _heal_fingerprint_gaps(client, best: dict[str, dict[str, str | None]], *, holder: str,

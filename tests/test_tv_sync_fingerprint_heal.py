@@ -348,8 +348,6 @@ def test_dry_run_does_not_report_a_version_whose_item_moved_on(monkeypatch):
     assert not _rows(c, v1)
 
 
-@pytest.mark.xfail(strict=True, reason="已知的洞(review on #146, 本轮不修): 改稿的新指纹入了库、给旧 item 加新版那一行"
-                                       "(add_version_to_item)没建成时, 新版在库里认不出是谁的, 自愈照补旧稿")
 def test_a_revision_whose_new_version_row_failed_is_not_backfilled(monkeypatch):
     c = _client()
     v1 = core.commit_drafts(c, PROJ, [{"title": "秋招等回音", "body": BODY_A}], user_id=ME)["version_ids"][0]
@@ -367,3 +365,8 @@ def test_a_revision_whose_new_version_row_failed_is_not_backfilled(monkeypatch):
                                     for f in c.rows["draft_fingerprints"]), "前提: 旧版的行撤了, 新的文字在库里"
     core.tv_sync(_joinable(c), TV)
     assert not _rows(c, v1), "旧稿的文字不该补回去"
+
+    # 新指纹也遗失时，不能让旧批次上的标记永久阻断自愈。
+    c.rows["draft_fingerprints"] = []
+    core.tv_sync(_joinable(c), TV)
+    assert _rows(c, v1)
