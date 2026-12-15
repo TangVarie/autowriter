@@ -226,7 +226,12 @@ def _spec_covered_by(retire_spec: dict | None, keep_spec: dict | None) -> bool:
         key = "words" if kind == "forbidden_word" else "any"
         r = {_text(x) for x in retire_spec.get(key) or [] if _text(x)}
         k = {_text(x) for x in keep_spec.get(key) or [] if _text(x)}
-        return bool(r) and r <= k
+        if not r or not k:
+            return False
+        # forbidden_word: 禁用词表是合取(全都不许), keeper 禁得更多才覆盖 retire(r ⊆ k)。
+        # required_phrase.any 是析取(命中任一即可): keeper 的选项必须更严(或相同), 即 k ⊆ r,
+        # 否则「甲或乙」替代不了「必须甲」(Codex review P2)。
+        return (r <= k) if kind == "forbidden_word" else (k <= r)
     if kind == "forbidden_regex":
         return str(retire_spec.get("pattern") or "") == str(keep_spec.get("pattern") or "")
     if kind == "max_len":

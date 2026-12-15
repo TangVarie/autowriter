@@ -241,3 +241,12 @@ def test_required_title_vs_forbidden_body_is_not_a_conflict():
             "rule_payload": {"words": ["品牌甲"], "where": ["body", "title"]}}
     out2 = ruleaudit.audit_rules([req, both])
     assert out2["conflict_counts"].get("required_vs_forbidden", 0) == 1
+
+
+def test_required_phrase_disjunction_keeper_must_be_stricter():
+    strong = _r(95, "正文必须写品牌甲", severity="soft", rule_kind="required_phrase",
+                rule_payload={"any": ["品牌甲"], "where": ["body"]})
+    weaker_keeper = _r(96, "正文必须写品牌甲或品牌乙", severity="hard", rule_kind="required_phrase",
+                       rule_payload={"any": ["品牌甲", "品牌乙"], "where": ["body"]})
+    out = ruleaudit.audit_rules([strong, weaker_keeper])
+    assert out["retire_candidates"] == [], "「甲或乙」比「必须甲」弱, 不能替代归档"
