@@ -29,8 +29,11 @@ def test_duplicate_cluster_keeps_hard_higher_use_and_lists_retire_ids():
     assert len(clusters) == 1
     c = clusters[0]
     assert c["keep"] == hard["id"], "硬约束优先"
-    assert set(c["retire"]) == {soft["id"], dup_other["id"]}
-    assert set(out["retire_candidates"]) == {soft["id"], dup_other["id"]}
+    # 仅空白/大小写一致的原文才算完全覆盖; 标点不同且无编译约束时只聚类、不推荐归档
+    assert set(c["retire"]) == {soft["id"]}
+    assert dup_other["id"] not in set(c["retire"])
+    assert set(c.get("keep_ids") or [c["keep"]]) == {hard["id"], dup_other["id"]}
+    assert set(out["retire_candidates"]) == {soft["id"]}
     assert out["slimming_recommended"] is False
 
 
@@ -383,3 +386,16 @@ def test_free_text_duplicates_with_identical_compiled_constraints_can_retire():
     out = ruleaudit.audit_rules([a, b], {a["id"]: same, b["id"]: same})
     assert len(out["duplicate_clusters"]) == 1
     assert out["retire_candidates"] == [a["id"]]
+
+
+def test_free_text_punctuation_amounts_not_interchangeable_without_compiled():
+    shared = ("正文写清真实使用体验和产品细节，保持自然口吻，不编造体验，不写绝对化承诺，"
+              "先交代使用场景，再写具体感受和变化，避免空泛形容，不要照搬资料，也不要堆砌卖点，"
+              "段落之间自然衔接，句子长短错落，重点信息说清楚，结尾不要生硬促销，全文保持真实可信，")
+    a = _r(150, shared + "产品价格不得超过1.5万元", severity="soft")
+    b = _r(151, shared + "产品价格不得超过15万元", severity="hard")
+    out = ruleaudit.audit_rules([a, b])
+    assert len(out["duplicate_clusters"]) == 1
+    cluster = out["duplicate_clusters"][0]
+    assert out["retire_candidates"] == [], "1.5万与15万标点不同, 没有编译约束一致证明时不能推荐归档"
+    assert set(cluster.get("keep_ids") or [cluster["keep"]]) == {a["id"], b["id"]}

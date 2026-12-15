@@ -310,8 +310,8 @@ def _spec_covered_by(retire_spec: dict | None, keep_spec: dict | None) -> bool:
 
 
 def _free_text_key(rule: dict) -> str:
-    """自由文本规则比较键: 忽略空白与标点, 保留字词顺序。"""
-    return re.sub(r"[\W_]+", "", str(rule.get("content") or "").casefold())
+    """自由文本规则比较键: 只归一空白与大小写, 标点/数字必须原样保留(1.5万与15万不是同一条)。"""
+    return _text(rule.get("content"))
 
 
 def _compiled_constraint_signature(rule: dict, compiled: dict | None):
