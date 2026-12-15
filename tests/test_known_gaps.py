@@ -1,19 +1,6 @@
-"""§7.1 里【当前会红】的两条(审计 SUP-024)。
-
-这两条不是"顺手发现的新 bug", 而是审计报告里已经立案、但**不在第 4 批
-八条范围内**的两项。§7.1 的测试计划点名要它们, 所以照写 —— 但用
-``xfail(strict=True)`` 标记, 理由是:
-
-  · 直接让 CI 红 = 把两条计划外的修复硬塞进本批, 而它们各自都不是一行改动;
-  · 悄悄不写 = 测试计划里最有价值的两条被静默跳过, 下次没人记得。
-
-``strict=True`` 是关键: 一旦有人把它修好, xfail 会变成 **XPASS 失败**, 逼着
-下一个人把标记摘掉、变成真正的回归。这样它既不挡路, 也不会烂在这儿。
-"""
+"""审计 SUP-006 / COR-014 的回归测试，覆盖输出预算和长短稿查重。"""
 
 from __future__ import annotations
-
-import pytest
 
 import config
 import generator
@@ -21,23 +8,11 @@ from deskcore import fingerprint as fp
 
 
 # ══════════════════════════════════════════════════════════════════════
-# SUP-006 · max_tokens 没有按 model 上限 clamp
+# SUP-006 · 按模型限制 max_tokens
 # ══════════════════════════════════════════════════════════════════════
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="SUP-006 未修(不在第 4 批八条范围内, 单独立项): "
-           "max_tokens = max(2048, count*2500) 是**纯算术**, 从不查模型的输出 "
-           "上限 —— config 里只有 MODEL_CONTEXT_WINDOWS(那是**输入**窗口), "
-           "没有任何一张表记录 per-model 的 max output。所以本条断言的是那个 "
-           "缺失的前提: 先有查表能力, clamp 才谈得上。",
-)
 def test_sup006_needs_a_per_model_output_cap():
-    # ⚠️ 第一版把这条写成"断言 max_tokens ≤ 128000", 结果它 **XPASS** 了 ——
-    # count=50 算出来是 125,000, 恰好在 128K 以下。也就是说那个阈值根本没在
-    # 验 SUP-006, 只是碰巧成立。真正缺的东西是【按模型查输出上限】这件事本身:
-    # 换个上限更低的模型(项目的 CLAUDE_MODELS 里就有 haiku), 同样的 count
-    # 依旧会超, 而代码里没有任何地方能看出这一点。
+    assert set(config.CLAUDE_MODELS) <= config.CLAUDE_OUTPUT_LIMITS.keys()
     lookup = getattr(config, "get_max_output_tokens", None)
     assert callable(lookup), "config 没有 per-model 输出上限查表, 无从 clamp"
 
@@ -48,11 +23,15 @@ def test_sup006_needs_a_per_model_output_cap():
         assert params["max_tokens"] <= lookup(model), (model, params)
 
 
-def test_sup006_small_count_is_sane_today():
-    """把**现状**钉住: 常规批量(count≤8)下的预算没有回归空间。
+def test_sup006_relay_caps_are_applied_even_for_large_batches(monkeypatch):
+    engine = generator.ClaudeEngine.__new__(generator.ClaudeEngine)
+    monkeypatch.setitem(config.CLAUDE_OUTPUT_LIMITS, "small", 4096)
+    assert engine._make_params("small", count=50)["max_tokens"] == 4096
+    assert engine._make_params("unknown", count=50)["max_tokens"] == 8192
 
-    上面那条是"还没修", 这条是"别在修它的时候把正常路径改坏"。
-    """
+
+def test_sup006_small_count_is_sane_today():
+    """常规批量（count≤8）保留原预算。"""
     engine = generator.ClaudeEngine.__new__(generator.ClaudeEngine)
     for count in (1, 3, 8):
         params = generator.ClaudeEngine._make_params(
