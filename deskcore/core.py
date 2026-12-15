@@ -4005,6 +4005,7 @@ def _record_commit_metrics(client, project_id: str, user_id, drafts: list[dict],
     try:
         counters = {"drafts": len(drafts), "written": int(out.get("written") or 0),
                     "rejected": len(out.get("rejected") or []),
+                    "replaced": len(out.get("replaced") or []),
                     "judge_skipped": len(j.get("skipped") or []),
                     # 角度销账(W-31): 没带 key / 带了台账里没有的 key / 带了已经销给别的稿子的 key
                     "unattributed": int(out.get("unattributed") or 0),
@@ -4038,6 +4039,9 @@ def _record_commit_metrics(client, project_id: str, user_id, drafts: list[dict],
                       for r in (j.get("results") or [])],
             "judge_skipped": [{"index": s.get("index"), "reason": s.get("reason")}
                               for s in (j.get("skipped") or [])],
+            # D-232 W6(Codex P2): 这次带 replaces_version_id 改过重存的版本 id —— 当期首轮质量统计要剔掉它们的评分
+            "revised_version_ids": [str(r.get("version_id") or "") for r in (out.get("replaced") or [])
+                                    if isinstance(r, dict) and r.get("version_id")],
             "project_isolation": out.get("project_isolation") or {},
             # commit 段按步拆开的毫秒数(W-21, COMMIT_PARTS 的顺序), 加起来 = phase_ms.commit。不放 phase_ms: 那里各段加起来 = total
             "commit_parts_ms": {k: int(commit_parts[k]) for k in COMMIT_PARTS if k in (commit_parts or {})},

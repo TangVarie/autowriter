@@ -321,10 +321,19 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         rejected = _int_or_none(counters.get("rejected")) or 0
         dedup_submitted += written + rejected
         dedup_passed += written
-        for j in (c.get("meta") or {}).get("judge") or []:
+        meta = c.get("meta") or {}
+        revised_known = "revised_version_ids" in meta
+        revised_ids = {str(x) for x in (meta.get("revised_version_ids") or []) if x} if revised_known else set()
+        # Codex review P2: 带 replaces_version_id 的改稿版本也会进判定; 首轮质量率要剔掉它们的评分。
+        # 老指标行没有 revised_version_ids、只有 revised_item_ids: 分不清哪几篇是改稿, 整行不计(宁少不误)。
+        skip_old_revisions = (not revised_known) and bool(meta.get("revised_item_ids"))
+        for j in meta.get("judge") or []:
             if not isinstance(j, dict) or j.get("status") != "ok":
                 continue
             if j.get("score") is None and j.get("passed") is None:
+                continue
+            vid = str(j.get("version_id") or "")
+            if skip_old_revisions or (vid and vid in revised_ids):
                 continue
             judge_scored += 1
             if j.get("passed") is True:

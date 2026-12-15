@@ -29,6 +29,7 @@ import re
 from datetime import datetime, timezone
 
 import db
+import validator
 
 from . import rulecheck, rulecompile
 
@@ -123,44 +124,17 @@ def _payload(rule: dict) -> dict:
 
 
 def _spec(rule: dict) -> dict | None:
-    """规范化后的可执行检查(同 rulecheck.spec_of); 坏的不算, 回 None。"""
-    try:
-        spec = rulecheck.spec_of(rule)
-    except Exception:                                   # noqa: BLE001
-        spec = None
-    if spec is not None:
-        return spec
+    """规范化后的可执行检查(同 rulecheck.spec_of); 坏的不算, 回 None。
+
+    Codex review P1: 只走 rulecheck.spec_of 的安全校验(assert_regex_is_safe + 量词形状那道), 不再用原始
+    rule_payload 兜底重建 —— 那样会把写手存进来但被正常检查拒绝的不安全正则(如 (a+)+$)带进体检。"""
     kind = str(rule.get("rule_kind") or "").strip()
-    raw = _payload(rule)
-    if kind not in rulecheck.CHECK_KINDS or not isinstance(raw, dict):
+    if kind not in rulecheck.CHECK_KINDS:
         return None
-    out = {"kind": kind}
-    if kind == "forbidden_word":
-        words = [str(w).strip() for w in raw.get("words") or [] if str(w).strip()]
-        if not words:
-            return None
-        out.update(words=words, where=raw.get("where") or ["title", "body"])
-    elif kind == "required_phrase":
-        terms = [str(w).strip() for w in raw.get("any") or [] if str(w).strip()]
-        if not terms:
-            return None
-        out.update(any=terms, where=raw.get("where") or ["title", "body"])
-    elif kind == "forbidden_regex":
-        pat = raw.get("pattern")
-        if not isinstance(pat, str) or not pat:
-            return None
-        out.update(pattern=pat, where=raw.get("where") or ["title", "body"])
-    elif kind == "max_len":
-        where = raw.get("where") or "body"
-        if where not in ("title", "body"):
-            return None
-        out["where"] = where
-        for k in ("max", "min"):
-            if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool):
-                out[k] = raw[k]
-        if "max" not in out and "min" not in out:
-            return None
-    return out
+    try:
+        return rulecheck.spec_of(rule)
+    except Exception:                                   # noqa: BLE001
+        return None
 
 
 def is_active_rule(rule: dict) -> bool:
@@ -237,6 +211,33 @@ def _specs_cluster_compatible(spec_a: dict | None, spec_b: dict | None) -> bool:
     if spec_a.get("kind") != spec_b.get("kind"):
         return False
     return _spec_where(spec_a) == _spec_where(spec_b)
+
+
+def _spec_covered_by(retire_spec: dict | None, keep_spec: dict | None) -> bool:
+    """Codex review P2: 建议归档的规则约束必须被保留规则完全覆盖, 不能丢掉唯一词项 / 不同字数限制。"""
+    if retire_spec is None and keep_spec is None:
+        return True
+    if retire_spec is None or keep_spec is None:
+        return False
+    kind = retire_spec.get("kind")
+    if kind != keep_spec.get("kind") or _spec_where(retire_spec) != _spec_where(keep_spec):
+        return False
+    if kind in ("forbidden_word", "required_phrase"):
+        key = "words" if kind == "forbidden_word" else "any"
+        r = {_text(x) for x in retire_spec.get(key) or [] if _text(x)}
+        k = {_text(x) for x in keep_spec.get(key) or [] if _text(x)}
+        return bool(r) and r <= k
+    if kind == "forbidden_regex":
+        return str(retire_spec.get("pattern") or "") == str(keep_spec.get("pattern") or "")
+    if kind == "max_len":
+        rmax, kmax = retire_spec.get("max"), keep_spec.get("max")
+        rmin, kmin = retire_spec.get("min"), keep_spec.get("min")
+        if rmax is not None and (kmax is None or kmax > rmax):
+            return False
+        if rmin is not None and (kmin is None or kmin < rmin):
+            return False
+        return True
+    return False
 
 
 def _term_overlap(spec_a: dict | None, spec_b: dict | None) -> float:
@@ -352,17 +353,18 @@ def _phrase_hits_forbidden(terms: list[str], spec: dict | None) -> list[str]:
     elif kind == "forbidden_regex":
         pat = spec.get("pattern")
         if isinstance(pat, str) and pat:
-            try:
-                rx = re.compile(pat, re.IGNORECASE)
-            except re.error:
-                rx = None
-            if rx is not None:
-                for term in terms:
-                    try:
-                        if rx.search(str(term)):
-                            hits.append(f"「{term}」被禁用正则 /{pat}/ 命中")
-                    except Exception:                   # noqa: BLE001
-                        pass
+            # Codex review P1: 正则执行走 validator.search_user_regex 的限时引擎(共用一份 RegexBudget),
+            # 超时 / 编译不了就这一次不算命中, 绝不在体检里跑无界 Python re.search。
+            budget = validator.RegexBudget()
+            for term in terms:
+                try:
+                    if validator.search_user_regex(pat, str(term), budget):
+                        hits.append(f"「{term}」被禁用正则 /{pat}/ 命中")
+                except (validator.RegexTimeout, re.error):
+                    if budget.timed_out:
+                        break
+                except Exception:                       # noqa: BLE001
+                    pass
     return hits
 
 
@@ -432,21 +434,32 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
             sev = 1 if str(active[i].get("severity") or "soft").lower() == "hard" else 0
             has_spec = 1 if specs[i] is not None else 0
             return (sev, has_spec, _use_count(active[i]), _ts_key(active[i]), ids[i])
-        keep_i = max(members, key=_pref)
+        ordered = sorted(members, key=_pref, reverse=True)
+        # Codex review P2: 一条规则只有在其全部约束都被某条保留规则覆盖时才能建议归档(硬约束较小的禁词表
+        # 不能替代软规则更大的禁词表); 覆盖不了的并列保留, 谁都不建议归档。
+        keep_list: list[int] = []
+        for i in ordered:
+            if not any(_spec_covered_by(specs[i], specs[k]) for k in keep_list):
+                keep_list.append(i)
+        keep_i = keep_list[0]
         keep_id = ids[keep_i]
-        retire = [ids[i] for i in sorted(members) if i != keep_i]
+        retire = [ids[i] for i in sorted(members)
+                  if i not in keep_list and any(_spec_covered_by(specs[i], specs[k]) for k in keep_list)]
         retire_candidates.extend(retire)
         reasons: list[str] = []
         for a in sorted(members):
             for b in sorted(members):
                 if a < b and (a, b) in pair_reason:
                     reasons.extend(pair_reason[(a, b)])
-        duplicate_clusters.append({
+        cluster = {
             "keep": keep_id,
             "retire": retire,
             "members": [ids[i] for i in sorted(members)],
             "reasons": sorted(set(reasons)),
-        })
+        }
+        if len(keep_list) > 1:
+            cluster["keep_ids"] = [ids[i] for i in keep_list]
+        duplicate_clusters.append(cluster)
     duplicate_clusters.sort(key=lambda c: (str(c["keep"]), c["retire"]))
 
     # ── 2. 四类规则冲突 ────────────────────────────────────────────────

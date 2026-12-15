@@ -195,3 +195,27 @@ def test_duplicate_retirement_requires_compatible_checked_parts_and_applicabilit
               rule_payload={"words": ["绝对化承诺"], "where": ["title"]})
     out2 = ruleaudit.audit_rules([app_a, same])
     assert len(out2["duplicate_clusters"]) == 1 and len(out2["retire_candidates"]) == 1
+
+
+def test_duplicate_keeper_must_cover_unique_constraints():
+    hard = _r(60, "正文不许写保证", severity="hard", rule_kind="forbidden_word",
+              rule_payload={"words": ["保证"], "where": ["body"]})
+    soft = _r(61, "正文不许写保证和包治", severity="soft", rule_kind="forbidden_word",
+              rule_payload={"words": ["保证", "包治"], "where": ["body"]})
+    out = ruleaudit.audit_rules([hard, soft])
+    assert out["retire_candidates"] == [], "软规则多了「包治」唯一约束, 不能被只禁「保证」的硬规则替代归档"
+    assert len(out["duplicate_clusters"]) == 1
+    assert set(out["duplicate_clusters"][0].get("keep_ids") or [out["duplicate_clusters"][0]["keep"]]) == \
+        {hard["id"], soft["id"]}
+
+
+def test_unsafe_regex_is_not_executed_by_audit():
+    import time
+    bad = _r(70, "不许写绝对化承诺", rule_kind="forbidden_regex",
+             rule_payload={"pattern": "(a+)+$", "where": ["body"]})
+    req = _r(71, "正文必须写保证", rule_kind="required_phrase",
+             rule_payload={"any": ["保证" + "a" * 200], "where": ["body"]})
+    t0 = time.monotonic()
+    out = ruleaudit.audit_rules([bad, req])
+    assert time.monotonic() - t0 < 1.0, "不安全正则在体检里不能被执行"
+    assert out["conflict_counts"].get("required_vs_forbidden", 0) == 0, "被正常检查拒绝的正则不再拿来判冲突"

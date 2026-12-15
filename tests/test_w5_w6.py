@@ -287,3 +287,25 @@ def test_retention_uses_stored_chars_not_truncated_sentence_previews():
     r = flywheel_outcomes._retention_ratio(row)
     assert r == round(350 / 600, 4)
     assert (1.0 - r) >= flywheel_outcomes.HEAVY_REWRITE_AT
+
+
+def test_first_pass_judge_rate_excludes_revisions():
+    c = FakeClient(rows={
+        "batches": [], "items": [], "versions": [], "tv_note_links": [], "tv_edit_diffs": [], "truth_vault.notes": [],
+        "memories": [],
+        "batch_metrics": [
+            {"id": "new", "project_id": P1, "created_at": _iso_days_ago(1),
+             "counters": {"written": 2, "rejected": 0},
+             "meta": {"mode": "deskcore_commit", "batch_id": "b-new",
+                      "revised_version_ids": ["v-rev"],
+                      "judge": [{"version_id": "v-orig", "status": "ok", "passed": False, "score": 75},
+                                {"version_id": "v-rev", "status": "ok", "passed": True, "score": 100}]}},
+            {"id": "old", "project_id": P1, "created_at": _iso_days_ago(2),
+             "counters": {"written": 1, "rejected": 0},
+             "meta": {"mode": "deskcore_commit", "batch_id": "b-old", "revised_item_ids": ["i-old"],
+                      "judge": [{"version_id": "v-old", "status": "ok", "passed": True, "score": 100}]}},
+        ],
+    })
+    out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
+    gj = out["current"]["general_judge"]
+    assert gj == {"scored": 1, "passed": 0, "rate": 0.0}, "改稿版本的成功评分不能混进首轮通用评分通过率; 老行分不清改稿则整行不计"
