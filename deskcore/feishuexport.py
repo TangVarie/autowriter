@@ -1384,16 +1384,63 @@ def _audit_keys(env=None) -> dict:
             "errors": errors}
 
 
-def export_audit(client, *, env=None) -> dict:
+def _batch_activity(client, project_ids: list[str]) -> dict[str, dict]:
+    """只读批量取每个项目的成稿批次数与最近一批日期（UTC YYYY-MM-DD；不读 params/标题）。
+
+    只选 project_id, created_at；按 <=100 个 id 分批、分页。假件未种子化 batches 表时自然得到空结果。"""
+    ids = sorted({str(pid) for pid in (project_ids or ()) if pid})
+    stats: dict[str, dict] = {}
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        try:
+            rows = store._paged(lambda off, lim, chunk=chunk: (
+                client.table("batches").select("project_id, created_at")
+                      .in_("project_id", list(chunk))
+                      .order("id").range(off, off + lim - 1)))
+        except Exception:                               # noqa: BLE001 — 巡检查询失败按 0 批处理，不拖垮整份报告
+            logger.warning("export_audit: batches lookup failed")
+            continue
+        for row in rows:
+            pid = str(row.get("project_id") or "")
+            if not pid:
+                continue
+            slot = stats.setdefault(pid, {"batch_count": 0, "last_batch_date": None})
+            slot["batch_count"] += 1
+            created = str(row.get("created_at") or "")[:10]
+            if created and (slot["last_batch_date"] is None or created > slot["last_batch_date"]):
+                slot["last_batch_date"] = created
+    return stats
+
+
+def _triage_hint(batch_count: int, last_date: str | None, today) -> str:
+    """未配导出目标的活跃项目 → 只读分诊建议（0 批 / 超 30 天未写 / 近期在写）。"""
+    if batch_count == 0:
+        return "0 批成稿 → 候选归档"
+    if last_date:
+        try:
+            days = (today - datetime.strptime(last_date, "%Y-%m-%d").date()).days
+        except ValueError:
+            days = None
+        if days is not None and days > 30:
+            return f"{batch_count} 批 / 最近 {last_date}（超 30 天未写）→ 核实停投归档"
+        return f"{batch_count} 批 / 最近 {last_date}（近期在写）→ 优先核实补绑"
+    return f"{batch_count} 批（近期在写）→ 优先核实补绑"
+
+
+def export_audit(client, *, env=None, today=None) -> dict:
     """只读巡检（0 写 / 0 额外付费请求）：
     ① tv_project_map 中所有活跃绑定项目 vs projects.default_params.feishu_export，按项目代号列出已配 / 未配；
-    ② 当前 DESKCORE_KEYS 的短指纹 → name | team_rule_admin，标出空名 / 疑似占位 / 跨钥匙重名。
+    ② 当前 DESKCORE_KEYS 的短指纹 → name | team_rule_admin，标出空名 / 疑似占位 / 跨钥匙重名；
+    ③ 只读成稿活跃度（batch_count + last_batch_date，不含标题/人名）与未配项目的 triage_hint；
+    ④ by_code 跨期汇总消除同代号多 phase 的归类歧义。
     表标识只回前 4 位打码；原始 key 字符串绝不出现在返回值里。"""
     env = os.environ if env is None else env
+    today = today or datetime.now(timezone.utc).date()
     rows = store.tv_project_map(client)
     rows = [r for r in rows if str(r.get("project_id") or "").strip()]
     pids = sorted({str(r["project_id"]) for r in rows})
     by_id = {str(p.get("id")): p for p in store.projects_by_ids(client, pids)}
+    activity = _batch_activity(client, list(by_id))
     projects = []
     missing_codes: list[str] = []
     skipped_archived = 0
@@ -1415,12 +1462,17 @@ def export_audit(client, *, env=None) -> dict:
         configured = target is not None
         if not configured and code and code not in missing_codes:
             missing_codes.append(code)
+        act = activity.get(pid) or {"batch_count": 0, "last_batch_date": None}
         item = {"tv_project_id": tv_id, "project_code": code, "project_id": pid,
+                "project_id_short": pid[:8],
+                "ingest_target": bool(r.get("ingest_target")),
                 "project_name": str(proj.get("name") or ""), "export_configured": configured,
                 "config_broken": broken, "target_code": _target8(target) if target else None,
                 "app_token_masked": _mask4(target["app_token"]) if target else None,
                 "table_id_masked": _mask4(target["table_id"]) if target else None,
-                "content_column": target["content_column"] if target else None}
+                "content_column": target["content_column"] if target else None,
+                "batch_count": act["batch_count"], "last_batch_date": act["last_batch_date"],
+                "triage_hint": "" if configured else _triage_hint(act["batch_count"], act["last_batch_date"], today)}
         projects.append(item)
     by_tv: dict[str, dict] = {}
     for p in projects:
@@ -1428,13 +1480,30 @@ def export_audit(client, *, env=None) -> dict:
                                                      "configured": 0})
         slot["total"] += 1
         slot["configured"] += 1 if p["export_configured"] else 0
+    by_code: dict[str, dict] = {}
+    for tv_id, slot in sorted(by_tv.items()):
+        code = slot["code"]
+        if not code:
+            continue
+        bucket = by_code.setdefault(code, {"code": code, "total": 0, "configured": 0, "phases": []})
+        bucket["total"] += slot["total"]
+        bucket["configured"] += slot["configured"]
+        bucket["phases"].append({"tv_project_id": tv_id, "total": slot["total"],
+                                 "configured": slot["configured"]})
+    for bucket in by_code.values():
+        if bucket["configured"] == 0:
+            bucket["state"] = "未配"
+        elif bucket["configured"] < bucket["total"]:
+            bucket["state"] = "部分已配"
+        else:
+            bucket["state"] = "已配"
     missing_codes = sorted({slot["code"] for slot in by_tv.values()
                             if slot["code"] and slot["configured"] == 0})
     partial_codes = sorted({slot["code"] for slot in by_tv.values()
                             if slot["code"] and 0 < slot["configured"] < slot["total"]})
     keys = _audit_keys(env)
     return {"projects": projects, "missing_export_codes": missing_codes,
-            "partial_export_codes": partial_codes, "by_tv": by_tv,
+            "partial_export_codes": partial_codes, "by_tv": by_tv, "by_code": by_code,
             "skipped_archived": skipped_archived, "keys": keys}
 
 
@@ -1451,7 +1520,11 @@ def format_export_audit(result: dict) -> str:
                     f"table_id={p['table_id_masked']} 正文列={p['content_column']}")
         elif p.get("config_broken"):
             tail = " （配置解析失败）"
-        lines.append(f"- {p['tv_project_id']}（代号 {p['project_code'] or '-'}） {status}{tail}")
+        short = p.get("project_id_short") or str(p.get("project_id") or "")[:8]
+        act = f" 批次={p.get('batch_count', 0)} 最近={p.get('last_batch_date') or '-'}"
+        hint = f" | {p.get('triage_hint')}" if p.get("triage_hint") else ""
+        lines.append(f"- {p['tv_project_id']}（代号 {p['project_code'] or '-'} / pid {short}） "
+                     f"{status}{tail}{act if not p['export_configured'] else ''}{hint}")
     by_tv = result.get("by_tv") or {}
     if by_tv:
         lines.append("")
@@ -1464,6 +1537,15 @@ def format_export_audit(result: dict) -> str:
             else:
                 st = "[部分已配]"
             lines.append(f"- {slot['code'] or tv_id}（{tv_id}） {st} {slot['configured']}/{slot['total']}")
+    by_code = result.get("by_code") or {}
+    if by_code:
+        lines.append("")
+        lines.append("按短代号跨期汇总（合并 phase；消除同代号多期歧义）：")
+        for code, bucket in sorted(by_code.items()):
+            phases = "、".join(
+                f"{ph['tv_project_id']} {ph['configured']}/{ph['total']}" for ph in bucket.get("phases") or [])
+            lines.append(f"- {code} [{bucket.get('state', '')}] {bucket['configured']}/{bucket['total']}"
+                         f"（{phases}）")
     missing = result.get("missing_export_codes") or []
     partial = result.get("partial_export_codes") or []
     lines.append("")
