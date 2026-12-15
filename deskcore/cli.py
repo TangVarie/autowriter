@@ -1711,7 +1711,7 @@ def _rule_audit(core, sb, args) -> int:
                         compiled[str(r.get("id"))] = res
             except Exception:                           # noqa: BLE001 — 读不到编译结果只少那一类冲突
                 compiled = {}
-            rep = ruleaudit.audit_rules(rules, compiled)
+            rep = ruleaudit.public_report(ruleaudit.audit_rules(rules, compiled))
             rep["project_id8"] = pid[:8]
             reports.append(rep)
         except Exception as exc:                        # noqa: BLE001
@@ -1730,7 +1730,9 @@ def _rule_audit(core, sb, args) -> int:
         if rep["retire_candidates"]:
             print("  可归档 memory_id: " + ", ".join(rep["retire_candidates"]))
         for c in rep["conflicts"]:
-            print(f"  - {c.get('type')}: {c.get('detail')}")
+            ids = ", ".join(str(x) for x in c.get("rule_ids") or [])
+            suffix = f" [{ids}]" if ids else ""
+            print(f"  - {c.get('type')}: {c.get('description')}{suffix}")
     return 0
 
 

@@ -40,6 +40,58 @@ TERM_OVERLAP = 0.80
 ASK_SIM_THRESHOLD = 0.85
 SLIM_THRESHOLD = 30
 
+# 对外(CLI 文本 / JSON)只给固定的冲突说明, 不拼规则原文、必含词、禁用词、正则或题问法。
+CONFLICT_DESCRIPTIONS = {
+    "max_len_conflict": "同一适用方向下的字数上限/下限约束互相冲突",
+    "required_vs_forbidden": "必含词与禁用词或禁用正则互相冲突",
+    "question_reverse": "同一范围的是非题问法相近但正反要求相反",
+    "hard_soft_masking": "团队硬约束与个人软约束在同一范围上反向要求",
+}
+
+
+def public_conflict(conflict: dict) -> dict:
+    """单条冲突的脱敏视图: 只保留固定类型 / 规则 memory_id / 固定说明。"""
+    item = conflict if isinstance(conflict, dict) else {}
+    kind = str(item.get("type") or "")
+    ids = [str(x) for x in (item.get("rule_ids") or []) if str(x)]
+    return {
+        "type": kind,
+        "rule_ids": ids,
+        "description": CONFLICT_DESCRIPTIONS.get(kind, "规则间存在约束冲突"),
+    }
+
+
+def public_report(report: dict) -> dict:
+    """规则体检报告的对外脱敏视图(Codex review P2: CLI 输出不能泄露规则原文/问法)。
+
+    ``audit_rules`` 的 ``detail`` / ``asks`` 利于规定页管理, 但 CLI ``rule-audit`` 是脱敏输出契约:
+    这里按显式白名单重建, 只保留计数、规则 memory_id、相似度数值与固定冲突说明。"""
+    src = report if isinstance(report, dict) else {}
+    clusters = []
+    for c in src.get("duplicate_clusters") or []:
+        if not isinstance(c, dict):
+            continue
+        item = {
+            "keep": str(c.get("keep") or ""),
+            "retire": [str(x) for x in (c.get("retire") or [])],
+            "members": [str(x) for x in (c.get("members") or [])],
+            "reasons": [str(x) for x in (c.get("reasons") or [])],
+        }
+        if "keep_ids" in c:
+            item["keep_ids"] = [str(x) for x in (c.get("keep_ids") or [])]
+        clusters.append(item)
+    out = {
+        "total": src.get("total", 0),
+        "hard": src.get("hard", 0),
+        "soft": src.get("soft", 0),
+        "duplicate_clusters": clusters,
+        "retire_candidates": [str(x) for x in (src.get("retire_candidates") or [])],
+        "conflicts": [public_conflict(c) for c in (src.get("conflicts") or []) if isinstance(c, dict)],
+        "conflict_counts": {str(k): int(v) for k, v in (src.get("conflict_counts") or {}).items()},
+        "slimming_recommended": bool(src.get("slimming_recommended")),
+    }
+    return out
+
 
 def _text(value) -> str:
     return " ".join(str(value or "").split()).casefold()

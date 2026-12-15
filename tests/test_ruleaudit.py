@@ -285,3 +285,62 @@ def test_required_phrase_conflict_uses_word_boundaries():
     req2 = {**req, "id": "00000000-0000-4000-8000-000000000112",
             "rule_payload": {"any": ["write ad here"], "where": ["body"]}}
     assert ruleaudit.audit_rules([req2, forb])["conflict_counts"].get("required_vs_forbidden", 0) == 1
+
+
+def test_public_report_and_cli_strip_stored_rule_text(monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+    from deskcore import cli, store
+
+    req = _r(120, "正文必须写秘密品牌甲的独家承诺", rule_kind="required_phrase",
+             rule_payload={"any": ["秘密品牌甲"], "where": ["body"]})
+    forb = _r(121, "正文不许写秘密品牌甲", rule_kind="forbidden_word",
+              rule_payload={"words": ["秘密品牌甲"], "where": ["body"]})
+    raw = ruleaudit.audit_rules([req, forb])
+    assert "秘密品牌甲" in raw["conflicts"][0]["detail"]
+    pub = ruleaudit.public_report(raw)
+    blob = json.dumps(pub, ensure_ascii=False)
+    assert "秘密品牌甲" not in blob
+    c = pub["conflicts"][0]
+    assert c["rule_ids"] == [req["id"], forb["id"]]
+    assert c["description"] == ruleaudit.CONFLICT_DESCRIPTIONS["required_vs_forbidden"]
+    assert "detail" not in c and "asks" not in c
+
+    synthetic = ruleaudit.public_report({
+        "total": 2, "hard": 1, "soft": 1,
+        "duplicate_clusters": [], "retire_candidates": [],
+        "conflicts": [
+            {"type": "question_reverse", "rule_ids": ["r1", "r2"],
+             "asks": ["秘密问题甲", "秘密问题乙"], "detail": "秘密问题甲"},
+            {"type": "hard_soft_masking", "rule_ids": ["r3", "r4"],
+             "detail": "「秘密词」含禁用词「秘密词」"},
+        ],
+        "conflict_counts": {"question_reverse": 1, "hard_soft_masking": 1},
+        "slimming_recommended": False,
+        "raw_extra": "秘密原文",
+    })
+    synthetic_blob = json.dumps(synthetic, ensure_ascii=False)
+    for secret in ("秘密问题甲", "秘密问题乙", "秘密词", "秘密原文"):
+        assert secret not in synthetic_blob
+    assert [x["rule_ids"] for x in synthetic["conflicts"]] == [["r1", "r2"], ["r3", "r4"]]
+    assert "raw_extra" not in synthetic
+
+    monkeypatch.setattr(store, "projects_with_rules",
+                        lambda sb: [{"id": "11111111-2222-3333-4444-555555555555", "owner_id": "owner-1"}])
+    monkeypatch.setattr(store, "shared_memories",
+                        lambda sb, pid, owner, team_id=None: ([forb], [req]))
+    monkeypatch.setattr(store, "rule_compiles_for", lambda sb, ids: {})
+
+    for as_json in (True, False):
+        rc = cli._rule_audit(None, object(), SimpleNamespace(project=None, json=as_json))
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "秘密品牌甲" not in out
+        assert forb["id"] in out and req["id"] in out
+        assert "required_vs_forbidden" in out
+        if as_json:
+            parsed = json.loads(out)
+            conflict = parsed["projects"][0]["conflicts"][0]
+            assert set(conflict) == {"type", "rule_ids", "description"}
+        else:
+            assert ruleaudit.CONFLICT_DESCRIPTIONS["required_vs_forbidden"] in out
