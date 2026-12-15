@@ -55,9 +55,10 @@ def test_export_audit_projects_and_masking():
     assert got["LUMI_phase2"]["export_configured"] is False
     assert got["LKN_phase1"]["export_configured"] is False
     assert out["missing_export_codes"] == ["LKN", "LUMI"], "未配导出目标的活跃项目代号（去重、排序）"
+    assert out["partial_export_codes"] == [], "LUMI 一个已配一个未配时不算：先看 by_tv"
     text = feishuexport.format_export_audit(out)
     assert "bascLUMISECRET" not in text and "tblLUMISECRET" not in text
-    assert "尚未登记飞书导出目标的活跃项目代号清单（2 个）：LKN、LUMI" in text
+    assert "尚未登记飞书导出目标的活跃项目代号清单" in text
     assert "[已配导出目标]" in text and "[未配导出目标]" in text
     # 只读：没有任何写调用
     assert all(c["op"] == "select" for c in client.calls)

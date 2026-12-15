@@ -1422,8 +1422,19 @@ def export_audit(client, *, env=None) -> dict:
                 "table_id_masked": _mask4(target["table_id"]) if target else None,
                 "content_column": target["content_column"] if target else None}
         projects.append(item)
+    by_tv: dict[str, dict] = {}
+    for p in projects:
+        slot = by_tv.setdefault(p["tv_project_id"], {"code": p["project_code"], "total": 0,
+                                                     "configured": 0})
+        slot["total"] += 1
+        slot["configured"] += 1 if p["export_configured"] else 0
+    missing_codes = sorted({slot["code"] for slot in by_tv.values()
+                            if slot["code"] and slot["configured"] == 0})
+    partial_codes = sorted({slot["code"] for slot in by_tv.values()
+                            if slot["code"] and 0 < slot["configured"] < slot["total"]})
     keys = _audit_keys(env)
-    return {"projects": projects, "missing_export_codes": sorted(missing_codes),
+    return {"projects": projects, "missing_export_codes": missing_codes,
+            "partial_export_codes": partial_codes, "by_tv": by_tv,
             "skipped_archived": skipped_archived, "keys": keys}
 
 
@@ -1441,12 +1452,27 @@ def format_export_audit(result: dict) -> str:
         elif p.get("config_broken"):
             tail = " （配置解析失败）"
         lines.append(f"- {p['tv_project_id']}（代号 {p['project_code'] or '-'}） {status}{tail}")
+    by_tv = result.get("by_tv") or {}
+    if by_tv:
+        lines.append("")
+        lines.append("按项目代号汇总（绑定项目数：已配 / 总数）：")
+        for tv_id, slot in sorted(by_tv.items()):
+            if slot["configured"] == slot["total"]:
+                st = "[已配导出目标]"
+            elif slot["configured"] == 0:
+                st = "[未配导出目标]"
+            else:
+                st = "[部分已配]"
+            lines.append(f"- {slot['code'] or tv_id}（{tv_id}） {st} {slot['configured']}/{slot['total']}")
     missing = result.get("missing_export_codes") or []
+    partial = result.get("partial_export_codes") or []
     lines.append("")
     if missing:
         lines.append(f"尚未登记飞书导出目标的活跃项目代号清单（{len(missing)} 个）：{'、'.join(missing)}")
     else:
         lines.append("尚未登记飞书导出目标的活跃项目代号清单（0 个）：（无）")
+    if partial:
+        lines.append(f"仅部分绑定项目已配导出目标的代号（{len(partial)} 个）：{'、'.join(partial)}")
     keys = result.get("keys") or {}
     lines.append("")
     lines.append("== 钥匙核对（DESKCORE_KEYS；仅短指纹，不打印原始 key） ==")
