@@ -211,6 +211,34 @@ def _ts_key(rule: dict) -> float:
         return 0.0
 
 
+def _same_applicability(rule_a: dict, rule_b: dict) -> bool:
+    """两条规则适用方向一致(空 / 空 视为一致)才谈得上重复归档。"""
+    return (_text(rule_a.get("applicability")) == _text(rule_b.get("applicability")))
+
+
+def _spec_where(spec: dict) -> frozenset:
+    where = spec.get("where")
+    if where is None:
+        return frozenset(("body",)) if spec.get("kind") == "max_len" else frozenset(("title", "body"))
+    if isinstance(where, str):
+        return frozenset((where,))
+    if isinstance(where, (list, tuple, set)):
+        return frozenset(str(w) for w in where)
+    return frozenset()
+
+
+def _specs_cluster_compatible(spec_a: dict | None, spec_b: dict | None) -> bool:
+    """Codex review P2: 推荐去重归档前要求检查部位(where)与检查类型都兼容 —— 只在标题禁某词与只在正文禁同一词
+    是两条不同约束, 归成一簇会建议把保留下来的标题规则替代不了的那条正文规则归档掉。"""
+    if spec_a is None and spec_b is None:
+        return True
+    if spec_a is None or spec_b is None:
+        return False
+    if spec_a.get("kind") != spec_b.get("kind"):
+        return False
+    return _spec_where(spec_a) == _spec_where(spec_b)
+
+
 def _term_overlap(spec_a: dict | None, spec_b: dict | None) -> float:
     if not spec_a or not spec_b:
         return 0.0
@@ -375,6 +403,10 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
     for i in range(len(active)):
         for j in range(i + 1, len(active)):
             reasons: list[str] = []
+            if not _same_applicability(active[i], active[j]):
+                continue
+            if not _specs_cluster_compatible(specs[i], specs[j]):
+                continue
             sim = text_similarity(active[i], active[j])
             if sim >= SIM_THRESHOLD:
                 reasons.append(f"similarity={sim:.2f}")
@@ -398,7 +430,8 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
             continue
         def _pref(i: int):
             sev = 1 if str(active[i].get("severity") or "soft").lower() == "hard" else 0
-            return (sev, _use_count(active[i]), _ts_key(active[i]), ids[i])
+            has_spec = 1 if specs[i] is not None else 0
+            return (sev, has_spec, _use_count(active[i]), _ts_key(active[i]), ids[i])
         keep_i = max(members, key=_pref)
         keep_id = ids[keep_i]
         retire = [ids[i] for i in sorted(members) if i != keep_i]

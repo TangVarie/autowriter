@@ -177,3 +177,21 @@ def test_soft_ranking_prefers_code_and_team_layer(jev):
     assert len(listed) == 3
     assert listed[0]["rule_id"] == code_rule["id"] and listed[0]["source"] == "code", "代码确定性命中排最前"
     assert team["id"] in {e["rule_id"] for e in listed}, "团队层优先于个人层"
+
+
+def test_duplicate_retirement_requires_compatible_checked_parts_and_applicability():
+    title_only = _r(50, "标题不许写绝对化承诺", rule_kind="forbidden_word",
+                    rule_payload={"words": ["绝对化承诺"], "where": ["title"]})
+    body_only = _r(51, "正文不许写绝对化承诺", rule_kind="forbidden_word",
+                   rule_payload={"words": ["绝对化承诺"], "where": ["body"]})
+    app_a = _r(52, "标题不许写绝对化承诺", applicability="产品向", rule_kind="forbidden_word",
+               rule_payload={"words": ["绝对化承诺"], "where": ["title"]})
+    app_b = _r(53, "标题不许写绝对化承诺", applicability="流量向", rule_kind="forbidden_word",
+               rule_payload={"words": ["绝对化承诺"], "where": ["title"]})
+    out = ruleaudit.audit_rules([title_only, body_only, app_a, app_b])
+    assert out["duplicate_clusters"] == [] and out["retire_candidates"] == [], \
+        "检查部位 / 适用方向不同的规则不能建议互相归档替代"
+    same = _r(54, "标题不许写绝对化承诺", applicability="产品向", rule_kind="forbidden_word",
+              rule_payload={"words": ["绝对化承诺"], "where": ["title"]})
+    out2 = ruleaudit.audit_rules([app_a, same])
+    assert len(out2["duplicate_clusters"]) == 1 and len(out2["retire_candidates"]) == 1

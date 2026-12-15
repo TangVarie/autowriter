@@ -63,8 +63,9 @@ def test_commit_attaches_inline_rules_check_when_both_finish_in_time(monkeypatch
 
     def fake_check_rules(client, project_id, version_ids, *, user_id=None, team_id=None, tactic="", _deadline=None):
         seen.update(project_id=project_id, version_ids=list(version_ids), deadline=_deadline)
-        return {"status": "checked", "summary": {"not_finished": 0}, "versions": [], "rules": {"pool": 1},
-                "next_step": "规则检查都守住了。", "rules_check_marker": True}
+        core.calllog.note(w62={"g": "give"}, w62_at=1765310400)
+        return {"project_id": project_id, "status": "checked", "summary": {"not_finished": 0, "must_fix": 0},
+                "versions": [], "rules": {"pool": 1}, "next_step": "规则检查都守住了。", "rules_check_marker": True}
     monkeypatch.setattr(core, "check_rules", fake_check_rules)
     c = _client()
     out = core.commit_drafts(c, PROJ, [{"title": "甲", "body": BODY_A}], user_id=ME)
@@ -74,6 +75,29 @@ def test_commit_attaches_inline_rules_check_when_both_finish_in_time(monkeypatch
     assert seen["deadline"] is not None
     assert "rules_check" in out["next_step"] and "无需再单独调用 check_rules" in out["next_step"]
     assert "然后调一次 check_rules" not in out["next_step"]
+    # Codex P1: 内联成功后补一条等价 check_rules 工具留痕(meta.rules + 同一场 W-62 归组), 周报/结果统计仍看得到
+    inline_rows = [r for r in c.rows.get("batch_metrics", [])
+                   if isinstance(r.get("meta"), dict) and r["meta"].get("mode") == "tool_call"
+                   and r["meta"].get("tool") == "check_rules"]
+    assert len(inline_rows) == 1
+    meta = inline_rows[0]["meta"]
+    assert meta["rules"]["status"] == "checked" and meta["rules"]["must_fix"] == 0
+    assert meta["w62"] == {"g": "give"} and meta["w62_at"] == 1765310400 and meta.get("channel") == "inline"
+
+
+def test_inline_rules_deadline_is_capped_by_overall_commit_budget(monkeypatch):
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: True)
+    monkeypatch.setattr(core, "_ISOLATION_TIMEOUT_SEC", 16.0)      # 回包目标 20 秒只剩 4 秒(留给隔离 16 秒)
+    seen = {}
+
+    def fake_check_rules(*a, **k):
+        seen["deadline"] = k.get("_deadline")
+        return {"project_id": PROJ, "status": "checked", "summary": {"not_finished": 0}, "versions": [], "rules": {}}
+    monkeypatch.setattr(core, "check_rules", fake_check_rules)
+    t0 = __import__("time").monotonic()
+    core.commit_drafts(_client(), PROJ, [{"title": "甲", "body": BODY_A}], user_id=ME)
+    assert seen["deadline"] is not None and seen["deadline"] - t0 <= 4.5,         "内联检查的截止必须被整次回包预算扣掉跨项目隔离预留后截住, 不能另起 6.5 秒"
 
 
 def test_commit_skips_rules_check_when_not_done_before_soft_deadline(monkeypatch):
@@ -212,10 +236,10 @@ def test_flywheel_outcomes_three_panels():
     mat = out["mature"]
     assert mat["batches"] == 2 and mat["drafts"] == 3 and mat["matched_notes"] == 3
     ds = mat["diff_stats"]
-    assert ds["with_diff"] == 3 and ds["median_retention"] == 0.9
+    assert ds["with_diff"] == 3 and ds["median_retention"] == 0.95
     assert ds["light_edit_share"] == round(2 / 3, 4) and ds["heavy_rewrite_share"] == round(1 / 3, 4)
     by_card = mat["by_context_card"]
-    assert by_card["ready"]["matched_notes"] == 2 and by_card["ready"]["median_retention"] == 0.75
+    assert by_card["ready"]["matched_notes"] == 2 and by_card["ready"]["median_retention"] == 0.775
     assert by_card["ready"]["light_edit_share"] == 0.5 and by_card["ready"]["heavy_rewrite_share"] == 0.5
     assert by_card["none"]["matched_notes"] == 1 and by_card["none"]["median_retention"] == 1.0
     by_pool = mat["by_rules_pool"]
@@ -241,3 +265,25 @@ def test_flywheel_outcomes_survives_missing_tables():
     assert out["current"]["formal_batches"] == 0 and out["mature"]["matched_notes"] == 0
     assert out["t7"]["notes"] == 0
     assert "缺少" not in json.dumps(out, ensure_ascii=False)
+
+
+def test_flywheel_current_revision_on_old_batch_counts_as_draft_and_rework():
+    c = _fw_client()
+    c.rows["batches"].append({"id": "b-old2", "project_id": P1, "created_at": _iso_days_ago(20), "params": {}})
+    c.rows["items"].append({"id": "it-r", "batch_id": "b-old2"})
+    c.rows["versions"].append({"id": "v-r", "item_id": "it-r", "version_num": 2,
+                               "created_at": _iso_days_ago(1)})
+    out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
+    cur = out["current"]
+    assert cur["formal_batches"] == 2, "老批次不算新批"
+    assert cur["formal_drafts"] == 3, "今天对老批次的改稿版本要算当期新存稿"
+    assert cur["rework"] == {"versions": 3, "reworked": 2, "rate": round(2 / 3, 4)}
+
+
+def test_retention_uses_stored_chars_not_truncated_sentence_previews():
+    """Codex P2: 600 字原稿删 250 字(句子明细只存前 80 字预览) → 保留率按字数 0.5833、改动 41.67% 属大幅重写。"""
+    row = {"draft_chars": 600, "published_chars": 350, "changed": True,
+           "removed_count": 1, "removed_sentences": ["甲" * 80], "edited_sentences": []}
+    r = flywheel_outcomes._retention_ratio(row)
+    assert r == round(350 / 600, 4)
+    assert (1.0 - r) >= flywheel_outcomes.HEAVY_REWRITE_AT

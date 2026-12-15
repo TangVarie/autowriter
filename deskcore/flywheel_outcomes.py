@@ -21,7 +21,6 @@ from datetime import datetime, timedelta, timezone
 
 import db
 
-from . import fingerprint as fp
 from . import store
 
 logger = logging.getLogger("deskcore.flywheel_outcomes")
@@ -105,21 +104,33 @@ def _fetch_batches(sb, start: datetime, end: datetime):
     return out
 
 
-def _fetch_table_by_ids(sb, table: str, cols: str, key: str, ids, *, schema: str | None = None):
+_FETCH_PAGE = 500
+
+
+def _fetch_table_by_ids(sb, table: str, cols: str, key: str, ids, *, schema: str | None = None,
+                        order_col: str = "id"):
+    """按 key 分块 in_ 读表; 每块内部再按 order_col 翻页(Codex review P2: 100 个 batch × 20 篇会超过服务端
+    1000 行上限, 单次 execute 会静默截断; 任何一块读挂了回 None, 调用方标读数失败而不是按残缺数据算)。"""
     ids = sorted({str(i) for i in (ids or ()) if i})
     if not ids:
         return []
-    q = None
     rows = []
     for i in range(0, len(ids), 100):
         chunk = ids[i:i + 100]
-        try:
-            q = sb.schema(schema).table(table) if schema else sb.table(table)
-            got = (q.select(cols).in_(key, chunk).execute()).data or []
-        except Exception as exc:                        # noqa: BLE001
-            logger.warning("flywheel_outcomes: %s.%s unreadable (%s)", schema or "autowriter", table, type(exc).__name__)
-            return None
-        rows.extend(got)
+        off = 0
+        while True:
+            try:
+                q = sb.schema(schema).table(table) if schema else sb.table(table)
+                got = (q.select(cols).in_(key, chunk).order(order_col)
+                        .range(off, off + _FETCH_PAGE - 1).execute()).data or []
+            except Exception as exc:                    # noqa: BLE001
+                logger.warning("flywheel_outcomes: %s.%s unreadable (%s)", schema or "autowriter", table,
+                               type(exc).__name__)
+                return None
+            rows.extend(got)
+            if len(got) < _FETCH_PAGE:
+                break
+            off += _FETCH_PAGE
     return rows
 
 
@@ -127,7 +138,7 @@ def _batch_versions(sb, batches: list[dict]):
     batch_map = {b["id"]: b["project_id"] for b in batches}
     if not batch_map:
         return []
-    items = _fetch_table_by_ids(sb, "items", "id, batch_id", "batch_id", list(batch_map))
+    items = _fetch_table_by_ids(sb, "items", "id, batch_id", "batch_id", list(batch_map), order_col="id")
     if items is None:
         return None
     item_batch = {}
@@ -135,7 +146,8 @@ def _batch_versions(sb, batches: list[dict]):
         iid, bid = str(it.get("id") or ""), str(it.get("batch_id") or "")
         if iid and bid:
             item_batch[iid] = bid
-    versions = _fetch_table_by_ids(sb, "versions", "id, item_id, version_num, created_at", "item_id", list(item_batch))
+    versions = _fetch_table_by_ids(sb, "versions", "id, item_id, version_num, created_at", "item_id",
+                                   list(item_batch), order_col="id")
     if versions is None:
         return None
     out = []
@@ -147,6 +159,55 @@ def _batch_versions(sb, batches: list[dict]):
         out.append({"id": str(v.get("id") or ""), "item_id": iid,
                     "version_num": _int_or_none(v.get("version_num")) or 1,
                     "batch_id": bid, "project_id": batch_map[bid]})
+    return out
+
+
+def _current_versions(sb, start: datetime, end: datetime):
+    """近 7 天新存/改稿的版本本身(按 versions.created_at, Codex review P2): replaces_version_id 改稿是在旧 batch 的
+    原 item 上加一版, 只按 batch.created_at 选会漏掉今天对老批次的改稿。返回与 _batch_versions 同形状(已排除 ingest
+    批), 读挂了回 None。"""
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            sb.table("versions").select("id, item_id, version_num, created_at")
+              .gte("created_at", start.isoformat()).order("id").range(off, off + lim - 1))))
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("flywheel_outcomes: current versions unreadable (%s)", type(exc).__name__)
+        return None
+    kept = []
+    for v in rows:
+        ts = _ts(v.get("created_at"))
+        if ts is not None and (ts < start or ts > end):
+            continue
+        kept.append(v)
+    item_ids = sorted({str(v.get("item_id") or "") for v in kept if v.get("item_id")})
+    items = _fetch_table_by_ids(sb, "items", "id, batch_id", "id", item_ids, order_col="id") if item_ids else []
+    if items is None:
+        return None
+    item_batch = {str(it.get("id")): str(it.get("batch_id")) for it in items
+                  if it.get("id") and it.get("batch_id")}
+    batch_ids = sorted(set(item_batch.values()))
+    batches = (_fetch_table_by_ids(sb, "batches", "id, project_id, params", "id", batch_ids, order_col="id")
+               if batch_ids else [])
+    if batches is None:
+        return None
+    batch_info: dict[str, tuple[str, bool]] = {}
+    for b in batches:
+        bid = str(b.get("id") or "")
+        pid = str(b.get("project_id") or "")
+        params = _parse_obj(b.get("params"))
+        ingest = str(params.get("source") or "") == "ingest"
+        if bid and pid:
+            batch_info[bid] = (pid, ingest)
+    out = []
+    for v in kept:
+        iid = str(v.get("item_id") or "")
+        bid = item_batch.get(iid)
+        pid, ingest = batch_info.get(bid or "", ("", True))
+        if not pid or ingest:
+            continue
+        out.append({"id": str(v.get("id") or ""), "item_id": iid,
+                    "version_num": _int_or_none(v.get("version_num")) or 1,
+                    "batch_id": bid, "project_id": pid})
     return out
 
 
@@ -192,34 +253,19 @@ def _check_rules_tool_rows(sb, start: datetime, end: datetime):
 
 
 def _retention_ratio(row: dict):
-    """一条 tv_edit_diffs → 原稿正文保留率(0~1) 或 None。只用数, 原文不落输出也不进日志。
+    """一条 tv_edit_diffs → 原稿正文保留率(0~1) 或 None。
 
-    有 removed_sentences / edited_sentences 时按被删 / 被改写原句的字数占比估算保留率; 老行没有句子时退回按
-    draft_chars / published_chars 的长度差估算。对 diff 口径过时(rev<2)的行只保留给定值, 不额外判断。"""
+    Codex review P2: tv_edit_diffs 的句子明细只存前 80 字预览, 不能拿预览长度当全文长度算删改; 这里只用已存的
+    归一化字数 draft_chars / published_chars 做对称字数保留率 min/max(等长替换不扣分, 按字数变化判轻改 / 重写)。"""
     draft_chars = _int_or_none(row.get("draft_chars"))
     published_chars = _int_or_none(row.get("published_chars"))
-    if not draft_chars or draft_chars <= 0:
+    if draft_chars is None or draft_chars <= 0:
         return None
-    removed_sents = [s for s in (row.get("removed_sentences") or []) if isinstance(s, str)]
-    edited = [p for p in (row.get("edited_sentences") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
-    removed_count = _int_or_none(row.get("removed_count")) or 0
-    edited_count = _int_or_none(row.get("edited_count")) or 0
-    removed_chars = 0.0
-    edited_chars = 0.0
-    if removed_sents:
-        removed_chars = float(sum(len(fp.normalize(s)) for s in removed_sents))
-        if removed_count > len(removed_sents):
-            removed_chars *= removed_count / len(removed_sents)
-    if edited:
-        edited_chars = float(sum(len(fp.normalize(str(p[0]))) for p in edited))
-        if edited_count > len(edited):
-            edited_chars *= edited_count / len(edited)
-    if removed_sents or edited:
-        retention = 1.0 - (removed_chars + edited_chars) / float(draft_chars)
-    else:
-        pub = published_chars if published_chars is not None else draft_chars
-        retention = 1.0 - abs(pub - draft_chars) / float(draft_chars)
-    return round(max(0.0, min(1.0, retention)), 4)
+    pub = published_chars if published_chars is not None and published_chars >= 0 else draft_chars
+    hi, lo = max(draft_chars, pub), min(draft_chars, pub)
+    if hi <= 0:
+        return None
+    return round(lo / float(hi), 4)
 
 
 def _diff_stats(rows: list[dict]):
@@ -255,7 +301,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
 
     # ── 一、当期交付质量(近 7 天新存稿, 无时间差) ─────────────────────────────
     cur_batches = _fetch_batches(sb, cur_start, now_dt)
-    cur_versions = _batch_versions(sb, cur_batches) if cur_batches is not None else None
+    cur_versions = _current_versions(sb, cur_start, now_dt)
     commits = _commit_rows(sb, cur_start, now_dt)
     rule_logs = _check_rules_tool_rows(sb, cur_start, now_dt)
     if cur_batches is None:
@@ -321,7 +367,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
     mat_batch_ids = {b["id"] for b in (mat_batches or [])}
     ver_batch = {v["id"]: v for v in mat_versions}
     links = _fetch_table_by_ids(sb, "tv_note_links", "note_id, version_id, project_id", "version_id",
-                                list(ver_batch)) if ver_batch else []
+                                list(ver_batch), order_col="note_id") if ver_batch else []
     if links is None:
         errors.append("tv_note_links")
         links = []
@@ -336,7 +382,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
     diffs = _fetch_table_by_ids(
         sb, "tv_edit_diffs",
         "note_id, changed, title_changed, draft_chars, published_chars, removed_count, added_count, edited_count, "
-        "removed_sentences, edited_sentences", "note_id", note_ids) if note_ids else []
+        "removed_sentences, edited_sentences", "note_id", note_ids, order_col="note_id") if note_ids else []
     if diffs is None:
         errors.append("tv_edit_diffs")
         diffs = []
@@ -407,7 +453,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
     # ── 三、发布后 T+7 业务表现 ────────────────────────────────────────────────
     tv_notes = _fetch_table_by_ids(
         sb, "notes", "note_id, publish_time, impressions, comments_count, tier", "note_id", note_ids,
-        schema="truth_vault") if note_ids else []
+        schema="truth_vault", order_col="note_id") if note_ids else []
     if tv_notes is None:
         errors.append("truth_vault.notes")
         tv_notes = []

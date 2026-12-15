@@ -8169,6 +8169,8 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     # (资格判断也在 delivery_rules 这一段里计时: 各 phase 加起来仍约等于 total)
     inline_rules_fut = inline_rules_ex = inline_rules_deadline = None
     inline_rules_started = None
+    inline_rules_wall_started = None
+    inline_rules_sink: dict = {}
     rules_ids = list(out.get("check_rules_version_ids") or [])
     remaining_budget = config.COMMIT_RESPONSE_BUDGET_SEC - (time.monotonic() - started)
     if (out.get("written") and rules_ids and len(rules_ids) <= CHECK_RULES_MAX_VERSIONS
@@ -8177,11 +8179,18 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             and _has_compiled_rules_for(client, project_id, user_id, team_id=team_id)):
         try:
             inline_rules_started = time.monotonic()
-            inline_rules_deadline = inline_rules_started + INLINE_RULES_SOFT_DEADLINE_SEC
+            inline_rules_wall_started = time.time()
+            # Codex review P1: 整次 deadline 不能超过回包预算扣掉跨项目隔离预留 —— 否则入库已用 16 秒时还能等到 22.5 秒
+            budget_deadline = started + float(config.COMMIT_RESPONSE_BUDGET_SEC) - _ISOLATION_TIMEOUT_SEC
+            inline_rules_deadline = min(inline_rules_started + INLINE_RULES_SOFT_DEADLINE_SEC, budget_deadline)
             inline_rules_ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-rules")
-            inline_rules_fut = inline_rules_ex.submit(
-                check_rules, client, project_id, rules_ids, user_id=user_id, team_id=team_id,
-                tactic=tactic, _deadline=inline_rules_deadline)
+
+            def _run_inline_rules():
+                # collecting(): 记下这次内联 check_rules 的 W-62 归组(calllog.note), 成功后与工具留痕一起落库
+                return calllog.collecting(inline_rules_sink, check_rules, client, project_id, rules_ids,
+                                          user_id=user_id, team_id=team_id, tactic=tactic,
+                                          _deadline=inline_rules_deadline)
+            inline_rules_fut = inline_rules_ex.submit(_run_inline_rules)
         except Exception as exc:                        # noqa: BLE001 — 内联只是提速; 起不来照原样让模型单独调 check_rules
             logger.warning("commit_drafts: 内联规则检查起不来(%s), 退回单独 check_rules(project=%s)",
                            type(exc).__name__, project_id)
@@ -8250,10 +8259,27 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
         completed = (isinstance(rules_check, dict) and rules_check.get("status") == "checked"
                      and not rules_check.get("remaining_version_ids")
                      and int((rules_check.get("summary") or {}).get("not_finished") or 0) == 0)
-        if completed and (finished_at - inline_rules_started) <= INLINE_RULES_SOFT_DEADLINE_SEC + 0.25:
+        allowed = max(0.0, inline_rules_deadline - inline_rules_started) + 0.25
+        if completed and (finished_at - inline_rules_started) <= allowed:
             out["rules_check"] = rules_check
             if out.get("next_step") and rules_step:
                 out["next_step"] = out["next_step"].replace(rules_step, INLINE_RULES_DONE_STEP)
+            # Codex review P1: 内联成功后模型不会再单独调 check_rules, 这里补一条等价的 check_rules 工具留痕
+            # (meta.mode='tool_call', meta.rules 摘要 + 同一场的 W-62 归组), W-62 周报 / flywheel-outcomes 仍看得到。
+            if isinstance(user_id, str) and user_id.strip():
+                try:
+                    row = calllog.build({
+                        "tool": "check_rules", "channel": "inline", "user_id": user_id,
+                        "args": {"project_id": project_id, "version_ids": rules_ids},
+                        "sink": inline_rules_sink, "elapsed_ms": _ms_since(inline_rules_started),
+                        "result": rules_check,
+                        "outcome": "ok" if rules_check.get("status") != "error" else "error_result",
+                        "called_at": int(inline_rules_wall_started) if inline_rules_wall_started else None,
+                    })
+                    store.insert_tool_call_metrics(client, **row)
+                except Exception as exc:                    # noqa: BLE001 — 留痕失败不碰已成功的存档和规则结果
+                    logger.warning("commit_drafts: 内联规则检查留痕写入失败(%s, project=%s)",
+                                   type(exc).__name__, project_id)
         else:
             logger.info("commit_drafts: 内联规则检查这次不挂 rules_check(completed=%s)", bool(completed))
     judge_ms = _ms_since(judge_started)
