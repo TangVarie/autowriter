@@ -15,13 +15,15 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
 
 import db
 
-from . import store
+from . import fingerprint as fp
+from . import store, tvlink
 
 logger = logging.getLogger("deskcore.flywheel_outcomes")
 
@@ -252,26 +254,34 @@ def _check_rules_tool_rows(sb, start: datetime, end: datetime):
     return out
 
 
-def _retention_ratio(row: dict):
-    """一条 tv_edit_diffs → 原稿正文保留率(0~1) 或 None。
+def _retention_ratio(row: dict, draft_body=None, published_body=None):
+    """一条 tv_edit_diffs + 完整正文 → 原稿正文保留率(0~1) 或 None。
 
-    Codex review P2: tv_edit_diffs 的句子明细只存前 80 字预览, 不能拿预览长度当全文长度算删改; 这里只用已存的
-    归一化字数 draft_chars / published_chars 做对称字数保留率 min/max(等长替换不扣分, 按字数变化判轻改 / 重写)。"""
-    draft_chars = _int_or_none(row.get("draft_chars"))
-    published_chars = _int_or_none(row.get("published_chars"))
-    if draft_chars is None or draft_chars <= 0:
+    Codex review P2: 句子明细只存前 80 字预览、按字数比也不代表内容保留(等长改写会被误判成未改)。
+    这里只用完整原稿 / 发布正文(versions.body 与 truth_vault.notes.raw_content 解析后的正文), 归一化后按
+    SequenceMatcher 的匹配字符数 / 原稿字数算真正留下来的原稿内容; 拿不到完整正文就不算(不拿预览或长度顶替)。"""
+    if not isinstance(draft_body, str) or not isinstance(published_body, str):
         return None
-    pub = published_chars if published_chars is not None and published_chars >= 0 else draft_chars
-    hi, lo = max(draft_chars, pub), min(draft_chars, pub)
-    if hi <= 0:
+    a = fp.normalize(tvlink.strip_hashtags(draft_body))
+    b = fp.normalize(tvlink.strip_hashtags(published_body))
+    if not a:
         return None
-    return round(lo / float(hi), 4)
+    if a == b:
+        return 1.0
+    try:
+        sm = difflib.SequenceMatcher(None, a, b)
+        matched = sum(block.size for block in sm.get_matching_blocks())
+        return round(max(0.0, min(1.0, matched / float(len(a)))), 4)
+    except Exception:                                   # noqa: BLE001 — 算不出来不算, 不猜
+        return None
 
 
-def _diff_stats(rows: list[dict]):
+def _diff_stats(rows: list[dict], bodies: dict[str, tuple[str, str]] | None = None):
     retentions = []
     for row in rows:
-        r = _retention_ratio(row)
+        nid = str(row.get("note_id") or "")
+        draft_body, published_body = (bodies or {}).get(nid, (None, None))
+        r = _retention_ratio(row, draft_body, published_body)
         if r is not None:
             retentions.append(r)
     n = len(retentions)
@@ -338,13 +348,17 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
             judge_scored += 1
             if j.get("passed") is True:
                 judge_passed += 1
-    rule_checked = rule_zero = 0
+    rule_checked = rule_zero = rule_incomplete = 0
     for r in rule_logs or []:
         block = (r.get("meta") or {}).get("rules")
         if not isinstance(block, dict) or block.get("status") != "checked":
             continue
         must = _int_or_none(block.get("must_fix"))
         if must is None:
+            continue
+        # Codex review P2: 规则题没判完(not_finished>0)的 check 不算查过, 不能把「没查出来违规」当零硬伤通过。
+        if (_int_or_none(block.get("not_finished")) or 0) > 0:
+            rule_incomplete += 1
             continue
         rule_checked += 1
         if must == 0:
@@ -359,7 +373,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         "general_judge": {"scored": judge_scored, "passed": judge_passed,
                           "rate": _pct(judge_passed, judge_scored)},
         "rules_zero_must_fix": {"checked": rule_checked, "zero_must_fix": rule_zero,
-                                "rate": _pct(rule_zero, rule_checked)},
+                                "rate": _pct(rule_zero, rule_checked), "incomplete": rule_incomplete},
         "rework": {"versions": len(cur_versions) if cur_versions is not None else None,
                    "reworked": rework_versions if cur_versions is not None else None,
                    "rate": _pct(rework_versions, len(cur_versions or [])) if cur_versions is not None else None},
@@ -397,6 +411,30 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         diffs = []
     diff_by_note = {str(d.get("note_id") or ""): d for d in diffs if d.get("note_id")}
     all_diff_rows = [diff_by_note[n] for n in note_ids if n in diff_by_note]
+
+    # Codex review P2: 保留率按完整正文算 —— 原稿正文取 versions.body, 发布正文取 truth_vault.notes.raw_content;
+    # 拿不到完整正文的篇不算(不拿截断预览或长度差顶替)。
+    tv_notes = _fetch_table_by_ids(
+        sb, "notes", "note_id, raw_content, publish_time, impressions, comments_count, tier", "note_id", note_ids,
+        schema="truth_vault", order_col="note_id") if note_ids else []
+    if tv_notes is None:
+        errors.append("truth_vault.notes")
+        tv_notes = []
+    tv_raw = {str(n.get("note_id") or ""): n.get("raw_content") for n in tv_notes if n.get("note_id")}
+    ver_ids = sorted(ver_batch)
+    ver_rows = _fetch_table_by_ids(sb, "versions", "id, body", "id", ver_ids, order_col="id") if ver_ids else []
+    if ver_rows is None:
+        errors.append("versions_body")
+        ver_rows = []
+    ver_body = {str(v.get("id") or ""): v.get("body") for v in ver_rows if v.get("id")}
+    note_bodies: dict[str, tuple[str, str]] = {}
+    for nid in note_ids:
+        vid = note_info[nid]["version_id"]
+        draft_body = ver_body.get(vid)
+        raw = tv_raw.get(nid)
+        if isinstance(draft_body, str) and isinstance(raw, str):
+            _, pub_body = tvlink.parse_raw(raw)
+            note_bodies[nid] = (draft_body, pub_body)
 
     # 分组 1: 写作时是否有 ready 背景卡(批次的 commit 指标 meta.context; 找不到记 unknown)
     batch_card_group: dict[str, str] = {}
@@ -437,7 +475,8 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
             slot["matched"] += 1
             if nid in diff_by_note:
                 slot["rows"].append(diff_by_note[nid])
-        return {g: {"matched_notes": v["matched"], **_diff_stats(v["rows"])} for g, v in sorted(buckets.items())}
+        return {g: {"matched_notes": v["matched"], **_diff_stats(v["rows"], note_bodies)}
+                for g, v in sorted(buckets.items())}
 
     by_card = _group_rows(lambda info: batch_card_group.get(info["batch_id"], "unknown"))
     by_pool = _group_rows(lambda info: project_pool_group.get(info["project_id"], "unknown"))
@@ -452,7 +491,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         "batches": len(mat_batches) if mat_batches is not None else None,
         "drafts": len(mat_versions),
         "matched_notes": len(note_ids),
-        "diff_stats": _diff_stats(all_diff_rows),
+        "diff_stats": _diff_stats(all_diff_rows, note_bodies),
         "by_context_card": by_card,
         "by_rules_pool": by_pool,
         "experiment_sample_health": {"note": "W-62 冻结至 2027-02-08, 只报样本量不按臂拆效果",
@@ -460,12 +499,6 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
     }
 
     # ── 三、发布后 T+7 业务表现 ────────────────────────────────────────────────
-    tv_notes = _fetch_table_by_ids(
-        sb, "notes", "note_id, publish_time, impressions, comments_count, tier", "note_id", note_ids,
-        schema="truth_vault", order_col="note_id") if note_ids else []
-    if tv_notes is None:
-        errors.append("truth_vault.notes")
-        tv_notes = []
     t7_cut = now_dt - timedelta(days=T7_MIN_AGE_DAYS)
     t7_notes = []
     for n in tv_notes:
@@ -508,7 +541,8 @@ def format_flywheel_outcomes(result: dict) -> str:
              f"- Jev 通用评分一次通过率：{_r((cur.get('general_judge') or {}).get('rate'))}"
              f"（{ (cur.get('general_judge') or {}).get('passed') }/{ (cur.get('general_judge') or {}).get('scored') }）",
              f"- 规则检查零硬伤（0 must_fix）一次通过率：{_r((cur.get('rules_zero_must_fix') or {}).get('rate'))}"
-             f"（{ (cur.get('rules_zero_must_fix') or {}).get('zero_must_fix') }/{ (cur.get('rules_zero_must_fix') or {}).get('checked') }）",
+             f"（{ (cur.get('rules_zero_must_fix') or {}).get('zero_must_fix') }/{ (cur.get('rules_zero_must_fix') or {}).get('checked') }；"
+             f"未判完不计 { (cur.get('rules_zero_must_fix') or {}).get('incomplete', 0) }）",
              f"- replaces_version_id 改稿返工率：{_r((cur.get('rework') or {}).get('rate'))}"
              f"（{ (cur.get('rework') or {}).get('reworked') }/{ (cur.get('rework') or {}).get('versions') }）",
              "",

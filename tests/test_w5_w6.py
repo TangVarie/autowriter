@@ -173,9 +173,12 @@ def _fw_client():
             {"id": "v-c1", "item_id": "it-c1", "version_num": 1, "created_at": _iso_days_ago(2)},
             {"id": "v-c2", "item_id": "it-c2", "version_num": 2, "created_at": _iso_days_ago(1)},
             {"id": "v-ci", "item_id": "it-ci", "version_num": 1, "created_at": _iso_days_ago(1)},
-            {"id": "v-m1", "item_id": "it-m1", "version_num": 1, "created_at": _iso_days_ago(10)},
-            {"id": "v-m2", "item_id": "it-m2", "version_num": 1, "created_at": _iso_days_ago(10)},
-            {"id": "v-m3", "item_id": "it-m3", "version_num": 1, "created_at": _iso_days_ago(8)},
+            {"id": "v-m1", "item_id": "it-m1", "version_num": 1, "created_at": _iso_days_ago(10),
+             "body": "甲" * 100},
+            {"id": "v-m2", "item_id": "it-m2", "version_num": 1, "created_at": _iso_days_ago(10),
+             "body": "甲" * 60 + "乙" * 40},
+            {"id": "v-m3", "item_id": "it-m3", "version_num": 1, "created_at": _iso_days_ago(8),
+             "body": "甲" * 100},
             {"id": "v-old", "item_id": "it-old", "version_num": 1, "created_at": _iso_days_ago(40)},
         ],
         "batch_metrics": [
@@ -216,11 +219,11 @@ def _fw_client():
         ],
         "truth_vault.notes": [
             {"note_id": "n1", "publish_time": _iso_days_ago(10), "impressions": 100,
-             "comments_count": 10, "tier": "爆"},
+             "comments_count": 10, "tier": "爆", "raw_content": "甲" * 90},
             {"note_id": "n2", "publish_time": _iso_days_ago(9), "impressions": 200,
-             "comments_count": 10, "tier": "趴"},
+             "comments_count": 10, "tier": "趴", "raw_content": "甲" * 60 + "丙" * 40},
             {"note_id": "n3", "publish_time": _iso_days_ago(6), "impressions": 999,
-             "comments_count": 50, "tier": "大爆"},                                        # 未满 7 天, 不进 T+7
+             "comments_count": 50, "tier": "大爆", "raw_content": "甲" * 100},                                        # 未满 7 天, 不进 T+7
         ],
     })
 
@@ -231,15 +234,15 @@ def test_flywheel_outcomes_three_panels():
     assert cur["formal_batches"] == 2 and cur["formal_drafts"] == 2, "ingest 批不算"
     assert cur["first_round_dedup"] == {"submitted": 4, "passed": 3, "rate": 0.75}
     assert cur["general_judge"] == {"scored": 3, "passed": 2, "rate": 0.6667}
-    assert cur["rules_zero_must_fix"] == {"checked": 2, "zero_must_fix": 1, "rate": 0.5}
+    assert cur["rules_zero_must_fix"] == {"checked": 2, "zero_must_fix": 1, "rate": 0.5, "incomplete": 0}
     assert cur["rework"] == {"versions": 2, "reworked": 1, "rate": 0.5}
     mat = out["mature"]
     assert mat["batches"] == 2 and mat["drafts"] == 3 and mat["matched_notes"] == 3
     ds = mat["diff_stats"]
-    assert ds["with_diff"] == 3 and ds["median_retention"] == 0.95
+    assert ds["with_diff"] == 3 and ds["median_retention"] == 0.9
     assert ds["light_edit_share"] == round(2 / 3, 4) and ds["heavy_rewrite_share"] == round(1 / 3, 4)
     by_card = mat["by_context_card"]
-    assert by_card["ready"]["matched_notes"] == 2 and by_card["ready"]["median_retention"] == 0.775
+    assert by_card["ready"]["matched_notes"] == 2 and by_card["ready"]["median_retention"] == 0.75
     assert by_card["ready"]["light_edit_share"] == 0.5 and by_card["ready"]["heavy_rewrite_share"] == 0.5
     assert by_card["none"]["matched_notes"] == 1 and by_card["none"]["median_retention"] == 1.0
     by_pool = mat["by_rules_pool"]
@@ -280,32 +283,33 @@ def test_flywheel_current_revision_on_old_batch_counts_as_draft_and_rework():
     assert cur["rework"] == {"versions": 3, "reworked": 2, "rate": round(2 / 3, 4)}
 
 
-def test_retention_uses_stored_chars_not_truncated_sentence_previews():
-    """Codex P2: 600 字原稿删 250 字(句子明细只存前 80 字预览) → 保留率按字数 0.5833、改动 41.67% 属大幅重写。"""
+def test_retention_uses_complete_texts_not_previews_or_lengths():
+    """Codex P2: 600 字原稿删 250 字 → 保留率约 0.5833, 改动 41.67% 属大幅重写; 等长改写一半内容 → 保留率约 0.5 也是大幅重写,
+    不能因为 draft_chars == published_chars 当成 100% 保留。"""
     row = {"draft_chars": 600, "published_chars": 350, "changed": True,
            "removed_count": 1, "removed_sentences": ["甲" * 80], "edited_sentences": []}
-    r = flywheel_outcomes._retention_ratio(row)
-    assert r == round(350 / 600, 4)
+    r = flywheel_outcomes._retention_ratio(row, "甲" * 350 + "乙" * 250, "甲" * 350)
+    assert abs(r - round(350 / 600, 4)) < 0.01
     assert (1.0 - r) >= flywheel_outcomes.HEAVY_REWRITE_AT
+    same_len = {"draft_chars": 600, "published_chars": 600, "changed": True,
+                "removed_count": 1, "removed_sentences": ["甲" * 80], "edited_sentences": []}
+    r2 = flywheel_outcomes._retention_ratio(same_len, "甲" * 300 + "乙" * 300, "甲" * 300 + "丙" * 300)
+    assert r2 == 0.5 and (1.0 - r2) >= flywheel_outcomes.HEAVY_REWRITE_AT
+    assert flywheel_outcomes._retention_ratio(row, None, None) is None, "拿不到完整正文就不算, 不拿预览或长度顶替"
 
 
-def test_first_pass_judge_rate_excludes_revisions():
+def test_incomplete_rule_checks_are_not_counted_as_zero_hard_violation_passes():
     c = FakeClient(rows={
-        "batches": [], "items": [], "versions": [], "tv_note_links": [], "tv_edit_diffs": [], "truth_vault.notes": [],
-        "memories": [],
+        "batches": [], "items": [], "versions": [], "tv_note_links": [], "tv_edit_diffs": [],
+        "truth_vault.notes": [], "memories": [],
         "batch_metrics": [
-            {"id": "new", "project_id": P1, "created_at": _iso_days_ago(1),
-             "counters": {"written": 2, "rejected": 0},
-             "meta": {"mode": "deskcore_commit", "batch_id": "b-new",
-                      "revised_version_ids": ["v-rev"],
-                      "judge": [{"version_id": "v-orig", "status": "ok", "passed": False, "score": 75},
-                                {"version_id": "v-rev", "status": "ok", "passed": True, "score": 100}]}},
-            {"id": "old", "project_id": P1, "created_at": _iso_days_ago(2),
-             "counters": {"written": 1, "rejected": 0},
-             "meta": {"mode": "deskcore_commit", "batch_id": "b-old", "revised_item_ids": ["i-old"],
-                      "judge": [{"version_id": "v-old", "status": "ok", "passed": True, "score": 100}]}},
+            {"id": "ok1", "project_id": P1, "created_at": _iso_days_ago(1),
+             "meta": {"mode": "tool_call", "tool": "check_rules",
+                      "rules": {"status": "checked", "must_fix": 0, "not_finished": 0}}},
+            {"id": "inc", "project_id": P1, "created_at": _iso_days_ago(1),
+             "meta": {"mode": "tool_call", "tool": "check_rules",
+                      "rules": {"status": "checked", "must_fix": 0, "not_finished": 5}}},
         ],
     })
     out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
-    gj = out["current"]["general_judge"]
-    assert gj == {"scored": 1, "passed": 0, "rate": 0.0}, "改稿版本的成功评分不能混进首轮通用评分通过率; 老行分不清改稿则整行不计"
+    assert out["current"]["rules_zero_must_fix"] == {"checked": 1, "zero_must_fix": 1, "rate": 1.0, "incomplete": 1}

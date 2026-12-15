@@ -8179,8 +8179,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     remaining_budget = config.COMMIT_RESPONSE_BUDGET_SEC - (time.monotonic() - started)
     if (out.get("written") and rules_ids and len(rules_ids) <= CHECK_RULES_MAX_VERSIONS
             and remaining_budget >= INLINE_RULES_MIN_REMAINING_SEC
-            and bool(out.get("next_step"))
-            and _has_compiled_rules_for(client, project_id, user_id, team_id=team_id)):
+            and bool(out.get("next_step"))):
         try:
             inline_rules_started = time.monotonic()
             inline_rules_wall_started = time.time()
@@ -8190,6 +8189,10 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
             inline_rules_ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-rules")
 
             def _run_inline_rules():
+                # Codex review P1: 资格查询(rule_compiles 一行)也放进这个受限等待的任务里, 不许在写锁外同步卡住回包;
+                # 等不到就当没编好, 回退让模型单独调 check_rules。
+                if not _has_compiled_rules_for(client, project_id, user_id, team_id=team_id):
+                    return None
                 # collecting(): 记下这次内联 check_rules 的 W-62 归组(calllog.note), 成功后与工具留痕一起落库
                 return calllog.collecting(inline_rules_sink, check_rules, client, project_id, rules_ids,
                                           user_id=user_id, team_id=team_id, tactic=tactic,
