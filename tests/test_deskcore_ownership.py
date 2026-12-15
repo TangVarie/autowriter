@@ -321,7 +321,6 @@ UNGATED_WITH_REASON = {
     "_brief_lane_history":    "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 角度债 / 最近标题 / 最近结构, 只读本项目",
     "_brief_lane_edit_digest": "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 调 edit_digest(它自己按归属读本项目), 只读",
     "_read_brief_lanes":      "只被已过 assert_project_access 的 build_writing_brief 调: 4 路只读查库并行, 项目行是闸返回的那一行",
-    "_build_writing_brief_from_lanes": "只被已过 assert_project_access 的 build_writing_brief 调: 收并行读库结果拼简报, 只读进程缓存, 不写库",
     "_judge_project_context_read": "只被 _judge_project_context 调(其调用方 _judge_committed / check_rules 都先过了 assert_project_access): "
                               "读 tv_project_map + TV 品类, 只读; 10 分钟进程缓存包在 _judge_project_context",
     "_has_compiled_rules_for": "只被已过 assert_project_access 的 commit_drafts 调: 用 rule_compiles inner join memories 按项目 "

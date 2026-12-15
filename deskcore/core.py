@@ -1211,10 +1211,10 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     borrow_fut, borrow_ex = _launch_brief_borrow(project, brief, user_id=user_id, started=started,
                                                  client=client, exposure_out=borrow_exposure)
 
-    inline_edit = bool(_BRIEF_INLINE_EDIT.get())
+    inline_edit_digest = bool(_BRIEF_INLINE_EDIT.get())
     try:
         lanes = _read_brief_lanes(client, project, project_id, user_id, effective_team, brief, team_id=team_id,
-                                  want_edit_digest=inline_edit)
+                                  want_edit_digest=inline_edit_digest)
     except BaseException:
         if borrow_ex is not None:
             try:
@@ -1222,16 +1222,6 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
             except Exception:                           # noqa: BLE001
                 pass
         raise
-    return _build_writing_brief_from_lanes(
-        client, project, project_id, brief, user_id=user_id, team_id=team_id, effective_team=effective_team,
-        started=started, lanes=lanes, borrow_fut=borrow_fut, borrow_ex=borrow_ex, borrow_exposure=borrow_exposure,
-        inline_edit_digest=inline_edit)
-
-
-def _build_writing_brief_from_lanes(client, project: dict, project_id: str, brief: dict, *,
-                                    user_id, team_id, effective_team, started: float, lanes,
-                                    borrow_fut, borrow_ex, borrow_exposure: list,
-                                    inline_edit_digest: bool = False) -> dict:
     (hard, soft, my_calib, shared_calib, ctx_text, ctx_counts), \
         (pool, positives, pos_mode, negatives), (debt, recent, shape), digest = lanes
     calib_parts = []
