@@ -131,60 +131,129 @@ def _code_bounds() -> tuple[float, float, float]:
 
 
 def test_the_budget_default_and_ceiling_stay_under_the_client_tolerance():
-    """MCP 客户端实测容忍 ~22 秒(config.py LIBRARIAN_TIMEOUT_SEC 那段)。open_project 在
-    借阅之外还有 4–6 次库往返 + 2 次 embedding, 所以预算本身要留足余量。"""
+    """MCP 客户端实测容忍 ~22 秒(config.py LIBRARIAN_TIMEOUT_SEC 那段)。D-232 起 open_project 的同步等卡收到 1.5 秒:
+    冷选卡不再让写手开场干等, 到点先交简报, 动笔前 borrow_lessons(18 秒上限)接棒。"""
     default, lo, hi = _code_bounds()
     assert hi <= 20, f"上限 {hi}s 已经贴到 ~22s 的客户端容忍 —— 超过它简报整份丢"
-    assert default <= 15, f"默认 {default}s 太长: 冷借 p50 就在 23–59s, 等它没意义, 只会让简报丢"
-    assert lo >= 1
+    assert default == 1.5, "D-232: open_project 同步等卡预算 15 → 1.5 秒"
+    assert 0.5 <= lo < default, f"下限 {lo}s 要给环境变量热调留口子, 但别低于 0.5"
+
+
+def _response_code_bounds() -> tuple[float, float, float]:
+    src = pathlib.Path(config.__file__).read_text(encoding="utf-8")
+    m = re.search(r'_bounded_number\("OPEN_PROJECT_RESPONSE_BUDGET_SEC",\s*([0-9.]+),\s*([0-9.]+),\s*([0-9.]+)\)', src)
+    assert m, "config.py 里 OPEN_PROJECT_RESPONSE_BUDGET_SEC 那行的写法变了 —— 同步改这条守卫"
+    return float(m.group(1)), float(m.group(2)), float(m.group(3))
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 2026-10-30 发布收尾: 15 秒, 但整次 open_project 不过 20 秒的回包目标
+# 2026-12-15 D-232 W1: 1.5 秒等卡 + 回包目标 5 秒(并行查库在目标内)
 # ══════════════════════════════════════════════════════════════════════
 
-def test_the_default_is_15s_and_the_arithmetic_leaves_room_for_the_other_steps():
-    """账(config.py OPEN_PROJECT_BORROW_SEC 那段): 借阅之前约 1~3 秒 + 借阅 + 借阅之后预留 2.5 秒 ≤ 20 秒。
-    默认 15 秒时, 借阅之前的几步有 2.5 秒可用才轮得到"等满 15 秒"; 超了借阅自动少等。"""
+def test_the_default_is_1_5s_and_the_arithmetic_leaves_room_for_the_other_steps():
+    """账(config.py OPEN_PROJECT_BORROW_SEC 那段): 回包目标 5 秒 = 4 路并行查库(约 1 秒, 最多留 3 秒) + 借卡 1.5 +
+    收尾预留 0.5。BORROW_LESSONS_WAIT_SEC 保持 18 秒不动, 极端慢选卡靠动笔前补借兜底。"""
     default, _, _ = _code_bounds()
-    assert default == 15, "冷借 14~18 秒: 10 秒的预算让简报常常不带卡"
+    assert default == 1.5, "D-232: 1.5 秒"
+    r_default, r_lo, r_hi = _response_code_bounds()
+    assert r_default == 5.0 and (r_lo, r_hi) == (3.0, 20.0), "回包目标 5 秒, 范围 [3, 20]"
     assert config.OPEN_PROJECT_RESPONSE_BUDGET_SEC <= 20, "回包目标要给 ~22 秒的客户端容忍留余量"
     room = config.OPEN_PROJECT_RESPONSE_BUDGET_SEC - default - core.OPEN_PROJECT_TAIL_RESERVE_SEC
-    assert room >= 2, f"借阅之前那几步(约 1~3 秒库往返 + 1 次 embedding)只剩 {room:g}s"
-    assert 1.5 <= core.OPEN_PROJECT_TAIL_RESERVE_SEC <= 4, "借阅之后的几步(约 1~2 秒)要有预留, 也别预留得把借阅挤没了"
+    assert room >= 2, f"并行查库这几步只剩 {room:g}s"
+    assert core.OPEN_PROJECT_TAIL_RESERVE_SEC == 0.5, "借阅之后的库读已前置并行, 收尾只留 0.5 秒"
+    assert config.BORROW_LESSONS_WAIT_SEC == 18.0, "动笔前补借的 18 秒兜底不动"
 
 
 def test_the_borrow_only_gets_what_is_left_of_the_response_budget(monkeypatch):
-    monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 15.0)
-    monkeypatch.setattr(config, "OPEN_PROJECT_RESPONSE_BUDGET_SEC", 20.0)
+    monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 1.5)
+    monkeypatch.setattr(config, "OPEN_PROJECT_RESPONSE_BUDGET_SEC", 5.0)
     now = time.monotonic()
-    assert core._brief_borrow_budget(None) == 15.0, "不是从简报来的就只看 OPEN_PROJECT_BORROW_SEC"
-    assert core._brief_borrow_budget(now) == pytest.approx(15.0, abs=0.05), "前面很快: 等满 15 秒"
-    left = 20.0 - 5.0 - core.OPEN_PROJECT_TAIL_RESERVE_SEC
-    assert core._brief_borrow_budget(now - 5.0) == pytest.approx(left, abs=0.05), "前面用了 5 秒: 借阅少等"
+    assert core._brief_borrow_budget(None) == 1.5, "不是从简报来的就只看 OPEN_PROJECT_BORROW_SEC"
+    assert core._brief_borrow_budget(now) == pytest.approx(1.5, abs=0.05), "1.5 秒封顶"
+    left = 5.0 - 4.0 - core.OPEN_PROJECT_TAIL_RESERVE_SEC
+    assert core._brief_borrow_budget(now - 4.0) == pytest.approx(left, abs=0.05), "回包目标只剩 1 秒: 借阅少等"
     assert core._brief_borrow_budget(now - 30.0) == 0.0, "前面已经用光: 一秒都不等, 不是负数"
 
 
-def test_slow_steps_before_the_borrow_shrink_the_wait(monkeypatch):
-    """借阅之前的库读慢了(这里 0.4 秒), 借阅只拿回包目标里剩下的: 整次仍在目标之内, 借阅线程照样跑完(TV 写缓存)。"""
+def test_borrow_starts_at_t0_while_local_reads_are_still_running(monkeypatch):
+    """D-232 W1: 借卡不再等本地查库串行跑完 —— T=0 就发出选卡; 即便 shared_memories 慢 0.6 秒, 馆员那边也早就被调到,
+    整次 open_project 被 1.5 秒(这里 0.3 秒)的预算稳住, 借阅线程不取消。"""
     fake = _SlowLibrarian(delay=1.5)
-    monkeypatch.setattr(lib, "fetch_flywheel_lessons", fake)
-    monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 15.0)
-    monkeypatch.setattr(config, "OPEN_PROJECT_RESPONSE_BUDGET_SEC", core.OPEN_PROJECT_TAIL_RESERVE_SEC + 0.6)
+    started: dict = {}
+
+    def recording(brief, *, status=None):
+        started["at"] = time.monotonic()
+        return fake(brief, status=status)
+    monkeypatch.setattr(lib, "fetch_flywheel_lessons", recording)
+    monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 0.3)
     real = core.store.shared_memories
 
     def slow_rules(*a, **k):
-        time.sleep(0.4)
+        time.sleep(0.6)
         return real(*a, **k)
     monkeypatch.setattr(core.store, "shared_memories", slow_rules)
 
     t0 = time.monotonic()
     b = core.build_writing_brief(_client(), PID, user_id=ME, brief={"draft_topic": "早八通勤"})
     elapsed = time.monotonic() - t0
-    assert elapsed < 0.6 + 0.4, f"open_project 用了 {elapsed:.2f}s —— 借阅没按剩下的回包时间收"
+    assert "at" in started, "馆员应该被调到"
+    assert started["at"] - t0 < 0.5, f"借卡在 T+{started['at'] - t0:.2f}s 才发出 —— 又被本地查库串行挡住了"
+    assert elapsed < 1.1, f"open_project 用了 {elapsed:.2f}s —— 慢查库不该把借卡预算再叠上去"
     assert b["lessons_status"]["status"] == lib.BORROW_TIMEOUT and "p0" in b
-    assert b["lessons_status"]["elapsed_ms"] <= 300, "借阅等的是剩下的那 0.2 秒左右, 不是 15 秒"
     assert fake.finished.wait(3.0), "借阅线程照样跑完"
+
+
+def test_the_four_local_read_lanes_run_concurrently_and_digest_is_inline(monkeypatch):
+    """D-232 W1: 4 路只读查库(规则/案例池/历史防撞/改动摘要)并行; MCP 工具层改传 _inline_edit_digest=True 时
+    edit_digest 随简报一次带回, 不在这之后再串行查第二次。"""
+    active = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow(fn):
+        def wrapped(*a, **k):
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            try:
+                time.sleep(0.15)
+                return fn(*a, **k)
+            finally:
+                with lock:
+                    active["now"] -= 1
+        return wrapped
+
+    import deskcore.store as store_mod
+    monkeypatch.setattr(store_mod, "shared_memories", slow(store_mod.shared_memories))
+    monkeypatch.setattr(store_mod, "labeled_examples", slow(store_mod.labeled_examples))
+    monkeypatch.setattr(store_mod, "angle_debt", slow(store_mod.angle_debt))
+    monkeypatch.setattr(core, "edit_digest", lambda *a, **k: {"message": "改动摘要", "task": "归纳"})
+    # edit_digest 本身直接换成了不睡的函数, 包一层 sleep 保证第 4 路也同时在场
+    real_edit = core.edit_digest
+    monkeypatch.setattr(core, "edit_digest", slow(real_edit))
+    monkeypatch.setattr(lib, "fetch_flywheel_lessons", _SlowLibrarian(delay=0.0))
+
+    tok = core._BRIEF_INLINE_EDIT.set(True)
+    try:
+        b = core.build_writing_brief(_client(), PID, user_id=ME, brief={"draft_topic": "早八通勤"})
+    finally:
+        core._BRIEF_INLINE_EDIT.reset(tok)
+    assert active["max"] >= 3, f"4 路只读查库没有并行起来(max 同时 {active['max']} 路)"
+    assert b["edit_digest"] == {"message": "改动摘要", "task": "归纳"}
+    assert b.pop("_inline_edit_digest_done", False) is True
+
+    # tools.open_project 走 inline 路径: edit_digest 只查一次
+    calls = {"n": 0}
+
+    def counting_edit(*a, **k):
+        calls["n"] += 1
+        return {"message": "改动摘要", "task": "归纳"}
+    monkeypatch.setattr(core, "edit_digest", counting_edit)
+    c = _client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    from deskcore import tools as T
+    out = T.open_project(PID, _user_id=ME)
+    assert out["edit_digest"] == {"message": "改动摘要", "task": "归纳"} and calls["n"] == 1
+    assert "_inline_edit_digest_done" not in out
 
 
 def test_the_timeout_note_says_call_borrow_lessons_once_before_drafting_with_the_same_arguments(monkeypatch):

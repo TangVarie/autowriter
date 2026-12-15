@@ -405,7 +405,8 @@ def test_with_the_card_switch_off_the_card_part_says_it_is_not_open_to_writers_y
 # ── 3. 别处一个字没动 ─────────────────────────────────────────────────────────────────────────────
 
 # b3f3f78(这一步开始前)全部工具说明拼起来的 sha256(先 cleandoc 再算: 3.13 编译时去缩进, 3.11 不去)、MCP 入参的 sha256
-_TOOL_DOCS_SHA256 = "a83ad7fc59097800c85e386e9f90ec0665b999705a99f2488131f0d64f9d2c18"
+# D-232 W2: 有意更新了 check_rules 的说明(软建议 Top 3 / folded_low_priority / batch_focus_suggestions), 其余工具说明未动。
+_TOOL_DOCS_SHA256 = "57216a9d8842aca38d5b35396d8edcd4b69806ce49a1c2c1ebf545c2a6274610"
 _MCP_SCHEMAS_SHA256 = "b7de830aa020421a5f93e910e74361700d371885e6c7bf38f3fc732baf60b8bf"
 _PROTOCOL_VERSION = "00ff79b30fcc"
 

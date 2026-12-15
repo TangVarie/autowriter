@@ -238,19 +238,17 @@ JUDGE_DRAFT_TOOL_TIMEOUT_SEC: float = _bounded_number("JUDGE_DRAFT_TOOL_TIMEOUT_
 # 交出去(lessons_status.status=timeout), 借阅线程继续跑完、TV 那边照样写缓存, 模型想要卡
 # 时调 borrow_lessons 同参数命中缓存即回。borrow_lessons 工具自己的等待上限见下面 BORROW_LESSONS_WAIT_SEC
 # (2026-11-11 之前它等满 LIBRARIAN_TIMEOUT_SEC)。上限 20: 必须留在 ~22 秒客户端容忍之内。
-# 2026-10-30 发布收尾: 默认 10 → 15 秒。最近几次冷借 14~18 秒, 10 秒的预算让简报常常不带卡、叫模型"稍后再调"。
-# 15 秒放得下, 是因为借阅实际等的不是这个数本身, 而是 min(本值, 下面的回包目标 − 借阅之前已用 − 借阅之后的预留)
-# (core._brief_borrow_budget, 同 commit_drafts 给判定算截止的办法)。账这样算(open_project 里借阅之外的几步):
-#   · 借阅之前: 项目行 1 + 规则 1~2 + 正 / 反例 2 + 个人校准 1 次库往返, 外加 brief 文本的 1 次 embedding,
-#     每次 0.1~0.5 秒, 合计约 1~3 秒;
-#   · 借阅之后: 角度债 2~3 + 最近标题 2 + 最近结构 1 次库往返, tools 那层的改动摘要 1~3 次, 合计约 1~2 秒 ——
-#     预留 core.OPEN_PROJECT_TAIL_RESERVE_SEC(2.5 秒)。
-#   前面 2 秒 + 借阅 15 + 后面 2 = 19 秒, 在 20 秒的回包目标之内; 前面慢到 3 秒以上, 借阅就自动少等(20 − 3 − 2.5 = 14.5),
-#   整次仍不过 20。代价: 18 秒的那种冷借这次照样拿不到卡, 只能靠回包里那句"动笔前调一次 borrow_lessons"。
-OPEN_PROJECT_BORROW_SEC: float = _bounded_number("OPEN_PROJECT_BORROW_SEC", 15.0, 1.0, 20.0)
-# open_project 整次的回包目标, 同 COMMIT_RESPONSE_BUDGET_SEC(20 = 客户端 ~22 秒留 2 秒余量; 不开 env, 要改先看实测)。
+# 2026-12-15 D-232 发布收尾: 默认 15 → 1.5 秒。open_project 改成【权限闸一过 T=0 就在后台起选卡】、本地 4 路只读
+# 查库并行, 不再让写手开场干等 15 秒; 选卡线程不取消, 热缓存当场带卡, 冷选卡先交简报/规则/背景卡, 动笔前
+# borrow_lessons 0.6 秒无缝接棒(生产实测补借 4/4 成功、中位 0.62 秒)。这笔预算只等【从 open_project 起】的这
+# 1.5 秒, 到点先交简报; 上限仍留 20 秒, 1–20 的环境变量热调能力照旧(下限随默认收到 0.5)。
+# 账: open_project 目标 5 秒(下面 OPEN_PROJECT_RESPONSE_BUDGET_SEC) = 并行查库 ~1 秒 + 借卡 1.5 + 收尾预留 0.5
+# (core.OPEN_PROJECT_TAIL_RESERVE_SEC), 远在客户端 ~22 秒容忍之内。BORROW_LESSONS_WAIT_SEC 仍 18 秒, 专门兜
+# 18~21 秒的极端慢选卡。
+OPEN_PROJECT_BORROW_SEC: float = _bounded_number("OPEN_PROJECT_BORROW_SEC", 1.5, 0.5, 20.0)
+# open_project 整次的回包目标(D-232: 5 秒 = 并行查库 + 借卡 1.5 + 预留 0.5; 范围 [3, 20], 留住环境变量热调能力)。
 # 借阅只拿它扣掉"借阅之前已用"和"借阅之后的预留"剩下的那段, 不够 0 就一秒都不等(借阅线程照样起, TV 那边照样写缓存)。
-OPEN_PROJECT_RESPONSE_BUDGET_SEC: float = 20.0
+OPEN_PROJECT_RESPONSE_BUDGET_SEC: float = _bounded_number("OPEN_PROJECT_RESPONSE_BUDGET_SEC", 5.0, 3.0, 20.0)
 # ── borrow_lessons 自己等多久(2026-11-11, 审计 A3; HANDOFF F-04 剩下的那一半)──────────────
 # 它原来等满 LIBRARIAN_TIMEOUT_SEC(60 秒), 客户端约 22 秒就断: 冷选卡慢的那几场(11-05 起 5 次超过 22 秒, 最长 60 秒),
 # 模型照简报里那句话来补借, 等到的是一次被掐断的调用, 不是「卡还没好」。现在最多等这么久, 到点回 status=timeout 和一句

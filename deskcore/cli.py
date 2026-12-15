@@ -1560,6 +1560,25 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("export-audit",
                    help="只读巡检: 未配飞书导出目标的活跃项目 + DESKCORE_KEYS 短指纹/撰稿人名字(0 元)")
 
+    # D-232 W2: 规则池只读体检(0 模型费用): 重复/近似聚类 + 四类冲突 + 可归档 memory_id 建议。
+    p = sub.add_parser("rule-audit", help="规则池只读体检(0 模型费用): 重复聚类 / max_len·禁必词·是非题·硬软层冲突 / 归档建议")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--project", default=None, help="只看这一个写作台项目 uuid(输出只带项目短号, 不打印名字/品牌)")
+    g.add_argument("--all", action="store_true", help="全部有规则的项目")
+    p.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+
+    # D-232 W3/W4: 活跃写稿项目齐套巡检(背景卡 + 飞书导出 + 规则池; 覆盖未入 tv_project_map 的野生活跃项目)
+    p = sub.add_parser("desk-readiness", help="只读齐套巡检(近 N 天活跃写稿项目的背景卡状态 + 飞书导出配置 + 规则池条数, 脱敏)")
+    p.add_argument("--days", type=int, default=14, help="回看天数(默认 14)")
+    p.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+
+    # D-232 W6: 飞轮业务结果 Cohort 统计(只读, 0 模型调用): 当期交付质量 / 成熟窗口回流与改稿 / T+7 表现
+    p = sub.add_parser("flywheel-outcomes",
+                       help="飞轮业务结果 Cohort 统计(只读, 0 模型调用): 当周交付质量 + T-21~T-7 成熟窗口回流/改稿 + T+7 表现")
+    p.add_argument("--days", type=int, default=28, help="总体回看天数(默认 28)")
+    p.add_argument("--lag-days", dest="lag_days", type=int, default=7, help="发布滞后天数(成熟窗口上界, 默认 7)")
+    p.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+
     # 归档(2026-10-30 发布收尾): 标记存在 projects.default_params.archived, 不加迁移; 什么都不自动写它, 只有这个命令。
     # 归档的项目 list_projects 默认不列、跨项目检查不拿它比; open_project 照开, 只多一句让模型跟用户确认是不是这个项目。
     # 运维命令, 同 delivery-format 不要 --user; 写手那边没有对应的工具 —— 哪些项目不用了是负责人定的。
@@ -1647,6 +1666,76 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch(ap, args)
 
 
+def _rule_audit(core, sb, args) -> int:
+    """D-232 W2: ``rule-audit [--project <uuid> | --all] [--json]`` — 只读规则池体检, 0 模型费用。
+
+    规则池取实际的 shared_memories(硬约束 + 方向闸之前的全部 soft? 这里要体检整个池子: 直接用 shared_memories
+    的 hard + soft 全量, 不按单次简报的方向闸/封顶裁), 编译结果按 (id, sha) 从 rule_compiles 读; 输出只带项目短号
+    与规则 memory_id / 固定冲突类型 / 脱敏说明, 不带项目名、品牌或规则原文。"""
+    from . import ruleaudit, rulecompile, store
+    if args.project:
+        row = store.project_row(sb, str(args.project))
+        if not row:
+            print(f"找不到项目: {str(args.project)[:8]}")
+            return 1
+        projects = [row]
+    else:
+        projects = store.projects_with_rules(sb)
+    reports = []
+    for row in projects:
+        pid = str(row.get("id") or "")
+        owner = str(row.get("owner_id") or "")
+        if not pid or not owner:
+            continue
+        try:
+            hard, soft = store.shared_memories(sb, pid, owner, team_id=owner)
+            rules = list(hard) + list(soft)
+            compiled: dict = {}
+            ids = [str(r.get("id")) for r in rules if r.get("id")]
+            try:
+                rows = store.rule_compiles_for(sb, ids) if ids else {}
+                for r in rules:
+                    item, sha = rulecompile.compile_input(r)
+                    if item is None:
+                        continue
+                    got = rows.get((str(r.get("id")), sha))
+                    if not isinstance(got, dict):
+                        continue
+                    res = got.get("result")
+                    if isinstance(res, str):
+                        try:
+                            res = json.loads(res)
+                        except ValueError:
+                            res = None
+                    if isinstance(res, dict):
+                        compiled[str(r.get("id"))] = res
+            except Exception:                           # noqa: BLE001 — 读不到编译结果只少那一类冲突
+                compiled = {}
+            rep = ruleaudit.public_report(ruleaudit.audit_rules(rules, compiled))
+            rep["project_id8"] = pid[:8]
+            reports.append(rep)
+        except Exception as exc:                        # noqa: BLE001
+            reports.append({"project_id8": pid[:8], "error": type(exc).__name__})
+    out = reports[0] if args.project else {"projects": reports}
+    if args.json:
+        _print(out)
+        return 0
+    for rep in reports:
+        if rep.get("error"):
+            print(f"{rep.get('project_id8')}: 读取失败({rep['error']})")
+            continue
+        print(f"{rep.get('project_id8')}: 生效规则 {rep['total']} 条(硬 {rep['hard']} / 软 {rep['soft']}), "
+              f"重复簇 {len(rep['duplicate_clusters'])} 组(可归档 {len(rep['retire_candidates'])} 条), "
+              f"冲突 {len(rep['conflicts'])} 处")
+        if rep["retire_candidates"]:
+            print("  可归档 memory_id: " + ", ".join(rep["retire_candidates"]))
+        for c in rep["conflicts"]:
+            ids = ", ".join(str(x) for x in c.get("rule_ids") or [])
+            suffix = f" [{ids}]" if ids else ""
+            print(f"  - {c.get('type')}: {c.get('description')}{suffix}")
+    return 0
+
+
 def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.cmd == "selftest":
         return selftest()
@@ -1701,6 +1790,16 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.cmd == "export-audit":
         from . import feishuexport
         return feishuexport.export_audit_cli(sb)
+    if args.cmd == "rule-audit":
+        return _rule_audit(core, sb, args)
+    if args.cmd == "desk-readiness":
+        from . import feishuexport
+        return feishuexport.desk_readiness_cli(sb, days=args.days, as_json=args.json)
+    if args.cmd == "flywheel-outcomes":
+        from . import flywheel_outcomes
+        out = flywheel_outcomes.flywheel_outcomes(sb, days=args.days, lag_days=args.lag_days)
+        _print(out) if args.json else print(flywheel_outcomes.format_flywheel_outcomes(out))
+        return 0
     if args.cmd == "compile-rules":
         return _compile_rules(core, sb, args)
     if args.cmd == "angle-prior":

@@ -46,6 +46,9 @@ QID_RE = re.compile(r"^[0-9a-z]{1,8}_[0-9a-f]{6}_[1-3]_[0-9a-f]{6}$")      # 同
 DEFAULT_AMBIGUITY = {"choice_top_min": 0.60, "choice_margin_min": 0.20, "noul_band": [0.35, 0.65]}
 # 有把握的线: 同 core.SCORE_SURE_P(参考分那边的口径)。Jev 是非题的 p 是所选答案的概率 = max(p_yes, 1 - p_yes)。
 SURE_P = 0.7
+# D-232 W2: check_rules 建议改只列高把握(代码确定性命中或 Jev 把握 p >= 0.82); 同一条软规则多道题都报违反时,
+# 先按「够不够高把握 → 有没有依据句 → p」挑代表再合并, 免得前面一道 p=0.75 把后面 p=0.99 的挤掉。
+SUGGEST_SURE_P = 0.82
 UNSURE_LABEL = "拿不准"
 
 
@@ -399,12 +402,20 @@ def one_per_rule(flags: list[dict]) -> list[dict]:
     硬约束只并指着**同一句依据**的(2026-11-12 复审 R1): 硬约束常常一道题管一件事(线上 27 条硬约束里 15 条有两道题以上),
     两道题各指一句、或者有一道指不出句子(该写的没写)时是两件要改的事 —— 并成一条的话另一件回包里哪儿都没有, 「必须改」
     全列、改一轮就够就成了假话, 重存的稿子又不再查。两道近义的题各报一条只是多一行; 线上重复的那些都在软规则上。"""
+    def _soft_rank(e: dict):
+        p = e.get("p")
+        high = isinstance(p, (int, float)) and not isinstance(p, bool) and p >= SUGGEST_SURE_P
+        return (1 if high else 0, 1 if "evidence" in e else 0, float(p) if isinstance(p, (int, float))
+                and not isinstance(p, bool) else 0.0)
+
     best: dict = {}
     for n, e in enumerate(flags):
         key = (e["rule_id"], e.get("evidence", n)) if e["severity"] == "hard" else e["rule_id"]
         cur = best.get(key)
         if cur is None or ("evidence" in e and "evidence" not in cur):
             best[key] = e
+        elif e["severity"] != "hard" and _soft_rank(e) > _soft_rank(cur):
+            best[key] = e                               # 同一条软规则: 优先保留高把握 / 带依据句 / p 更高的那条
     return list(best.values())
 
 

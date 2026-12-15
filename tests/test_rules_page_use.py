@@ -955,21 +955,28 @@ def test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_detail
     db = client(_crowded())
     pg = page(db)
     out = viewpage.render_rules(pg, "n0nce")
-    assert _head_words(out) == ["每条下面写着：下一批会不会带上、近 30 天查了几篇、守住几篇。"]
+    # D-232 W2: >=30 条规则的项目顶部多一块折叠治理建议(只读); 其余版式/说明位置与 WD-3 一致, 摘掉它再核旧口径。
+    assert "governance" in pg and pg["governance"]["total"] >= 30
+    g0 = out.index("<details class=\"gov\">")
+    g1 = out.index("</details>", g0) + len("</details>")
+    gov = out[g0:g1]
+    assert viewpage.GOV_TITLE in gov and "规则池瘦身" in gov and "open" not in _Doc(gov).named("details")[0]
+    rest = out[:g0] + out[g1:]
+    assert _head_words(rest) == ["每条下面写着：下一批会不会带上、近 30 天查了几篇、守住几篇。"]
     use_hint = viewpage._e(viewpage.USE_HINT.format(cap=pg["use"]["cap"], days=pg["use"]["days"]))
     state_hint = viewpage._e(viewpage._RULE_STATE_HINT)
-    first_rule = out.index("<article class=\"rule")
-    d0, d1 = out.index("<details"), out.index("</details>")
-    assert out.count(use_hint) == 1 and out.count(state_hint) == 1, "说明一字不少、只说一次"
-    assert first_rule < out.index(use_hint), "第一条规则在 USE_HINT 全文前面"
-    assert first_rule < d0 < out.index(state_hint) < d1 and d0 < out.index(use_hint) < d1, "两段长说明都在 <details> 里"
-    assert out.index("<h2>软规则") < d0, "放在两块规则后面"
-    doc = _Doc(out)
+    first_rule = rest.index("<article class=\"rule")
+    d0, d1 = rest.index("<details"), rest.index("</details>")
+    assert rest.count(use_hint) == 1 and rest.count(state_hint) == 1, "说明一字不少、只说一次"
+    assert first_rule < rest.index(use_hint), "第一条规则在 USE_HINT 全文前面"
+    assert first_rule < d0 < rest.index(state_hint) < d1 and d0 < rest.index(use_hint) < d1, "两段长说明都在 <details> 里"
+    assert rest.index("<h2>软规则") < d0, "放在两块规则后面"
+    doc = _Doc(rest)
     (details,) = doc.named("details")
     assert "open" not in details, "默认关着"
     assert [t for tag, t in doc.text if tag == "summary"] == [viewpage.MORE_SUMMARY] == ["这些说法是什么意思"]
-    hard_hint = re.search(r"<h2>硬约束\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", out).group(1)
-    soft_hint = re.search(r"<h2>软规则\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", out).group(1)
+    hard_hint = re.search(r"<h2>硬约束\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", rest).group(1)
+    soft_hint = re.search(r"<h2>软规则\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", rest).group(1)
     assert hard_hint == viewpage.HARD_HINT == "不能违反的要求。"
     assert soft_hint == viewpage.SOFT_HINT == ("调性和习惯上的偏好, 适用的时候用。"
                                                "每条前面那几个词是什么意思, 点开所有规则下面的「这些说法是什么意思」。")

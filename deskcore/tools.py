@@ -579,18 +579,24 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 故意不包 _safe: 见 _safe 文档「合规读」。P0 拿不到必须停, 不能给一份
     # p0 为空却看起来正常的简报。
     client = core.sb()
-    out = core.build_writing_brief(client, project_id,
-                                   user_id=_user_id, team_id=_team_id, brief=brief)
-    # 人在发布前改了什么(D-120 / W-23)。附加信息: 查不到不能把简报弄坏 —— 合规那部分上面已经拿到了。
+    _tok = core._BRIEF_INLINE_EDIT.set(True)
     try:
-        digest = core.edit_digest(client, project_id, user_id=_user_id, team_id=_team_id)
-    except PermissionError:
-        raise
-    except Exception:  # noqa: BLE001
-        logger.warning("open_project: 改动摘要查不到, 这次不带", exc_info=True)
-        digest = None
-    if digest:
-        out["edit_digest"] = digest
+        out = core.build_writing_brief(client, project_id,
+                                       user_id=_user_id, team_id=_team_id, brief=brief)
+    finally:
+        core._BRIEF_INLINE_EDIT.reset(_tok)
+    inline_checked = isinstance(out, dict) and out.pop("_inline_edit_digest_done", False) is True
+    if not inline_checked and isinstance(out, dict):
+        # 兜底 / 测试替身直接替换了 build_writing_brief 时: 还照原来那样串行查一次; 查不到 fail-open
+        try:
+            digest = core.edit_digest(client, project_id, user_id=_user_id, team_id=_team_id)
+        except PermissionError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.warning("open_project: 改动摘要查不到, 这次不带", exc_info=True)
+            digest = None
+        if digest:
+            out["edit_digest"] = digest
     # 2026-10-30 发布收尾: 不再带 desk_gap(同 list_projects)。
     # 服务端版本探针 (skillcheck): 只看这次传的 skill_version —— 一个团队共用一个身份, 别人的旧版、重启后没核到都不算到这一场头上。
     out = _attach_skill_update(out, "open_project", _user_id, skill_version)
@@ -1233,9 +1239,11 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
     ``rule_checks_unchecked`` 里的规则这次没查完(正则没在时限内跑完、限时的引擎跑不了, 或者存的 check 用不了): 算没查 —— 不是违规(``what`` 以
     「硬约束·没查完」/「建议·没查完」开头, 不是「必须改」), 也不能说它们守住了; ``from_index`` 是从哪篇起没查完, 之前查出来、
     列在 ``rule_checks`` 里的命中照常算; severity 是 hard 的照规则原文(``rule``)把那几篇自己核一遍。
-    存完之后**再调一次 ``check_rules``**(传这次返回的 ``check_rules_version_ids``, 传过 ``tactic`` 的同样带上):
-    那是按 Jev 编好的规则逐篇查, 和这里的 ``rule_checks``(人手设过 check 的那几条)不重复。``check_rules_version_ids`` 只有这批里的新稿: 带
-    ``replaces_version_id`` 改过重存的不再查(改一轮就够), 全是重存时它是空的, 不用调, ``next_step`` 也不会再让你调。
+    回包里带 ``rules_check`` 时(项目有已编译规则、与参考分在 6.5 秒软截止内一起查完): 它和单独调 ``check_rules`` 的回包结构
+    完全一致, 项目规则已经随这次存档一并查完, **不用再单独调 ``check_rules``**; 没带时才按 ``check_rules_version_ids``
+    在存完之后调一次 ``check_rules``(传 ``check_rules_version_ids``, 传过 ``tactic`` 的同样带上, 见它的说明)。
+    ``check_rules_version_ids`` 只有这批里的新稿: 带 ``replaces_version_id`` 改过重存的不再查(改一轮就够), 全是重存时它是空的,
+    不用调, ``next_step`` 也不会再让你调。
     篇数多也整串传: check_rules 一次查 20 篇, 没查到的放在它返回的 ``remaining_version_ids`` 里, 照它的 ``next_step`` 接着调。
 
     **写法检查**(2026-11-10): ``draft_checks`` 是代码逐篇查出来的写法问题(有才带), 每条 ``index`` / ``kind`` / ``what``:
@@ -1295,8 +1303,11 @@ def check_rules(project_id: str, version_ids: list[str], tactic: str = "",
         再用 score_drafts 存一次, 交付时一句话说清改了哪里; 改一轮就够, 不用再调本工具;
         以「建议改」开头的是软规则: 告诉用户, 改不改由用户定。Jev 判的同一条规则在一篇里只列一条
         (硬约束的几道题指着不同的句子时各列各的, 每一句都要改; 代码查的命中另列, 看 ``source``)。
-      · 每篇必须改全列, 建议改补到 ``violations`` 一共 12 条为止; ``more`` 是这篇没列出来的建议改条数
-        (``summary.more`` 是全部篇加起来的), 有就如实告诉用户还有这么多条没列。
+      · 每篇必须改全列(零截断), 建议改按重要度只列 Top 3 高把握的(代码确定性命中或 Jev 把握 p >= 0.82); 超出 Top 3
+        与低置信(0.70 <= p < 0.82)的软建议折叠进 ``summary.folded_low_priority``(后台统计), 不在回包逐篇刷屏。
+        整批有多篇都犯同一条软规则时, 顶层 ``batch_focus_suggestions``(最多 5 条, ``{rule_id, what, hit_drafts, count}``)
+        按命中篇数聚簇: 向写手合并汇报一次(最多提最关键的 3～5 条), 不要把同一条软建议逐篇重复念很多遍。
+        每篇 ``more`` 是这篇没列出来的建议改条数(``summary.more`` 是全部篇加起来的)。
       · 拿不准(Jev 判不准, 不算没守住): 每篇只有条数 ``counts.unsure``, 不逐条列; ``summary.unsure`` 是全部篇加起来的。
         最外层的 ``unsure_rules``(有才带, 最多 3 条; 硬约束的全列, 不受这个数管)是其中偏向没守住的那几条规则, 每条 ``rule_id`` / ``severity`` /
         ``what``(以「拿不准」开头)/ ``drafts``(这次有几篇在它上面偏向没守住)。不用改, 也不用跟用户报数; 其中是硬约束的

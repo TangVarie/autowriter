@@ -314,6 +314,17 @@ UNGATED_WITH_REASON = {
     # 标题向量同授权短时缓存(2026-12-14, Card I): 只读写进程内存 + 调 dedup.embed_texts, 不碰数据库
     "_embed_titles_scoped":   "只被已过 assert_project_access 的 check_drafts 和 commit_drafts 调: 不读写库, "
                               "project_id 与 (team_id, user_id, 模型名, 维度) 共同构成进程内短时缓存隔离键; 缺 project_id 或 user_id 时不读写缓存",
+    # D-232 W1/W2/W5 新增的内部辅助函数(都只被已经过闸的入口调)
+    "_brief_lane_rules_ctx":  "只被 _read_brief_lanes(已过 assert_project_access 的 build_writing_brief 调)用: 同原 build_writing_brief "
+                              "串行的第一步(shared_memories + 个人调校笔记 + 背景卡), 只读本项目",
+    "_brief_lane_examples":   "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 读本项目的正反例池, 只读",
+    "_brief_lane_history":    "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 角度债 / 最近标题 / 最近结构, 只读本项目",
+    "_brief_lane_edit_digest": "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 调 edit_digest(它自己按归属读本项目), 只读",
+    "_read_brief_lanes":      "只被已过 assert_project_access 的 build_writing_brief 调: 4 路只读查库并行, 项目行是闸返回的那一行",
+    "_judge_project_context_read": "只被 _judge_project_context 调(其调用方 _judge_committed / check_rules 都先过了 assert_project_access): "
+                              "读 tv_project_map + TV 品类, 只读; 10 分钟进程缓存包在 _judge_project_context",
+    "_has_compiled_rules_for": "只被已过 assert_project_access 的 commit_drafts 调: 用 rule_compiles inner join memories 按项目 "
+                              "exists 一行, 只读、只回布尔",
 }
 
 

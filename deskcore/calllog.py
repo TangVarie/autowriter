@@ -430,7 +430,8 @@ class _Writer:
         while True:
             job = self._q.get()
             try:
-                _store(build(job))
+                row = job.get("_built_row") if isinstance(job, dict) else None
+                _store(row if isinstance(row, dict) else build(job))
                 with self._lock:
                     self.counts["written"] += 1
             except Exception as exc:                    # noqa: BLE001 — 留痕写不进去不是任何人的事, 只记个数
@@ -489,6 +490,17 @@ def submit(*, tool: str, channel: str, user_id, args, sink, elapsed_ms: int, res
         return _writer.put({"tool": tool, "channel": channel, "user_id": user, "args": args, "sink": sink,
                             "elapsed_ms": elapsed_ms, "result": result, "outcome": outcome, "error_class": error_class,
                             "client": client, "called_at": _called_at(elapsed_ms)})
+    except Exception:                                   # noqa: BLE001 — 留痕绝不能改变工具的行为
+        return False
+
+
+def submit_row(row: dict) -> bool:
+    """D-232 W5(Codex review P1): 把一条已经由 ``build`` 摘干净的 ``batch_metrics`` 行交给后台写 — 绝不在回包
+    路径上等 PostgREST。开关关着 / 队列满 / 不是对象 → False(和 ``submit`` 同样丢一条留痕, 不碰调用)。"""
+    try:
+        if not isinstance(row, dict) or not enabled():
+            return False
+        return _writer.put({"_built_row": dict(row)})
     except Exception:                                   # noqa: BLE001 — 留痕绝不能改变工具的行为
         return False
 

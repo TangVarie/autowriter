@@ -40,7 +40,7 @@ import os
 import re
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import exporter
 from logger_utils import mask_secrets
@@ -1597,4 +1597,308 @@ def export_audit_cli(client, *, env=None) -> int:
         print(f"export-audit 失败：{type(exc).__name__}")
         return 1
     print(format_export_audit(result))
+    return 0
+
+
+# ══════════════════════════════════════════════════════════════════════
+# D-232 W3/W4: 活跃写稿项目齐套巡检 desk-readiness(只读, 0 模型费用)
+# ══════════════════════════════════════════════════════════════════════
+
+DESK_READINESS_READY = "ready"
+DESK_READINESS_UNMAPPED = "UNMAPPED"
+DESK_READINESS_TOOLS = ("open_project", "score_drafts", "commit_drafts")
+DESK_READINESS_SLIM_RULES = 40
+
+
+def _recent_desk_activity(client, *, days: int = 14, now: datetime | None = None) -> tuple[dict[str, dict], dict[str, tuple[str, bool]], set[str], dict[str, bool]]:
+    """近 N 天 DSH 真实写稿活跃度: 成稿批数(排除 params.source == 'ingest')、成稿篇数、工具调用留痕里出现过的项目。
+
+    返回 ``(stats, batch_info, opened_pids, errors)``:
+      stats: pid -> {batches, drafts, opened}; batch_info: batch_id -> (project_id, ingest);
+      opened_pids: 近 N 天 open_project / score_drafts / commit_drafts 留痕出现过的 pid(含 meta.project8 待匹配的放 errors? 不)。
+    """
+    days = max(1, int(days))
+    now_dt = now or datetime.now(timezone.utc)
+    since = (now_dt - timedelta(days=days)).isoformat()
+    stats: dict[str, dict] = {}
+    batch_info: dict[str, tuple[str, bool]] = {}
+    opened: set[str] = set()
+    errors: dict[str, bool] = {}
+
+    def slot(pid: str) -> dict:
+        return stats.setdefault(pid, {"batches": 0, "drafts": 0, "opened": False})
+
+    # 1) batches: 窗口内真实新建的成稿批(排除 ingest 补录)
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            client.table("batches").select("id, project_id, created_at, params")
+                  .gte("created_at", since).order("id").range(off, off + lim - 1))))
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("desk_readiness: batches lookup failed (%s)", type(exc).__name__)
+        errors["batches"] = True
+        rows = []
+    for r in rows:
+        bid, pid = str(r.get("id") or ""), str(r.get("project_id") or "")
+        params = r.get("params")
+        if isinstance(params, str):
+            try:
+                params = json.loads(params)
+            except ValueError:
+                params = {}
+        ingest = str((params if isinstance(params, dict) else {}).get("source") or "") == "ingest"
+        if bid:
+            batch_info[bid] = (pid, ingest)
+        if pid and not ingest:
+            s = slot(pid)
+            s["batches"] += 1
+
+    # 2) versions: 窗口内的成稿篇数(经 items -> batches 归到项目; 同样排除 ingest 批)
+    try:
+        vrows = list(store._paged(lambda off, lim: (
+            client.table("versions").select("id, item_id, created_at")
+                  .gte("created_at", since).order("id").range(off, off + lim - 1))))
+        item_ids = sorted({str(v.get("item_id") or "") for v in vrows if v.get("item_id")})
+        item_batch: dict[str, str] = {}
+        for i in range(0, len(item_ids), 100):
+            chunk = item_ids[i:i + 100]
+            got = (client.table("items").select("id, batch_id").in_("id", chunk).execute()).data or []
+            for it in got:
+                if it.get("id") and it.get("batch_id"):
+                    item_batch[str(it["id"])] = str(it["batch_id"])
+        missing_bids = sorted({b for b in item_batch.values() if b not in batch_info})
+        for i in range(0, len(missing_bids), 100):
+            chunk = missing_bids[i:i + 100]
+            got = (client.table("batches").select("id, project_id, params").in_("id", chunk).execute()).data or []
+            for b in got:
+                bid, pid = str(b.get("id") or ""), str(b.get("project_id") or "")
+                params = b.get("params")
+                if isinstance(params, str):
+                    try:
+                        params = json.loads(params)
+                    except ValueError:
+                        params = {}
+                ingest = str((params if isinstance(params, dict) else {}).get("source") or "") == "ingest"
+                if bid:
+                    batch_info[bid] = (pid, ingest)
+        for v in vrows:
+            bid = item_batch.get(str(v.get("item_id") or ""))
+            pid, ingest = batch_info.get(bid or "", ("", False))
+            if pid and not ingest:
+                slot(pid)["drafts"] += 1
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("desk_readiness: versions/items lookup failed (%s)", type(exc).__name__)
+        errors["drafts"] = True
+
+    # 3) 工具调用留痕: 近 N 天真实 open_project / score_drafts / commit_drafts(0 元, 纯只读)
+    try:
+        mrows = list(store._paged(lambda off, lim: (
+            client.table("batch_metrics").select("id, project_id, created_at, meta")
+                  .eq("meta->>mode", "tool_call").gte("created_at", since)
+                  .order("id").range(off, off + lim - 1))))
+        for r in mrows:
+            meta = r.get("meta")
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except ValueError:
+                    meta = {}
+            if not isinstance(meta, dict) or meta.get("mode") != "tool_call":
+                continue
+            if str(meta.get("tool") or "") not in DESK_READINESS_TOOLS:
+                continue
+            pid = str(r.get("project_id") or "").strip()
+            if pid:
+                opened.add(pid)
+                slot(pid)["opened"] = True
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("desk_readiness: tool call log lookup failed (%s)", type(exc).__name__)
+        errors["opened"] = True
+    return stats, batch_info, opened, errors
+
+
+def desk_readiness(client, *, days: int = 14, now: datetime | None = None) -> dict:
+    """活跃写稿项目「背景卡 + 飞书导出 + 规则池」齐套巡检(D-232 W3/W4)。
+
+    活跃项目 = 近 ``days`` 天真实产出过成稿批(排除 ingest) 或 open_project / score_drafts / commit_drafts 留痕里出现过的
+    项目(不只 tv_project_map 已登记项目, 能抓出未入映射表的野生活跃工作区)。只读、脱敏输出 pid 短号, 不带项目名/品牌/
+    原文/表标识全量。"""
+    days = max(1, int(days))
+    now_dt = now or datetime.now(timezone.utc)
+    since = (now_dt - timedelta(days=days)).isoformat()
+    stats, _bth, opened, errors = _recent_desk_activity(client, days=days, now=now_dt)
+
+    # 项目行(取 id/name/brand/owner_id/default_params; 名字/brand 不打印, 只用于判断归档与 owner)
+    projects: dict[str, dict] = {}
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            client.table("projects").select("id, name, brand, owner_id, default_params")
+                  .order("id").range(off, off + lim - 1))))
+        for r in rows:
+            pid = str(r.get("id") or "")
+            if pid:
+                projects[pid] = r
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("desk_readiness: projects lookup failed (%s)", type(exc).__name__)
+        errors["projects"] = True
+
+    # tv_project_map: pid -> [tv ids]
+    tv_by_pid: dict[str, list[str]] = {}
+    try:
+        for m in store.tv_project_map(client):
+            pid = str(m.get("project_id") or "").strip()
+            tv = str(m.get("tv_project_id") or "").strip()
+            if pid and tv:
+                tv_by_pid.setdefault(pid, []).append(tv)
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("desk_readiness: tv_project_map lookup failed (%s)", type(exc).__name__)
+        errors["tv_map"] = True
+
+    # 活跃 pid 并集: 有真实存稿/开项目留痕; 工具留痕里带 open_project 的项目也算
+    active_pids = {pid for pid, s in stats.items() if s["batches"] or s["drafts"] or s["opened"]}
+    active_pids |= {pid for pid in opened if pid}
+    active_pids = {pid for pid in active_pids if pid in projects}
+    skipped_archived = 0
+    items: list[dict] = []
+    for pid in sorted(active_pids):
+        proj = projects[pid]
+        if core.project_archived(proj):
+            skipped_archived += 1
+            continue
+        s = stats.get(pid) or {"batches": 0, "drafts": 0, "opened": False}
+        tvs = sorted(set(tv_by_pid.get(pid) or []))
+        tv_code = _short_code(tvs[0]) if tvs else DESK_READINESS_UNMAPPED
+        # 背景卡状态
+        ctx_status, ctx_version = "none", None
+        try:
+            cur = store.current_context(client, pid)
+            ready, opened_ctx, failed = cur.get("ready"), cur.get("open"), cur.get("failed")
+            if ready is not None:
+                ctx_status, ctx_version = DESK_READINESS_READY, ready.get("version")
+            elif opened_ctx is not None:
+                ctx_status = str(opened_ctx.get("status") or "pending")
+            elif failed is not None:
+                ctx_status = "failed"
+        except Exception as exc:                        # noqa: BLE001
+            if not store.context_table_missing(exc):
+                ctx_status = "unavailable"
+        # 飞书导出目标
+        try:
+            target, broken = target_of(proj), False
+        except (TargetError, delivery.TemplateError):
+            target, broken = None, True
+        configured = target is not None
+        target_short = _target8(target) if target else None
+        # 活跃规则数(0 模型费用; 与简报同一个池子: confirmed + 未静音)
+        owner = str(proj.get("owner_id") or "")
+        rules_hard = rules_soft = None
+        if owner:
+            try:
+                hard, soft = store.shared_memories(client, pid, owner, team_id=owner, vectors=False)
+                rules_hard, rules_soft = len(hard), len(soft)
+            except Exception as exc:                    # noqa: BLE001
+                logger.warning("desk_readiness: rules lookup failed (project=%s, %s)", pid[:8], type(exc).__name__)
+        total_rules = (rules_hard + rules_soft) if rules_hard is not None else None
+        items.append({
+            "project_id_short": pid[:8],
+            "tv_project_code": tv_code,
+            "tv_mapped": bool(tvs),
+            "batches_14d": s["batches"], "drafts_14d": s["drafts"], "opened_14d": bool(s["opened"]),
+            "context_status": ctx_status, "context_version": ctx_version,
+            "context_ready": ctx_status == DESK_READINESS_READY,
+            "export_configured": configured, "export_target_short": target_short,
+            "export_config_broken": broken,
+            "rules_hard": rules_hard, "rules_soft": rules_soft, "rules_total": total_rules,
+            "slimming_warning": bool(total_rules is not None and total_rules > DESK_READINESS_SLIM_RULES),
+            "needs_context": ctx_status != DESK_READINESS_READY,
+            "needs_export": not configured,
+        })
+    items.sort(key=lambda x: (-x["batches_14d"], -x["drafts_14d"], x["project_id_short"]))
+    n = len(items)
+    ctx_ready = sum(1 for x in items if x["context_ready"])
+    export_ok = sum(1 for x in items if x["export_configured"])
+    unmapped = [x["project_id_short"] for x in items if x["tv_project_code"] == DESK_READINESS_UNMAPPED]
+    missing_context = [x["project_id_short"] for x in items if x["needs_context"]]
+    missing_export = [x["project_id_short"] for x in items if x["needs_export"]]
+    slim = [x["project_id_short"] for x in items if x["slimming_warning"]]
+    return {
+        "days": days, "since": since, "projects": items,
+        "summary": {
+            "active_projects": n,
+            "context_ready": ctx_ready,
+            "context_missing": n - ctx_ready,
+            "context_ready_rate": round(ctx_ready / n, 4) if n else None,
+            "export_configured": export_ok,
+            "export_missing": n - export_ok,
+            "export_configured_rate": round(export_ok / n, 4) if n else None,
+            "both_ready": sum(1 for x in items if x["context_ready"] and x["export_configured"]),
+            "unmapped_projects": len(unmapped),
+        },
+        "unmapped_project_ids": unmapped,
+        "missing_context_ids": missing_context,
+        "missing_export_ids": missing_export,
+        "slimming_project_ids": slim,
+        "skipped_archived": skipped_archived,
+        "activity_errors": sorted(errors),
+    }
+
+
+def format_desk_readiness(result: dict) -> str:
+    projects = result.get("projects") or []
+    days = result.get("days") or 14
+    lines = [f"== DSH 活跃写稿项目齐套巡检（近 {days} 天，只读，0 元；pid 短号脱敏）=="]
+    if not projects:
+        lines.append("（近 %d 天没有活跃写稿项目）" % days)
+    for p in projects:
+        maps = p.get("tv_project_code") or DESK_READINESS_UNMAPPED
+        if p.get("context_status") == DESK_READINESS_READY:
+            ctx = f"背景卡 ready v{p.get('context_version')}"
+        else:
+            ctx = f"背景卡 {p.get('context_status') or 'none'}"
+        exp = (f"飞书导出 已配 {p.get('export_target_short') or '-'}" if p.get("export_configured")
+               else "飞书导出 未配" + ("(配置解析失败)" if p.get("export_config_broken") else ""))
+        if p.get("rules_total") is None:
+            rule_text = "规则 未读到"
+        else:
+            rule_text = f"规则 硬{p.get('rules_hard')}/软{p.get('rules_soft')}"
+            if p.get("slimming_warning"):
+                rule_text += "(>40 建议瘦身)"
+        flags = []
+        if p.get("needs_context"):
+            flags.append("需补背景卡")
+        if p.get("needs_export"):
+            flags.append("需配导出")
+        lines.append(f"- {p.get('project_id_short')} | 代号 {maps} | 存稿 {p.get('batches_14d')} 批/"
+                     f"{p.get('drafts_14d')} 篇 | {ctx} | {exp} | {rule_text}"
+                     + (f" | [{' / '.join(flags)}]" if flags else ""))
+    s = result.get("summary") or {}
+    lines.append("")
+    lines.append(f"汇总：活跃项目 {s.get('active_projects', 0)} 个；背景卡 ready {s.get('context_ready', 0)}/"
+                 f"{s.get('active_projects', 0)}（缺卡 {s.get('context_missing', 0)}）；"
+                 f"飞书导出已配 {s.get('export_configured', 0)}/{s.get('active_projects', 0)}"
+                 f"（未配 {s.get('export_missing', 0)}）；两边都齐 {s.get('both_ready', 0)}；"
+                 f"未入映射 {s.get('unmapped_projects', 0)}")
+    if result.get("unmapped_project_ids"):
+        lines.append("未入 tv_project_map 的活跃项目（pid 短号）：" + "、".join(result["unmapped_project_ids"]))
+    if result.get("missing_context_ids"):
+        lines.append("缺 ready 背景卡（pid 短号）：" + "、".join(result["missing_context_ids"]))
+    if result.get("missing_export_ids"):
+        lines.append("未配飞书导出（pid 短号）：" + "、".join(result["missing_export_ids"]))
+    if result.get("slimming_project_ids"):
+        lines.append("规则池 >40 条建议瘦身（pid 短号）：" + "、".join(result["slimming_project_ids"]))
+    if result.get("activity_errors"):
+        lines.append("部分读数失败（不伪造 0）：" + "、".join(result["activity_errors"]))
+    return "\n".join(lines)
+
+
+def desk_readiness_cli(client, *, days: int = 14, as_json: bool = False, now: datetime | None = None) -> int:
+    """``python -m deskcore.cli desk-readiness [--days 14] [--json]``：只读齐套巡检，脱敏输出。"""
+    try:
+        result = desk_readiness(client, days=days, now=now)
+    except Exception as exc:                            # noqa: BLE001 — 不带原始报错正文
+        print(f"desk-readiness 失败：{type(exc).__name__}")
+        return 1
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(format_desk_readiness(result))
     return 0
