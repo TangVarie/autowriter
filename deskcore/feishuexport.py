@@ -1399,7 +1399,7 @@ def _batch_activity(client, project_ids: list[str]) -> tuple[dict[str, dict], se
             rows = store._paged(lambda off, lim, chunk=chunk: (
                 client.table("batches").select("project_id, created_at")
                       .in_("project_id", list(chunk))
-                      .or_("params->>source.is.null,params->>source.neq.ingest", reference_table="batches")
+                      .or_("params->>source.is.null,params->>source.neq.ingest")
                       .order("id").range(off, off + lim - 1)))
         except Exception:                               # noqa: BLE001 — 查询失败标 unknown，不伪造 0 批
             logger.warning("export_audit: batches lookup failed")
