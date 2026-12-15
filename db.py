@@ -2344,6 +2344,27 @@ def dismiss_negative_proposal(client: Client, item_id: str) -> dict:
     return (res.data or [{}])[0]
 
 
+def restore_negative_proposal(client: Client, item_id: str, proposal: str) -> dict:
+    """撤销「驳回」：把原来源写回 items.example_label_proposal。
+
+    只恢复候选标记，不碰 example_label（驳回本来也没改它）。清
+    list_negative_proposals cache，让审核 tab 下一轮立刻重新列出这条。
+    """
+    if not proposal:
+        raise ValueError("缺少要恢复的候选来源")
+    res = (
+        client.table("items")
+        .update({"example_label_proposal": proposal})
+        .eq("id", item_id)
+        .execute()
+    )
+    try:
+        list_negative_proposals.clear()
+    except Exception:
+        pass
+    return (res.data or [{}])[0]
+
+
 @_cache_data(ttl=30, show_spinner=False)
 def list_labeled_items(
     _client: Client, project_id: str, limit: int = 50,

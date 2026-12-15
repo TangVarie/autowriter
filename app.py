@@ -32,6 +32,7 @@ import telemetry
 import validator
 import logger_utils  # R-023: 错误展示前脱敏 secret
 import librarian_client  # R-032: TV 飞轮馆员 pull 客户端
+import ui_feedback  # D-228: toast / notice / undo 三路 UI 反馈分流
 
 # ── 生成编排搬到 generation_service.py(审计 ROB-001/002 · SUP-011/012)──
 # 那些函数一个 st.* 都不碰, 但定义写在 app.py 里就只能跟着 Streamlit 进程
@@ -49,6 +50,23 @@ _BEIJING_TZ = timezone(timedelta(hours=8))
 # the rest of the page alone.  Available since Streamlit 1.33; we fall back
 # to the plain function on older versions.
 _FRAGMENT = getattr(st, "fragment", None)
+
+
+def _drain_ui_toasts() -> None:
+    """把上一轮入队的 toast 在页面 / 片段开头统一播放（D-228）。"""
+    ui_feedback.drain_toasts(st, state=st.session_state)
+
+
+def _render_inline_notice(scope: str, *, clear_label: str = "知道了") -> bool:
+    """渲染某 scope 的持久提示；有关闭按钮，点掉即清。"""
+    notice = ui_feedback.get_notice(scope, state=st.session_state)
+    if not notice:
+        return False
+    st.markdown(ui_feedback.inline_note_html(notice), unsafe_allow_html=True)
+    if st.button(clear_label, key=f"aw_notice_clear_{scope}"):
+        ui_feedback.pop_notice(scope, state=st.session_state)
+        st.rerun()
+    return True
 
 
 def _queue_banner_body() -> None:
@@ -176,7 +194,7 @@ def _queue_banner_body() -> None:
         # 任何渲染失败（数据形态异常 / DB roundtrip 字符串等）都不应让
         # 整页变成 Streamlit 红色 ErrorBox——挂一行 caption 让用户知道
         # 面板坏了但生成本身没受影响。
-        st.caption(f"⚠ 指标面板渲染失败：{exc}")
+        st.caption(f"⚠ 指标面板渲染失败：{logger_utils.mask_secrets(str(exc))}")
 
 
 def _fmt_tok(n: int) -> str:
@@ -305,7 +323,7 @@ def _render_token_panel(meta) -> None:
     except Exception as exc:
         # token panel 本身崩了不要把整个批次卡片带下水；面板只是观测，
         # 出错就降级成一行错误提示，让用户至少能看到耗时和去重数据。
-        st.caption(f"⚠ token 面板数据异常：{exc}")
+        st.caption(f"⚠ token 面板数据异常：{logger_utils.mask_secrets(str(exc))}")
 
 
 def _render_queue_dashboard(qs: dict, title: str = "本次队列指标") -> None:
@@ -333,7 +351,7 @@ def _render_queue_dashboard(qs: dict, title: str = "本次队列指标") -> None
             try:
                 _render_batch_card(idx, m)
             except Exception as exc:
-                st.caption(f"⚠ 批次 {idx + 1} 卡片渲染失败：{exc}")
+                st.caption(f"⚠ 批次 {idx + 1} 卡片渲染失败：{logger_utils.mask_secrets(str(exc))}")
             if idx < len(metrics_list) - 1:
                 st.divider()
 
@@ -1509,6 +1527,47 @@ div[role="radiogroup"]:has(input[type="radio"][value^="✍️"]) > label > div:f
 div[role="radiogroup"]:has(input[type="radio"][value^="📋"]) > label > div:first-child {
   display: none;
 }
+/* ── D-228 UI feedback triage: inline notice + undo bar (hard-edge Studio) ── */
+.aw-inline-note, .aw-undo-bar {
+  border-radius: 0 !important;
+  border: var(--line-thin) solid var(--border);
+  border-left: 4px solid var(--accent);
+  background: var(--bg);
+  color: var(--text-1);
+  padding: 0.7rem 0.9rem;
+  margin: 0.25rem 0 0.6rem;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  box-shadow: none;
+  white-space: pre-line;
+  word-break: break-word;
+}
+.aw-inline-note.aw-note-success { border-left-color: var(--green); }
+.aw-inline-note.aw-note-warning { border-left-color: var(--amber); }
+.aw-inline-note.aw-note-error   { border-left-color: #C0392B; }
+.aw-inline-note.aw-note-info    { border-left-color: var(--accent); }
+.aw-undo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border-color: var(--border-strong);
+  border-left: 4px solid var(--accent);
+  background: var(--card-inverse);
+  color: var(--text-on-dark);
+}
+.aw-undo-bar .aw-undo-hint {
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+/* approved 深色卡片里的提示条保持白底深字（覆盖深色卡片对 p/span 的白色强制） */
+.element-container:has(.card-approved) + .element-container [data-testid="stExpander"] .aw-inline-note,
+.element-container:has(.card-approved) + .element-container [data-testid="stExpander"] .aw-inline-note * {
+  color: var(--text-1) !important;
+  background: var(--bg) !important;
+}
 </style>
 """,
     unsafe_allow_html=True,
@@ -1518,6 +1577,7 @@ div[role="radiogroup"]:has(input[type="radio"][value^="📋"]) > label > div:fir
 # ── Authentication gate ────────────────────────────────────────────────────
 db_client, current_user = auth.require_auth()
 user_id: str = current_user["id"]
+_drain_ui_toasts()
 
 
 # ── Sidebar ────────────────────────────────────────────────────────────────
@@ -2294,7 +2354,7 @@ def page_generate(project: dict) -> None:
             try:
                 _render_queue_dashboard(qgs, title="本次生成指标")
             except Exception as exc:
-                st.caption(f"⚠ 指标面板渲染失败：{exc}")
+                st.caption(f"⚠ 指标面板渲染失败：{logger_utils.mask_secrets(str(exc))}")
             # Day 2: 降级 / 缺向量等非阻塞告警
             qg_warnings = qgs.get("warnings") or []
             qg_missing = qgs.get("embedding_missing") or []
@@ -2384,6 +2444,38 @@ QUICK_FEEDBACK_TAGS = [
     "开头换个钩子", "标题太长了", "加个反转结构", "结尾加CTA",
     "太硬广，软一下", "注意平台敏感词", "别提竞品", "检查蓝字覆盖",
 ]
+
+
+def _render_batch_reflect_notice(project: dict, batch_id: str, items: list[dict]) -> None:
+    """太子自动学习的持久回执：成功留痕 / 失败可重试（D-228）。"""
+    scope = f"batch_reflect_{batch_id}"
+    notice = ui_feedback.get_notice(scope, state=st.session_state)
+    if not notice:
+        return
+    st.markdown(ui_feedback.inline_note_html(notice), unsafe_allow_html=True)
+    if notice.get("action_key") == "retry":
+        col_retry, col_dismiss = st.columns(2)
+        with col_retry:
+            if st.button(
+                "重试提炼", key=f"batch_reflect_retry_{batch_id}",
+                use_container_width=True,
+            ):
+                ui_feedback.pop_notice(scope, state=st.session_state)
+                _auto_update_calibration_notes(project, batch_id, items)
+                st.rerun()
+        with col_dismiss:
+            if st.button(
+                "知道了", key=f"batch_reflect_dismiss_{batch_id}",
+                use_container_width=True,
+            ):
+                ui_feedback.pop_notice(scope, state=st.session_state)
+                st.rerun()
+    elif st.button(
+        "知道了", key=f"batch_reflect_dismiss_{batch_id}",
+        use_container_width=True,
+    ):
+        ui_feedback.pop_notice(scope, state=st.session_state)
+        st.rerun()
 
 
 def page_review(project: dict) -> None:
@@ -2522,6 +2614,7 @@ def page_review(project: dict) -> None:
             and not st.session_state.get(_taizi_key)):
         st.session_state[_taizi_key] = True
         _auto_update_calibration_notes(project, batch_id, items)
+        _drain_ui_toasts()
 
     # ── Quick batch actions ────────────────────────────────────────────
     if pending > 0 or revision > 0:
@@ -2535,6 +2628,9 @@ def page_review(project: dict) -> None:
                                               source=db.DecisionSource.HUMAN,
                                               reviewer_id=user_id)
                 st.rerun()
+
+    # 自动学习回执（重试 / 关闭）放在批量更新按钮上方，避免失败只闪一下
+    _render_batch_reflect_notice(project, batch_id, items)
 
     # ── Batch actions ──────────────────────────────────────────────────
     st.divider()
@@ -2592,7 +2688,10 @@ def page_review(project: dict) -> None:
                     # .pop 而不是 del：fragment + 并发 rerun 下 calib_key 可能已被
                     # 别的 path 清掉，del 会 KeyError 让按钮看起来"点了报错"。
                     st.session_state.pop(calib_key, None)
-                    st.success("调教笔记已保存，下次生成时生效。")
+                    ui_feedback.queue_toast(
+                        "调教笔记已保存，下次生成时生效。", icon="✅",
+                        state=st.session_state,
+                    )
                     st.rerun()
         with discard_col:
             if st.button("✕ 放弃", key=f"discard_calib_{batch_id}", use_container_width=True):
@@ -2607,6 +2706,7 @@ def _render_item_card(
     project: dict,
 ) -> None:
     """Render a single copy item card with review controls."""
+    _drain_ui_toasts()
     item_id = item["id"]
     status = item["status"]
 
@@ -2649,6 +2749,8 @@ def _render_item_card(
         unsafe_allow_html=True,
     )
     with st.expander(expander_label, expanded=(status in ("pending", "needs_revision"))):
+        # 单篇持久提示（迭代反馈沉淀失败 / 手动精修同步失败），可手动关闭
+        _render_inline_notice(f"item_{item_id}")
         # Engine badge: show full model name + thinking indicator
         eng_cls = engine_short if engine_short in ("claude", "gemini") else ""
         thinking_tag = "&nbsp;🧠" if _thinking_on else ""
@@ -2914,6 +3016,8 @@ def _render_item_card(
                     keywords=new_kw,
                     feedback="手动精修",
                 )
+                calib_ok = True
+                calib_err = ""
                 try:
                     mem_module.update_calibration_from_manual_edit(
                         db_client,
@@ -2923,8 +3027,9 @@ def _render_item_card(
                         manual_title=new_title,
                         manual_body=new_body,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    calib_ok = False
+                    calib_err = logger_utils.mask_secrets(str(exc))[:160]
                 db.update_item_status(
                     db_client, item_id, "approved",
                     best_version_id=new_version["id"],
@@ -2935,7 +3040,24 @@ def _render_item_card(
                     db.clear_manual_edit_draft(db_client, item_id)
                 except Exception:
                     pass
-                st.success("已保存修改并标记为通过。调教笔记已同步更新。")
+                item_scope = f"item_{item_id}"
+                if calib_ok:
+                    ui_feedback.pop_notice(item_scope, state=st.session_state)
+                    ui_feedback.queue_toast(
+                        "已保存修改并标记为通过。调教笔记已同步更新。",
+                        icon="✅", state=st.session_state,
+                    )
+                else:
+                    ui_feedback.queue_toast(
+                        "已保存修改并标记为通过；调教笔记同步失败。",
+                        icon="⚠️", state=st.session_state,
+                    )
+                    ui_feedback.push_notice(
+                        item_scope, "warning",
+                        "手动修改已保存并标记为通过，但调教笔记没能自动同步："
+                        f"{calib_err or '未知错误'}。可在「项目设置」手动补充。",
+                        action_key="dismiss", state=st.session_state,
+                    )
                 st.rerun()
 
 
@@ -3248,7 +3370,10 @@ def _run_iteration(
         st.session_state.pop(_k, None)
 
     # R-042: 迭代确认成功后才沉淀反馈(旧逻辑在 LLM 调用前 ingest, 失败重试
-    # 会双沉淀)。ingest 自身异常不影响已成功的迭代 —— 吞掉只丢 toast。
+    # 会双沉淀)。D-228: ingest 异常不再吞掉 —— 新版已生成，给持久告警 +
+    # 一次性 toast，让用户知道要手动去记忆管理补；正常路径只留一条 toast。
+    item_scope = f"item_{_item_id}"
+    ingest_failed_reason: Optional[str] = None
     if feedback and feedback.strip():
         try:
             ingest_result = mem_module.ingest_user_instruction(
@@ -3259,8 +3384,10 @@ def _run_iteration(
             )
             ingest_action = (ingest_result or {}).get("action")
         except Exception as exc:
+            masked = logger_utils.mask_secrets(str(exc))
+            ingest_failed_reason = masked[:160] or "未知错误"
             telemetry.log_event(
-                "iteration_ingest_failed", item_id=str(_item_id), error=str(exc)[:200],
+                "iteration_ingest_failed", item_id=str(_item_id), error=masked[:200],
             )
 
     # Surface the merger's routing decision so the user can see whether
@@ -3272,10 +3399,23 @@ def _run_iteration(
         "taste":   "🎨 反馈已追加到调教笔记",
         "session": "⏳ 反馈已加入 24h 会话指令",
     }.get(ingest_action or "")
-    if ingest_label:
-        st.toast(ingest_label, icon="✅")
+    if ingest_failed_reason:
+        ui_feedback.queue_toast(
+            "迭代成功，但反馈未能沉淀（新版已保存）",
+            icon="⚠️", state=st.session_state,
+        )
+        ui_feedback.push_notice(
+            item_scope, "warning",
+            "新版已生成并重置为待审核，但你的反馈没能沉淀为规则/笔记："
+            f"{ingest_failed_reason}。可在「记忆管理」手动添加。",
+            action_key="dismiss", state=st.session_state,
+        )
+    else:
+        ui_feedback.pop_notice(item_scope, state=st.session_state)
+        ui_feedback.queue_toast(
+            ingest_label or "迭代成功！", icon="✅", state=st.session_state,
+        )
 
-    st.success("迭代成功！")
     st.rerun()
 
 
@@ -3337,6 +3477,8 @@ def _auto_update_calibration_notes(project: dict, batch_id: str, items: list[dic
         pass
     raw_existing = ((fresh or project).get("calibration_notes") or "")
     existing = raw_existing.rstrip()
+    scope = f"batch_reflect_{batch_id}"
+    notes_added = False
     try:
         with st.spinner("🧠 太子学习中…"):
             notes = mem_module.generate_calibration_notes(
@@ -3357,15 +3499,47 @@ def _auto_update_calibration_notes(project: dict, batch_id: str, items: list[dic
                     db_client, project["id"], notes, source="batch_reflection",
                     expected_before_text=raw_existing,
                 )
-                st.toast("🧠 调教笔记已新增观察（太子学习完成）")
+                notes_added = True
             # 不论这次有没有新观察，标记"已学过"；下次同样的批次没必要再花 token
             db.mark_batch_auto_calibrated(db_client, batch_id)
     except Exception as exc:
+        masked = logger_utils.mask_secrets(str(exc))
         telemetry.log_event(
             "batch_reflection_save_failed",
-            project_id=project.get("id"), batch_id=batch_id, error=str(exc)[:200],
+            project_id=project.get("id"), batch_id=batch_id, error=masked[:200],
         )
-        st.toast("⚠ 太子学习失败，已记录日志（不影响主流程）")
+        ui_feedback.queue_toast(
+            "⚠ 太子学习失败，已记录日志（不影响主流程）",
+            icon="⚠️", state=st.session_state,
+        )
+        ui_feedback.push_notice(
+            scope, "warning",
+            "太子学习失败："
+            f"{masked[:160] or '未知错误'}。已记录日志，不影响本次审核；"
+            "可点「重试提炼」重新学习。",
+            action_key="retry", state=st.session_state,
+        )
+    else:
+        if notes_added:
+            ui_feedback.queue_toast(
+                "🧠 调教笔记已新增观察（太子学习完成）",
+                icon="🧠", state=st.session_state,
+            )
+            ui_feedback.push_notice(
+                scope, "success",
+                "太子学习完成：调教笔记已新增观察，下次生成时自动生效。",
+                action_key="dismiss", state=st.session_state,
+            )
+        else:
+            ui_feedback.queue_toast(
+                "🧠 太子学习完成，本批次暂无新增观察",
+                icon="🧠", state=st.session_state,
+            )
+            ui_feedback.push_notice(
+                scope, "info",
+                "太子学习完成：本批次暂无新增观察，已记录本次学习。",
+                action_key="dismiss", state=st.session_state,
+            )
 
 
 def _generate_calibration_notes_ui(project: dict, batch_id: str, items: list[dict]) -> None:
@@ -3657,13 +3831,17 @@ def _render_session_window_panel(project: dict) -> None:
                     help="封存当前窗口；下一批开新窗，自动继承最近 50 条已通过历史",
                 ):
                     if db.seal_session(db_client, sid, "manual"):
-                        st.success("已封窗，下批将开新窗。")
+                        ui_feedback.queue_toast(
+                            "已封窗，下批将开新窗。", icon="✅",
+                            state=st.session_state,
+                        )
                         st.rerun()
                     else:
                         st.error("封窗失败，请重试。")
 
 
 def _page_history_body_impl(project: dict) -> None:
+    _drain_ui_toasts()
     # Phase 2.3: session 窗口占用面板(总在最前, 即便还没有批次也显示)
     _render_session_window_panel(project)
 
@@ -3729,7 +3907,9 @@ def _page_history_body_impl(project: dict) -> None:
                         if st.button("确认删除", key=f"do_del_{batch['id']}", type="primary"):
                             db.delete_batch(db_client, batch["id"])
                             st.session_state.pop(confirm_key, None)
-                            st.success("已删除")
+                            ui_feedback.queue_toast(
+                                "已删除", icon="🗑️", state=st.session_state,
+                            )
                             st.rerun()
                     with no_col:
                         if st.button("取消", key=f"cancel_del_{batch['id']}"):

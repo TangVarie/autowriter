@@ -18,7 +18,14 @@
 - **改稿归档断链防护与模型输出预算收紧**（TangVarie/autowriter#222，`e99b634`）：改稿新指纹入库后若挂接版本行异常，在项目写锁内向所属 batch 记 `revision_gap:{item}`，`tv-sync` 据此跳过把已被替换的旧版指纹误补回库；同时按模型精确钉死 `get_max_output_tokens` 输出预算（`SUP-006`）。
 - **12-09 分层前存量老稿同团队替换放开**（W-76 收口，`docs/deskcore.md` §3.58）：以生产多写手拆分时刻 `2026-12-09T15:43:00Z` 为界，此前入库的本团队存量老稿（含挂在旧写手编号或团队共享 `team_id` 下的记录）允许同团队任意写手通过 `replaces_version_id` 查重 / 替换升版及 `check_rules` 单查；此后新建的稿件继续严格按个人 `items.user_id` 隔离。无迁移、无新增变量、`protocol_version` 不变。
 
-## 12-15 交付页与规定页底座升级（D-226，最新）
+## 12-15 写作台反馈分流与防吞错（D-228，最新）
+
+- **纯模块 `ui_feedback.py`**：不 import streamlit / 不依赖 ScriptRunContext；`queue_toast` / `drain_toasts`（队列封顶最新 2 条、drain 后清空）、`push_notice` / `pop_notice` / `get_notice`（按 scope 持久提示，kind 限 error/warning/info/success，文本统一 `logger_utils.mask_secrets`）、`set_undo` / `get_undo` / `clear_undo`（默认 30s，过期静默移除且不消费有效项），并给纯 HTML 片段 `inline_note_html` / `undo_bar_html`。`app.py` 加 `.aw-inline-note` / `.aw-undo-bar` Studio 硬直角（`border-radius:0`）+ 4px 左缘强调条，认证后顶层与审核卡片 / 历史片段开头统一 drain。
+- **`app.py` 反馈接线**：太子自动学习成功排 toast + 持久回执（无新观察也留完成回执），失败写脱敏 warning notice（`重试提炼` / `知道了` 位于审核页批量操作上方，重试清回执并重新学习）；手动保存调教笔记、封窗重开、删除批次在 `st.rerun()` 前的 `st.success` 改为排队 toast；`_run_iteration` 沉淀成功仅一条路由 toast，沉淀异常改 toast + `item_{id}` warning（新版已生成、可去记忆管理手动添加）；手动精修用 `calib_ok` 标记，成功单条 toast，失败 toast + `item_{id}` warning，卡片内可关闭；token / 批次 / 指标面板异常提示均脱敏。
+- **`memory.py` / `db.py` / `projects.py`**：`db.restore_negative_proposal(client, item_id, proposal)` 仅回写 `items.example_label_proposal` 并清 `list_negative_proposals` 缓存（空 proposal 先 `ValueError` 不碰库）；`_safe_update_memory` 失败改为 `mem_table_{project_id|global}` 持久 warning 并在表格顶部关闭，成功清旧提示 + 排 toast；示例池顶部 30s 撤销条覆盖驳回候选（走 `restore_negative_proposal`）、移出池、切换标签（恢复旧 label，切换提示修正为「已切换为正例 / 反例」）；永久删除规则改 `confirm_del_mem_{id}` 两步确认（`确认删除` / `取消`）后才调 `delete_memory`；添加 / 导入 / 转为调校笔记 / 补算 embedding 反馈改排队 toast 或表级 notice；`memory.py` 与 `projects.py` 全部异常展示经 `logger_utils.mask_secrets`。
+- **测试**：新增 `tests/test_ui_feedback_triage.py`（状态机 + toast / notice / undo、假客户端 `restore_negative_proposal` 与缓存失效、AST 守卫「warning/error 不得紧接无条件 rerun」「st.* 展示的 except 异常必须经 mask_secrets」，测试不 import `app.py`）。本地 `compileall`、`sync-skill --check`（`00ff79b30fcc` 一致）、`skillcheck` 过；新用例 + 交付 / 规定页 / 生成 / 同步 / 插件定向 184 项通过（`test_rules_page_edit.py` 2 项日志断言失败已在未改 HEAD 副本复现，为本机 httpx 日志名 `httpx2._client` 未被 `rec.name != "httpx"` 过滤，交 CI 为准）。0 数据库迁移、0 新增依赖、0 新增外部付费请求；`protocol_version` 仍 `00ff79b30fcc`。详见 `truth-vault/DECISIONS.md` D-228。
+
+## 12-15 交付页与规定页底座升级（D-226）
 
 - **`deskcore/viewpage.py`**：交付页 `_CSS` 与规定页 `_RULES_CSS` / `_RULES_EDIT_CSS` 统一动效 Token（`--ease-out` / `--ease-strong`）、`scrollbar-gutter:stable`、`:lang(zh)` 中西文自动留白与标点修剪、标题均衡换行 / 段落孤字抑制、等宽数字（`.sub/.count/.badge/.chip/.use/.fresh`）；圆角归入 4px 网格（`.badge/.chip` 6→4，`.copy/.say/.act button/.writer-card textarea` 6→8），追加 `@supports (corner-shape:superellipse(1.25))` 与 `prefers-reduced-motion` 降级；`.writer-card select` 与 `.act button` 补足触屏高度与不折行。
 - **交付页复制按钮**：`_JS` 点击 `button.copy` 前记录原宽并写 `minWidth`，成功态「已复制」不缩宽、失败长文案临时放开、1.8s 恢复原标签时清掉锁宽；服务端输出仍 0 内联 `style`、标签白名单与单段脚本守卫不变。

@@ -22,6 +22,8 @@ import config
 import clients
 import db
 import telemetry
+import logger_utils  # R-023 / D-228: UI 错误展示前脱敏
+import ui_feedback  # D-228: toast / notice / undo 三路反馈分流
 
 
 def _make_anthropic_client() -> anthropic.Anthropic:
@@ -1639,6 +1641,27 @@ def simplify_calibration_notes(existing_notes: str) -> Optional[str]:
 # 修改入口：render_memory_manager → 4 个内部 helper（_render_inject_preview
 # / _render_memory_table / _render_memory_row / _render_bottom_tools）。
 
+
+def _mem_table_scope(current_project_id: Optional[str]) -> str:
+    return f"mem_table_{current_project_id or 'global'}"
+
+
+def _pool_undo_scope(project_id: str) -> str:
+    return f"pool_undo_{project_id}"
+
+
+def _render_memory_notice(scope: str, *, key_prefix: str = "mem_notice") -> bool:
+    """渲染记忆页的持久提示（表更新失败 / 补算告警），点「知道了」清除。"""
+    notice = ui_feedback.get_notice(scope, state=st.session_state)
+    if not notice:
+        return False
+    st.markdown(ui_feedback.inline_note_html(notice), unsafe_allow_html=True)
+    if st.button("知道了", key=f"{key_prefix}_close_{scope}"):
+        ui_feedback.pop_notice(scope, state=st.session_state)
+        st.rerun()
+    return True
+
+
 def render_memory_manager(
     db_client: Client,
     user_id: str,
@@ -1721,10 +1744,68 @@ _SOURCE_LABELS: dict[str, str] = {
 }
 
 
+def _apply_pool_undo(db_client: Client, project_id: str, payload: dict) -> None:
+    """执行 example 池 30 秒撤销载荷（驳回候选 / 移出池 / 切换标签）。"""
+    kind = payload.get("kind")
+    item_id = payload.get("item_id")
+    if not item_id:
+        st.rerun()
+        return
+    try:
+        if kind == "dismiss_proposal":
+            db.restore_negative_proposal(db_client, item_id, payload.get("proposal"))
+            ui_feedback.pop_notice(f"mem_pool_{project_id}", state=st.session_state)
+            ui_feedback.queue_toast(
+                "已恢复这条待审核候选。", icon="↩️", state=st.session_state,
+            )
+        elif kind in ("move_out", "flip_label"):
+            old_label = payload.get("old_label")
+            if old_label not in ("positive", "negative"):
+                st.rerun()
+                return
+            db.set_item_example_label(db_client, item_id, old_label)
+            word = "正例" if old_label == "positive" else "反例"
+            ui_feedback.pop_notice(f"mem_pool_{project_id}", state=st.session_state)
+            ui_feedback.queue_toast(
+                f"已恢复为{word}。", icon="↩️", state=st.session_state,
+            )
+    except Exception as exc:
+        masked = logger_utils.mask_secrets(str(exc))[:160]
+        ui_feedback.push_notice(
+            f"mem_pool_{project_id}", "warning",
+            f"撤销失败：{masked or '未知错误'}。请刷新后手动重试。",
+            action_key="dismiss", state=st.session_state,
+        )
+        st.rerun()
+    else:
+        st.rerun()
+
+
 def _render_example_pool_tab(
     db_client: Client, project_id: str, project_name: str,
 ) -> None:
-    """飞轮 example 池管理 tab：两段——待审核候选 + 已确认池。"""
+    """飞轮 example 池管理 tab：可撤销条 + 待审核候选 + 已确认池。"""
+    _render_memory_notice(f"mem_pool_{project_id}", key_prefix="mem_pool_notice")
+    undo_scope = _pool_undo_scope(project_id)
+    undo_payload = ui_feedback.get_undo(undo_scope, state=st.session_state)
+    if isinstance(undo_payload, dict):
+        undo_text = undo_payload.get("text") or "上一步操作可撤销"
+        undo_col, btn_col = st.columns([5, 1])
+        with undo_col:
+            st.markdown(
+                ui_feedback.undo_bar_html(undo_text), unsafe_allow_html=True,
+            )
+        with btn_col:
+            if st.button(
+                "↩ 撤销", key=f"pool_undo_{project_id}",
+                use_container_width=True,
+            ):
+                payload = ui_feedback.get_undo(undo_scope, state=st.session_state)
+                ui_feedback.clear_undo(undo_scope, state=st.session_state)
+                if isinstance(payload, dict):
+                    _apply_pool_undo(db_client, project_id, payload)
+                else:
+                    st.rerun()
     _render_pending_proposals(db_client, project_id)
     st.divider()
     _render_labeled_pool(db_client, project_id)
@@ -1741,7 +1822,7 @@ def _render_pending_proposals(db_client: Client, project_id: str) -> None:
     try:
         proposals = db.list_negative_proposals(db_client, project_id)
     except Exception as e:
-        st.error(f"读取候选失败：{e}")
+        st.error(f"读取候选失败：{logger_utils.mask_secrets(str(e))}")
         return
 
     if not proposals:
@@ -1774,10 +1855,14 @@ def _render_pending_proposals(db_client: Client, project_id: str) -> None:
                 ):
                     try:
                         db.confirm_negative_proposal(db_client, item_id)
-                        st.toast("✓ 已升级为负例，下次生成会进入 negative pool", icon="✅")
-                        st.rerun()
                     except Exception as exc:
-                        st.error(f"确认失败：{exc}")
+                        st.error(f"确认失败：{logger_utils.mask_secrets(str(exc))}")
+                    else:
+                        ui_feedback.queue_toast(
+                            "✓ 已升级为负例，下次生成会进入 negative pool",
+                            icon="✅", state=st.session_state,
+                        )
+                        st.rerun()
             with col_skip:
                 if st.button(
                     "✕ 驳回",
@@ -1786,10 +1871,27 @@ def _render_pending_proposals(db_client: Client, project_id: str) -> None:
                 ):
                     try:
                         db.dismiss_negative_proposal(db_client, item_id)
-                        st.toast("已驳回这条候选", icon="🗑️")
-                        st.rerun()
                     except Exception as exc:
-                        st.error(f"驳回失败：{exc}")
+                        st.error(f"驳回失败：{logger_utils.mask_secrets(str(exc))}")
+                    else:
+                        ui_feedback.set_undo(
+                            _pool_undo_scope(project_id),
+                            {
+                                "kind": "dismiss_proposal",
+                                "item_id": item_id,
+                                "proposal": p.get("proposal"),
+                                "text": f"已驳回候选「{title_short}」",
+                            },
+                            state=st.session_state,
+                        )
+                        ui_feedback.pop_notice(
+                            f"mem_pool_{project_id}", state=st.session_state,
+                        )
+                        ui_feedback.queue_toast(
+                            "已驳回这条候选（30 秒内可撤销）", icon="🗑️",
+                            state=st.session_state,
+                        )
+                        st.rerun()
 
 
 def _render_labeled_pool(db_client: Client, project_id: str) -> None:
@@ -1803,7 +1905,7 @@ def _render_labeled_pool(db_client: Client, project_id: str) -> None:
     try:
         labeled = db.list_labeled_items(db_client, project_id)
     except Exception as e:
-        st.error(f"读取 example 池失败：{e}")
+        st.error(f"读取 example 池失败：{logger_utils.mask_secrets(str(e))}")
         return
 
     if not labeled:
@@ -1843,10 +1945,28 @@ def _render_labeled_pool(db_client: Client, project_id: str) -> None:
                 ):
                     try:
                         db.set_item_example_label(db_client, item_id, flip_target)
-                        st.toast(f"已切换为{flip_target}", icon="🔄")
-                        st.rerun()
                     except Exception as exc:
-                        st.error(f"切换失败：{exc}")
+                        st.error(f"切换失败：{logger_utils.mask_secrets(str(exc))}")
+                    else:
+                        target_name = "反例" if flip_target == "negative" else "正例"
+                        ui_feedback.set_undo(
+                            _pool_undo_scope(project_id),
+                            {
+                                "kind": "flip_label",
+                                "item_id": item_id,
+                                "old_label": label,
+                                "text": f"已将「{title_short}」切换为{target_name}",
+                            },
+                            state=st.session_state,
+                        )
+                        ui_feedback.pop_notice(
+                            f"mem_pool_{project_id}", state=st.session_state,
+                        )
+                        ui_feedback.queue_toast(
+                            f"已切换为{target_name}（30 秒内可撤销）", icon="🔄",
+                            state=st.session_state,
+                        )
+                        st.rerun()
             with col_clear:
                 if st.button(
                     "🗑️ 移出池",
@@ -1855,10 +1975,27 @@ def _render_labeled_pool(db_client: Client, project_id: str) -> None:
                 ):
                     try:
                         db.set_item_example_label(db_client, item_id, None)
-                        st.toast("已移出 example 池", icon="🗑️")
-                        st.rerun()
                     except Exception as exc:
-                        st.error(f"移出失败：{exc}")
+                        st.error(f"移出失败：{logger_utils.mask_secrets(str(exc))}")
+                    else:
+                        ui_feedback.set_undo(
+                            _pool_undo_scope(project_id),
+                            {
+                                "kind": "move_out",
+                                "item_id": item_id,
+                                "old_label": label,
+                                "text": f"已将「{title_short}」移出 example 池",
+                            },
+                            state=st.session_state,
+                        )
+                        ui_feedback.pop_notice(
+                            f"mem_pool_{project_id}", state=st.session_state,
+                        )
+                        ui_feedback.queue_toast(
+                            "已移出 example 池（30 秒内可撤销）", icon="🗑️",
+                            state=st.session_state,
+                        )
+                        st.rerun()
 
 
 def _render_bottom_tools(
@@ -1944,7 +2081,7 @@ def _render_bottom_tools(
                             _re.compile(pattern)
                             st.success("正则编译通过。")
                         except _re.error as exc:
-                            st.error(f"正则编译失败：{exc}")
+                            st.error(f"正则编译失败：{logger_utils.mask_secrets(str(exc))}")
                 if pattern:
                     rule_payload = {"pattern": pattern}
                     auto_content = f"禁止匹配正则「{pattern}」"
@@ -1992,7 +2129,9 @@ def _render_bottom_tools(
                         (rule_payload or {}).get("pattern", ""))
                     _do_save_memory = True
                 except _validator.UnsafeRegex as exc:
-                    st.error(f"这条正则不能保存：{exc}")
+                    st.error(
+                        f"这条正则不能保存：{logger_utils.mask_secrets(str(exc))}"
+                    )
             else:
                 _do_save_memory = True
 
@@ -2018,15 +2157,20 @@ def _render_bottom_tools(
                         rule_payload=rule_payload if is_hard else None,
                     )
                 except Exception as exc:
-                    st.error(f"保存失败：{exc}")
+                    st.error(f"保存失败：{logger_utils.mask_secrets(str(exc))}")
                 else:
-                    st.success("记忆已添加。")
                     # 清掉本次填的字段，下次进入是干净状态。所有 add_mem_*
                     # 前缀都要清，否则 severity / scope / n / 上次 auto_content
                     # 会残留串到下一次添加。
                     for k in list(st.session_state.keys()):
                         if k.startswith("add_mem_") or k == _last_auto_key:
                             st.session_state.pop(k, None)
+                    ui_feedback.pop_notice(
+                        _mem_table_scope(project_id), state=st.session_state,
+                    )
+                    ui_feedback.queue_toast(
+                        "记忆已添加。", icon="✅", state=st.session_state,
+                    )
                     st.rerun()
 
     # 卡片 2：导出 / 导入 JSON
@@ -2097,7 +2241,10 @@ def _render_bottom_tools(
                                     force_confirmed=True,
                                 )
                                 imported += 1
-                            st.success(f"已导入 {imported} 条记忆。")
+                            ui_feedback.queue_toast(
+                                f"已导入 {imported} 条记忆。", icon="📥",
+                                state=st.session_state,
+                            )
                             st.rerun()
                     except json.JSONDecodeError:
                         st.error("JSON 解析失败，请检查文件格式。")
@@ -2126,28 +2273,46 @@ def _render_bottom_tools(
                 # 还以为"点了没反应"。
                 result = db.backfill_memory_embeddings(db_client, user_id, max_rows=50)
                 status_code = result.get("status")
+                notice_scope = _mem_table_scope(project_id)
                 if status_code == "ok":
                     n = result.get("updated", 0)
                     if n > 0:
-                        st.success(f"已补算 {n} 条。")
+                        ui_feedback.pop_notice(notice_scope, state=st.session_state)
+                        ui_feedback.queue_toast(
+                            f"已补算 {n} 条。", icon="✅", state=st.session_state,
+                        )
                     else:
-                        st.info("查到候选记忆但补算 0 条（embedding API 返回为空）。")
+                        ui_feedback.queue_toast(
+                            "查到候选记忆但补算 0 条（embedding API 返回为空）。",
+                            icon="ℹ️", state=st.session_state,
+                        )
                 elif status_code == "noop":
-                    st.info("没有需要补算的记忆——所有记忆都已有 embedding。")
+                    ui_feedback.queue_toast(
+                        "没有需要补算的记忆——所有记忆都已有 embedding。",
+                        icon="ℹ️", state=st.session_state,
+                    )
                 elif status_code == "no_embedding_sdk":
-                    st.warning("Embedding SDK 不可用（未配 GOOGLE_API_KEY 或 google-genai 未安装）。")
+                    ui_feedback.push_notice(
+                        notice_scope, "warning",
+                        "Embedding SDK 不可用（未配 GOOGLE_API_KEY 或 google-genai 未安装）。",
+                        action_key="dismiss", state=st.session_state,
+                    )
                 elif status_code == "schema_missing":
-                    st.error(
+                    ui_feedback.push_notice(
+                        notice_scope, "error",
                         f"⚠ {result.get('hint', '数据库缺列')}。\n\n"
                         "去 Supabase SQL Editor 运行：\n"
-                        "```sql\n"
                         "CREATE EXTENSION IF NOT EXISTS vector;\n"
                         "ALTER TABLE memories ADD COLUMN IF NOT EXISTS embedding vector(768);\n"
-                        "ALTER TABLE versions ADD COLUMN IF NOT EXISTS embedding vector(768);\n"
-                        "```"
+                        "ALTER TABLE versions ADD COLUMN IF NOT EXISTS embedding vector(768);",
+                        action_key="dismiss", state=st.session_state,
                     )
                 else:
-                    st.error(f"补算失败：{result.get('error', '未知错误')}")
+                    ui_feedback.push_notice(
+                        notice_scope, "error",
+                        f"补算失败：{result.get('error', '未知错误')}",
+                        action_key="dismiss", state=st.session_state,
+                    )
                 st.rerun()
 
 
@@ -2164,6 +2329,9 @@ def _render_memory_table(
     布局：已确认 → 候选 两个分段；已确认行按 hard-first 排序，让最重要的
     硬约束总是出现在最上面。
     """
+    _render_memory_notice(
+        _mem_table_scope(current_project_id), key_prefix=f"mem_notice_{scope}",
+    )
     memories = db.list_memories(db_client, user_id, scope=scope, project_id=project_id)
     if not memories:
         st.info(f"暂无{label}。")
@@ -2301,15 +2469,66 @@ def _render_memory_row(
         _render_advanced_actions(
             db_client, memory, severity, is_muted, current_project_id
         )
+    notice_scope = _mem_table_scope(current_project_id)
     with col_confirm:
         if show_confirm:
             if st.button("✓", key=f"confirm_{mem_id}", help="确认这条候选规则，使其生效"):
-                db.update_memory(db_client, mem_id, {"status": "confirmed"})
+                try:
+                    db.update_memory(db_client, mem_id, {"status": "confirmed"})
+                except Exception as exc:
+                    ui_feedback.push_notice(
+                        notice_scope, "error",
+                        "确认失败：" + logger_utils.mask_secrets(str(exc)),
+                        action_key="dismiss", state=st.session_state,
+                    )
+                else:
+                    ui_feedback.pop_notice(notice_scope, state=st.session_state)
+                    ui_feedback.queue_toast(
+                        "已确认规则，下次生成时生效。", icon="✅",
+                        state=st.session_state,
+                    )
                 st.rerun()
+    confirm_del_key = f"confirm_del_mem_{mem_id}"
     with col_del:
-        if st.button("🗑", key=f"del_mem_{mem_id}", help="永久删除这条规则"):
-            db.delete_memory(db_client, mem_id)
+        if st.button("🗑", key=f"del_mem_{mem_id}", help="永久删除这条规则（需二次确认）"):
+            st.session_state[confirm_del_key] = True
             st.rerun()
+
+    if st.session_state.get(confirm_del_key):
+        st.markdown(
+            "<div class='aw-inline-note aw-note-warning' role='status'>"
+            "确认永久删除这条规则？删除后不可恢复。</div>",
+            unsafe_allow_html=True,
+        )
+        col_del_yes, col_del_no = st.columns(2)
+        with col_del_yes:
+            if st.button(
+                "确认删除", key=f"confirm_del_mem_btn_{mem_id}",
+                type="primary", use_container_width=True,
+            ):
+                try:
+                    db.delete_memory(db_client, mem_id)
+                except Exception as exc:
+                    ui_feedback.push_notice(
+                        notice_scope, "error",
+                        "删除失败：" + logger_utils.mask_secrets(str(exc)),
+                        action_key="dismiss", state=st.session_state,
+                    )
+                else:
+                    ui_feedback.pop_notice(notice_scope, state=st.session_state)
+                    ui_feedback.queue_toast(
+                        "已永久删除这条规则。", icon="🗑️",
+                        state=st.session_state,
+                    )
+                st.session_state.pop(confirm_del_key, None)
+                st.rerun()
+        with col_del_no:
+            if st.button(
+                "取消", key=f"cancel_del_mem_{mem_id}",
+                use_container_width=True,
+            ):
+                st.session_state.pop(confirm_del_key, None)
+                st.rerun()
 
 
 def _render_advanced_actions(
@@ -2326,6 +2545,20 @@ def _render_advanced_actions(
     """
     from datetime import datetime, timedelta, timezone
     mem_id = memory["id"]
+    notice_scope = _mem_table_scope(current_project_id)
+
+    def _apply_update(updates: dict, success_text: str, icon: str) -> None:
+        ok, hint = _safe_update_memory(db_client, mem_id, updates)
+        if ok:
+            ui_feedback.pop_notice(notice_scope, state=st.session_state)
+            ui_feedback.queue_toast(success_text, icon=icon, state=st.session_state)
+        else:
+            ui_feedback.push_notice(
+                notice_scope, "warning",
+                hint or "更新失败：未返回具体原因，请稍后重试。",
+                action_key="dismiss", state=st.session_state,
+            )
+        st.rerun()
 
     # 旧版 Streamlit 没有 popover 时回退到 expander，效果稍逊但功能不变
     container_factory = (
@@ -2337,36 +2570,24 @@ def _render_advanced_actions(
         if severity == "hard":
             st.caption("当前为 🔒 硬约束（每条必须 100% 满足）")
             if st.button("降级为偏好", key=f"sev_soft_{mem_id}", use_container_width=True):
-                ok, hint = _safe_update_memory(db_client, mem_id, {"severity": "soft"})
-                if not ok and hint:
-                    st.warning(hint)
-                st.rerun()
+                _apply_update({"severity": "soft"}, "已降级为偏好。", "🔓")
         else:
             st.caption("当前为偏好（按相关性 + 数量上限注入）")
             if st.button("升级为 🔒 硬约束", key=f"sev_hard_{mem_id}", use_container_width=True,
                          help="标为硬约束后会进入 P0 优先级，每条必满足；只用于合规/品牌底线"):
-                ok, hint = _safe_update_memory(db_client, mem_id, {"severity": "hard"})
-                if not ok and hint:
-                    st.warning(hint)
-                st.rerun()
+                _apply_update({"severity": "hard"}, "已升级为硬约束。", "🔒")
 
         st.divider()
 
         # ── 24h 静音 ────────────────────────────────────────────────
         if is_muted:
             if st.button("🔔 解除静音", key=f"unmute_{mem_id}", use_container_width=True):
-                ok, hint = _safe_update_memory(db_client, mem_id, {"muted_until": None})
-                if not ok and hint:
-                    st.warning(hint)
-                st.rerun()
+                _apply_update({"muted_until": None}, "已解除静音。", "🔔")
         else:
             if st.button("🔕 静音 24 小时", key=f"mute_{mem_id}", use_container_width=True,
                          help="临时禁用 24 小时（不删除；倒计时结束自动恢复）"):
                 until = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
-                ok, hint = _safe_update_memory(db_client, mem_id, {"muted_until": until})
-                if not ok and hint:
-                    st.warning(hint)
-                st.rerun()
+                _apply_update({"muted_until": until}, "已静音 24 小时。", "🔕")
 
         # ── 转为调校笔记（误归 rule 的反馈降级到 taste）────────────────
         if current_project_id:
@@ -2394,8 +2615,21 @@ def _render_advanced_actions(
                     except Exception:
                         converted = False
                 if converted:
-                    db.delete_memory(db_client, mem_id)
-                    st.success("已转为调校笔记。")
+                    try:
+                        db.delete_memory(db_client, mem_id)
+                    except Exception as exc:
+                        ui_feedback.push_notice(
+                            notice_scope, "error",
+                            "转为调校笔记后删除规则失败："
+                            + logger_utils.mask_secrets(str(exc))
+                            + "。规则仍保留，可重试。",
+                            action_key="dismiss", state=st.session_state,
+                        )
+                    else:
+                        ui_feedback.pop_notice(notice_scope, state=st.session_state)
+                        ui_feedback.queue_toast(
+                            "已转为调校笔记。", icon="✅", state=st.session_state,
+                        )
                     st.rerun()
                 else:
                     st.error("转换失败：笔记未写入，规则已保留，可重试。")
@@ -2425,7 +2659,7 @@ def _render_inject_preview(
                 db_client, user_id, project_id=project_id
             )
         except Exception as exc:
-            st.warning(f"读取记忆失败：{exc}")
+            st.warning(f"读取记忆失败：{logger_utils.mask_secrets(str(exc))}")
             return
 
         # 按 severity 拆分：hard 进 P0、soft 进 P1；session 单独是 P2

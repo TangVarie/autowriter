@@ -20,6 +20,7 @@ from supabase import Client
 import db
 import generator as gen_module
 import image_handler
+import logger_utils  # R-023 / D-228: 异常展示前统一脱敏
 import memory as mem_module
 
 
@@ -305,7 +306,7 @@ def _render_prompt_settings(client: Client, project: dict) -> None:
             st.session_state[_tone_key] = tone_upload.read().decode("utf-8")
             st.success(f"已读取：{tone_upload.name}（{len(st.session_state[_tone_key])} 字符）")
         except Exception as e:
-            st.error(f"读取失败：{e}")
+            st.error(f"读取失败：{logger_utils.mask_secrets(str(e))}")
 
     tone_text = st.text_area(
         "语态校准提示词",
@@ -332,7 +333,7 @@ def _render_prompt_settings(client: Client, project: dict) -> None:
             st.session_state[_exec_key] = exec_upload.read().decode("utf-8")
             st.success(f"已读取：{exec_upload.name}（{len(st.session_state[_exec_key])} 字符）")
         except Exception as e:
-            st.error(f"读取失败：{e}")
+            st.error(f"读取失败：{logger_utils.mask_secrets(str(e))}")
 
     exec_text = st.text_area(
         "执行模块提示词",
@@ -370,7 +371,7 @@ def _render_prompt_settings(client: Client, project: dict) -> None:
             })
             st.success("System Prompt 已保存。生成时将使用合并后的完整版本。")
         except Exception as exc:
-            st.error(f"保存失败：{exc}")
+            st.error(f"保存失败：{logger_utils.mask_secrets(str(exc))}")
 
     # ── 调校笔记 ──────────────────────────────────────────────────────────
     st.divider()
@@ -405,7 +406,10 @@ def _render_prompt_settings(client: Client, project: dict) -> None:
                 )
                 st.success("调教笔记已保存，下次生成时生效。")
             except Exception as exc:
-                st.error(f"保存失败：{exc}。请稍后重试，或查看日志定位问题。")
+                st.error(
+                    f"保存失败：{logger_utils.mask_secrets(str(exc))}。"
+                    "请稍后重试，或查看日志定位问题。"
+                )
     with col_tidy:
         if st.button(
             "🧹 让 AI 整理（抽象化机械条目）",
@@ -439,7 +443,10 @@ def _render_prompt_settings(client: Client, project: dict) -> None:
                         client, project["id"], preview, source="user_manual",
                     )
                 except Exception as exc:
-                    st.error(f"保存失败：{exc}。整理后的内容保留在预览区，可重试。")
+                    st.error(
+                        f"保存失败：{logger_utils.mask_secrets(str(exc))}。"
+                        "整理后的内容保留在预览区，可重试。"
+                    )
                 else:
                     # Drop the textarea's cached state — Streamlit forbids
                     # assigning to a widget's session_state key after the widget
@@ -643,7 +650,7 @@ def _render_file_settings(client: Client, project: dict, user_id: str) -> None:
                 })
                 st.success(f"✅ {f.name}")
             except Exception as e:
-                st.error(f"上传失败：{f.name} — {e}")
+                st.error(f"上传失败：{f.name} — {logger_utils.mask_secrets(str(e))}")
         db.update_project(client, project["id"], {"reference_files": json.dumps(ref_files)})
         st.rerun()
 
