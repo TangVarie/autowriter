@@ -260,3 +260,16 @@ def test_phrase_conflict_skips_non_overlapping_applicability():
     assert ruleaudit.audit_rules([req, forb])["conflict_counts"].get("required_vs_forbidden", 0) == 0
     general = {**forb, "id": "00000000-0000-4000-8000-000000000099", "applicability": ""}
     assert ruleaudit.audit_rules([req, general])["conflict_counts"].get("required_vs_forbidden", 0) == 1
+
+
+def test_personal_keeper_cannot_retire_team_rule():
+    team = _r(100, "团队不许写保证", severity="soft", layer="team", scope="global", user_id="u-team",
+              rule_kind="forbidden_word", rule_payload={"words": ["保证"], "where": ["body"]})
+    personal = _r(101, "个人不许写保证", severity="hard", layer="personal", scope="project", user_id="u-1",
+                  rule_kind="forbidden_word", rule_payload={"words": ["保证"], "where": ["body"]})
+    out = ruleaudit.audit_rules([team, personal])
+    assert out["retire_candidates"] == [], "个人规则只对本人可见, 不能替代全员可见的团队规则被归档"
+    # 反之团队规则(同约束)覆盖个人规则才可归档个人规则
+    team_same = {**team, "id": "00000000-0000-4000-8000-000000000102", "severity": "hard"}
+    out2 = ruleaudit.audit_rules([team_same, personal])
+    assert out2["retire_candidates"] == [personal["id"]]

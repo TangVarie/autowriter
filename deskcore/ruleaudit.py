@@ -257,6 +257,21 @@ def _spec_covered_by(retire_spec: dict | None, keep_spec: dict | None) -> bool:
     return False
 
 
+def _visibility_covers(retire_rule: dict, keep_rule: dict) -> bool:
+    """Codex review P2: 建议归档前保留规则的可见范围必须覆盖被归档规则 —— 个人规则只对本人可见, 不能替代
+    全员可见的团队规则; 全局规则也不能被只在一个项目里生效的项目规则替代。"""
+    # 团队规则对全员可见, 个人规则只对本人可见: 保留规则得是团队层才能替代团队规则;
+    # 团队规则可以替代个人规则(可见范围更宽), 个人之间还要是同一个 owner。
+    if _layer(retire_rule) == "team" and _layer(keep_rule) != "team":
+        return False
+    if _layer(retire_rule) == "personal" and _layer(keep_rule) == "personal" \
+            and _text(retire_rule.get("user_id")) != _text(keep_rule.get("user_id")):
+        return False
+    if _text(retire_rule.get("scope")) == "global" and _text(keep_rule.get("scope")) != "global":
+        return False
+    return True
+
+
 def _term_overlap(spec_a: dict | None, spec_b: dict | None) -> float:
     if not spec_a or not spec_b:
         return 0.0
@@ -454,14 +469,16 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
         ordered = sorted(members, key=_pref, reverse=True)
         # Codex review P2: 一条规则只有在其全部约束都被某条保留规则覆盖时才能建议归档(硬约束较小的禁词表
         # 不能替代软规则更大的禁词表); 覆盖不了的并列保留, 谁都不建议归档。
+        def _covers(i: int, k: int) -> bool:
+            return _visibility_covers(active[i], active[k]) and _spec_covered_by(specs[i], specs[k])
         keep_list: list[int] = []
         for i in ordered:
-            if not any(_spec_covered_by(specs[i], specs[k]) for k in keep_list):
+            if not any(_covers(i, k) for k in keep_list):
                 keep_list.append(i)
         keep_i = keep_list[0]
         keep_id = ids[keep_i]
         retire = [ids[i] for i in sorted(members)
-                  if i not in keep_list and any(_spec_covered_by(specs[i], specs[k]) for k in keep_list)]
+                  if i not in keep_list and any(_covers(i, k) for k in keep_list)]
         retire_candidates.extend(retire)
         reasons: list[str] = []
         for a in sorted(members):
