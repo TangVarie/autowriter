@@ -191,6 +191,9 @@ def _fw_client():
              "counters": {"written": 1, "rejected": 0},
              "meta": {"mode": "deskcore_commit", "batch_id": "b-cur2",
                       "judge": [{"status": "ok", "passed": True, "score": 100}]}},
+            {"id": "cd1", "project_id": P1, "created_at": _iso_days_ago(2),
+             "meta": {"mode": "tool_call", "tool": "check_drafts",
+                      "check": {"total": 4, "pass": 3, "warn": 1, "reject": 0}}},
             {"id": "cr1", "project_id": P1, "created_at": _iso_days_ago(2),
              "meta": {"mode": "tool_call", "tool": "check_rules", "rules": {"status": "checked", "must_fix": 0}}},
             {"id": "cr2", "project_id": P1, "created_at": _iso_days_ago(1),
@@ -205,6 +208,7 @@ def _fw_client():
             {"note_id": "n1", "version_id": "v-m1", "project_id": P1},
             {"note_id": "n2", "version_id": "v-m2", "project_id": P1},
             {"note_id": "n3", "version_id": "v-m3", "project_id": P2},
+            {"note_id": "n4", "version_id": "v-m1", "project_id": P1},
         ],
         "tv_edit_diffs": [
             {"note_id": "n1", "changed": True, "draft_chars": 100, "published_chars": 95,
@@ -224,6 +228,8 @@ def _fw_client():
              "comments_count": 10, "tier": "趴", "raw_content": "甲" * 60 + "丙" * 40},
             {"note_id": "n3", "publish_time": _iso_days_ago(6), "impressions": 999,
              "comments_count": 50, "tier": "大爆", "raw_content": "甲" * 100},                                        # 未满 7 天, 不进 T+7
+            {"note_id": "n4", "publish_time": _iso_days_ago(10), "comments_count": 90,
+             "tier": "趴", "raw_content": "甲" * 100},                                 # 缺曝光: 评论不进有效评论率分子
         ],
     })
 
@@ -232,28 +238,28 @@ def test_flywheel_outcomes_three_panels():
     out = flywheel_outcomes.flywheel_outcomes(_fw_client(), days=28, lag_days=7, now=NOW)
     cur = out["current"]
     assert cur["formal_batches"] == 2 and cur["formal_drafts"] == 2, "ingest 批不算"
-    assert cur["first_round_dedup"] == {"submitted": 4, "passed": 3, "rate": 0.75}
+    assert cur["first_round_dedup"] == {"checked": 4, "passed": 3, "warn": 1, "rejected": 0, "rate": 0.75}
     assert cur["general_judge"] == {"scored": 3, "passed": 2, "rate": 0.6667}
     assert cur["rules_zero_must_fix"] == {"checked": 2, "zero_must_fix": 1, "rate": 0.5, "incomplete": 0}
     assert cur["rework"] == {"versions": 2, "reworked": 1, "rate": 0.5}
     mat = out["mature"]
-    assert mat["batches"] == 2 and mat["drafts"] == 3 and mat["matched_notes"] == 3
+    assert mat["batches"] == 2 and mat["drafts"] == 3 and mat["matched_notes"] == 4
     ds = mat["diff_stats"]
     assert ds["with_diff"] == 3 and ds["median_retention"] == 0.9
     assert ds["light_edit_share"] == round(2 / 3, 4) and ds["heavy_rewrite_share"] == round(1 / 3, 4)
     by_card = mat["by_context_card"]
-    assert by_card["ready"]["matched_notes"] == 2 and by_card["ready"]["median_retention"] == 0.75
+    assert by_card["ready"]["matched_notes"] == 3 and by_card["ready"]["median_retention"] == 0.75
     assert by_card["ready"]["light_edit_share"] == 0.5 and by_card["ready"]["heavy_rewrite_share"] == 0.5
     assert by_card["none"]["matched_notes"] == 1 and by_card["none"]["median_retention"] == 1.0
     by_pool = mat["by_rules_pool"]
-    assert by_pool["le_35"]["matched_notes"] == 2 and by_pool["gt_35"]["matched_notes"] == 1
+    assert by_pool["le_35"]["matched_notes"] == 3 and by_pool["gt_35"]["matched_notes"] == 1
     assert mat["experiment_sample_health"]["batches_with_arm"] == {"patterns": 1, "explore": 1, "unknown": 0}
     assert "by_arm" not in mat["experiment_sample_health"], "W-62 冻结期不按臂拆业务效果"
     t7 = out["t7"]
-    assert t7["notes"] == 2, "发布未满 7 天的 n3 不算"
+    assert t7["notes"] == 3, "发布未满 7 天的 n3 不算; 缺曝光的 n4 仍算一篇已发布笔记"
     assert t7["median_impressions"] == 150
-    assert t7["effective_comment_rate"] == round(20 / 300, 4)
-    assert t7["high_tier_notes"] == 1 and t7["high_tier_share"] == 0.5
+    assert t7["effective_comment_rate"] == round(20 / 300, 4), "缺曝光那篇的 90 条评论不能只进分子"
+    assert t7["comments_total"] == 110 and t7["high_tier_notes"] == 1 and t7["high_tier_share"] == round(1 / 3, 4)
     text = flywheel_outcomes.format_flywheel_outcomes(out)
     assert "当期交付质量" in text and "成熟窗口 Cohort" in text and "发布满 7 天表现" in text
     for word in ("项目甲", "项目乙", "品牌甲", "品牌乙"):
@@ -321,3 +327,46 @@ def test_retention_repeated_sentence_with_prepended_text_is_not_zero():
     row = {"changed": True, "removed_sentences": [], "edited_sentences": []}
     r = flywheel_outcomes._retention_ratio(row, base, "新增开头" + base)
     assert r == 1.0, r
+
+
+def test_first_round_dedup_rate_uses_check_drafts_log_not_commit_success():
+    """Codex P2: 一批 check_drafts 10 篇全拒、重写后才存进去, 首轮查重直接通过率应是 0, 不是 100%。"""
+    c = FakeClient(rows={
+        "batches": [], "items": [], "versions": [], "tv_note_links": [], "tv_edit_diffs": [],
+        "truth_vault.notes": [], "memories": [],
+        "batch_metrics": [
+            {"id": "cd", "project_id": P1, "created_at": _iso_days_ago(1),
+             "meta": {"mode": "tool_call", "tool": "check_drafts",
+                      "check": {"total": 10, "pass": 0, "warn": 0, "reject": 10}}},
+            {"id": "cm", "project_id": P1, "created_at": _iso_days_ago(1),
+             "counters": {"written": 10, "rejected": 0},
+             "meta": {"mode": "deskcore_commit", "batch_id": "b", "judge": []}},
+        ],
+    })
+    out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
+    assert out["current"]["first_round_dedup"] == {"checked": 10, "passed": 0, "warn": 0, "rejected": 10,
+                                                   "rate": 0.0}
+
+
+def test_inline_rules_success_keeps_unminted_warning_and_limits_scope(monkeypatch):
+    from tests.test_deskcore_commit_judge import BODY_B
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: True)
+    real_mint = store.mint_draft_identity
+
+    def half_mint(sb, project_id, user_id, tactic, entries, **kw):
+        ok = real_mint(sb, project_id, user_id, tactic, entries[:1], **kw)
+        return {"batch_id": ok["batch_id"], "versions": ok["versions"],
+                "error": "RuntimeError: 第二条 versions 插不进去"}
+    monkeypatch.setattr(store, "mint_draft_identity", half_mint)
+    monkeypatch.setattr(core, "check_rules",
+                        lambda client, project_id, version_ids, **kw: {
+                            "project_id": project_id, "status": "checked",
+                            "summary": {"not_finished": 0, "must_fix": 0}, "versions": [], "rules": {}})
+    c = _client()
+    out = core.commit_drafts(c, PROJ, [{"title": "甲", "body": BODY_A},
+                                       {"title": "乙", "body": BODY_B}], user_id=ME)
+    assert out["written"] == 2 and len(out["version_ids"]) == 1 and out["rules_check"]
+    nxt = out["next_step"]
+    assert "无需再单独调用 check_rules" in nxt and "然后调一次 check_rules" not in nxt
+    assert "另有 1 篇新稿底稿没建成" in nxt and "不能说这几篇守住了规则" in nxt, "内联成功不能删掉没建成底稿那些篇的提醒"

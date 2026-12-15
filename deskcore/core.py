@@ -7494,7 +7494,10 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     几条规律(batch_arm 第四项)记进 batch.params 和 batch_metrics.meta 的 ``flywheel_patterns_shown``。
     """
     started = time.monotonic()
-    rules_step = ""                                    # D-232 W5: 内联 rules_check 挂上时用它替换 next_step 里的那句
+    rules_step = ""                                    # D-232 W5: 内联 rules_check 挂上时替换其中的单独调用那一句
+    rules_call_step = ""                               # 只替换这一句, 保留 unminted / identity_warning 的提醒
+    rules_tactic_note = ""
+    rules_unminted_note = ""
     # W-21(10-30): commit 段(入库段)按步计时, 落进 batch_metrics.meta.commit_parts_ms, 不进 phase_ms(那里各段加起来等于
     # total, 测试和查法都靠这一条)。从 started 起一段接一段量, 等锁那段不算(单列在 lock_wait)。
     commit_parts: dict[str, int] = {}
@@ -8104,16 +8107,20 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                 elif not out["check_rules_version_ids"]:
                     rules_step = ("这几篇都是改过重存的(带 replaces_version_id), 不用再调 check_rules。")
                 elif replaced_new:
-                    rules_step = ("然后调一次 check_rules, 只传 check_rules_version_ids(这批里的新稿)按项目规则逐篇查, "
-                                  "只作建议; 带 replaces_version_id 改过重存的那几篇不用再查。")
+                    rules_call_step = ("然后调一次 check_rules, 只传 check_rules_version_ids(这批里的新稿)按项目规则逐篇查, "
+                                       "只作建议; 带 replaces_version_id 改过重存的那几篇不用再查。")
+                    rules_step = rules_call_step
                 else:
-                    rules_step = ("然后调一次 check_rules(传 check_rules_version_ids, 就是这批的 version_ids)按项目规则"
-                                  "逐篇查, 只作建议。")
+                    rules_call_step = ("然后调一次 check_rules(传 check_rules_version_ids, 就是这批的 version_ids)按项目规则"
+                                       "逐篇查, 只作建议。")
+                    rules_step = rules_call_step
                 if out["check_rules_version_ids"] and unminted:
+                    rules_unminted_note = unminted_step
                     rules_step += unminted_step                      # 建成了的照查, 没建成的那几篇说清没查
                 if out["check_rules_version_ids"] and (tactic or "").strip():
                     # 方向闸同一个判据(项目名 + tactic): 不带的话 check_rules 只按项目名判, 简报挡掉的规则又查一遍
-                    rules_step += "调 check_rules 时 tactic 也照这次传给 score_drafts 的原样带上。"
+                    rules_tactic_note = "调 check_rules 时 tactic 也照这次传给 score_drafts 的原样带上。"
+                    rules_step += rules_tactic_note
                 if len(out["check_rules_version_ids"]) > CHECK_RULES_MAX_VERSIONS:
                     # 一批不限篇数, check_rules 一次只查这么多(2026-10-20 第二轮复审: 原来超了整次报错, 写手照协议说没查成)
                     rules_step += (f"这批新稿 {len(out['check_rules_version_ids'])} 篇, check_rules 一次查 "
@@ -8269,8 +8276,19 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
         allowed = max(0.0, inline_rules_deadline - inline_rules_started) + 0.25
         if completed and (finished_at - inline_rules_started) <= allowed:
             out["rules_check"] = rules_check
-            if out.get("next_step") and rules_step:
-                out["next_step"] = out["next_step"].replace(rules_step, INLINE_RULES_DONE_STEP)
+            if out.get("next_step") and rules_call_step:
+                # Codex review P2: 只替掉「单独调 check_rules」那一段; 底稿没建成、查不了的提醒原样保留, 成功说法
+                # 也只写这次真正查了的 check_rules_version_ids。
+                if rules_unminted_note:
+                    repl = (f"项目规则已随本次存档一并查完可查的 {len(rules_ids)} 篇(见 rules_check), "
+                            "无需再单独调用 check_rules; " + rules_unminted_note +
+                            " 规则检查只是建议, 不拦交付。")
+                else:
+                    repl = INLINE_RULES_DONE_STEP
+                step = out["next_step"].replace(rules_call_step, repl)
+                if rules_tactic_note:
+                    step = step.replace(" " + rules_tactic_note, "").replace(rules_tactic_note, "")
+                out["next_step"] = step
             # Codex review P1: 内联成功后模型不会再单独调 check_rules, 这里补一条等价的 check_rules 工具留痕
             # (meta.mode='tool_call', meta.rules 摘要 + 同一场的 W-62 归组), W-62 周报 / flywheel-outcomes 仍看得到。
             if isinstance(user_id, str) and user_id.strip():

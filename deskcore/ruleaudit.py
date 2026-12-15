@@ -493,6 +493,8 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
             sj = specs[j]
             if not sj or sj.get("kind") not in ("forbidden_word", "forbidden_regex"):
                 continue
+            if not (_spec_where(si) & _spec_where(sj)):
+                continue                                # 必含在标题、只在正文禁: 两规并不打架(Codex review P2)
             hits = _phrase_hits_forbidden(terms, sj)
             if hits:
                 add({"type": "required_vs_forbidden",
@@ -532,9 +534,11 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
             sh, sl = specs[i], specs[j]
             hits: list[str] = []
             if sh and sl:
-                if sh.get("kind") == "required_phrase" and sl.get("kind") in ("forbidden_word", "forbidden_regex"):
+                if (sh.get("kind") == "required_phrase" and sl.get("kind") in ("forbidden_word", "forbidden_regex")
+                        and (_spec_where(sh) & _spec_where(sl))):
                     hits += _phrase_hits_forbidden([str(x) for x in sh.get("any") or []], sl)
-                if sl.get("kind") == "required_phrase" and sh.get("kind") in ("forbidden_word", "forbidden_regex"):
+                if (sl.get("kind") == "required_phrase" and sh.get("kind") in ("forbidden_word", "forbidden_regex")
+                        and (_spec_where(sh) & _spec_where(sl))):
                     hits += _phrase_hits_forbidden([str(x) for x in sl.get("any") or []], sh)
                 ml = _max_len_conflict(sh, sl)
                 if ml:

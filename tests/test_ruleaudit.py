@@ -228,3 +228,16 @@ def test_max_len_conflict_skips_different_applicability():
                  applicability="产品向")
     out = ruleaudit.audit_rules([flow, product])
     assert out["conflict_counts"].get("max_len_conflict", 0) == 0
+
+
+def test_required_title_vs_forbidden_body_is_not_a_conflict():
+    req = _r(90, "标题必须写品牌甲", rule_kind="required_phrase",
+             rule_payload={"any": ["品牌甲"], "where": ["title"]})
+    forb = _r(91, "正文不许提品牌甲", rule_kind="forbidden_word",
+              rule_payload={"words": ["品牌甲"], "where": ["body"]})
+    out = ruleaudit.audit_rules([req, forb])
+    assert out["conflict_counts"].get("required_vs_forbidden", 0) == 0
+    both = {**forb, "id": "00000000-0000-4000-8000-000000000092",
+            "rule_payload": {"words": ["品牌甲"], "where": ["body", "title"]}}
+    out2 = ruleaudit.audit_rules([req, both])
+    assert out2["conflict_counts"].get("required_vs_forbidden", 0) == 1

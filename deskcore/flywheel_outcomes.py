@@ -254,6 +254,30 @@ def _check_rules_tool_rows(sb, start: datetime, end: datetime):
     return out
 
 
+def _check_drafts_tool_rows(sb, start: datetime, end: datetime):
+    """近窗口内 check_drafts 工具调用留痕(meta.mode='tool_call', meta.tool='check_drafts'), 取 meta.check 的
+    total / pass / warn / reject 计数。首轮查重直接通过率只看这里 —— 被拒后重写再存(甚至 100% 被拒)在 commit
+    计数里看不出来(Codex review P2)。读挂了回 None。"""
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            sb.table("batch_metrics").select("id, project_id, created_at, meta")
+              .eq("meta->>mode", "tool_call").eq("meta->>tool", "check_drafts")
+              .gte("created_at", start.isoformat()).order("id").range(off, off + lim - 1))))
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("flywheel_outcomes: check_drafts tool log unreadable (%s)", type(exc).__name__)
+        return None
+    out = []
+    for r in rows:
+        ts = _ts(r.get("created_at"))
+        if ts is not None and (ts < start or ts > end):
+            continue
+        meta = _parse_obj(r.get("meta"))
+        checker = meta.get("check") if isinstance(meta.get("check"), dict) else None
+        if checker:
+            out.append({"project_id": str(r.get("project_id") or ""), "check": checker})
+    return out
+
+
 def _retention_ratio(row: dict, draft_body=None, published_body=None):
     """一条 tv_edit_diffs + 完整正文 → 原稿正文保留率(0~1) 或 None。
 
@@ -315,6 +339,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
     cur_versions = _current_versions(sb, cur_start, now_dt)
     commits = _commit_rows(sb, cur_start, now_dt)
     rule_logs = _check_rules_tool_rows(sb, cur_start, now_dt)
+    check_logs = _check_drafts_tool_rows(sb, cur_start, now_dt)
     if cur_batches is None:
         errors.append("batches")
     if cur_versions is None:
@@ -323,15 +348,22 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         errors.append("commits")
     if rule_logs is None:
         errors.append("rules_log")
+    if check_logs is None:
+        errors.append("check_drafts_log")
 
-    dedup_submitted = dedup_passed = 0
+    dedup_checked = dedup_passed = dedup_warn = dedup_rejected = 0
+    for r in check_logs or []:
+        checker = r.get("check") or {}
+        total = _int_or_none(checker.get("total"))
+        passed_n = _int_or_none(checker.get("pass"))
+        if total is None or passed_n is None:
+            continue
+        dedup_checked += total
+        dedup_passed += passed_n
+        dedup_warn += _int_or_none(checker.get("warn")) or 0
+        dedup_rejected += _int_or_none(checker.get("reject")) or 0
     judge_scored = judge_passed = 0
     for c in commits or []:
-        counters = c.get("counters") or {}
-        written = _int_or_none(counters.get("written")) or 0
-        rejected = _int_or_none(counters.get("rejected")) or 0
-        dedup_submitted += written + rejected
-        dedup_passed += written
         meta = c.get("meta") or {}
         revised_known = "revised_version_ids" in meta
         revised_ids = {str(x) for x in (meta.get("revised_version_ids") or []) if x} if revised_known else set()
@@ -369,8 +401,8 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         "window_days": current_days, "since": cur_start.isoformat(), "until": now_dt.isoformat(),
         "formal_batches": len(cur_batches) if cur_batches is not None else None,
         "formal_drafts": len(cur_versions) if cur_versions is not None else None,
-        "first_round_dedup": {"submitted": dedup_submitted, "passed": dedup_passed,
-                              "rate": _pct(dedup_passed, dedup_submitted)},
+        "first_round_dedup": {"checked": dedup_checked, "passed": dedup_passed, "warn": dedup_warn,
+                              "rejected": dedup_rejected, "rate": _pct(dedup_passed, dedup_checked)},
         "general_judge": {"scored": judge_scored, "passed": judge_passed,
                           "rate": _pct(judge_passed, judge_scored)},
         "rules_zero_must_fix": {"checked": rule_checked, "zero_must_fix": rule_zero,
@@ -507,9 +539,17 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         if pt is None or pt > t7_cut:
             continue
         t7_notes.append(n)
-    impressions = [_int_or_none(n.get("impressions")) for n in t7_notes]
-    impressions = [x for x in impressions if x is not None and x >= 0]
-    comments_total = sum((_int_or_none(n.get("comments_count")) or 0) for n in t7_notes)
+    # Codex review P2: 有效评论率的分子分母必须同一批有可用曝光的笔记; 缺曝光的篇评论不计入这个比率
+    paired = []
+    for n in t7_notes:
+        imp = _int_or_none(n.get("impressions"))
+        if imp is None or imp < 0:
+            continue
+        cc = max(0, _int_or_none(n.get("comments_count")) or 0)
+        paired.append((imp, cc))
+    impressions = [imp for imp, _cc in paired]
+    comments_paired = sum(cc for _imp, cc in paired)
+    comments_total = sum(max(0, _int_or_none(n.get("comments_count")) or 0) for n in t7_notes)
     impressions_total = sum(impressions)
     high_tier = sum(1 for n in t7_notes if str(n.get("tier") or "") in store.HIT_TIERS)
     t7 = {
@@ -517,7 +557,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         "notes": len(t7_notes),
         "notes_with_exposure": len(impressions),
         "median_impressions": _median(impressions),
-        "effective_comment_rate": _pct(comments_total, impressions_total) if impressions_total else None,
+        "effective_comment_rate": _pct(comments_paired, impressions_total) if impressions_total else None,
         "comments_total": comments_total,
         "high_tier_notes": high_tier,
         "high_tier_share": _pct(high_tier, len(t7_notes)),
