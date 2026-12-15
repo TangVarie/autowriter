@@ -751,3 +751,137 @@ def test_rule_compile_preserves_every_queued_writer_and_per_caller_cooldown(monk
     assert compiled_callers[-1] == (WRITER_E, TEAM)
 
 
+def test_same_team_writer_can_replace_and_check_pre_1209_legacy_drafts_while_post_1209_stays_isolated(monkeypatch):
+    """W-76 存量老稿策略:
+    · 2026-12-09T15:43:00Z 之前入库、挂在旧写手编号或团队共享 user_id 下的本团队存量老稿, 同团队(team_id 相同)写手均可
+      replaces_version_id 查重/替换(含升出 v2 后继续改 v3 及 check_rules 单查), 跨团队外部人仍 403, 跨项目版本仍拒;
+    · 2026-12-09T15:43:00Z 及之后入库的个人新稿严格按 items.user_id 隔离, 同团队其他写手不得替换或单查。
+    """
+    monkeypatch.setattr(core, "_kick_rule_compile", lambda *a, **k: "off")
+
+    OLD_WRITER = "50000000-0000-4000-8000-000000000005"
+    OTHER_PROJ = "30000000-0000-4000-8000-000000000099"
+    VID_LEGACY = "60000000-0000-4000-8000-000000000001"
+    VID_TEAM_SHARED = "60000000-0000-4000-8000-000000000002"
+    VID_POST_A = "60000000-0000-4000-8000-000000000003"
+    VID_OTHER_PROJ = "60000000-0000-4000-8000-000000000004"
+    ITEM_LEGACY = "40000000-0000-4000-8000-000000000011"
+    ITEM_TEAM_SHARED = "40000000-0000-4000-8000-000000000012"
+    ITEM_POST_A = "40000000-0000-4000-8000-000000000013"
+    ITEM_OTHER_PROJ = "40000000-0000-4000-8000-000000000014"
+
+    pre_ts = "2026-12-09T15:00:00+00:00"
+    post_ts = "2026-12-09T15:43:01+00:00"
+
+    body_legacy = "十一月存下的合成旧稿正文，围绕秋冬桌面暖光灯与阅读护眼角度展开，字数充足且不涉及真实品牌。" * 3
+    body_rev1 = "写手 B 在同团队接手修改后的第一版正文，调整了桌面灯摆位与色温分段建议，保持与别的稿件完全不同。" * 3
+    body_rev2 = "写手 A 继续在存量老稿第二版基础上微调出的第三版正文，补充了夜间屏幕反光排查小贴士。" * 3
+    body_post_a = "十二月九日分层上线后写手 A 新写的个人稿件正文，讨论折叠雨伞骨架抗风结构与通勤收纳细节。" * 3
+    body_post_try = "写手 B 试图覆盖写手 A 分层后新稿的正文，讲述完全无关的厨房沥水架防锈涂层挑选经验。" * 3
+
+    c = _team_db(
+        batches=[
+            {"id": "b-legacy", "project_id": PROJ, "user_id": OLD_WRITER, "created_at": pre_ts, "params": {"source": "deskcore"}},
+            {"id": "b-shared", "project_id": PROJ, "user_id": TEAM, "created_at": pre_ts, "params": {"source": "deskcore"}},
+            {"id": "b-post-a", "project_id": PROJ, "user_id": WRITER_A, "created_at": post_ts, "params": {"source": "deskcore"}},
+            {"id": "b-other", "project_id": OTHER_PROJ, "user_id": OLD_WRITER, "created_at": pre_ts, "params": {"source": "deskcore"}},
+        ],
+        items=[
+            {"id": ITEM_LEGACY, "batch_id": "b-legacy", "user_id": OLD_WRITER, "status": "pending",
+             "best_version_id": VID_LEGACY, "created_at": pre_ts},
+            {"id": ITEM_TEAM_SHARED, "batch_id": "b-shared", "user_id": TEAM, "status": "pending",
+             "best_version_id": VID_TEAM_SHARED, "created_at": pre_ts},
+            {"id": ITEM_POST_A, "batch_id": "b-post-a", "user_id": WRITER_A, "status": "pending",
+             "best_version_id": VID_POST_A, "created_at": post_ts},
+            {"id": ITEM_OTHER_PROJ, "batch_id": "b-other", "user_id": OLD_WRITER, "status": "pending",
+             "best_version_id": VID_OTHER_PROJ, "created_at": pre_ts},
+        ],
+        versions=[
+            {"id": VID_LEGACY, "item_id": ITEM_LEGACY, "version_num": 1, "ai_engine": "deskcore",
+             "title": "存量老稿标题", "body": body_legacy, "created_at": pre_ts,
+             "items": {"id": ITEM_LEGACY, "user_id": OLD_WRITER, "created_at": pre_ts, "status": "pending",
+                       "decision_source": None, "batch_id": "b-legacy",
+                       "batches": {"project_id": PROJ, "created_at": pre_ts}}},
+            {"id": VID_TEAM_SHARED, "item_id": ITEM_TEAM_SHARED, "version_num": 1, "ai_engine": "deskcore",
+             "title": "共号期老稿标题", "body": body_legacy + "共号补充。", "created_at": pre_ts,
+             "items": {"id": ITEM_TEAM_SHARED, "user_id": TEAM, "created_at": pre_ts, "status": "pending",
+                       "decision_source": None, "batch_id": "b-shared",
+                       "batches": {"project_id": PROJ, "created_at": pre_ts}}},
+            {"id": VID_POST_A, "item_id": ITEM_POST_A, "version_num": 1, "ai_engine": "deskcore",
+             "title": "分层后写手 A 新稿", "body": body_post_a, "created_at": post_ts,
+             "items": {"id": ITEM_POST_A, "user_id": WRITER_A, "created_at": post_ts, "status": "pending",
+                       "decision_source": None, "batch_id": "b-post-a",
+                       "batches": {"project_id": PROJ, "created_at": post_ts}}},
+            {"id": VID_OTHER_PROJ, "item_id": ITEM_OTHER_PROJ, "version_num": 1, "ai_engine": "deskcore",
+             "title": "外项目老稿", "body": body_legacy, "created_at": pre_ts,
+             "items": {"id": ITEM_OTHER_PROJ, "user_id": OLD_WRITER, "created_at": pre_ts, "status": "pending",
+                       "decision_source": None, "batch_id": "b-other",
+                       "batches": {"project_id": OTHER_PROJ, "created_at": pre_ts}}},
+        ],
+    )
+
+    # 1) 同团队写手 B 可对旧写手编号名下的 12-09 前老稿过 check_drafts + commit_drafts 替换 + check_rules 单查
+    chk_legacy = core.check_drafts(
+        c, PROJ, [{"title": "存量老稿改一版", "body": body_rev1, "replaces_version_id": VID_LEGACY}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert chk_legacy["results"][0]["status"] in ("pass", "warn"), chk_legacy
+    assert chk_legacy["results"][0]["replaces_version_id"] == VID_LEGACY
+
+    rules_legacy = core.check_rules(c, PROJ, [VID_LEGACY, VID_TEAM_SHARED], user_id=WRITER_B, team_id=TEAM)
+    assert (rules_legacy.get("excluded") or []) == []
+
+    rep1 = core.commit_drafts(
+        c, PROJ, [{"title": "存量老稿改一版", "body": body_rev1, "replaces_version_id": VID_LEGACY}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert rep1["written"] == 1 and len(rep1["replaced"]) == 1
+    vid_v2 = rep1["replaced"][0]["version_id"]
+
+    # 模拟真实 PG inner join: 新建 v2 的 created_at 在分界线之后, 但挂在 pre_ts 的老 item 下
+    v2_row = next(v for v in c.rows["versions"] if v["id"] == vid_v2)
+    v2_row["created_at"] = "2026-12-15T02:00:00+00:00"
+    v2_row["items"] = {
+        "id": ITEM_LEGACY, "user_id": OLD_WRITER, "created_at": pre_ts, "status": "pending",
+        "decision_source": None, "batch_id": "b-legacy",
+        "batches": {"project_id": PROJ, "created_at": pre_ts},
+    }
+
+    # 2) 老 item 升出 v2 后, 同团队写手仍可对 v2 单查规则并继续替换升 v3
+    rules_v2 = core.check_rules(c, PROJ, [vid_v2], user_id=WRITER_B, team_id=TEAM)
+    assert (rules_v2.get("excluded") or []) == []
+    rep2 = core.commit_drafts(
+        c, PROJ, [{"title": "存量老稿改二版", "body": body_rev2, "replaces_version_id": vid_v2}],
+        user_id=WRITER_A, team_id=TEAM,
+    )
+    assert rep2["written"] == 1 and rep2["replaced"][0]["item_id"] == ITEM_LEGACY
+
+    # 3) 跨团队外部人仍 403; 跨项目的 12-09 前老稿仍被拒
+    with pytest.raises(PermissionError):
+        core.check_drafts(
+            c, PROJ, [{"title": "外部人试改", "body": body_rev1, "replaces_version_id": VID_LEGACY}],
+            user_id=OUTSIDER, team_id=OUTSIDER,
+        )
+    other_chk = core.check_drafts(
+        c, PROJ, [{"title": "跨项目老稿", "body": body_rev1, "replaces_version_id": VID_OTHER_PROJ}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert other_chk["results"][0]["status"] == "reject" and other_chk["results"][0].get("gate") == "replace_lookup"
+    assert "不是本项目里的版本" in (other_chk["results"][0].get("reason") or "")
+
+    # 4) 分界线(2026-12-09T15:43:00Z)之后写手 A 新写的稿子, 同团队写手 B 替换或单查一律被拒
+    post_chk = core.check_drafts(
+        c, PROJ, [{"title": "试图改分层后新稿", "body": body_post_try, "replaces_version_id": VID_POST_A}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert post_chk["results"][0]["status"] == "reject" and post_chk["results"][0].get("gate") == "replace_lookup"
+    assert "不属于当前写手" in (post_chk["results"][0].get("reason") or "")
+
+    post_rep = core.commit_drafts(
+        c, PROJ, [{"title": "试图改分层后新稿", "body": body_post_try, "replaces_version_id": VID_POST_A}],
+        user_id=WRITER_B, team_id=TEAM,
+    )
+    assert post_rep["written"] == 0 and "不属于当前写手" in post_rep["rejected"][0]["reason"]
+
+    post_rules = core.check_rules(c, PROJ, [VID_POST_A], user_id=WRITER_B, team_id=TEAM)
+    assert [e["version_id"] for e in post_rules.get("excluded") or []] == [VID_POST_A]

@@ -2404,7 +2404,7 @@ def check_drafts(client, project_id: str, drafts: list[dict],
         # 没有改稿的批次一次多余的查询都不加(下推路径的 CI 守着"不拉指纹行")
         replace, bad_ref = ({}, {})
         if any(isinstance(d, dict) and d.get("replaces_version_id") for d in drafts):
-            replace, bad_ref = _lookup_replacements(client, project_id, drafts, user_id=user_id)
+            replace, bad_ref = _lookup_replacements(client, project_id, drafts, user_id=user_id, team_id=team_id)
         # 没有改稿就是原来那一次 _gate; 有改稿时排除哪些旧版和 score_drafts 一样(_gate_revisions, 里面跑的还是 _gate)
         out = (_gate_revisions(client, project_id, drafts, titles, bodies, new_vecs, replace, user_id=user_id) if replace
                else _gate(client, project_id, titles, bodies, new_vecs, own={}))
@@ -2728,8 +2728,45 @@ def _gate(client, project_id: str, titles: list[str], bodies: list[str],
 COMMIT_STATUS_INSERTED = "inserted"
 
 
+# W-76(2026-12-09 15:43 UTC, D-208 Step 4): 生产切换 DESKCORE_KEYS 为独立个人 user_id + 共享 team_id 的时刻。
+# 在此之前入库的约 9,000 篇存量老稿记在旧写手编号或团队共享 user_id 下; 只要项目已过团队归属闸且版本确属本项目,
+# 同团队任意写手均可替换(replaces_version_id)或单查规则(check_rules)。分界线及之后入库的新稿维持按个人 user_id 严格隔离。
+W76_PERSONAL_DRAFT_CUTOFF = datetime(2026, 12, 9, 15, 43, 0, tzinfo=timezone.utc)
+
+
+def _is_pre_w76_legacy_draft(hit: dict, *, user_id: str | None, team_id: str | None = None) -> bool:
+    """已确认属于本项目的一版稿子, 是否为 2026-12-09 W-76 多写手拆分前的团队存量老稿。
+
+    优先按 item 的首创时间判(依次兜底 batch_created_at / version_created_at): 存量老稿即便在 12-09 之后被同队写手
+    替换升出 v2/v3, item_created_at / batch_created_at 仍早于分界线, 后台改稿复查(_revision_rule_recheck)与同场二次改稿
+    都能顺畅衔接; 多写手模式下 user_id 等于共享 team_id 的共号期记录也视作团队存量稿。无时间戳的假库新稿绝不按老稿放行。
+    """
+    owner_uid = str(hit.get("user_id") or "").strip()
+    effective_team = _effective_team(user_id, team_id)
+    if effective_team and user_id and str(effective_team) != str(user_id) and owner_uid == str(effective_team):
+        return True
+    raw_ts = hit.get("item_created_at") or hit.get("batch_created_at") or hit.get("version_created_at")
+    if not raw_ts:
+        return False
+    dt = store._ts(str(raw_ts)) if not isinstance(raw_ts, datetime) else (
+        raw_ts if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc)
+    )
+    return dt is not None and dt < W76_PERSONAL_DRAFT_CUTOFF
+
+
+def _can_access_draft_item(hit: dict, *, user_id: str | None, team_id: str | None = None) -> bool:
+    """调用者能否替换(replaces_version_id)或单查规则(check_rules)本项目里的这一版稿子。"""
+    if not user_id:
+        return True
+    item_uid = str(hit.get("user_id") or "").strip()
+    if not item_uid or item_uid == str(user_id):
+        return True
+    return _is_pre_w76_legacy_draft(hit, user_id=user_id, team_id=team_id)
+
+
 def _prepare_replacements(client, project_id: str, drafts: list[dict], *,
-                          user_id: str | None = None) -> tuple[dict, dict, dict]:
+                          user_id: str | None = None,
+                          team_id: str | None = None) -> tuple[dict, dict, dict]:
     """改稿替换: 找出带 ``replaces_version_id`` 的稿子, 把旧 item 的指纹摘下来。
 
     回 ``(replace, rejected, stash)``:
@@ -2742,7 +2779,7 @@ def _prepare_replacements(client, project_id: str, drafts: list[dict], *,
     删之前把**全部**要摘的行先读齐, 删到一半失败就把已删的放回再上抛 —— 否则前面
     几条的指纹就此消失, 而外层 try 还没拿到 stash(codex #84 P1)。
     """
-    replace, rejected = _lookup_replacements(client, project_id, drafts, user_id=user_id)
+    replace, rejected = _lookup_replacements(client, project_id, drafts, user_id=user_id, team_id=team_id)
     if not replace:
         return replace, rejected, {}
     versions = store.version_ids_of_items(client, [r["item_id"] for r in replace.values()])
@@ -2765,14 +2802,16 @@ def _prepare_replacements(client, project_id: str, drafts: list[dict], *,
 
 
 def _lookup_replacements(client, project_id: str, drafts: list[dict], *,
-                         user_id: str | None = None) -> tuple[dict, dict]:
+                         user_id: str | None = None,
+                         team_id: str | None = None) -> tuple[dict, dict]:
     """核 ``replaces_version_id``, 只读。回 ``(replace, rejected)``:
       replace  {index: {"item_id", "old_version_id", "status"}}
       rejected {index: 原因}  —— 不是 UUID / 同时带了 version_id / 版本不在本项目或不属于当前写手 / 同一版被替换两次
 
     score_drafts(_prepare_replacements, 核完再摘指纹)和 check_drafts(核完只在比对时把旧版排除在外)共用这一处
     (2026-10-30): 同一个 id 两边的判断一个字不差, 不会查重时放过、存档时又拒。
-    多写手共享项目(W-76)下必须核 ``items.user_id == user_id``: 写手 B 不得替换写手 A 名下的稿件版本。
+    多写手共享项目(W-76)下: 2026-12-09 15:43 UTC 之后的新稿必须核 ``items.user_id == user_id``(写手 B 不得替换写手 A 的稿子);
+    分界线之前的同团队存量老稿允许同团队写手替换。
     """
     want = {i: str(d.get("replaces_version_id")).strip()
             for i, d in enumerate(drafts) if isinstance(d, dict) and d.get("replaces_version_id")}
@@ -2802,9 +2841,9 @@ def _lookup_replacements(client, project_id: str, drafts: list[dict], *,
             rejected[i] = (f"replaces_version_id={vid} 不是本项目里的版本 —— 只能替换"
                            "本项目 score_drafts 返回过的 version_id")
             continue
-        if user_id and str(hit.get("user_id") or "") != str(user_id):
+        if not _can_access_draft_item(hit, user_id=user_id, team_id=team_id):
             rejected[i] = (f"replaces_version_id={vid} 不属于当前写手 —— 只能替换"
-                           "自己在本项目里 score_drafts 返回过的 version_id")
+                           "自己在本项目里 score_drafts 返回过的 version_id（或 12-09 分层前的本团队存量老稿）")
             continue
         if hit["item_id"] in seen_items:
             rejected[i] = (f"replaces_version_id={vid} 与第 {seen_items[hit['item_id']]} 条"
@@ -7260,7 +7299,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
         replace, replace_rejected, stash = _prepare_replacements(
             client, project_id, [{**d, "replaces_version_id": None} if i in empty_idx or i in bad_vid else d
                                  for i, d in enumerate(drafts)],
-            user_id=user_id)
+            user_id=user_id, team_id=team_id)
         lap = _lap(commit_parts, "replace_prep", lap)
         # 整段包在 try 里(而不是拆成子函数): ci.yml 用 inspect.getsource 守着"commit 走 _gate"
         # 和"commit 记 embedding_model"这两条, 拆出去它们就看不见了。
@@ -12643,7 +12682,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
         vid = canon.get(raw)
         if vid is None or vid not in found:
             excluded.append({"version_id": raw, "reason": JUDGE_SKIP_NOT_IN_PROJECT})
-        elif user_id and found[vid].get("user_id") and str(found[vid]["user_id"]) != str(user_id):
+        elif not _can_access_draft_item(found[vid], user_id=user_id, team_id=effective_team):
             excluded.append({"version_id": raw, "reason": JUDGE_SKIP_NOT_IN_PROJECT})
         elif vid not in seen:
             seen.add(vid)

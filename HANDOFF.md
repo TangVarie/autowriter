@@ -6,10 +6,19 @@
 ## 线上跑着什么
 
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
-- **12-08 新上的**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、迁移 026（读 TV 当前策略版本，只读摘要），两份都已在生产跑过；项目背景卡（`project_context`，**暗着**：12-11 起资料由运营面板上传（TangVarie/autowriter#211），owner 看过首批卡再开 `DESKCORE_CONTEXT_CARD=1`，TV D-193、D-213）；W-62 ②③（北京日的留出、读者评论数、曝光版本）。
-- 写手端：WorkBuddy 或 DSH 桌面插件，协议改动要写手重导 skill 的只有值得每人重装一次才做。
+- **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，未跑时应用层自动回退，TangVarie/autowriter#221）待 owner 确认后择机执行；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221，待 owner 核验卡片后开 `DESKCORE_CONTEXT_CARD=1`）；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
+- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
-## 12-10～12-11 做完的（都已合、已上线）
+## 12-13～12-15 收口更新（D-219 / D-221 / D-223）
+
+- **规定页首屏减负与动态提示**（TangVarie/autowriter#216，`7710788`，`docs/deskcore.md` §3.56）：打开规定页直接先看规则正文，说明收进默认折叠；顶栏「本周方向」仅在团队规则存在在用的「评论区：本周方向」时动态出现；背景卡未对写手开启时明确写「还没给写手打开」；页面异常求助文案统一为「请截图发 owner」。
+- **写手个人背景卡覆写 + CLI 整批提交**（TangVarie/autowriter#219，`adbd386`，TV D-221，`docs/deskcore.md` §3.57）：运营上传的团队原卡一字不动，写手在规定页「背景卡（只对你）」可停用 / 恢复、改字、改回团队版或补充最多 5 行个人要点（落 `autowriter.memories` 的 `note` + `personal` 层，不加迁移，改动记入 `rule_edits`）；红线仅可改替换说法不可停用，事实改字仍过原文数字闸；CLI `context-submit` 同步改走 `store.insert_context_batch` 整份提交。发布后待 owner 核验开启 `DESKCORE_CONTEXT_CARD=1`（核 `/health` 的 `config.ops_context.in_brief`）。
+- **飞书导出品牌视图守护、任务基线与去重减读**（TangVarie/autowriter#220，`3e1cd39`）：导出回飞书时直接复用已拉取的表字段检查并隐藏品牌对外视图敏感列（省去二次拉表且防露出）；长规则裁剪时明确保留合规硬约束尾段；评论打分如实透传上游 `judge_status`；合并 `open_project` 与向量读取中的重复查询。
+- **存稿小批写入提速与同授权标题向量缓存**（TangVarie/autowriter#221，`0470a28`）：新增可选迁移 `migrations/028_batch_commit_helpers.sql`（`deskcore_consume_angles` / `deskcore_supersede_snapshots`，只授 `service_role`）配合批量插入将 10 篇存稿请求从 61 趟压至 5 趟，库未跑 028 时自动安全回退不重放已写条目；同授权范围内增加 300 秒标题向量短期复用缓存。
+- **改稿归档断链防护与模型输出预算收紧**（TangVarie/autowriter#222，`e99b634`）：改稿新指纹入库后若挂接版本行异常，在项目写锁内向所属 batch 记 `revision_gap:{item}`，`tv-sync` 据此跳过把已被替换的旧版指纹误补回库；同时按模型精确钉死 `get_max_output_tokens` 输出预算（`SUP-006`）。
+- **12-09 分层前存量老稿同团队替换放开**（W-76 收口，`docs/deskcore.md` §3.58）：以生产多写手拆分时刻 `2026-12-09T15:43:00Z` 为界，此前入库的本团队存量老稿（含挂在旧写手编号或团队共享 `team_id` 下的记录）允许同团队任意写手通过 `replaces_version_id` 查重 / 替换升版及 `check_rules` 单查；此后新建的稿件继续严格按个人 `items.user_id` 隔离。无迁移、无新增变量、`protocol_version` 不变。
+
+## 12-10～12-13 做完的（都已合、已上线）
 
 这一阶段 12-14 收口（TV D-213），写作台 12-14 以后只修补。下面几段原来是「手上做到一半的」，12-13 核过都合了，改成各自的 PR 号；12-14 本地完成背景卡个人编辑和 CLI 整批提交，部署前看 [§3.57](docs/deskcore.md#357-写手个人背景卡d-221)。生产开关仍待发布后核验。
 

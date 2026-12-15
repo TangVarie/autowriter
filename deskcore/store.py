@@ -748,7 +748,8 @@ def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, title, body, items!inner(id, user_id, batch_id, batches!inner(project_id))")
+                 .select("id, title, body, created_at, "
+                         "items!inner(id, user_id, created_at, batch_id, batches!inner(project_id, created_at))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
                  .execute())
@@ -756,9 +757,15 @@ def versions_in_project(sb, project_id: str, version_ids: list[str]) -> dict[str
             item = v.get("items") or {}
             if not item.get("id"):
                 continue
-            out[str(v["id"])] = {"title": v.get("title") or "", "body": v.get("body") or "",
-                                 "batch_id": str(item["batch_id"]) if item.get("batch_id") else None,
-                                 "user_id": str(item["user_id"]) if item.get("user_id") else None}
+            out[str(v["id"])] = {
+                "title": v.get("title") or "",
+                "body": v.get("body") or "",
+                "batch_id": str(item["batch_id"]) if item.get("batch_id") else None,
+                "user_id": str(item["user_id"]) if item.get("user_id") else None,
+                "item_created_at": item.get("created_at"),
+                "batch_created_at": (item.get("batches") or {}).get("created_at"),
+                "version_created_at": v.get("created_at"),
+            }
     return out
 
 
@@ -3188,7 +3195,7 @@ def items_for_versions(sb, project_id: str,
     out: dict[str, dict] = {}
     for chunk in db._in_chunks(list(dict.fromkeys(version_ids)), 100):
         res = (sb.table("versions")
-                 .select("id, created_at, items!inner(id, user_id, status, decision_source, "
+                 .select("id, created_at, items!inner(id, user_id, created_at, status, decision_source, "
                          "batch_id, batches!inner(project_id, created_at))")
                  .in_("id", chunk)
                  .eq("items.batches.project_id", project_id)
@@ -3200,6 +3207,7 @@ def items_for_versions(sb, project_id: str,
             out[str(v["id"])] = {
                 "item_id": str(item["id"]),
                 "user_id": str(item["user_id"]) if item.get("user_id") else None,
+                "item_created_at": item.get("created_at"),
                 "status": item.get("status"),
                 "decision_source": item.get("decision_source"),
                 "version_created_at": v.get("created_at"),

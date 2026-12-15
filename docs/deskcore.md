@@ -3488,6 +3488,16 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 - 先写个人版本，再写 `rule_edits`，只记版本和动作。现有 REST 接口不支持跨表事务，留痕失败时仅在版本未被后续提交改动的情况下恢复旧内容。无法确认恢复时页面会提示核对，按日志中的错误类别追查。没有新增迁移。
 - 发布后用两把不同写手钥匙核验同一张卡，确认个人修改仅对本人可见、红线不能停用、事实数字有出处、团队更新后旧表单被拒。检查 `/health` 中的 `config.ops_context.in_brief`。回退时关掉背景卡开关，保留个人记录和运营资料。
 
+### 3.58 12-09 分层前存量老稿的同团队替换与单查（W-76 收口）
+
+**背景。** 2026-12-09 15:43 UTC 切换多写手独立 `user_id` + 共享 `team_id`（`TangVarie/autowriter#202`）之前，库里约 9,000 篇历史稿件记在 5 个旧写手编号或团队共享身份下，切换后在用钥匙的个人 `user_id` 对不上旧编号，导致任何人都无法通过 `replaces_version_id` 替换或用 `check_rules` 单查分层前的存量老稿。
+
+**规则（`core.W76_PERSONAL_DRAFT_CUTOFF = 2026-12-09T15:43:00+00:00`）。**
+- **项目与团队边界不变**：先过 `assert_project_access(user_id, team_id)`（`projects.owner_id == effective_team`），且 `store.items_for_versions` / `store.versions_in_project` 继续用 `items!inner → batches!inner` 钉死 `project_id`；跨团队或跨项目的版本一律拦截。
+- **12-09 分层前的存量老稿（同团队可替换、可单查）**：按 `item` 首创时间（`items.created_at`，依次兜底 `batches.created_at` / `versions.created_at`）早于 `2026-12-09T15:43:00Z`，或 `items.user_id == effective_team`（多写手模式下的共号期记录）判定为团队存量老稿，同团队任意写手均可传 `replaces_version_id` 过 `check_drafts` / `score_drafts` 升版，或传 `version_ids` 调 `check_rules`；按 `item` 首创时间判定保证老稿在 12-09 后升出 `v2` 时，后台改稿复查（`_revision_rule_recheck`）和同场二次改稿仍不会断链。
+- **12-09 分层后的新稿（维持个人严格隔离）**：`2026-12-09T15:43:00Z` 及之后新建的 `item`（以及未带时间戳的单测假库新稿）严格核对 `items.user_id == 调用者 user_id`，同团队其他写手不得替换或单查他人新稿。自带 `version_id` 挂靠路径（`_caller_version_problems`）保持严格校验不变。
+- 不改数据库结构、不加环境变量、不动 MCP 工具签名与 `protocol_version`（仍为 `00ff79b30fcc`），写手无需重导 skill。回归见 `tests/test_writer_layers.py`。
+
 ## 4. 接入
 
 ### 4.1 部署
