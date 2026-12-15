@@ -1,0 +1,510 @@
+"""deskcore/ruleaudit.py — 规则池只读体检(D-232 W2, 零模型费用)。
+
+大项目规则池涨到 70+ 条之后, 重复/互相打架的规则让 check_rules 和简报都被长尾淹没。这里只做
+确定性的结构化分析(纯向量 / 词表 / 已编译 rule_compiles), 不调模型、不写库:
+
+  1. 重复与近似聚类(Duplicate Clusters):
+     · 两两 embedding 余弦相似度 >= SIM_THRESHOLD(无向量时退回字符 3-gram Jaccard);
+     · rule_compiles 靶点(题目问法 / 代码检查 payload)的文本相似度 >= SIM_THRESHOLD;
+     · 两条 forbidden_word / required_phrase 词表重合率 >= TERM_OVERLAP。
+     同一重复簇推荐保留 severity='hard' 优先、use_count 更高、更新时间最新的一条, 其余 memory_id 作为
+     ``retire_candidates`` 输出(规则管理员可经 set_rule_state(..., action="retire") 或规定页归档)。
+  2. 四类规则冲突(Conflict Checks):
+     · max_len_conflict      同一 where(title/body)+同一适用方向下多条 max_len 规则上限不一致 / 下限不一致 /
+                             一条的上限 < 另一条的下限(不可能同时满足);
+     · required_vs_forbidden required_phrase.any 的词项命中 forbidden_word.words 或 forbidden_regex;
+     · question_reverse      rule_compiles 里同一 scope、问题文本相似度 >= ASK_SIM_THRESHOLD 但 pass_if 一 是 一 否;
+     · hard_soft_masking     团队 hard 红线与个人 soft 偏好在同一关键词/句式或字数范围上反向要求。
+
+本模块全部是纯函数(``audit_rules`` 不碰库), CLI ``rule-audit`` 与规定页顶部折叠治理建议共用它。
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import math
+import re
+from datetime import datetime, timezone
+
+import db
+
+from . import rulecheck, rulecompile
+
+logger = logging.getLogger("deskcore.ruleaudit")
+
+SIM_THRESHOLD = 0.88
+TERM_OVERLAP = 0.80
+ASK_SIM_THRESHOLD = 0.85
+SLIM_THRESHOLD = 30
+
+
+def _text(value) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _grams(text: str, k: int = 3) -> set[str]:
+    t = _text(text)
+    if len(t) < k:
+        return {t} if t else set()
+    return {t[i:i + k] for i in range(len(t) - k + 1)}
+
+
+def _jaccard(a: str, b: str) -> float:
+    ga, gb = _grams(a), _grams(b)
+    if not ga or not gb:
+        return 0.0
+    union = ga | gb
+    return len(ga & gb) / len(union) if union else 0.0
+
+
+def _ask_similarity(a: str, b: str) -> float:
+    """规则题问法相似度: 顺序敏感的比例(SequenceMatcher), 对多一两个字更稳。"""
+    ta, tb = _text(a), _text(b)
+    if not ta or not tb:
+        return 0.0
+    return difflib.SequenceMatcher(None, ta, tb).ratio()
+
+
+def _vec(rule: dict) -> list[float] | None:
+    raw = rule.get("embedding")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+        try:
+            raw = db._parse_pgvector(raw)
+        except Exception:                               # noqa: BLE001
+            try:
+                raw = json.loads(raw)
+            except Exception:                           # noqa: BLE001
+                return None
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    out: list[float] = []
+    for x in raw:
+        if not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(float(x)):
+            return None
+        out.append(float(x))
+    return out or None
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if len(a) != len(b) or not a:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def text_similarity(a: dict, b: dict) -> float:
+    """两条规则文本相似度: 都有同维 embedding 用余弦, 否则字符 3-gram Jaccard。"""
+    va, vb = _vec(a), _vec(b)
+    if va is not None and vb is not None and len(va) == len(vb):
+        return _cosine(va, vb)
+    return _jaccard(str(a.get("content") or ""), str(b.get("content") or ""))
+
+
+def _payload(rule: dict) -> dict:
+    raw = rule.get("rule_payload")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            got = json.loads(raw)
+        except ValueError:
+            return {}
+        return got if isinstance(got, dict) else {}
+    return {}
+
+
+def _spec(rule: dict) -> dict | None:
+    """规范化后的可执行检查(同 rulecheck.spec_of); 坏的不算, 回 None。"""
+    try:
+        spec = rulecheck.spec_of(rule)
+    except Exception:                                   # noqa: BLE001
+        spec = None
+    if spec is not None:
+        return spec
+    kind = str(rule.get("rule_kind") or "").strip()
+    raw = _payload(rule)
+    if kind not in rulecheck.CHECK_KINDS or not isinstance(raw, dict):
+        return None
+    out = {"kind": kind}
+    if kind == "forbidden_word":
+        words = [str(w).strip() for w in raw.get("words") or [] if str(w).strip()]
+        if not words:
+            return None
+        out.update(words=words, where=raw.get("where") or ["title", "body"])
+    elif kind == "required_phrase":
+        terms = [str(w).strip() for w in raw.get("any") or [] if str(w).strip()]
+        if not terms:
+            return None
+        out.update(any=terms, where=raw.get("where") or ["title", "body"])
+    elif kind == "forbidden_regex":
+        pat = raw.get("pattern")
+        if not isinstance(pat, str) or not pat:
+            return None
+        out.update(pattern=pat, where=raw.get("where") or ["title", "body"])
+    elif kind == "max_len":
+        where = raw.get("where") or "body"
+        if where not in ("title", "body"):
+            return None
+        out["where"] = where
+        for k in ("max", "min"):
+            if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool):
+                out[k] = raw[k]
+        if "max" not in out and "min" not in out:
+            return None
+    return out
+
+
+def is_active_rule(rule: dict) -> bool:
+    """生效中的规则: status 缺失/confirmed, 未静音, 原文非空。"""
+    if not isinstance(rule, dict) or not str(rule.get("content") or "").strip():
+        return False
+    status = rule.get("status")
+    if status is not None and str(status).strip().lower() != "confirmed":
+        return False
+    muted = rule.get("muted_until")
+    if muted:
+        try:
+            if db.is_memory_muted_now(muted):
+                return False
+        except Exception:                               # noqa: BLE001
+            pass
+    return True
+
+
+def _layer(rule: dict) -> str:
+    layer = str(rule.get("layer") or "").strip().lower()
+    if layer in ("team", "personal"):
+        return layer
+    scope = str(rule.get("scope") or "").strip().lower()
+    return "team" if scope == "project" else "personal"
+
+
+def _use_count(rule: dict) -> int:
+    for key in ("use_count", "frequency", "votes"):
+        v = rule.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return int(v)
+    return 0
+
+
+def _ts_key(rule: dict) -> float:
+    raw = rule.get("updated_at") or rule.get("created_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return 0.0
+    try:
+        ts = db.parse_ts(raw)
+        if ts is None:
+            return 0.0
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts.timestamp()
+    except Exception:                                   # noqa: BLE001
+        return 0.0
+
+
+def _term_overlap(spec_a: dict | None, spec_b: dict | None) -> float:
+    if not spec_a or not spec_b:
+        return 0.0
+    for kind, key in (("forbidden_word", "words"), ("required_phrase", "any")):
+        if spec_a.get("kind") == kind and spec_b.get("kind") == kind:
+            a = {_text(x) for x in spec_a.get(key) or [] if _text(x)}
+            b = {_text(x) for x in spec_b.get(key) or [] if _text(x)}
+            if a and b:
+                return len(a & b) / min(len(a), len(b))
+    return 0.0
+
+
+def _compiled_target_text(result) -> str:
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return result
+    if not isinstance(result, dict):
+        return ""
+    bits: list[str] = []
+    for q in result.get("questions") or []:
+        if isinstance(q, dict):
+            bits.append(str(q.get("ask") or ""))
+            bits.append(str(q.get("scope") or ""))
+            bits.append(str(q.get("pass_if") or ""))
+    code = result.get("code")
+    if isinstance(code, dict):
+        bits.append(json.dumps(code, ensure_ascii=False, sort_keys=True))
+    return " ".join(bits)
+
+
+def _compiled_similarity(ra: dict, rb: dict, compiled: dict | None) -> tuple[float | None, dict, dict]:
+    """rule_compiles 靶点(题目问法 / 代码检查)的文本相似度; 缺任何一边回 None。"""
+    qa = _compiled_result(ra, compiled)
+    qb = _compiled_result(rb, compiled)
+    if qa is None or qb is None:
+        return None, {}, {}
+    ta, tb = _compiled_target_text(qa), _compiled_target_text(qb)
+    if not ta.strip() or not tb.strip():
+        return None, {}, {}
+    return _jaccard(ta, tb), _compiled_questions(qa), _compiled_questions(qb)
+
+
+def _compiled_result(rule: dict, compiled: dict | None):
+    if not isinstance(compiled, dict):
+        return None
+    rid = str(rule.get("id") or "")
+    if rid in compiled:
+        return compiled.get(rid)
+    item, sha = rulecompile.compile_input(rule)
+    row = compiled.get((rid, sha))
+    if isinstance(row, dict):
+        return row.get("result")
+    return None
+
+
+def _compiled_questions(result) -> list[dict]:
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return []
+    if not isinstance(result, dict):
+        return []
+    raw = result.get("questions")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for q in raw:
+        if isinstance(q, dict) and isinstance(q.get("ask"), str) and q.get("pass_if") in rulecompile.PASS_IF:
+            scope = str(q.get("scope") or "").strip() or "full"
+            out.append({"scope": scope, "ask": q["ask"], "pass_if": q["pass_if"]})
+    return out
+
+
+def _max_len_conflict(spec_a: dict | None, spec_b: dict | None) -> str | None:
+    if not spec_a or not spec_b or spec_a.get("kind") != "max_len" or spec_b.get("kind") != "max_len":
+        return None
+    wa = str(spec_a.get("where") or "body")
+    wb = str(spec_b.get("where") or "body")
+    if wa != wb:
+        return None
+    amax, bmax = spec_a.get("max"), spec_b.get("max")
+    amin, bmin = spec_a.get("min"), spec_b.get("min")
+    if amax is not None and bmax is not None and amax != bmax:
+        return f"{wa} 字数上限不一致({amax} vs {bmax})"
+    if amin is not None and bmin is not None and amin != bmin:
+        return f"{wa} 字数下限不一致({amin} vs {bmin})"
+    if amax is not None and bmin is not None and amax < bmin:
+        return f"{wa} 上限 {amax} 小于另一条的下限 {bmin}, 不可能同时满足"
+    if bmax is not None and amin is not None and bmax < amin:
+        return f"{wa} 上限 {bmax} 小于另一条的下限 {amin}, 不可能同时满足"
+    return None
+
+
+def _phrase_hits_forbidden(terms: list[str], spec: dict | None) -> list[str]:
+    """required_phrase 的词项里, 哪些会被这条 forbidden_word / forbidden_regex 判违规。"""
+    if not terms or not spec:
+        return []
+    hits: list[str] = []
+    kind = spec.get("kind")
+    if kind == "forbidden_word":
+        words = [str(w) for w in spec.get("words") or [] if str(w).strip()]
+        for term in terms:
+            t = str(term).casefold()
+            for w in words:
+                if w.casefold() and w.casefold() in t:
+                    hits.append(f"「{term}」含禁用词「{w}」")
+                    break
+    elif kind == "forbidden_regex":
+        pat = spec.get("pattern")
+        if isinstance(pat, str) and pat:
+            try:
+                rx = re.compile(pat, re.IGNORECASE)
+            except re.error:
+                rx = None
+            if rx is not None:
+                for term in terms:
+                    try:
+                        if rx.search(str(term)):
+                            hits.append(f"「{term}」被禁用正则 /{pat}/ 命中")
+                    except Exception:                   # noqa: BLE001
+                        pass
+    return hits
+
+
+def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
+    """对一组规则(只取生效中的)做重复聚类与四类冲突检测。纯函数, 不碰库。
+
+    ``compiled``: ``{memory_id: result}`` 或 ``{(memory_id, sha): {"result": ...}}``(store.rule_compiles_for 的形状)。
+    返回:
+      {
+        "total": 生效规则数, "hard": 硬约束数, "soft": 软约束数,
+        "duplicate_clusters": [{"keep": id, "retire": [id...], "members": [id...], "reasons": [...]}...],
+        "retire_candidates": [id...],
+        "conflicts": [{"type": ..., "rule_ids": [id...], ...}...],
+        "conflict_counts": {类型: 条数},
+        "slimming_recommended": bool(总数 >= SLIM_THRESHOLD),
+      }
+    """
+    active = [r for r in (rules or []) if is_active_rule(r)]
+    ids = [str(r.get("id") or "") for r in active]
+    specs = [_spec(r) for r in active]
+    hard_n = sum(1 for r in active if str(r.get("severity") or "soft").lower() == "hard")
+
+    # ── 1. 重复与近似聚类(并查集) ──────────────────────────────────────
+    parent = list(range(len(active)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    pair_reason: dict[tuple[int, int], list[str]] = {}
+    for i in range(len(active)):
+        for j in range(i + 1, len(active)):
+            reasons: list[str] = []
+            sim = text_similarity(active[i], active[j])
+            if sim >= SIM_THRESHOLD:
+                reasons.append(f"similarity={sim:.2f}")
+            overlap = _term_overlap(specs[i], specs[j])
+            if overlap >= TERM_OVERLAP:
+                reasons.append(f"term_overlap={overlap:.2f}")
+            csim, _, _ = _compiled_similarity(active[i], active[j], compiled)
+            if csim is not None and csim >= SIM_THRESHOLD:
+                reasons.append(f"compiled_target={csim:.2f}")
+            if reasons:
+                union(i, j)
+                pair_reason[(i, j)] = reasons
+
+    clusters: dict[int, list[int]] = {}
+    for i in range(len(active)):
+        clusters.setdefault(find(i), []).append(i)
+    duplicate_clusters: list[dict] = []
+    retire_candidates: list[str] = []
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        def _pref(i: int):
+            sev = 1 if str(active[i].get("severity") or "soft").lower() == "hard" else 0
+            return (sev, _use_count(active[i]), _ts_key(active[i]), ids[i])
+        keep_i = max(members, key=_pref)
+        keep_id = ids[keep_i]
+        retire = [ids[i] for i in sorted(members) if i != keep_i]
+        retire_candidates.extend(retire)
+        reasons: list[str] = []
+        for a in sorted(members):
+            for b in sorted(members):
+                if a < b and (a, b) in pair_reason:
+                    reasons.extend(pair_reason[(a, b)])
+        duplicate_clusters.append({
+            "keep": keep_id,
+            "retire": retire,
+            "members": [ids[i] for i in sorted(members)],
+            "reasons": sorted(set(reasons)),
+        })
+    duplicate_clusters.sort(key=lambda c: (str(c["keep"]), c["retire"]))
+
+    # ── 2. 四类规则冲突 ────────────────────────────────────────────────
+    conflicts: list[dict] = []
+    seen_conflicts: set[tuple] = set()
+
+    def add(conflict: dict) -> None:
+        key = (conflict.get("type"), tuple(conflict.get("rule_ids") or []), str(conflict.get("detail") or ""))
+        if key in seen_conflicts:
+            return
+        seen_conflicts.add(key)
+        conflicts.append(conflict)
+
+    # 2.1 max_len: 同一 where(以及同一适用方向)下多条规则
+    for i in range(len(active)):
+        for j in range(i + 1, len(active)):
+            detail = _max_len_conflict(specs[i], specs[j])
+            if detail:
+                add({"type": "max_len_conflict", "rule_ids": [ids[i], ids[j]], "detail": detail,
+                     "where": specs[i].get("where"), "direction": active[i].get("applicability") or ""})
+
+    # 2.2 禁必词直接打架: required_phrase.any 词项命中 forbidden_word / forbidden_regex
+    for i in range(len(active)):
+        si = specs[i]
+        if not si or si.get("kind") != "required_phrase":
+            continue
+        terms = [str(x) for x in si.get("any") or []]
+        for j in range(len(active)):
+            sj = specs[j]
+            if not sj or sj.get("kind") not in ("forbidden_word", "forbidden_regex"):
+                continue
+            hits = _phrase_hits_forbidden(terms, sj)
+            if hits:
+                add({"type": "required_vs_forbidden",
+                     "rule_ids": [ids[i], ids[j]] if i != j else [ids[i]],
+                     "required_rule": ids[i], "forbidden_rule": ids[j],
+                     "detail": "; ".join(hits[:6])})
+
+    # 2.3 是非题反向冲突: 同一 scope、问题文本相似度 >= ASK_SIM_THRESHOLD 但 pass_if 一条是、一条否
+    qs: list[tuple[int, dict]] = []
+    for i, r in enumerate(active):
+        for q in _compiled_questions(_compiled_result(r, compiled)):
+            qs.append((i, q))
+    for x in range(len(qs)):
+        ia, qa = qs[x]
+        for y in range(x + 1, len(qs)):
+            ib, qb = qs[y]
+            if ia == ib:
+                continue
+            if qa["scope"] != qb["scope"] or qa["pass_if"] == qb["pass_if"]:
+                continue
+            sim = _ask_similarity(qa["ask"], qb["ask"])
+            if sim >= ASK_SIM_THRESHOLD:
+                add({"type": "question_reverse", "rule_ids": [ids[ia], ids[ib]], "scope": qa["scope"],
+                     "asks": [qa["ask"], qb["ask"]], "pass_if": [qa["pass_if"], qb["pass_if"]],
+                     "similarity": round(sim, 3),
+                     "detail": f"同一 scope={qa['scope']} 的问题相似度 {sim:.2f} 但 pass_if 相反"})
+
+    # 2.4 硬软层级遮蔽: 团队 hard 与个人 soft 在同一关键词 / 字数范围上反向要求
+    for i in range(len(active)):
+        for j in range(len(active)):
+            if i == j:
+                continue
+            hi, lj = active[i], active[j]
+            if not (str(hi.get("severity") or "soft").lower() == "hard" and _layer(hi) == "team"
+                    and str(lj.get("severity") or "soft").lower() != "hard" and _layer(lj) == "personal"):
+                continue
+            sh, sl = specs[i], specs[j]
+            hits: list[str] = []
+            if sh and sl:
+                if sh.get("kind") == "required_phrase" and sl.get("kind") in ("forbidden_word", "forbidden_regex"):
+                    hits += _phrase_hits_forbidden([str(x) for x in sh.get("any") or []], sl)
+                if sl.get("kind") == "required_phrase" and sh.get("kind") in ("forbidden_word", "forbidden_regex"):
+                    hits += _phrase_hits_forbidden([str(x) for x in sl.get("any") or []], sh)
+                ml = _max_len_conflict(sh, sl)
+                if ml:
+                    hits.append(ml)
+            if hits:
+                add({"type": "hard_soft_masking", "rule_ids": [ids[i], ids[j]],
+                     "hard_rule": ids[i], "soft_rule": ids[j], "detail": "; ".join(hits[:6])})
+
+    counts: dict[str, int] = {}
+    for c in conflicts:
+        counts[c["type"]] = counts.get(c["type"], 0) + 1
+    return {
+        "total": len(active),
+        "hard": hard_n,
+        "soft": len(active) - hard_n,
+        "duplicate_clusters": duplicate_clusters,
+        "retire_candidates": retire_candidates,
+        "conflicts": conflicts,
+        "conflict_counts": counts,
+        "slimming_recommended": len(active) >= SLIM_THRESHOLD,
+    }

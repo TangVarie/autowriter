@@ -1,0 +1,179 @@
+"""D-232 W2: 规则池只读体检(ruleaudit) + check_rules 三级降噪/跨篇聚簇 + 规定页治理建议。"""
+
+from __future__ import annotations
+
+import pytest
+
+from deskcore import core, ruleaudit, viewpage
+from tests.test_rule_compile import (ME, PROJ, _fresh_compile_state, code_result, jev, jev_sha,  # noqa: F401
+                                     mem, question_result, stored)
+
+
+def _r(i, content, *, severity="soft", layer="team", scope="project", use=1, created_at="2026-12-01T00:00:00+00:00",
+       **kw):
+    row = {"id": f"00000000-0000-4000-8000-{i:012d}", "content": content, "severity": severity,
+           "layer": layer, "scope": scope, "status": "confirmed", "frequency": use,
+           "created_at": created_at, "applicability": "", "rule_kind": "free_text", "rule_payload": None}
+    row.update(kw)
+    return row
+
+
+def test_duplicate_cluster_keeps_hard_higher_use_and_lists_retire_ids():
+    hard = _r(1, "正文不许出现绝对化承诺，必须写清使用体验", severity="hard", use=2)
+    soft = _r(2, "正文不许出现绝对化承诺，必须写清使用体验", severity="soft", use=9)
+    dup_other = _r(3, "正文不许出现绝对化承诺，必须写清使用体验！")
+    rules = [hard, soft, dup_other, _r(4, "标题不要用夸张数字")]
+    out = ruleaudit.audit_rules(rules)
+    assert out["total"] == 4 and out["hard"] == 1 and out["soft"] == 3
+    clusters = out["duplicate_clusters"]
+    assert len(clusters) == 1
+    c = clusters[0]
+    assert c["keep"] == hard["id"], "硬约束优先"
+    assert set(c["retire"]) == {soft["id"], dup_other["id"]}
+    assert set(out["retire_candidates"]) == {soft["id"], dup_other["id"]}
+    assert out["slimming_recommended"] is False
+
+
+def test_embedding_cosine_drives_similarity_and_term_overlap_also_clusters():
+    vec = [1.0, 0.0, 0.0]
+    a = _r(10, "甲规则", embedding=vec)
+    b = _r(11, "乙规则", embedding=[0.95, 0.05, 0.0])
+    c = _r(12, "丙规则", rule_kind="forbidden_word", rule_payload={"words": ["禁用甲", "禁用乙", "禁用丙", "禁用丁"]})
+    d = _r(13, "丁规则", rule_kind="forbidden_word", rule_payload={"words": ["禁用甲", "禁用乙", "禁用丙", "禁用丁", "别的"]})
+    out = ruleaudit.audit_rules([a, b, c, d])
+    assert len(out["duplicate_clusters"]) == 2
+    assert len(out["retire_candidates"]) == 2
+
+
+def test_max_len_conflict_and_required_vs_forbidden():
+    r_max = _r(20, "标题不超过18字", rule_kind="max_len", rule_payload={"max": 18, "where": "title"})
+    r_min = _r(21, "标题至少20字", rule_kind="max_len", rule_payload={"min": 20, "where": "title"})
+    r_req = _r(22, "结尾必须写立即购买", rule_kind="required_phrase", rule_payload={"any": ["立即购买"], "where": ["body"]})
+    r_forb = _r(23, "不许出现购买", rule_kind="forbidden_word", rule_payload={"words": ["购买"], "where": ["body"]})
+    r_rx = _r(24, "不许出现购买二字", rule_kind="forbidden_regex", rule_payload={"pattern": "购买", "where": ["body"]})
+    out = ruleaudit.audit_rules([r_max, r_min, r_req, r_forb, r_rx])
+    types = out["conflict_counts"]
+    assert types.get("max_len_conflict", 0) >= 1
+    assert types.get("required_vs_forbidden", 0) >= 2
+    by_type = {}
+    for c in out["conflicts"]:
+        by_type.setdefault(c["type"], []).append(c)
+    assert any(set(c["rule_ids"]) == {r_max["id"], r_min["id"]} for c in by_type["max_len_conflict"])
+    assert any(r_req["id"] in c["rule_ids"] and r_forb["id"] in c["rule_ids"] for c in by_type["required_vs_forbidden"])
+    assert any(r_req["id"] in c["rule_ids"] and r_rx["id"] in c["rule_ids"] for c in by_type["required_vs_forbidden"])
+
+
+def test_question_reverse_and_hard_soft_masking():
+    ra = _r(30, "规则甲")
+    rb = _r(31, "规则乙")
+    compiled = {
+        ra["id"]: {"verdict": "questions", "questions": [
+            {"ask": "正文有没有写出持续了多久？", "scope": "body", "pass_if": "是"}]},
+        rb["id"]: {"verdict": "questions", "questions": [
+            {"ask": "正文有没有写出持续了多久呢？", "scope": "body", "pass_if": "否"}]},
+    }
+    hard = _r(32, "团队红线：不许写绝对化词", severity="hard", layer="team",
+              rule_kind="forbidden_word", rule_payload={"words": ["绝对"], "where": ["body"]})
+    soft = _r(33, "个人偏好：必须写绝对有效", layer="personal", scope="global", severity="soft",
+              rule_kind="required_phrase", rule_payload={"any": ["绝对有效"], "where": ["body"]})
+    out = ruleaudit.audit_rules([ra, rb, hard, soft], compiled)
+    assert out["conflict_counts"].get("question_reverse", 0) == 1
+    assert out["conflict_counts"].get("hard_soft_masking", 0) == 1
+    masking = [c for c in out["conflicts"] if c["type"] == "hard_soft_masking"][0]
+    assert masking["rule_ids"] == [hard["id"], soft["id"]]
+    rev = [c for c in out["conflicts"] if c["type"] == "question_reverse"][0]
+    assert set(rev["rule_ids"]) == {ra["id"], rb["id"]} and rev["scope"] == "body"
+
+
+def test_inactive_rules_are_ignored():
+    cand = _r(40, "试用中的重复规则", status="candidate")
+    dup = _r(41, "同一句话的规则")
+    out = ruleaudit.audit_rules([cand, dup])
+    assert out["total"] == 1 and out["duplicate_clusters"] == []
+
+
+def test_viewpage_renders_collapsible_governance_only_when_present():
+    gov = {"total": 70, "duplicate_clusters": [{"keep": "aaaaaaaa-1111", "retire": ["bbbbbbbb-2222"]}],
+           "retire_candidates": ["bbbbbbbb-2222"],
+           "conflicts": [{"type": "max_len_conflict", "rule_ids": ["aaaaaaaa-1111", "cccccccc-3333"],
+                          "detail": "标题字数上限不一致(18 vs 25)"}]}
+    page = {"project": "示例项目", "rules": [], "comments": [], "baseline": {}, "tags": None,
+            "use": {"cap": 12, "days": 30}, "governance": gov}
+    html = viewpage.render_rules(page, nonce="n" * 16)
+    assert viewpage.GOV_TITLE in html and "<details class=\"gov\">" in html
+    assert "aaaaaaaa" in html and "bbbbbbbb" in html
+    assert "标题字数上限不一致" in html
+    plain = viewpage.render_rules({**page, "governance": None}, nonce="n" * 16)
+    assert viewpage.GOV_TITLE not in plain
+
+
+# ── check_rules 三级降噪 / 跨篇聚簇(复用 test_check_rules 的假 Jev) ──────────────
+
+def _version(vid, *, title="示例标题: 一次合成的体验记录"):
+    from tests.test_check_rules import BODY, PROJ as PROJ_ID
+    return {"id": vid, "title": title, "body": BODY,
+            "items": {"id": f"item-{vid[:8]}", "batches": {"project_id": PROJ_ID}}}
+
+
+def _full_client(memories, compiles, versions):
+    from tests.test_check_rules import full_client
+    return full_client(memories=memories, compiles=compiles, versions=versions)
+
+
+def _q(r):
+    return question_result(r["id"], jev_sha(r["content"]), ask=f"正文有没有违反{r['content']}？", pass_if="否")
+
+
+def test_soft_cap_top3_low_confidence_folded_and_batch_focus(jev):
+    from tests.test_check_rules import V1, V2, answers
+    hard = [mem(300 + i, f"示例硬规则第 {i} 条", severity="hard") for i in range(2)]
+    soft = [mem(310 + i, f"示例软规则第 {i} 条") for i in range(4)]
+    low = mem(320, "示例低置信软规则")
+    rules = hard + soft + [low]
+    by_qid = {}
+    for r in hard + soft:
+        by_qid[_q(r)["questions"][0]["qid"]] = {"answer": "是", "p": 0.9, "ambiguous": False, "evidence": "第一句。"}
+    by_qid[_q(low)["questions"][0]["qid"]] = {"answer": "是", "p": 0.75, "ambiguous": False}
+    jev.judge = answers(**by_qid)
+    out = core.check_rules(
+        _full_client(rules, [stored(r, _q(r)) for r in rules], [_version(V1), _version(V2)]),
+        PROJ, [V1, V2], user_id=ME)
+    v1, v2 = out["versions"]
+    for v in (v1, v2):
+        hard_listed = [e for e in v["violations"] if e["severity"] == "hard"]
+        soft_listed = [e for e in v["violations"] if e["severity"] != "hard"]
+        assert len(hard_listed) == 2, "must_fix 全列"
+        assert len(soft_listed) == core.CHECK_RULES_SOFT_CAP_PER_DRAFT == 3, "软建议单篇 Top 3"
+        assert low["id"] not in {e["rule_id"] for e in v["violations"]}, "低置信(0.75<0.82)不逐篇列"
+        assert v["counts"]["must_fix"] == 2 and v["counts"]["suggest"] == 5
+        assert v["counts"]["folded_low_priority"] == 2, "超 Top3 的 1 条 + 低置信 1 条"
+        assert v["more"] == 2
+    assert out["summary"]["folded_low_priority"] == 4 and out["summary"]["must_fix"] == 4
+    focus = out["batch_focus_suggestions"]
+    assert len(focus) <= core.CHECK_RULES_BATCH_FOCUS_MAX
+    assert all(e["count"] == 2 and e["hit_drafts"] == [1, 2] for e in focus)
+    assert all(set(e) == {"rule_id", "what", "hit_drafts", "count"} for e in focus)
+    assert "batch_focus_suggestions" in out["next_step"] and "禁止把同一条软建议逐篇重复念" in out["next_step"]
+    assert "还有" not in out["next_step"] and "没列出来" not in out["next_step"]
+
+
+def test_soft_ranking_prefers_code_and_team_layer(jev):
+    from tests.test_check_rules import V1, answers
+    team = {**mem(410, "示例团队软规则", scope="global")}
+    personal = [{**mem(400 + i, f"示例个人软规则第 {i} 条"), "layer": "personal"} for i in range(3)]
+    code_rule = mem(421, "示例代码规则")
+    rules = [team] + personal + [code_rule]
+    by_qid = {}
+    for r in [team] + personal:
+        by_qid[_q(r)["questions"][0]["qid"]] = {"answer": "是", "p": 0.9, "ambiguous": False}
+    jev.judge = answers(**by_qid)
+    sha = jev_sha(code_rule["content"])
+    compiles = [stored(r, _q(r)) for r in [team] + personal]
+    compiles.append(stored(code_rule, code_result(code_rule["id"], sha,
+                                                  {"kind": "forbidden_word", "words": ["示例标题"], "where": ["title"]})))
+    out = core.check_rules(_full_client(rules, compiles, [_version(V1)]), PROJ, [V1], user_id=ME)
+    (v1,) = out["versions"]
+    listed = v1["violations"]
+    assert len(listed) == 3
+    assert listed[0]["rule_id"] == code_rule["id"] and listed[0]["source"] == "code", "代码确定性命中排最前"
+    assert team["id"] in {e["rule_id"] for e in listed}, "团队层优先于个人层"

@@ -58,7 +58,7 @@ import librarian_client
 import memory
 from logger_utils import mask_secrets
 
-from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, rulecheck, rulecompile
+from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, ruleaudit, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
 from . import cardprefs, context, identity, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
@@ -1031,6 +1031,161 @@ def project_context(client, project_id: str, *, materials: str = "", direction: 
     return out
 
 
+def _brief_lane_rules_ctx(client, project: dict, project_id: str, user_id, effective_team):
+    """路 1(合规必达): shared_memories(失败必抛) + 个人调校笔记 + 背景卡。"""
+    hard, soft = store.shared_memories(client, project_id, user_id, team_id=effective_team)
+    # 团队硬约束排在个人硬约束前面(不丢不裁, 全部进 P0)
+    hard = sorted(hard, key=lambda m: 0 if store.row_layer(m) == "team" else 1)
+    # 项目背景卡用哪一档看项目自己的规则有几条(硬的软的都算, 过滤和封顶之前): ≥ 10 条用精简版(context.level_for)
+    project_rule_count = sum(1 for m in (hard + soft) if isinstance(m, dict) and m.get("scope") != "global")
+    shared_calib = (project.get("calibration_notes") or "").strip()
+    # strict=False: 简报里这份笔记只是参考, 读不到就不带它接着出简报(和 021 之前一样), 不让一次读超时挡住开写
+    my_calib, _ = (store.get_user_calibration(client, project_id, user_id, strict=False)
+                   if user_id else ("", None))
+    ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count, user_id=user_id)
+    # D-232 W3: 近 14 天已真实存稿 >= 2 批仍没有 ready 背景卡 → counts.context 标 nudge_ops(只给后台/规定页看,
+    # 不在写手写稿中途打断)。只在卡不是 ready 时多读一次 batches; 读不到 / 出任何错都不影响简报。
+    if context_card_on() and (not ctx_counts or ctx_counts.get("status") != "ready"):
+        try:
+            if store.recent_batch_count(client, project_id, days=14) >= 2:
+                ctx_counts = {**(ctx_counts or {"status": "none"}), "nudge_ops": True}
+        except Exception:                               # noqa: BLE001 — 附带的提醒, 绝不冒泡
+            logger.debug("open_project: 近 14 天存稿批次数没读到(project=%s)", project_id, exc_info=True)
+    return hard, soft, my_calib, shared_calib, ctx_text, ctx_counts
+
+
+def _brief_lane_examples(client, project_id: str, user_id, brief: dict):
+    """路 2(案例池): 正例按相关性挑 + 反例。"""
+    pool = store.labeled_examples(client, project_id, "positive", user_id)
+    positives, pos_mode = select_positive_examples(pool, brief, project_id=project_id, user_id=user_id)
+    negatives = store.labeled_examples(client, project_id, "negative", user_id, vectors=False)[:MAX_NEGATIVE]
+    return pool, positives, pos_mode, negatives
+
+
+def _brief_lane_history(client, project: dict, project_id: str, user_id):
+    """路 3(历史防撞与角度债): 角度债(含 _checked_angle_keys) + 最近标题 + 最近结构。各段照旧各自 fail-open。"""
+    pid_now = project.get("id") or project_id
+    try:
+        debt = store.angle_debt(client, project_id, user_id, ANGLE_DEBT_DAYS, since=ANGLE_DEBT_SINCE,
+                                until=_angle_debt_until(),
+                                exclude_keys=_checked_angle_keys(client, project_id, user_id, ANGLE_DEBT_DAYS))
+    except Exception:
+        logger.exception("angle debt lookup failed (project=%s)", project_id)
+        debt = {"unconsumed": 0, "since_days": ANGLE_DEBT_DAYS, "last_drawn_at": None}
+    try:
+        recent = store.recent_titles(client, project_id, published_days=RECENT_TITLES_PUBLISHED_DAYS,
+                                     drafted_days=RECENT_TITLES_DRAFTED_DAYS, limit=RECENT_TITLES_MAX,
+                                     working=RECENT_TITLES_WORKING)
+    except Exception:
+        logger.exception("recent titles lookup failed (project=%s)", project_id)
+        recent = None
+    try:
+        cached = priors.cached_profile(pid_now)
+        published_shares = (cached or {}).get("fq_shares") or None
+        shape = structure.recent_structure(store.recent_structure_answers(
+            client, project_id, questions=structure.ASKED, bank_version=structure.BANK_VERSION,
+            limit=structure.MAX_DRAFTS), published_shares)
+    except Exception:
+        logger.exception("recent structure lookup failed (project=%s)", project_id)
+        shape = None
+    return debt, recent, shape
+
+
+def _brief_lane_edit_digest(client, project_id: str, user_id, team_id):
+    """路 4(发布改稿摘要): 原 tools.open_project 里串行跟在后面的 core.edit_digest, 前移并入并行批次。
+    权限错误照旧上抛; 其余失败照旧 fail-open 不带这一栏。"""
+    try:
+        return edit_digest(client, project_id, user_id=user_id, team_id=team_id)
+    except PermissionError:
+        raise
+    except Exception:                                   # noqa: BLE001
+        logger.warning("open_project: 改动摘要查不到, 这次不带", exc_info=True)
+        return None
+
+
+def _read_brief_lanes(client, project: dict, project_id: str, user_id, effective_team, brief: dict,
+                      *, team_id=None, want_edit_digest: bool = False):
+    """D-232 W1: 4 路本地只读查库并行; 线程池建不起来就退回原来的串行, 语义不变。路 1 的异常照旧上抛。
+    ``want_edit_digest``: 由 MCP 工具 open_project 传入(把原来 tools 层的串行 edit_digest 前移并入并行批次);
+    直接调 core.build_writing_brief 的其它路径不带这一路, 保持原返回字段不变。"""
+    def _all():
+        return (
+            _brief_lane_rules_ctx(client, project, project_id, user_id, effective_team),
+            _brief_lane_examples(client, project_id, user_id, brief),
+            _brief_lane_history(client, project, project_id, user_id),
+            _brief_lane_edit_digest(client, project_id, user_id, team_id) if want_edit_digest else None,
+        )
+    try:
+        ex = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="brief-read")
+    except Exception as exc:                            # noqa: BLE001 — 只是没并行, 退回串行
+        logger.warning("open_project: 并行查库线程池起不来(%s), 退回串行", type(exc).__name__)
+        return _all()
+    try:
+        try:
+            f1 = ex.submit(_brief_lane_rules_ctx, client, project, project_id, user_id, effective_team)
+            f2 = ex.submit(_brief_lane_examples, client, project_id, user_id, brief)
+            f3 = ex.submit(_brief_lane_history, client, project, project_id, user_id)
+            f4 = (ex.submit(_brief_lane_edit_digest, client, project_id, user_id, team_id)
+                  if want_edit_digest else None)
+        except Exception as exc:                        # noqa: BLE001 — submit 失败也退回串行
+            logger.warning("open_project: 并行查库投递失败(%s), 退回串行", type(exc).__name__)
+            return _all()
+        return f1.result(), f2.result(), f3.result(), (f4.result() if f4 is not None else None)
+    finally:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except TypeError:                               # 老版本 / 测试替身只认 wait
+            try:
+                ex.shutdown(wait=False)
+            except Exception:                           # noqa: BLE001
+                pass
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+def _launch_brief_borrow(project: dict, brief: dict, *, user_id, started: float, client, exposure_out: list):
+    """D-232 W1: 权限闸一过 T=0 在后台线程里进入 _borrow_for_brief_bounded(选卡任务立刻发出, 不再等本地查库)。
+    copy_context 保留 calllog 的收数 sink。返回 (future, executor); 起不来返回 (None, None), 调用方退回同步。"""
+    try:
+        ctx = contextvars.copy_context()
+        fut: cf.Future = cf.Future()
+        ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="open-borrow")
+
+        def _run():
+            try:
+                # 馆员那一行(§3.47)要读一次背景卡状态(和路 1 的 _ctx_brief_block 共用 _ctx_memo 10 分钟备忘):
+                # 需要这一行的项目先把状态读进备忘, 下面 _ctx_librarian_line 才拿得到; 不需要的什么都不多读。
+                try:
+                    if _ctx_line_wanted(project):
+                        _ctx_state(client, str(project.get("id") or ""))
+                except Exception as exc:            # noqa: BLE001 — 只是少那一行, 不能碰借卡
+                    logger.debug("open_project: 借卡前读背景卡状态失败(%s)", type(exc).__name__)
+                res = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started,
+                                                client=client, _exposure_out=exposure_out)
+            except BaseException as exc:                # noqa: BLE001 — _borrow_for_brief_bounded 承诺不抛, 兜底也要叫醒等的人
+                try:
+                    fut.set_exception(exc)
+                except Exception:                       # noqa: BLE001
+                    pass
+            else:
+                try:
+                    fut.set_result(res)
+                except Exception:                       # noqa: BLE001
+                    pass
+        try:
+            ex.submit(ctx.run, _run)
+        except Exception:
+            ex.shutdown(wait=False)
+            return None, None
+        return fut, ex
+    except Exception as exc:                            # noqa: BLE001 — 起不来就同步, 不能拖垮简报
+        logger.warning("open_project: 借卡后台线程起不来(%s), 这次同步借", type(exc).__name__)
+        return None, None
+
+
+_BRIEF_INLINE_EDIT = contextvars.ContextVar("aw_brief_inline_edit", default=False)
+
+
 def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
                         team_id: str | None = None,
                         brief: dict | None = None) -> dict:
@@ -1039,6 +1194,9 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     分层【直接复用 memory.build_layered_system_prompt】, 只在调用前把
     calibration_notes 拼成「项目共享基线 + 我的个人叠加」两段 —— 这是 deskcore
     唯一改动的语义(隔离口径: 团队层共享 + 个人层私有)。
+
+    D-232 W1: 过权限闸后 T=0 就在后台起选卡(_launch_brief_borrow, 只等 OPEN_PROJECT_BORROW_SEC=1.5s), 同时本地 4 路
+    只读查库并行(_read_brief_lanes); 规则版本算出来后补进曝光记录(_patch_exposure_rules)。串行顺序、返回字段不变。
     """
     brief = brief or {}
     # 整次 open_project 的回包目标从这里算起(OPEN_PROJECT_RESPONSE_BUDGET_SEC): 下面借卡只拿剩下的那段, 见 _brief_borrow_budget
@@ -1048,19 +1206,34 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # 的校验在这条路径上【不多发一次查询】。
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
 
-    hard, soft = store.shared_memories(client, project_id, user_id, team_id=effective_team)
-    # 团队硬约束排在个人硬约束前面(不丢不裁, 全部进 P0)
-    hard = sorted(hard, key=lambda m: 0 if store.row_layer(m) == "team" else 1)
-    # 项目背景卡用哪一档看项目自己的规则有几条(硬的软的都算, 过滤和封顶之前): ≥ 10 条用精简版(context.level_for)
-    project_rule_count = sum(1 for m in (hard + soft) if isinstance(m, dict) and m.get("scope") != "global")
-    pool = store.labeled_examples(client, project_id, "positive", user_id)
-    positives, pos_mode = select_positive_examples(pool, brief, project_id=project_id, user_id=user_id)
-    negatives = store.labeled_examples(client, project_id, "negative", user_id, vectors=False)[:MAX_NEGATIVE]
+    # T=0: 借卡抢跑(后台选卡不等本地查库); 曝光记录稍后补这一场的规则版本
+    borrow_exposure: list = []
+    borrow_fut, borrow_ex = _launch_brief_borrow(project, brief, user_id=user_id, started=started,
+                                                 client=client, exposure_out=borrow_exposure)
 
-    shared_calib = (project.get("calibration_notes") or "").strip()
-    # strict=False: 简报里这份笔记只是参考, 读不到就不带它接着出简报(和 021 之前一样), 不让一次读超时挡住开写
-    my_calib, _ = (store.get_user_calibration(client, project_id, user_id, strict=False)
-                   if user_id else ("", None))
+    inline_edit = bool(_BRIEF_INLINE_EDIT.get())
+    try:
+        lanes = _read_brief_lanes(client, project, project_id, user_id, effective_team, brief, team_id=team_id,
+                                  want_edit_digest=inline_edit)
+    except BaseException:
+        if borrow_ex is not None:
+            try:
+                borrow_ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:                           # noqa: BLE001
+                pass
+        raise
+    return _build_writing_brief_from_lanes(
+        client, project, project_id, brief, user_id=user_id, team_id=team_id, effective_team=effective_team,
+        started=started, lanes=lanes, borrow_fut=borrow_fut, borrow_ex=borrow_ex, borrow_exposure=borrow_exposure,
+        inline_edit_digest=inline_edit)
+
+
+def _build_writing_brief_from_lanes(client, project: dict, project_id: str, brief: dict, *,
+                                    user_id, team_id, effective_team, started: float, lanes,
+                                    borrow_fut, borrow_ex, borrow_exposure: list,
+                                    inline_edit_digest: bool = False) -> dict:
+    (hard, soft, my_calib, shared_calib, ctx_text, ctx_counts), \
+        (pool, positives, pos_mode, negatives), (debt, recent, shape), digest = lanes
     calib_parts = []
     if shared_calib:
         calib_parts.append(f"[项目共享基线]\n{shared_calib}")
@@ -1113,7 +1286,6 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     soft_shown, soft_noted = _annotate_direction_rules(soft)
     hard_shown, hard_noted = _annotate_direction_rules(hard)
     # 项目背景卡(§3.47): 接在项目原来的 system_prompt 后面进 stable(注入防护那句之后)。没有卡就是 "", stable 和以前一字不差
-    ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count, user_id=user_id)
     base_prompt = "\n\n".join(x for x in ((project.get("system_prompt") or "").strip(), ctx_text) if x)
     layers = memory.build_layered_system_prompt(
         base_prompt=base_prompt,
@@ -1200,8 +1372,27 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # ⚠️ 这一段的失败**不能**影响简报: P0 已经拿到了, 卡借不到只是少点参考。
     # fetch_flywheel_lessons 本身绝不抛, 但 build_brief / 其它意外仍兜一层 ——
     # 兜住之后照样留痕(status.state=error + WARN 日志), 不吞成看似成功。
-    borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started, client=client,
-                                         rules=rules_v)
+    if borrow_fut is None:
+        # 后台线程没起来: 退回同步借(此刻 rules_v 已算出来, 直接传)
+        borrowed = _borrow_for_brief_bounded(project, brief, user_id=user_id, started=started,
+                                             client=client, rules=rules_v)
+    else:
+        try:
+            borrowed = borrow_fut.result()
+        except Exception as exc:                        # noqa: BLE001 — _borrow_for_brief_bounded 承诺不抛, 再兜一层
+            logger.warning("open_project: 借卡后台任务异常(%s: %s)", type(exc).__name__, exc)
+            borrowed = {"lessons": [], "count": 0, "status": librarian_client.BORROW_ERROR, "elapsed_ms": 0,
+                        "detail": f"借阅后台任务异常: {type(exc).__name__}: {exc}"[:300],
+                        "validated_patterns": [], "flywheel_arm": None}
+        finally:
+            if borrow_ex is not None:
+                borrow_ex.shutdown(wait=False)
+    if not isinstance(borrowed, dict):
+        borrowed = {"lessons": [], "count": 0, "status": librarian_client.BORROW_ERROR, "elapsed_ms": 0,
+                    "detail": "借阅返回形状不对", "validated_patterns": [], "flywheel_arm": None}
+    # T=0 起跑的那次借卡当时还没算 rules_v: 到这里借卡已经回包、曝光记录已写下, 把这一场的规则版本补进去
+    if borrow_exposure:
+        _patch_exposure_rules(borrow_exposure[0], rules_v)
     out["lessons"] = borrowed["lessons"]
     if borrowed.get("paid_boost_note"):
         out["lessons_paid_boost_note"] = borrowed["paid_boost_note"]
@@ -1228,13 +1419,6 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # 话也改成说给模型听的: 用户这次要写的对得上就优先按它们写, 不转告、不问用户。一个团队共用一个身份(同一个 user_id),
     # 所以说「这个项目」, 不说「你抽了」; 也因为共用身份, 一小时以内抽的不数(ANGLE_DEBT_MIN_AGE): 那多半是队友正在写的牌。
     # ⚠️ 和借卡同一条纪律: 这一段的失败绝不能影响简报, 兜住但留痕。
-    try:
-        debt = store.angle_debt(client, project_id, user_id, ANGLE_DEBT_DAYS, since=ANGLE_DEBT_SINCE,
-                                until=_angle_debt_until(),
-                                exclude_keys=_checked_angle_keys(client, project_id, user_id, ANGLE_DEBT_DAYS))
-    except Exception:
-        logger.exception("angle debt lookup failed (project=%s)", project_id)
-        debt = {"unconsumed": 0, "since_days": ANGLE_DEBT_DAYS, "last_drawn_at": None}
     out["counts"]["angle_debt"] = debt["unconsumed"]
     if debt["unconsumed"]:
         out["angle_debt"] = debt
@@ -1250,13 +1434,6 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # 10-20 生产诊断: 稿子批批长得像、篇幅短, 飞书里大半被人重写。模型不知道这个项目上周发了什么、前天写了什么,
     # 每一场都从同一份简报出发, 自然写出同一种标题句式、同一个人设。只给标题(每条 ≤40 字、合计 ≤20 条), 不给正文。
     # ⚠️ 和借卡、角度债同一条纪律: 查不到就不带这一栏, 简报照给。
-    try:
-        recent = store.recent_titles(client, project_id, published_days=RECENT_TITLES_PUBLISHED_DAYS,
-                                     drafted_days=RECENT_TITLES_DRAFTED_DAYS, limit=RECENT_TITLES_MAX,
-                                     working=RECENT_TITLES_WORKING)
-    except Exception:
-        logger.exception("recent titles lookup failed (project=%s)", project_id)
-        recent = None
     if recent and (recent.get("published") or recent.get("drafted") or recent.get("working")):
         out["recent_titles"] = {"published": recent.get("published") or [], "drafted": recent.get("drafted") or []}
         if recent.get("working"):
@@ -1293,14 +1470,6 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     # ⚠️ 同一条纪律: 账本读不到(Exposed schemas 没有 truth_vault / 本地库)、项目没接 judge、篇数不够, 都是不带这一栏。
     # angle cards v2 §3.5: 和本项目已发笔记的比例相比才算扎堆(已发的本来就七成「具体事件」开头, 稿子七成也是常态);
     # 已发的比例来自上面那份缓存里的项目块, 没有就照原来的口径(标题问句那一题不再报 —— 标题句式归发牌的卡管)。
-    try:
-        published_shares = (cached or {}).get("fq_shares") or None
-        shape = structure.recent_structure(store.recent_structure_answers(
-            client, project_id, questions=structure.ASKED, bank_version=structure.BANK_VERSION,
-            limit=structure.MAX_DRAFTS), published_shares)
-    except Exception:
-        logger.exception("recent structure lookup failed (project=%s)", project_id)
-        shape = None
     if shape:
         out["recent_structure"] = shape
 
@@ -1327,6 +1496,11 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
         project_now.warm_desk(client, pid_now)
     except Exception:                                   # noqa: BLE001 — warm 本身不抛, 这里再兜一层
         logger.exception("angle priors warm failed (project=%s)", project_id)
+    # 发布前被改了什么(原 tools.open_project 的串行调用, D-232 W1 前移进路 4 并行): 有才带
+    if digest:
+        out["edit_digest"] = digest
+    if inline_edit_digest:
+        out["_inline_edit_digest_done"] = True          # tools.open_project 认这个私有标记, 摘掉后不再串行查第二次
     # 封面那一栏放在回包的最后(客户端裁大结果时留的是头和尾, 见 covernote.move_last); 没有这一栏时什么都不动
     # 为什么没有外部参考卡那一句也放到尾巴上(倒数第二, 封面那一栏最后): 理由同 covernote.move_last —— DSH 把大的工具结果
     # 裁成头 4096 + 尾 1024 个字符, 放在 lessons 后面就落在最先丢的中间(11-30 复审)
@@ -3313,7 +3487,31 @@ def _judge_owned_only(client, project_id: str, targets: list[dict]
     return send, skipped, failed
 
 
+_JUDGE_PROJECT_CTX_TTL_SEC = 600.0     # D-232 W5: 同 _project_tv_ids 的 10 分钟进程内 TTL
+_JUDGE_PROJECT_CTX_MEMO: dict[str, tuple[float, dict]] = {}
+_JUDGE_PROJECT_CTX_LOCK = threading.Lock()
+
+
 def _judge_project_context(client, project_id: str) -> dict:
+    """D-232 W5: 10 分钟进程内缓存包装(同 _project_tv_ids 的 TTL): score_drafts 与 check_rules 不再每次都跨 schema
+    查 tv_project_map / TV 品类。缓存的是一份拷贝, 调用方改了也不串。"""
+    pid = str(project_id or "").strip()
+    if pid:
+        now = time.monotonic()
+        with _JUDGE_PROJECT_CTX_LOCK:
+            hit = _JUDGE_PROJECT_CTX_MEMO.get(pid)
+            if hit is not None and now - hit[0] < _JUDGE_PROJECT_CTX_TTL_SEC:
+                return copy.deepcopy(hit[1])
+    result = _judge_project_context_read(client, project_id)
+    # 只缓存真的查到了项目号 / 品类的(有映射的)结果: 没接 tv_project_map 的 not_configured 不缓存 —— 负责人刚补上
+    # tv-map add 之后下一次调用立刻生效, 也不会把「没映射」在进程里记 10 分钟(检查和发题都照旧说没接)。
+    if pid and isinstance(result, dict) and result.get("project") is not None:
+        with _JUDGE_PROJECT_CTX_LOCK:
+            _JUDGE_PROJECT_CTX_MEMO[pid] = (time.monotonic(), copy.deepcopy(result))
+    return result
+
+
+def _judge_project_context_read(client, project_id: str) -> dict:
     """judge 要的项目号与品类: 写作台项目 → ``tv_project_map`` → TV 项目号 →
     ``truth_vault.projects.category``。
 
@@ -7217,6 +7415,26 @@ def _feishu_export_hint(project: dict) -> str:
         return ""
 
 
+# ── D-232 W5: score_drafts 存稿后并发「通用评分 + 轻量规则检查」 ─────────────────────────
+INLINE_RULES_SOFT_DEADLINE_SEC = 6.5
+INLINE_RULES_MIN_REMAINING_SEC = 4.0
+INLINE_RULES_DONE_STEP = ("项目规则已随本次存档一并查完(见 rules_check), 无需再单独调用 check_rules; "
+                          "规则检查只是建议, 不拦交付。")
+
+
+def _has_compiled_rules_for(client, project_id: str, user_id, *, team_id=None) -> bool:
+    """D-232 W5: 这个项目当前池子里有没有至少一条已编译规则(check_rules 跑得起来)。只读、**不抛**。
+
+    走 rule_compiles 的 embedded inner join 到 memories(只取一行), 不再多读一遍规则池 / 向量。"""
+    try:
+        rows = (client.table("rule_compiles")
+                      .select("memory_id, memories!inner(project_id, scope, user_id, status, memory_type)")
+                      .eq("memories.project_id", project_id).limit(1).execute()).data or []
+        return bool(isinstance(rows, list) and rows)
+    except Exception:                                   # noqa: BLE001 — 读不到就退回原来的「让模型单独调 check_rules」
+        return False
+
+
 def commit_drafts(client, project_id: str, drafts: list[dict],
                   *, user_id: str | None = None, team_id: str | None = None,
                   flywheel_arm: str | None = None, tactic: str = "",
@@ -7282,6 +7500,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     几条规律(batch_arm 第四项)记进 batch.params 和 batch_metrics.meta 的 ``flywheel_patterns_shown``。
     """
     started = time.monotonic()
+    rules_step = ""                                    # D-232 W5: 内联 rules_check 挂上时用它替换 next_step 里的那句
     # W-21(10-30): commit 段(入库段)按步计时, 落进 batch_metrics.meta.commit_parts_ms, 不进 phase_ms(那里各段加起来等于
     # total, 测试和查法都靠这一条)。从 started 起一段接一段量, 等锁那段不算(单列在 lock_wait)。
     commit_parts: dict[str, int] = {}
@@ -7956,6 +8175,32 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                                           view_batches=_view_batches(replaced_ok, revised_batch_of,
                                                                      out.get("batch_id") if minted_ok else None),
                                           team_id=team_id)
+    # ── D-232 W5: 写锁已放; 剩余回包预算充足且有已编译规则时, 与下面的通用评分并行跑一次轻量 check_rules ──────
+    # (资格判断也在 delivery_rules 这一段里计时: 各 phase 加起来仍约等于 total)
+    inline_rules_fut = inline_rules_ex = inline_rules_deadline = None
+    inline_rules_started = None
+    rules_ids = list(out.get("check_rules_version_ids") or [])
+    remaining_budget = config.COMMIT_RESPONSE_BUDGET_SEC - (time.monotonic() - started)
+    if (out.get("written") and rules_ids and len(rules_ids) <= CHECK_RULES_MAX_VERSIONS
+            and remaining_budget >= INLINE_RULES_MIN_REMAINING_SEC
+            and bool(out.get("next_step"))
+            and _has_compiled_rules_for(client, project_id, user_id, team_id=team_id)):
+        try:
+            inline_rules_started = time.monotonic()
+            inline_rules_deadline = inline_rules_started + INLINE_RULES_SOFT_DEADLINE_SEC
+            inline_rules_ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-rules")
+            inline_rules_fut = inline_rules_ex.submit(
+                check_rules, client, project_id, rules_ids, user_id=user_id, team_id=team_id,
+                tactic=tactic, _deadline=inline_rules_deadline)
+        except Exception as exc:                        # noqa: BLE001 — 内联只是提速; 起不来照原样让模型单独调 check_rules
+            logger.warning("commit_drafts: 内联规则检查起不来(%s), 退回单独 check_rules(project=%s)",
+                           type(exc).__name__, project_id)
+            if inline_rules_ex is not None:
+                try:
+                    inline_rules_ex.shutdown(wait=False)
+                except Exception:                       # noqa: BLE001
+                    pass
+            inline_rules_fut = inline_rules_ex = None
     delivery_rules_ms = _ms_since(post_started)
 
     # ── 入库判定(参考分): 锁已经放了, 恢复指纹的那个 try 也出来了 ─────────────
@@ -7991,6 +8236,36 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
         hint = _feishu_export_hint(project)
         if hint:
             out["next_step"] = out["next_step"] + hint
+    # D-232 W5: 收集并发的轻量规则检查。只有两者都在 6.5s 软截止内完成、且规则题没超时/没判完, 才挂在回包上;
+    # 否则不挂 rules_check、next_step 维持原样, 模型照旧单独调 check_rules 兜底。
+    if inline_rules_fut is not None:
+        rules_check = None
+        try:
+            wait_for = max(0.0, inline_rules_deadline - time.monotonic())
+            rules_check = inline_rules_fut.result(timeout=wait_for)
+        except cf.TimeoutError:
+            logger.warning("commit_drafts: 内联规则检查没在 %.1fs 软截止内跑完(project=%s), 回包不挂 rules_check",
+                           INLINE_RULES_SOFT_DEADLINE_SEC, project_id)
+            rules_check = None
+        except Exception as exc:                        # noqa: BLE001 — 内联只是提速, 失败不碰评分
+            logger.warning("commit_drafts: 内联规则检查失败(%s, project=%s), 退回单独 check_rules",
+                           type(exc).__name__, project_id)
+            rules_check = None
+        finally:
+            try:
+                inline_rules_ex.shutdown(wait=False)
+            except Exception:                           # noqa: BLE001
+                pass
+        finished_at = time.monotonic()
+        completed = (isinstance(rules_check, dict) and rules_check.get("status") == "checked"
+                     and not rules_check.get("remaining_version_ids")
+                     and int((rules_check.get("summary") or {}).get("not_finished") or 0) == 0)
+        if completed and (finished_at - inline_rules_started) <= INLINE_RULES_SOFT_DEADLINE_SEC + 0.25:
+            out["rules_check"] = rules_check
+            if out.get("next_step") and rules_step:
+                out["next_step"] = out["next_step"].replace(rules_step, INLINE_RULES_DONE_STEP)
+        else:
+            logger.info("commit_drafts: 内联规则检查这次不挂 rules_check(completed=%s)", bool(completed))
     judge_ms = _ms_since(judge_started)
 
     # 「commit_drafts 现在约 1~2 秒」在仓库里没有依据(设计审查 §5)—— 先量, 攒样本再定
@@ -11280,6 +11555,14 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
             "comments": _rules_page_comments(project, tpl),
             "baseline": {"chars": len("".join(text.split())), "head": head, "more": bool(text) and head != text},
             "use": {"cap": soft_rule_cap(), "days": RULES_PAGE_USE_DAYS}, "freshness": freshness}
+    # D-232 W2: 规则池 >= 30 条时, 规定页顶部多一块折叠式治理建议(只读, 纯结构化分析, 0 模型费用; 没到阈值不带这个键,
+    # 页面与之前一字不差)。行里没有 embedding, 相似度自动退回字符 3-gram Jaccard; 编译题冲突留到 CLI rule-audit 里做。
+    active_rows = [raw for raw in rows if ruleaudit.is_active_rule(raw)]
+    if len(active_rows) >= ruleaudit.SLIM_THRESHOLD:
+        try:
+            page["governance"] = ruleaudit.audit_rules(active_rows)
+        except Exception:                               # noqa: BLE001 — 治理建议只是附加, 绝不碰规定页
+            logger.warning("rules_page_data: 规则池治理建议算不出来(project=%s)", str(project.get("id"))[:8], exc_info=True)
     if editing:
         page["edit"] = {"result": result if result in viewpage.EDIT_RESULTS else None,
                         "mute_until": (datetime.now(timezone.utc)
@@ -12430,9 +12713,13 @@ def _rule_compile_worker(client, project_id: str, reason: str,
 
 CHECK_RULES_MAX_VERSIONS = 20
 CHECK_RULES_WORKERS = 4
-# 每篇列几条: 必须改全列, 建议改补到一共这么多条为止, 其余报条数(返回值太长会把协议挤出注意力)。必须改不截, 同
-# rulecheck.top_hits(codex review on aw#115): 截掉的只剩个数, 写手不知道是哪条, 会当没问题交出去
+# 每篇列几条(D-232 W2 降噪): 必须改全列零截断; 建议改按重要度排 Top CHECK_RULES_SOFT_CAP_PER_DRAFT 条(只收代码确定性
+# 命中或 Jev 把握 p >= 0.82 的高把握项), 低置信(0.70 <= p < 0.82)与超出 Top 3 的次要软建议不再逐篇刷屏, 只进后台统计
+# summary.folded_low_priority。CHECK_RULES_MAX_LISTED 是旧口径(12)只留给文档/兼容引用, 不再用于截断。
 CHECK_RULES_MAX_LISTED = 12
+CHECK_RULES_SOFT_CAP_PER_DRAFT = 3
+CHECK_RULES_SOFT_SURE_P = 0.82
+CHECK_RULES_BATCH_FOCUS_MAX = 5
 CHECK_RULES_MAX_UNSURE = 5                  # rules.partial_rules 最多列几条
 # 拿不准 / 没判出来的不再逐篇列(2026-11-11, 审计 F1 / JP-6): 11-11 线上一篇平均 5.0 条拿不准(四分之三偏向守住)、2.9 道
 # 没判出来, 都是不用改的, 10 篇的回包一万两三千字里大半是它们。每篇只留条数(counts), 整次在最外层的 unsure_rules 里列
@@ -12582,10 +12869,9 @@ def _check_rules_next_step(summary: dict, uncompiled: int, uncompiled_why: str =
         else:
             tips.append(f"有 {summary['unsure']} 处「拿不准」{across}: 不用改, 也不用跟用户报这个数, 用户问起再说; "
                         "只是不能说规则全守住。")
-    if summary.get("more"):
-        # 每篇只列一部分(必须改全列, 建议改补到 12 条), 原来截掉的只剩每篇的 more, next_step 一字不提,
-        # 写手照列出来的说完就算了(同 score_drafts 的 RULE_CHECKS_MORE_NEXT_STEP; 独立复审 on aw E)。
-        # 2026-11-11: 拿不准的不列也不算进 more(原来一篇平均 5 条、上限 5 条, more 几乎次次不是 0)
+    if summary.get("more") and not summary.get("folded_low_priority"):
+        # 旧口径(未折叠的更多条): 保留给兼容调用方; D-232 W2 起没列出的软建议都归入 summary.folded_low_priority,
+        # 不再在 next_step 里刷屏叫模型报「还有 N 条没列出来」。
         tips.append(f"还有 {summary['more']} 条建议改没列出来(必须改的全列了; 每篇没列的条数在 more 里): "
                     "如实告诉用户还有这么多条没列。")
     if summary.get("not_finished"):
@@ -12667,9 +12953,45 @@ def _version_layers(client, project_id: str, version_ids: list[str]) -> dict[str
     return got or {}
 
 
+CHECK_RULES_BATCH_FOCUS_NOTE = (
+    "多篇都犯了的建议在 batch_focus_suggestions 里(按命中篇数排): 同一组共犯建议合并向写手汇报一次(最多提最关键的 3～5 条), "
+    "禁止把同一条软建议逐篇重复念 10 遍。")
+
+
+def _soft_violation_rank(entry: dict, rule_rows: dict, now: datetime) -> tuple[tuple, bool]:
+    """D-232 W2: 一条软违规的重要度 ``(is_code_hit, layer == team, confidence_p, recent_30d_weight, use_count)``,
+    以及它算不算高把握可列出的(代码确定性命中, 或 Jev 判定把握 p >= CHECK_RULES_SOFT_SURE_P)。"""
+    rid = str(entry.get("rule_id"))
+    rule = rule_rows.get(rid) or {}
+    is_code = 1 if entry.get("source") == "code" else 0
+    team = 1 if str(rule.get("layer") or rule.get("scope") or "").lower() in ("team",) or (
+        isinstance(rule, dict) and store.row_layer(rule) == "team") else 0
+    p = entry.get("p")
+    if is_code:
+        conf = 1.0
+    elif isinstance(p, (int, float)) and not isinstance(p, bool):
+        conf = float(p)
+    else:
+        conf = 0.0
+    recent = 0
+    raw_ts = rule.get("updated_at") or rule.get("created_at")
+    try:
+        ts = db.parse_ts(raw_ts) if isinstance(raw_ts, str) and raw_ts.strip() else None
+        if ts is not None:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            recent = 1 if (now - ts).total_seconds() <= 30 * 86400 else 0
+    except Exception:                                   # noqa: BLE001 — 只是排序权重
+        recent = 0
+    raw_use = rule.get("use_count", rule.get("frequency", 0))
+    use_count = int(raw_use) if isinstance(raw_use, (int, float)) and not isinstance(raw_use, bool) else 0
+    eligible = bool(is_code) or conf >= CHECK_RULES_SOFT_SURE_P
+    return (is_code, team, conf, recent, use_count), eligible
+
+
 def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str | None = None,
                 team_id: str | None = None,
-                tactic: str = "") -> dict:
+                tactic: str = "", _deadline: float | None = None) -> dict:
     """写完存过档之后, 按编译好的规则逐篇查(D-121)。只作建议, 不拦任何东西, 不改库里的稿子。
 
     1. 归属: 项目过 assert_project_access; version_ids 只认本项目的(store.versions_in_project, 同存档判定核自带
@@ -12989,6 +13311,12 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     jev_detail = None
     if questions:
         budget = judge_client.tool_timeout_sec()
+        if _deadline is not None:
+            # D-232 W5: score_drafts 内联规则检查的软截止(整次从 check_rules 开始算的预算, 不能超过 absolute deadline)
+            try:
+                budget = max(0.0, min(float(budget), float(_deadline) - started))
+            except (TypeError, ValueError):
+                pass
 
         def _left() -> float:
             return max(0.0, budget - (time.monotonic() - started))
@@ -13050,9 +13378,13 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
 
     versions = []
     ledger_errors: list[str] = []
-    summary = {"versions": len(targets), "must_fix": 0, "suggest": 0, "unsure": 0, "not_finished": 0, "unjudged": 0}
+    summary = {"versions": len(targets), "must_fix": 0, "suggest": 0, "unsure": 0, "not_finished": 0,
+               "unjudged": 0}
     unsure_seen: set[str] = set()           # 有拿不准答案的规则(不管偏向哪边): next_step 那句「涉及 M 条规则」
     unsure_lean: dict[str, dict] = {}       # 其中偏向没守住的: 规则 id → 列进 unsure_rules 的那一条
+    soft_rule_drafts: dict[str, list[int]] = {}   # 软规则 id → 命中的篇号(1-based), batch_focus_suggestions 用
+    soft_rule_what: dict[str, str] = {}
+    folded_total = 0
     for i, (vid, v) in enumerate(targets):
         row: dict = {"version_id": vid, "title": (v["title"] or "")[:_CHECK_RULES_TITLE_CHARS]}
         if vlayers.get(vid) and any(t_groups):
@@ -13116,8 +13448,21 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
             row["code_unchecked"] = code_unchecked
             summary["code_unchecked"] = summary.get("code_unchecked", 0) + len(code_unchecked)
         found_v.sort(key=lambda e: e["severity"] != "hard")
-        must = sum(1 for e in found_v if e["severity"] == "hard")
-        row["violations"] = found_v[:max(must, CHECK_RULES_MAX_LISTED)]      # 必须改在前, 全列
+        hard_v = [e for e in found_v if e["severity"] == "hard"]         # 一级: 必须改全列、置顶、零截断
+        soft_v = [e for e in found_v if e["severity"] != "hard"]
+        must = len(hard_v)
+        # 二级/三级(D-232 W2): 高把握软建议按重要度排 Top 3 逐篇列出; 低置信(0.70<=p<0.82)与其余软建议折叠进
+        # summary.folded_low_priority, 只在后台统计里, 不在回包逐篇刷屏。
+        eligible: list[tuple[tuple, dict]] = []
+        now_rank = _utcnow()
+        for e in soft_v:
+            rank, ok = _soft_violation_rank(e, rule_rows, now_rank)
+            if ok:
+                eligible.append((rank, e))
+        eligible.sort(key=lambda t: t[0], reverse=True)
+        shown_soft = [e for _, e in eligible[:CHECK_RULES_SOFT_CAP_PER_DRAFT]]
+        row["violations"] = hard_v + shown_soft
+        folded = len(soft_v) - len(shown_soft)
         # 拿不准 / 没判出来的每篇只留条数(counts), 不逐条列(见 CHECK_RULES_MAX_UNSURE_RULES 上面那段); more 只数没列出来的
         # 建议改。偏向没守住的拿不准按规则汇到最外层的 unsure_rules: 一条规则一行, drafts 是这次有几篇在它上面拿不准、偏向没守住
         unsure_seen.update(e["rule_id"] for e in unsure)
@@ -13126,16 +13471,30 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
             agg = unsure_lean.setdefault(rid, {"rule_id": rid, "severity": first["severity"],
                                                "what": f"{rulecompile.UNSURE_LABEL}: {first['point']}", "drafts": 0})
             agg["drafts"] += 1
-        more = len(found_v) - len(row["violations"])
-        if more:
-            row["more"] = more
-            summary["more"] = summary.get("more", 0) + more             # next_step 要说还有这么多条没列(独立复审 on aw E)
-        row["counts"] = {"must_fix": must, "suggest": len(found_v) - must, "unsure": len(unsure),
-                         "unjudged": len(unjudged)}
+        for _, e in eligible:
+            rid = str(e.get("rule_id"))
+            drafts_hit = soft_rule_drafts.setdefault(rid, [])
+            if (i + 1) not in drafts_hit:
+                drafts_hit.append(i + 1)
+            soft_rule_what.setdefault(rid, str(e.get("what") or ""))
+        if folded:
+            row["more"] = folded
+            folded_total += folded
+        row["counts"] = {"must_fix": must, "suggest": len(soft_v), "unsure": len(unsure),
+                         "unjudged": len(unjudged), **({"folded_low_priority": folded} if folded else {})}
         summary["must_fix"] += must
-        summary["suggest"] += len(found_v) - must
+        summary["suggest"] += len(soft_v)
         summary["unsure"] += len(unsure)
         versions.append(row)
+    if folded_total:
+        summary["folded_low_priority"] = folded_total
+        summary["more"] = folded_total
+    # 跨篇聚簇(D-232 W2): 同一批 >=2 篇同时触犯同一条高把握软规则 → 合并成 batch_focus_suggestions(最多 5 条)
+    focus = [{"rule_id": rid, "what": soft_rule_what.get(rid, ""), "hit_drafts": sorted(ds), "count": len(ds)}
+             for rid, ds in soft_rule_drafts.items() if len(ds) >= 2]
+    focus.sort(key=lambda e: (-e["count"], str(e["rule_id"])))
+    if focus:
+        out["batch_focus_suggestions"] = focus[:CHECK_RULES_BATCH_FOCUS_MAX]
     if ledger_errors:
         # 只给运维看(写手的 next_step 不提): 判是判出来了, 少的是以后校准用的那几行账本
         rules_info["ledger_write_errors"] = len(ledger_errors)
@@ -13161,6 +13520,8 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
                                               not_compilable, rules_info.get("code_refused", 0), len(partial),
                                               code_withdrawn, len(skipped_questions), len(unsure_seen),
                                               sum(1 for e in unsure_lean.values() if e["severity"] == "hard"))
+    if out.get("batch_focus_suggestions"):
+        out["next_step"] += " " + CHECK_RULES_BATCH_FOCUS_NOTE
     if covers:
         out["next_step"] += " " + COVER_NOT_JUDGED_NEXT_STEP
     if rest:
@@ -13999,10 +14360,10 @@ def _pattern_key(p) -> str | None:
 
 
 def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None = None, day: str | None = None,
-                          rules: dict | None = None) -> None:
+                          rules: dict | None = None) -> _ExposureRec | None:
     """借卡交出去之后记一条: 这一次带出去的卡的 source_note_id 和规律的标识(去重、保持顺序), 各自内容的短哈希, 借卡那一刻
     的组(``group``)和北京日期(``day``), open_project 那一次再加这一场规则的版本(``rules``, 见 _ExposureRec)。
-    只写进程内存。**不抛**。"""
+    只写进程内存。**不抛**。回写下的那条(记不下 / 算不出来回 None), open_project 在 T=0 先借卡时用它稍后补 rules。"""
     try:
         now = _utcnow()
         key = (str(project_id), str(user_id or ""))
@@ -14025,9 +14386,28 @@ def _note_lesson_exposure(project_id, user_id, out: dict, *, group: str | None =
         with _borrowed_arms_lock:
             kept = [r for r in _lesson_exposure.get(key, ()) if now - r.at <= _ARM_REPORT_TTL]
             _lesson_exposure[key] = kept + [rec]
+        return rec
     except Exception as exc:                            # noqa: BLE001 — 只是攒一份记录, 不能碰借卡
         # 只记异常类型(W-62 起这里也算卡和规律的版本: 异常原文里可能带着卡上的字)
         logger.debug("没记下这次借卡带出去的是哪几张卡(project=%s): %s", project_id, type(exc).__name__)
+        return None
+
+
+def _patch_exposure_rules(rec: _ExposureRec | None, rules: dict | None) -> None:
+    """open_project 改成 T=0 先起借卡后, 这一场的规则版本(rules_v)在借完之后才算出来: 把那条曝光记录里的
+    ``rules`` 从 None 补成算出来的那一份。按对象身份找到那一条(同一次借卡好几场同时跑也不串)。**不抛**。"""
+    if rec is None or not isinstance(rules, dict):
+        return
+    try:
+        with _borrowed_arms_lock:
+            for key, recs in list(_lesson_exposure.items()):
+                for i, r in enumerate(recs):
+                    if r is rec:
+                        recs[i] = rec._replace(rules=dict(rules))
+                        return
+    except Exception as exc:                            # noqa: BLE001 — 附带的记录, 不能碰简报
+        logger.debug("这一场规则的版本没补进曝光记录: %s", type(exc).__name__)
+
 
 
 def _groups_lost_in_restart(now: datetime, mapped: bool | None = None) -> set[str]:
@@ -14348,10 +14728,9 @@ def _borrow_for_brief(project: dict, delta: dict | None, *, user_id: str | None 
     return out
 
 
-# open_project 里借阅之后还要跑的几步留出来的时间(2026-10-30 发布收尾): 角度债 2~3 + 最近标题 2 + 最近结构 1 次库往返,
-# tools 那层的改动摘要 1~3 次, 每次 0.1~0.3 秒。借阅只拿 OPEN_PROJECT_RESPONSE_BUDGET_SEC 扣掉"已用"和这一段之后剩下的,
-# 账见 config.OPEN_PROJECT_BORROW_SEC 那段。
-OPEN_PROJECT_TAIL_RESERVE_SEC = 2.5
+# open_project 里借阅之后还要跑的几步留出来的时间(D-232: 0.5 秒)。角度债 / 最近标题 / 最近结构 / 改动摘要都已并进 T=0
+# 的 4 路并行查库, 借阅之后只剩拼简报、project_now 读缓存、交付模板这些纯本地几步; 账见 config.OPEN_PROJECT_BORROW_SEC 那段。
+OPEN_PROJECT_TAIL_RESERVE_SEC = 0.5
 
 
 def _brief_borrow_budget(started: float | None) -> float:
@@ -14452,12 +14831,13 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
                               budget: float | None = None, *, user_id: str | None = None,
                               started: float | None = None, arm: str | None = None,
                               carry: bool = False, followup: bool = False, client=None,
-                              rules: dict | None = None) -> dict:
+                              rules: dict | None = None, _exposure_out: list | None = None) -> dict:
     """限时的借阅体: 和 ``_borrow_for_brief`` 一样绝不抛, 但只等 ``budget`` 秒, 到点先回。两个调用方:
 
-    · ``open_project``(build_writing_brief): 不传 ``budget`` / ``arm``。**只等 ``OPEN_PROJECT_BORROW_SEC``**(默认 15 秒),
-      而且不超过整次回包目标里剩下的(``started`` 是 open_project 开始的时刻, 见 _brief_borrow_budget), 到点先把简报
-      交出去; 臂在这里新定, 这一场的规律条数新记一条。
+    · ``open_project``(build_writing_brief): 不传 ``budget`` / ``arm``。**只等 ``OPEN_PROJECT_BORROW_SEC``**(D-232 起默认
+      1.5 秒), 而且不超过整次回包目标里剩下的(``started`` 是 open_project 开始的时刻, 见 _brief_borrow_budget), 到点先把简报
+      交出去; 臂在这里新定, 这一场的规律条数新记一条。D-232: open_project 在 T=0 权限闸一过就在后台线程里调这一层, 本地的
+      4 路只读查库并行; 规则版本(rules)后算出来时通过 ``_exposure_out`` 里拿到的那条记录由 _patch_exposure_rules 补上。
     · ``borrow_lessons``(2026-11-11, 审计 A3): ``budget`` = ``BORROW_LESSONS_WAIT_SEC``, ``arm`` = 它已经定好的臂(沿用
       模型传回的那个; 这里不再发一次臂), ``carry`` = 这次是不是同一场接着借(记规律条数时和前面那次取大的, 见
       _note_patterns_shown), ``followup=True`` = 到点那句话换成 BORROW_STILL_SELECTING_NOTE, 存档那一行指标里记
@@ -14541,7 +14921,9 @@ def _borrow_for_brief_bounded(project: dict, delta: dict | None,
         # 这一次实际带出去几张卡(超时 = 0), 给存档那一行指标(A3)
         _note_lessons_shown(project.get("id"), user_id, out, status=status)
         # 是哪几张卡、哪几条规律(2026-11-15): 查重 / 存档时写到底稿和 batch 上(见 _lesson_exposure 那段); W-62 起带上组
-        _note_lesson_exposure(project.get("id"), user_id, out, group=group, day=day, rules=rules)
+        rec = _note_lesson_exposure(project.get("id"), user_id, out, group=group, day=day, rules=rules)
+        if _exposure_out is not None and rec is not None:
+            _exposure_out.append(rec)                   # open_project: 规则版本后算出来, 调用方补进这条记录(_patch_exposure_rules)
         # 这一次调用的留痕行里借卡那一块(结局、几张、出错的码; 见 _lessons_log)
         calllog.note(lessons=_lessons_log(status or out.get("status"), len(out.get("lessons") or []), err))
         if withhold:

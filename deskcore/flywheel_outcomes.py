@@ -1,0 +1,483 @@
+"""deskcore/flywheel_outcomes.py — 飞轮业务结果 Cohort 统计(D-232 W6, 只读, 0 模型调用)。
+
+发布有 ~5 天时间差, 拿当周新存稿直接算「发布回流率 / 客户改稿率」会失真:
+  1. 当期交付质量面板(近 7 天新存稿, 无时间差): 正式存稿批数/篇数、首轮查重直接通过率、Jev 通用评分一次通过率、
+     规则检查零硬伤(0 must_fix)一次通过率、带 replaces_version_id 改稿返工率;
+  2. 成熟窗口回流与客户修改率面板(默认 T-21 ~ T-7 存稿的成熟 Cohort, --lag-days 7): 关联 tv_note_links 与
+     tv_edit_diffs, 输出已匹配发布篇数、原稿正文保留率中位数、轻度微调占比(<15%) vs 大幅重写占比(>=40%),
+     并按「写作时是否有 ready 背景卡」与「活跃规则池规模(<=35 vs >35)」分组对照; W-62 实验臂只报样本积累数量,
+     在 2027-02-08 冻结到期前绝不按臂拆解业务效果;
+  3. 发布后 T+7 业务表现面板: 对已匹配且发布满 7 天的笔记, 汇总曝光(impressions)中位数、有效评论率与高表现档位
+     (tier 爆 / 大爆)篇数。
+
+输出只有整数、比例、中位数、固定的分组词和短日期, 不含任何姓名、品牌、正文或规则原文。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+
+import db
+
+from . import fingerprint as fp
+from . import store
+
+logger = logging.getLogger("deskcore.flywheel_outcomes")
+
+CURRENT_WINDOW_DAYS = 7
+MATURE_WINDOW_DAYS = 14
+RULES_POOL_SPLIT = 35
+LIGHT_EDIT_BELOW = 0.15
+HEAVY_REWRITE_AT = 0.40
+T7_MIN_AGE_DAYS = 7
+
+
+def _ts(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        ts = db.parse_ts(value)
+        if ts is None:
+            return None
+        return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def _parse_obj(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            got = json.loads(raw)
+        except ValueError:
+            return {}
+        return got if isinstance(got, dict) else {}
+    return {}
+
+
+def _pct(n, d):
+    return round(n / d, 4) if d else None
+
+
+def _median(values):
+    xs = sorted(v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool))
+    if not xs:
+        return None
+    mid = len(xs) // 2
+    if len(xs) % 2:
+        return round(float(xs[mid]), 4)
+    return round((xs[mid - 1] + xs[mid]) / 2.0, 4)
+
+
+def _int_or_none(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    return None
+
+
+def _fetch_batches(sb, start: datetime, end: datetime):
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            sb.table("batches").select("id, project_id, created_at, params")
+              .gte("created_at", start.isoformat()).order("id").range(off, off + lim - 1))))
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("flywheel_outcomes: batches unreadable (%s)", type(exc).__name__)
+        return None
+    out = []
+    for r in rows:
+        ts = _ts(r.get("created_at"))
+        if ts is not None and (ts < start or ts > end):
+            continue
+        params = _parse_obj(r.get("params"))
+        if str(params.get("source") or "") == "ingest":
+            continue
+        bid = str(r.get("id") or "")
+        pid = str(r.get("project_id") or "")
+        if bid and pid:
+            out.append({"id": bid, "project_id": pid, "params": params})
+    return out
+
+
+def _fetch_table_by_ids(sb, table: str, cols: str, key: str, ids, *, schema: str | None = None):
+    ids = sorted({str(i) for i in (ids or ()) if i})
+    if not ids:
+        return []
+    q = None
+    rows = []
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        try:
+            q = sb.schema(schema).table(table) if schema else sb.table(table)
+            got = (q.select(cols).in_(key, chunk).execute()).data or []
+        except Exception as exc:                        # noqa: BLE001
+            logger.warning("flywheel_outcomes: %s.%s unreadable (%s)", schema or "autowriter", table, type(exc).__name__)
+            return None
+        rows.extend(got)
+    return rows
+
+
+def _batch_versions(sb, batches: list[dict]):
+    batch_map = {b["id"]: b["project_id"] for b in batches}
+    if not batch_map:
+        return []
+    items = _fetch_table_by_ids(sb, "items", "id, batch_id", "batch_id", list(batch_map))
+    if items is None:
+        return None
+    item_batch = {}
+    for it in items:
+        iid, bid = str(it.get("id") or ""), str(it.get("batch_id") or "")
+        if iid and bid:
+            item_batch[iid] = bid
+    versions = _fetch_table_by_ids(sb, "versions", "id, item_id, version_num, created_at", "item_id", list(item_batch))
+    if versions is None:
+        return None
+    out = []
+    for v in versions:
+        iid = str(v.get("item_id") or "")
+        bid = item_batch.get(iid)
+        if not bid or bid not in batch_map:
+            continue
+        out.append({"id": str(v.get("id") or ""), "item_id": iid,
+                    "version_num": _int_or_none(v.get("version_num")) or 1,
+                    "batch_id": bid, "project_id": batch_map[bid]})
+    return out
+
+
+def _commit_rows(sb, start: datetime, end: datetime):
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            sb.table("batch_metrics").select("id, project_id, created_at, counters, meta")
+              .eq("meta->>mode", "deskcore_commit").gte("created_at", start.isoformat())
+              .order("id").range(off, off + lim - 1))))
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("flywheel_outcomes: commit metrics unreadable (%s)", type(exc).__name__)
+        return None
+    out = []
+    for r in rows:
+        ts = _ts(r.get("created_at"))
+        if ts is not None and (ts < start or ts > end):
+            continue
+        out.append({"project_id": str(r.get("project_id") or ""),
+                    "counters": _parse_obj(r.get("counters")),
+                    "meta": _parse_obj(r.get("meta"))})
+    return out
+
+
+def _check_rules_tool_rows(sb, start: datetime, end: datetime):
+    try:
+        rows = list(store._paged(lambda off, lim: (
+            sb.table("batch_metrics").select("id, project_id, created_at, meta")
+              .eq("meta->>mode", "tool_call").eq("meta->>tool", "check_rules")
+              .gte("created_at", start.isoformat()).order("id").range(off, off + lim - 1))))
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("flywheel_outcomes: check_rules tool log unreadable (%s)", type(exc).__name__)
+        return None
+    out = []
+    for r in rows:
+        ts = _ts(r.get("created_at"))
+        if ts is not None and (ts < start or ts > end):
+            continue
+        meta = _parse_obj(r.get("meta"))
+        if not meta:
+            continue
+        out.append({"project_id": str(r.get("project_id") or ""), "meta": meta})
+    return out
+
+
+def _retention_ratio(row: dict):
+    """一条 tv_edit_diffs → 原稿正文保留率(0~1) 或 None。只用数, 原文不落输出也不进日志。
+
+    有 removed_sentences / edited_sentences 时按被删 / 被改写原句的字数占比估算保留率; 老行没有句子时退回按
+    draft_chars / published_chars 的长度差估算。对 diff 口径过时(rev<2)的行只保留给定值, 不额外判断。"""
+    draft_chars = _int_or_none(row.get("draft_chars"))
+    published_chars = _int_or_none(row.get("published_chars"))
+    if not draft_chars or draft_chars <= 0:
+        return None
+    removed_sents = [s for s in (row.get("removed_sentences") or []) if isinstance(s, str)]
+    edited = [p for p in (row.get("edited_sentences") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+    removed_count = _int_or_none(row.get("removed_count")) or 0
+    edited_count = _int_or_none(row.get("edited_count")) or 0
+    removed_chars = 0.0
+    edited_chars = 0.0
+    if removed_sents:
+        removed_chars = float(sum(len(fp.normalize(s)) for s in removed_sents))
+        if removed_count > len(removed_sents):
+            removed_chars *= removed_count / len(removed_sents)
+    if edited:
+        edited_chars = float(sum(len(fp.normalize(str(p[0]))) for p in edited))
+        if edited_count > len(edited):
+            edited_chars *= edited_count / len(edited)
+    if removed_sents or edited:
+        retention = 1.0 - (removed_chars + edited_chars) / float(draft_chars)
+    else:
+        pub = published_chars if published_chars is not None else draft_chars
+        retention = 1.0 - abs(pub - draft_chars) / float(draft_chars)
+    return round(max(0.0, min(1.0, retention)), 4)
+
+
+def _diff_stats(rows: list[dict]):
+    retentions = []
+    for row in rows:
+        r = _retention_ratio(row)
+        if r is not None:
+            retentions.append(r)
+    n = len(retentions)
+    if not n:
+        return {"with_diff": 0, "median_retention": None, "light_edit_share": None,
+                "heavy_rewrite_share": None, "light_edit_count": 0, "heavy_rewrite_count": 0}
+    light = sum(1 for r in retentions if (1.0 - r) < LIGHT_EDIT_BELOW)
+    heavy = sum(1 for r in retentions if (1.0 - r) >= HEAVY_REWRITE_AT)
+    return {"with_diff": n, "median_retention": _median(retentions),
+            "light_edit_share": _pct(light, n), "heavy_rewrite_share": _pct(heavy, n),
+            "light_edit_count": light, "heavy_rewrite_count": heavy}
+
+
+def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | None = None) -> dict:
+    """只读 Cohort 统计主入口(见模块头)。任何一块读挂了只少那一块并记 error/warning, 不抛。"""
+    days = max(1, int(days))
+    lag_days = max(0, int(lag_days))
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+    current_days = min(CURRENT_WINDOW_DAYS, days)
+    cur_start = now_dt - timedelta(days=current_days)
+    mature_end = now_dt - timedelta(days=lag_days)
+    mature_start = mature_end - timedelta(days=MATURE_WINDOW_DAYS)
+    errors: list[str] = []
+
+    # ── 一、当期交付质量(近 7 天新存稿, 无时间差) ─────────────────────────────
+    cur_batches = _fetch_batches(sb, cur_start, now_dt)
+    cur_versions = _batch_versions(sb, cur_batches) if cur_batches is not None else None
+    commits = _commit_rows(sb, cur_start, now_dt)
+    rule_logs = _check_rules_tool_rows(sb, cur_start, now_dt)
+    if cur_batches is None:
+        errors.append("batches")
+    if cur_versions is None:
+        errors.append("versions")
+    if commits is None:
+        errors.append("commits")
+    if rule_logs is None:
+        errors.append("rules_log")
+
+    dedup_submitted = dedup_passed = 0
+    judge_scored = judge_passed = 0
+    for c in commits or []:
+        counters = c.get("counters") or {}
+        written = _int_or_none(counters.get("written")) or 0
+        rejected = _int_or_none(counters.get("rejected")) or 0
+        dedup_submitted += written + rejected
+        dedup_passed += written
+        for j in (c.get("meta") or {}).get("judge") or []:
+            if not isinstance(j, dict) or j.get("status") != "ok":
+                continue
+            if j.get("score") is None and j.get("passed") is None:
+                continue
+            judge_scored += 1
+            if j.get("passed") is True:
+                judge_passed += 1
+    rule_checked = rule_zero = 0
+    for r in rule_logs or []:
+        block = (r.get("meta") or {}).get("rules")
+        if not isinstance(block, dict) or block.get("status") != "checked":
+            continue
+        must = _int_or_none(block.get("must_fix"))
+        if must is None:
+            continue
+        rule_checked += 1
+        if must == 0:
+            rule_zero += 1
+    rework_versions = sum(1 for v in (cur_versions or []) if v["version_num"] > 1)
+    current = {
+        "window_days": current_days, "since": cur_start.isoformat(), "until": now_dt.isoformat(),
+        "formal_batches": len(cur_batches) if cur_batches is not None else None,
+        "formal_drafts": len(cur_versions) if cur_versions is not None else None,
+        "first_round_dedup": {"submitted": dedup_submitted, "passed": dedup_passed,
+                              "rate": _pct(dedup_passed, dedup_submitted)},
+        "general_judge": {"scored": judge_scored, "passed": judge_passed,
+                          "rate": _pct(judge_passed, judge_scored)},
+        "rules_zero_must_fix": {"checked": rule_checked, "zero_must_fix": rule_zero,
+                                "rate": _pct(rule_zero, rule_checked)},
+        "rework": {"versions": len(cur_versions) if cur_versions is not None else None,
+                   "reworked": rework_versions if cur_versions is not None else None,
+                   "rate": _pct(rework_versions, len(cur_versions or [])) if cur_versions is not None else None},
+    }
+
+    # ── 二、成熟窗口 Cohort(默认 T-21 ~ T-7) ──────────────────────────────────
+    mat_batches = _fetch_batches(sb, mature_start, mature_end)
+    mat_versions = _batch_versions(sb, mat_batches) if mat_batches is not None else None
+    if mat_batches is None:
+        errors.append("mature_batches")
+    if mat_versions is None:
+        errors.append("mature_versions")
+    mat_versions = mat_versions or []
+    mat_batch_ids = {b["id"] for b in (mat_batches or [])}
+    ver_batch = {v["id"]: v for v in mat_versions}
+    links = _fetch_table_by_ids(sb, "tv_note_links", "note_id, version_id, project_id", "version_id",
+                                list(ver_batch)) if ver_batch else []
+    if links is None:
+        errors.append("tv_note_links")
+        links = []
+    note_info: dict[str, dict] = {}
+    for link in links:
+        nid, vid = str(link.get("note_id") or ""), str(link.get("version_id") or "")
+        if not nid or vid not in ver_batch or nid in note_info:
+            continue
+        note_info[nid] = {"version_id": vid, "batch_id": ver_batch[vid]["batch_id"],
+                          "project_id": ver_batch[vid]["project_id"]}
+    note_ids = sorted(note_info)
+    diffs = _fetch_table_by_ids(
+        sb, "tv_edit_diffs",
+        "note_id, changed, title_changed, draft_chars, published_chars, removed_count, added_count, edited_count, "
+        "removed_sentences, edited_sentences", "note_id", note_ids) if note_ids else []
+    if diffs is None:
+        errors.append("tv_edit_diffs")
+        diffs = []
+    diff_by_note = {str(d.get("note_id") or ""): d for d in diffs if d.get("note_id")}
+    all_diff_rows = [diff_by_note[n] for n in note_ids if n in diff_by_note]
+
+    # 分组 1: 写作时是否有 ready 背景卡(批次的 commit 指标 meta.context; 找不到记 unknown)
+    batch_card_group: dict[str, str] = {}
+    mat_commits = _commit_rows(sb, mature_start, mature_end)
+    if mat_commits is None:
+        errors.append("mature_commits")
+    else:
+        for c in mat_commits:
+            meta = c.get("meta") or {}
+            bid = str(meta.get("batch_id") or "")
+            if not bid or bid not in mat_batch_ids:
+                continue
+            ctx = meta.get("context")
+            batch_card_group[bid] = "ready" if isinstance(ctx, dict) and ctx else "none"
+    for b in mat_batches or []:
+        batch_card_group.setdefault(b["id"], "unknown")
+
+    # 分组 2: 活跃规则池规模(<=35 / >35; 用当前项目池作近似; 读不到记 unknown)
+    project_pool_group: dict[str, str] = {}
+    for pid in sorted({b["project_id"] for b in (mat_batches or [])}):
+        try:
+            proj = store.project_row(sb, pid) or {}
+            owner = str(proj.get("owner_id") or "")
+            if not owner:
+                project_pool_group[pid] = "unknown"
+                continue
+            hard, soft = store.shared_memories(sb, pid, owner, team_id=owner, vectors=False)
+            project_pool_group[pid] = "le_35" if (len(hard) + len(soft)) <= RULES_POOL_SPLIT else "gt_35"
+        except Exception:                               # noqa: BLE001
+            project_pool_group[pid] = "unknown"
+
+    def _group_rows(group_of):
+        buckets: dict[str, dict] = {}
+        for nid in note_ids:
+            info = note_info[nid]
+            g = group_of(info)
+            slot = buckets.setdefault(g, {"matched": 0, "rows": []})
+            slot["matched"] += 1
+            if nid in diff_by_note:
+                slot["rows"].append(diff_by_note[nid])
+        return {g: {"matched_notes": v["matched"], **_diff_stats(v["rows"])} for g, v in sorted(buckets.items())}
+
+    by_card = _group_rows(lambda info: batch_card_group.get(info["batch_id"], "unknown"))
+    by_pool = _group_rows(lambda info: project_pool_group.get(info["project_id"], "unknown"))
+    # W-62 冻结期(至 2027-02-08): 只监控实验臂样本积累数量, 不按臂拆业务效果
+    arm_counts = {"patterns": 0, "explore": 0, "unknown": 0}
+    for b in mat_batches or []:
+        arm = str((b.get("params") or {}).get("flywheel_arm") or "").lower()
+        arm_counts[arm if arm in ("patterns", "explore") else "unknown"] += 1
+    mature = {
+        "lag_days": lag_days, "window_days": MATURE_WINDOW_DAYS,
+        "since": mature_start.isoformat(), "until": mature_end.isoformat(),
+        "batches": len(mat_batches) if mat_batches is not None else None,
+        "drafts": len(mat_versions),
+        "matched_notes": len(note_ids),
+        "diff_stats": _diff_stats(all_diff_rows),
+        "by_context_card": by_card,
+        "by_rules_pool": by_pool,
+        "experiment_sample_health": {"note": "W-62 冻结至 2027-02-08, 只报样本量不按臂拆效果",
+                                     "batches_with_arm": arm_counts},
+    }
+
+    # ── 三、发布后 T+7 业务表现 ────────────────────────────────────────────────
+    tv_notes = _fetch_table_by_ids(
+        sb, "notes", "note_id, publish_time, impressions, comments_count, tier", "note_id", note_ids,
+        schema="truth_vault") if note_ids else []
+    if tv_notes is None:
+        errors.append("truth_vault.notes")
+        tv_notes = []
+    t7_cut = now_dt - timedelta(days=T7_MIN_AGE_DAYS)
+    t7_notes = []
+    for n in tv_notes:
+        pt = _ts(n.get("publish_time"))
+        if pt is None or pt > t7_cut:
+            continue
+        t7_notes.append(n)
+    impressions = [_int_or_none(n.get("impressions")) for n in t7_notes]
+    impressions = [x for x in impressions if x is not None and x >= 0]
+    comments_total = sum((_int_or_none(n.get("comments_count")) or 0) for n in t7_notes)
+    impressions_total = sum(impressions)
+    high_tier = sum(1 for n in t7_notes if str(n.get("tier") or "") in store.HIT_TIERS)
+    t7 = {
+        "min_age_days": T7_MIN_AGE_DAYS,
+        "notes": len(t7_notes),
+        "notes_with_exposure": len(impressions),
+        "median_impressions": _median(impressions),
+        "effective_comment_rate": _pct(comments_total, impressions_total) if impressions_total else None,
+        "comments_total": comments_total,
+        "high_tier_notes": high_tier,
+        "high_tier_share": _pct(high_tier, len(t7_notes)),
+        "high_tier_labels": sorted(store.HIT_TIERS),
+    }
+    return {"days": days, "lag_days": lag_days, "as_of": now_dt.isoformat(), "errors": sorted(set(errors)),
+            "current": current, "mature": mature, "t7": t7}
+
+
+def format_flywheel_outcomes(result: dict) -> str:
+    cur, mat, t7 = result.get("current") or {}, result.get("mature") or {}, result.get("t7") or {}
+
+    def _r(v):
+        return "n/a" if v is None else f"{v * 100:.1f}%"
+
+    lines = [f"== 飞轮业务结果 Cohort 统计（只读，0 调用；截至 {str(result.get('as_of') or '')[:10]}）==",
+             "",
+             f"[一、当期交付质量（近 {cur.get('window_days')} 天新存稿，无时间差）]",
+             f"- 正式存稿：{cur.get('formal_batches')} 批 / {cur.get('formal_drafts')} 篇",
+             f"- 首轮查重直接通过率：{_r((cur.get('first_round_dedup') or {}).get('rate'))}"
+             f"（{ (cur.get('first_round_dedup') or {}).get('passed') }/{ (cur.get('first_round_dedup') or {}).get('submitted') }）",
+             f"- Jev 通用评分一次通过率：{_r((cur.get('general_judge') or {}).get('rate'))}"
+             f"（{ (cur.get('general_judge') or {}).get('passed') }/{ (cur.get('general_judge') or {}).get('scored') }）",
+             f"- 规则检查零硬伤（0 must_fix）一次通过率：{_r((cur.get('rules_zero_must_fix') or {}).get('rate'))}"
+             f"（{ (cur.get('rules_zero_must_fix') or {}).get('zero_must_fix') }/{ (cur.get('rules_zero_must_fix') or {}).get('checked') }）",
+             f"- replaces_version_id 改稿返工率：{_r((cur.get('rework') or {}).get('rate'))}"
+             f"（{ (cur.get('rework') or {}).get('reworked') }/{ (cur.get('rework') or {}).get('versions') }）",
+             "",
+             f"[二、成熟窗口 Cohort（距今 {mat.get('lag_days')}~{int(mat.get('lag_days') or 0) + int(mat.get('window_days') or 0)} 天存稿）]",
+             f"- 存稿批数 / 篇数：{mat.get('batches')} / {mat.get('drafts')}；已匹配发布篇数：{mat.get('matched_notes')}",
+             f"- 已算差异篇数：{(mat.get('diff_stats') or {}).get('with_diff')}；原稿正文保留率中位数：{(mat.get('diff_stats') or {}).get('median_retention')}",
+             f"- 轻度微调占比（改动 <15%）：{_r((mat.get('diff_stats') or {}).get('light_edit_share'))}；"
+             f"大幅重写占比（改动 >=40%）：{_r((mat.get('diff_stats') or {}).get('heavy_rewrite_share'))}"]
+    for title, key in (("按写作时背景卡分组", "by_context_card"), ("按活跃规则池规模分组", "by_rules_pool")):
+        groups = mat.get(key) or {}
+        lines.append(f"  · {title}：")
+        if not groups:
+            lines.append("    （本窗口没有已算差异的匹配稿）")
+        for g, st in groups.items():
+            lines.append(f"    - {g}: 匹配 {st.get('matched_notes')} 篇，保留率中位 {st.get('median_retention')}，"
+                         f"轻度 {_r(st.get('light_edit_share'))}，重写 {_r(st.get('heavy_rewrite_share'))}")
+    arm = (mat.get("experiment_sample_health") or {}).get("batches_with_arm") or {}
+    lines.append(f"  · W-62 样本健康度（冻结至 2027-02-08，不按臂拆效果）：{arm}")
+    lines += ["",
+              f"[三、发布满 {t7.get('min_age_days')} 天表现]",
+              f"- 笔记数：{t7.get('notes')}（有曝光数 {t7.get('notes_with_exposure')}）；曝光中位数：{t7.get('median_impressions')}",
+              f"- 有效评论率（评论/曝光）：{_r(t7.get('effective_comment_rate'))}；"
+              f"高表现档位（{'/'.join(t7.get('high_tier_labels') or [])}）篇数：{t7.get('high_tier_notes')}"]
+    if result.get("errors"):
+        lines.append("")
+        lines.append("部分读数失败（未伪造 0）：" + "、".join(result["errors"]))
+    return "\n".join(lines)

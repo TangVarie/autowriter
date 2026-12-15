@@ -969,6 +969,17 @@ FRESH_CARD_OFF = "还没给写手打开"
 FRESH_DIRECTION = "本周方向："
 FRESH_UNREAD = "这次没读到"
 FRESH_ERROR = "这个项目多久没更新：这次没读到，刷新页面再看。"
+GOV_TITLE = "规则池治理建议"
+GOV_LEAD = "这个项目生效中的规则已有 {n} 条，建议先做一次规则池瘦身（只读统计，不会自动改规则）。"
+GOV_DUP = "重复 / 近似规则 {clusters} 组，可归档 {retire} 条"
+GOV_CONFLICT = "疑似冲突 {n} 处"
+GOV_NONE = "暂未发现明显的重复或冲突。"
+_GOV_CSS = """
+.gov{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px}
+.gov summary{cursor:pointer;font-weight:600}
+.gov ul{margin:6px 0 0;padding-left:1.2rem}
+.gov li{overflow-wrap:anywhere;margin:2px 0}
+.gov code{font-variant-numeric:tabular-nums}""".rstrip()
 _FRESH_CSS = """
 :root{--warn-bg:#fff3d6;--warn:#7a4f00}
 @media (prefers-color-scheme:dark){:root{--warn-bg:#3d2f0b;--warn:#f2c35a}}
@@ -1060,6 +1071,41 @@ def _tags_block(tags) -> str:
     return "".join(out)
 
 
+def _gov_id(value) -> str:
+    return _e(str(value or "")[:8])
+
+
+def _governance_block(gov: dict) -> str:
+    """D-232 W2: 规定页顶部的折叠式治理建议(只读; 项目规则池 >= 30 条时 core.rules_page_data 才带 ``governance``)。"""
+    if not isinstance(gov, dict):
+        return ""
+    clusters = [c for c in gov.get("duplicate_clusters") or [] if isinstance(c, dict)]
+    conflicts = [c for c in gov.get("conflicts") or [] if isinstance(c, dict)]
+    retire = gov.get("retire_candidates") or []
+    total = gov.get("total")
+    n = total if isinstance(total, int) and not isinstance(total, bool) else 0
+    lines = [f"<p class=\"hint\">{_e(GOV_LEAD.format(n=n))}</p>"]
+    if clusters:
+        lines.append(f"<p>{_e(GOV_DUP.format(clusters=len(clusters), retire=len(retire)))}</p><ul>")
+        for c in clusters[:12]:
+            keep = _gov_id(c.get("keep"))
+            rest = "、".join(_gov_id(x) for x in (c.get("retire") or [])[:8])
+            more = " 等" if len(c.get("retire") or []) > 8 else ""
+            lines.append(f"<li>保留 <code>{keep}</code>，可归档 <code>{rest}</code>{_e(more)}</li>")
+        lines.append("</ul>")
+    if conflicts:
+        lines.append(f"<p>{_e(GOV_CONFLICT.format(n=len(conflicts)))}</p><ul>")
+        for c in conflicts[:12]:
+            ids = "、".join(_gov_id(x) for x in (c.get("rule_ids") or [])[:4])
+            detail = str(c.get("detail") or "")
+            lines.append(f"<li><code>{_e(str(c.get('type') or '')[:40])}</code>（<code>{ids}</code>）：{_e(detail[:160])}</li>")
+        lines.append("</ul>")
+    if not clusters and not conflicts:
+        lines.append(f"<p class=\"empty\">{_e(GOV_NONE)}</p>")
+    return (f"<details class=\"gov\"><summary>{_e(GOV_TITLE)}</summary>"
+            + "".join(lines) + "</details>")
+
+
 def render_rules(page: dict, nonce: str | None = None) -> str:
     """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。没有脚本。没有 ``edit`` 的(v2 / v3
     令牌)只读: 没有表单、没有按钮(字在 2026-12-13 WD-3 改过一次, 见下)。带 ``edit`` 的(v4, 2026-12-10)多: 顶上那一行换成能在这里改、
@@ -1096,11 +1142,13 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     more = (f"<details class=\"sheet blk more\"><summary>{_e(MORE_SUMMARY)}</summary>"
             f"<p class=\"hint\">{_e(_RULE_STATE_HINT)}</p>{use_hint}</details>")
     fresh = page.get("freshness") if isinstance(page.get("freshness"), dict) else None
+    governance = _governance_block(page.get("governance")) if isinstance(page.get("governance"), dict) else ""
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
             "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
             + (_fresh_line(fresh) if fresh is not None else "")
-            + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "") + use_lead,
+            + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "") + use_lead
+            + governance,
             _rules_block("硬约束", HARD_HINT, hard, days, editing=editing, mute_until=mute_until),
             _rules_block("软规则", SOFT_HINT, soft, days, editing=editing, mute_until=mute_until),
             more]
@@ -1122,6 +1170,8 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
               "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
              + "</main>"]
     css = _RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS
+    if governance:
+        css += _GOV_CSS
     if editing and page.get("card"):
         css += """
         .writer-card details {border-bottom:1px solid #dadfdd;padding:.8rem 0}

@@ -1,0 +1,243 @@
+"""D-232 W5(score_drafts 并发内联规则检查 + 项目上下文缓存) 与 W6(flywheel-outcomes)。"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from deskcore import core, flywheel_outcomes, store
+from tests.fakes import FakeClient
+from tests.test_deskcore_commit_judge import BODY_A, BODY_B, ME, PROJ, _client, _embed
+
+
+# ══════════════════════════════════════════════════════════════════════
+# W5: 10 分钟进程内缓存 _judge_project_context
+# ══════════════════════════════════════════════════════════════════════
+
+def test_judge_project_context_is_cached_for_ten_minutes(monkeypatch):
+    calls = {"maps": 0, "cats": 0}
+
+    def maps(sb, pid):
+        calls["maps"] += 1
+        return [{"tv_project_id": "FXTV_1", "project_id": pid, "ingest_target": True}]
+
+    def cats(sb, ids):
+        calls["cats"] += 1
+        return {"FXTV_1": "教育"}
+
+    monkeypatch.setattr(store, "tv_projects_of", maps)
+    monkeypatch.setattr(store, "tv_project_categories", cats)
+    c = FakeClient()
+    a = core._judge_project_context(c, PROJ)
+    b = core._judge_project_context(FakeClient(), PROJ)
+    assert a["project"] == "FXTV_1" and a["category"] == "教育"
+    assert b == a and calls == {"maps": 1, "cats": 1}, "第二次命中 10 分钟缓存, 不再跨 schema 查库"
+    # 缓存的是拷贝: 调用方改了不影响后面
+    b["project"] = "x"
+    assert core._judge_project_context(c, PROJ)["project"] == "FXTV_1"
+    # 没映射的结果不缓存(负责人刚补 tv-map add 立刻生效)
+    calls2 = {"maps": 0}
+    monkeypatch.setattr(store, "tv_projects_of", lambda sb, pid: (calls2.__setitem__("maps", calls2["maps"] + 1) or []))
+    other = "99999999-0000-4000-8000-000000000009"
+    r1 = core._judge_project_context(c, other)
+    r2 = core._judge_project_context(c, other)
+    assert r1["project"] is None and r2["project"] is None and calls2["maps"] == 2
+
+
+# ══════════════════════════════════════════════════════════════════════
+# W5: score_drafts(commit_drafts) 内联规则检查
+# ══════════════════════════════════════════════════════════════════════
+
+def _stub_judge(monkeypatch):
+    monkeypatch.setattr(core, "_judge_committed",
+                        lambda *a, **k: core._judge_block([], [], detail="stub"))
+
+
+def test_commit_attaches_inline_rules_check_when_both_finish_in_time(monkeypatch):
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: True)
+    seen = {}
+
+    def fake_check_rules(client, project_id, version_ids, *, user_id=None, team_id=None, tactic="", _deadline=None):
+        seen.update(project_id=project_id, version_ids=list(version_ids), deadline=_deadline)
+        return {"status": "checked", "summary": {"not_finished": 0}, "versions": [], "rules": {"pool": 1},
+                "next_step": "规则检查都守住了。", "rules_check_marker": True}
+    monkeypatch.setattr(core, "check_rules", fake_check_rules)
+    c = _client()
+    out = core.commit_drafts(c, PROJ, [{"title": "甲", "body": BODY_A}], user_id=ME)
+    rc = out["rules_check"]
+    assert rc["status"] == "checked" and rc["rules_check_marker"] is True
+    assert seen["project_id"] == PROJ and seen["version_ids"] == out["check_rules_version_ids"]
+    assert seen["deadline"] is not None
+    assert "rules_check" in out["next_step"] and "无需再单独调用 check_rules" in out["next_step"]
+    assert "然后调一次 check_rules" not in out["next_step"]
+
+
+def test_commit_skips_rules_check_when_not_done_before_soft_deadline(monkeypatch):
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: True)
+    monkeypatch.setattr(core, "INLINE_RULES_SOFT_DEADLINE_SEC", 0.2)
+
+    def slow_check_rules(*a, **k):
+        time.sleep(0.45)
+        return {"status": "checked", "summary": {"not_finished": 0}}
+    monkeypatch.setattr(core, "check_rules", slow_check_rules)
+    c = _client()
+    out = core.commit_drafts(c, PROJ, [{"title": "甲", "body": BODY_A}], user_id=ME)
+    assert "rules_check" not in out, "软截止内没跑完不挂 rules_check, 不阻塞通用评分返回"
+    assert "然后调一次 check_rules" in out["next_step"], "next_step 维持原样, 模型照旧单独调 check_rules 兜底"
+
+
+def test_commit_skips_inline_rules_when_no_compiled_rules(monkeypatch):
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: False)
+    called = []
+    monkeypatch.setattr(core, "check_rules", lambda *a, **k: called.append(1) or {})
+    c = _client()
+    out = core.commit_drafts(c, PROJ, [{"title": "甲", "body": BODY_A}], user_id=ME)
+    assert "rules_check" not in out and called == []
+    assert "然后调一次 check_rules" in out["next_step"]
+
+
+# ══════════════════════════════════════════════════════════════════════
+# W6: flywheel-outcomes Cohort 统计
+# ══════════════════════════════════════════════════════════════════════
+
+NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+P1 = "11111111-0000-4000-8000-000000000001"
+P2 = "22222222-0000-4000-8000-000000000002"
+OWNER = "aaaaaaaa-0000-4000-8000-000000000009"
+
+
+def _iso_days_ago(n: int) -> str:
+    return (NOW - timedelta(days=n)).isoformat()
+
+
+def _fw_client():
+    def mem(pid, i, severity="soft"):
+        return {"id": f"{pid}-m{i}", "project_id": pid, "scope": "project", "user_id": OWNER,
+                "content": f"规则{i}", "severity": severity, "status": "confirmed", "memory_type": "rule",
+                "rule_kind": None, "rule_payload": None, "muted_until": None, "frequency": 1}
+    memories = [mem(P1, 0, "hard"), mem(P1, 1)] + [mem(P2, i) for i in range(36)]
+    return FakeClient(rows={
+        "projects": [
+            {"id": P1, "name": "项目甲", "brand": "品牌甲", "owner_id": OWNER, "default_params": "{}"},
+            {"id": P2, "name": "项目乙", "brand": "品牌乙", "owner_id": OWNER, "default_params": "{}"},
+        ],
+        "batches": [
+            {"id": "b-cur1", "project_id": P1, "created_at": _iso_days_ago(2), "params": {}},
+            {"id": "b-cur2", "project_id": P1, "created_at": _iso_days_ago(1), "params": {}},
+            {"id": "b-cur-ing", "project_id": P1, "created_at": _iso_days_ago(1),
+             "params": {"source": "ingest"}},
+            {"id": "b-m1", "project_id": P1, "created_at": _iso_days_ago(10),
+             "params": {"flywheel_arm": "patterns"}},
+            {"id": "b-m2", "project_id": P2, "created_at": _iso_days_ago(8),
+             "params": {"flywheel_arm": "explore"}},
+            {"id": "b-m-old", "project_id": P1, "created_at": _iso_days_ago(40), "params": {}},
+        ],
+        "items": [
+            {"id": "it-c1", "batch_id": "b-cur1"}, {"id": "it-c2", "batch_id": "b-cur2"},
+            {"id": "it-ci", "batch_id": "b-cur-ing"},
+            {"id": "it-m1", "batch_id": "b-m1"}, {"id": "it-m2", "batch_id": "b-m1"},
+            {"id": "it-m3", "batch_id": "b-m2"},
+            {"id": "it-old", "batch_id": "b-m-old"},
+        ],
+        "versions": [
+            {"id": "v-c1", "item_id": "it-c1", "version_num": 1, "created_at": _iso_days_ago(2)},
+            {"id": "v-c2", "item_id": "it-c2", "version_num": 2, "created_at": _iso_days_ago(1)},
+            {"id": "v-ci", "item_id": "it-ci", "version_num": 1, "created_at": _iso_days_ago(1)},
+            {"id": "v-m1", "item_id": "it-m1", "version_num": 1, "created_at": _iso_days_ago(10)},
+            {"id": "v-m2", "item_id": "it-m2", "version_num": 1, "created_at": _iso_days_ago(10)},
+            {"id": "v-m3", "item_id": "it-m3", "version_num": 1, "created_at": _iso_days_ago(8)},
+            {"id": "v-old", "item_id": "it-old", "version_num": 1, "created_at": _iso_days_ago(40)},
+        ],
+        "batch_metrics": [
+            {"id": "cm1", "project_id": P1, "created_at": _iso_days_ago(2),
+             "counters": {"written": 2, "rejected": 1},
+             "meta": {"mode": "deskcore_commit", "batch_id": "b-cur1",
+                      "judge": [{"status": "ok", "passed": True, "score": 100},
+                                {"status": "ok", "passed": False, "score": 75}]}},
+            {"id": "cm2", "project_id": P1, "created_at": _iso_days_ago(1),
+             "counters": {"written": 1, "rejected": 0},
+             "meta": {"mode": "deskcore_commit", "batch_id": "b-cur2",
+                      "judge": [{"status": "ok", "passed": True, "score": 100}]}},
+            {"id": "cr1", "project_id": P1, "created_at": _iso_days_ago(2),
+             "meta": {"mode": "tool_call", "tool": "check_rules", "rules": {"status": "checked", "must_fix": 0}}},
+            {"id": "cr2", "project_id": P1, "created_at": _iso_days_ago(1),
+             "meta": {"mode": "tool_call", "tool": "check_rules", "rules": {"status": "checked", "must_fix": 2}}},
+            {"id": "cm-m1", "project_id": P1, "created_at": _iso_days_ago(10),
+             "meta": {"mode": "deskcore_commit", "batch_id": "b-m1", "context": {"v": 2, "level": "full"}}},
+            {"id": "cm-m2", "project_id": P2, "created_at": _iso_days_ago(8),
+             "meta": {"mode": "deskcore_commit", "batch_id": "b-m2"}},
+        ],
+        "memories": memories,
+        "tv_note_links": [
+            {"note_id": "n1", "version_id": "v-m1", "project_id": P1},
+            {"note_id": "n2", "version_id": "v-m2", "project_id": P1},
+            {"note_id": "n3", "version_id": "v-m3", "project_id": P2},
+        ],
+        "tv_edit_diffs": [
+            {"note_id": "n1", "changed": True, "draft_chars": 100, "published_chars": 95,
+             "removed_count": 1, "added_count": 1, "edited_count": 0,
+             "removed_sentences": ["壹贰叁肆伍陆柒捌玖拾"], "edited_sentences": []},        # 保留 0.90 → 轻改
+            {"note_id": "n2", "changed": True, "draft_chars": 100, "published_chars": 60,
+             "removed_count": 1, "added_count": 1, "edited_count": 0,
+             "removed_sentences": ["甲" * 40], "edited_sentences": []},                     # 保留 0.60 → 重写
+            {"note_id": "n3", "changed": False, "draft_chars": 100, "published_chars": 100,
+             "removed_count": 0, "added_count": 0, "edited_count": 0,
+             "removed_sentences": [], "edited_sentences": []},                              # 保留 1.0 → 轻改
+        ],
+        "truth_vault.notes": [
+            {"note_id": "n1", "publish_time": _iso_days_ago(10), "impressions": 100,
+             "comments_count": 10, "tier": "爆"},
+            {"note_id": "n2", "publish_time": _iso_days_ago(9), "impressions": 200,
+             "comments_count": 10, "tier": "趴"},
+            {"note_id": "n3", "publish_time": _iso_days_ago(6), "impressions": 999,
+             "comments_count": 50, "tier": "大爆"},                                        # 未满 7 天, 不进 T+7
+        ],
+    })
+
+
+def test_flywheel_outcomes_three_panels():
+    out = flywheel_outcomes.flywheel_outcomes(_fw_client(), days=28, lag_days=7, now=NOW)
+    cur = out["current"]
+    assert cur["formal_batches"] == 2 and cur["formal_drafts"] == 2, "ingest 批不算"
+    assert cur["first_round_dedup"] == {"submitted": 4, "passed": 3, "rate": 0.75}
+    assert cur["general_judge"] == {"scored": 3, "passed": 2, "rate": 0.6667}
+    assert cur["rules_zero_must_fix"] == {"checked": 2, "zero_must_fix": 1, "rate": 0.5}
+    assert cur["rework"] == {"versions": 2, "reworked": 1, "rate": 0.5}
+    mat = out["mature"]
+    assert mat["batches"] == 2 and mat["drafts"] == 3 and mat["matched_notes"] == 3
+    ds = mat["diff_stats"]
+    assert ds["with_diff"] == 3 and ds["median_retention"] == 0.9
+    assert ds["light_edit_share"] == round(2 / 3, 4) and ds["heavy_rewrite_share"] == round(1 / 3, 4)
+    by_card = mat["by_context_card"]
+    assert by_card["ready"]["matched_notes"] == 2 and by_card["ready"]["median_retention"] == 0.75
+    assert by_card["ready"]["light_edit_share"] == 0.5 and by_card["ready"]["heavy_rewrite_share"] == 0.5
+    assert by_card["none"]["matched_notes"] == 1 and by_card["none"]["median_retention"] == 1.0
+    by_pool = mat["by_rules_pool"]
+    assert by_pool["le_35"]["matched_notes"] == 2 and by_pool["gt_35"]["matched_notes"] == 1
+    assert mat["experiment_sample_health"]["batches_with_arm"] == {"patterns": 1, "explore": 1, "unknown": 0}
+    assert "by_arm" not in mat["experiment_sample_health"], "W-62 冻结期不按臂拆业务效果"
+    t7 = out["t7"]
+    assert t7["notes"] == 2, "发布未满 7 天的 n3 不算"
+    assert t7["median_impressions"] == 150
+    assert t7["effective_comment_rate"] == round(20 / 300, 4)
+    assert t7["high_tier_notes"] == 1 and t7["high_tier_share"] == 0.5
+    text = flywheel_outcomes.format_flywheel_outcomes(out)
+    assert "当期交付质量" in text and "成熟窗口 Cohort" in text and "发布满 7 天表现" in text
+    for word in ("项目甲", "项目乙", "品牌甲", "品牌乙"):
+        assert word not in text
+    assert out["errors"] == []
+
+
+def test_flywheel_outcomes_survives_missing_tables():
+    c = FakeClient(rows={"batches": [], "items": [], "versions": [], "batch_metrics": [],
+                         "tv_note_links": [], "tv_edit_diffs": [], "truth_vault.notes": []})
+    out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
+    assert out["current"]["formal_batches"] == 0 and out["mature"]["matched_notes"] == 0
+    assert out["t7"]["notes"] == 0
+    assert "缺少" not in json.dumps(out, ensure_ascii=False)

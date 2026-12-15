@@ -644,19 +644,22 @@ def test_long_lists_are_capped_but_counts_stay_whole(wired):
     wired.judge = answers(**by_qid)
     out = core.check_rules(full_client(memories=rules, compiles=comps, versions=[version(V1)]), PROJ, [V1], user_id=ME)
     (v1,) = out["versions"]
-    assert len(v1["violations"]) == core.CHECK_RULES_MAX_LISTED
-    assert [e["severity"] for e in v1["violations"]] == ["hard"] * 10 + ["soft"] * 2, "必须改的先保"
+    assert len(v1["violations"]) == 10 + core.CHECK_RULES_SOFT_CAP_PER_DRAFT
+    assert [e["severity"] for e in v1["violations"]] == ["hard"] * 10 + ["soft"] * core.CHECK_RULES_SOFT_CAP_PER_DRAFT, \
+        "必须改全列, 建议改只留高把握 Top 3"
     # 2026-11-11: 拿不准的不逐篇列、也不算进 more(more 只数没列出来的建议改); 最外层最多列 3 条偏向没守住的
     assert "unsure" not in v1 and "unjudged" not in v1
-    assert v1["more"] == 20 - core.CHECK_RULES_MAX_LISTED
+    assert v1["more"] == 20 - (10 + core.CHECK_RULES_SOFT_CAP_PER_DRAFT)
     assert len(out["unsure_rules"]) == core.CHECK_RULES_MAX_UNSURE_RULES == 3
-    assert v1["counts"] == {"must_fix": 10, "suggest": 10, "unsure": 7, "unjudged": 0}
-    assert {k: out["summary"][k] for k in ("must_fix", "suggest", "unsure")} == {"must_fix": 10, "suggest": 10, "unsure": 7}
+    assert v1["counts"] == {"must_fix": 10, "suggest": 10, "unsure": 7, "unjudged": 0,
+                            "folded_low_priority": v1["more"]}
+    assert {k: out["summary"][k] for k in ("must_fix", "suggest", "unsure", "folded_low_priority")} == \
+        {"must_fix": 10, "suggest": 10, "unsure": 7, "folded_low_priority": v1["more"]}
 
 
 def test_must_fix_is_never_cut_even_past_the_cap(wired):
     """必须改全列(同 score_drafts 的 rule_checks / rulecheck.top_hits): 截掉的只剩个数, 写手不知道是哪条, 会当没问题交出去。
-    建议改补到上限为止, 必须改已经超过上限时一条都不列, 只报条数。"""
+    D-232 W2: 必须改全列不受软建议 Top 3 影响, 软建议仍按重要度列最关键的 3 条。"""
     hard = [mem(100 + i, f"示例硬规则第 {i} 条", severity="hard") for i in range(core.CHECK_RULES_MAX_LISTED + 3)]
     soft = [mem(130 + i, f"示例软规则第 {i} 条") for i in range(4)]
 
@@ -667,8 +670,9 @@ def test_must_fix_is_never_cut_even_past_the_cap(wired):
     out = core.check_rules(full_client(memories=hard + soft, compiles=[stored(r, q(r)) for r in hard + soft],
                                        versions=[version(V1)]), PROJ, [V1], user_id=ME)
     (v1,) = out["versions"]
-    assert [e["severity"] for e in v1["violations"]] == ["hard"] * len(hard)
-    assert v1["more"] == len(soft) and v1["counts"]["must_fix"] == len(hard)
+    assert [e["severity"] for e in v1["violations"]] == (
+        ["hard"] * len(hard) + ["soft"] * core.CHECK_RULES_SOFT_CAP_PER_DRAFT)
+    assert v1["more"] == len(soft) - core.CHECK_RULES_SOFT_CAP_PER_DRAFT and v1["counts"]["must_fix"] == len(hard)
 
 
 def test_a_reply_with_a_top_level_invalid_reason_is_not_judged(wired):
@@ -1227,9 +1231,8 @@ def test_an_empty_body_is_not_said_to_have_kept_the_rule_questions(wired):
 
 
 def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
-    """每篇建议改补到 12 条, 多的只剩每篇的 more。原来 next_step 和工具说明都不提 more, 写手照列出来的说完
-    就算了, 用户不知道还有几条软规则没守住(score_drafts 那边有 RULE_CHECKS_MORE_NEXT_STEP)。
-    2026-11-11: 拿不准的不算进 more(它们不用改, 原来一篇平均 5 条、上限 5 条, 「还有 N 条没列」几乎次次都说)。"""
+    """D-232 W2 起每篇只列高把握建议改 Top 3, 其余折叠进 folded_low_priority(后台统计), 不再在 next_step 里叫模型
+    报「还有 N 条没列出来」。"""
     soft = [mem(140 + i, f"示例软规则第 {i} 条") for i in range(core.CHECK_RULES_MAX_LISTED + 2)]
     shaky = [mem(170 + i, f"示例软规则(拿不准)第 {i} 条") for i in range(core.CHECK_RULES_MAX_UNSURE + 1)]
 
@@ -1240,10 +1243,14 @@ def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
     wired.judge = answers(**by_qid)
     out = core.check_rules(full_client(memories=soft + shaky, compiles=[stored(r, q(r)) for r in soft + shaky],
                                        versions=[version(V1), version(V2)]), PROJ, [V1, V2], user_id=ME)
-    assert [v["more"] for v in out["versions"]] == [2, 2]
-    assert "还有 4 条建议改没列出来" in out["next_step"] and "如实告诉用户" in out["next_step"]
-    assert out["summary"]["more"] == 4 and out["summary"]["unsure"] == 2 * (core.CHECK_RULES_MAX_UNSURE + 1)
-    assert "more" in tools.check_rules.__doc__ and "12 条" in tools.check_rules.__doc__
+    per = len(soft) - core.CHECK_RULES_SOFT_CAP_PER_DRAFT
+    assert [v["more"] for v in out["versions"]] == [per, per]
+    assert [len(v["violations"]) for v in out["versions"]] == [core.CHECK_RULES_SOFT_CAP_PER_DRAFT] * 2
+    assert "还有" not in out["next_step"] and "没列出来" not in out["next_step"]
+    assert out["summary"]["more"] == 2 * per and out["summary"]["folded_low_priority"] == 2 * per
+    assert out["summary"]["unsure"] == 2 * (core.CHECK_RULES_MAX_UNSURE + 1)
+    assert "batch_focus_suggestions" in out, "同一批多篇都犯的软规则合并成跨篇聚簇"
+    assert "more" in tools.check_rules.__doc__ and "Top 3" in tools.check_rules.__doc__
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1420,7 +1427,7 @@ def test_two_questions_of_one_rule_give_one_flag_per_draft(wired):
                  {"ask": "正文有没有把持续时间写得含糊？", "pass_if": "否", "scope": "body"})
     q1, q2 = [q["qid"] for q in two["questions"]]
     wired.judge = answers(**{q1: {"answer": "否", "p": 0.9, "ambiguous": False},
-                             q2: {"answer": "是", "p": 0.8, "ambiguous": False, "evidence": "第二句讲当时的感受。"}})
+                             q2: {"answer": "是", "p": 0.85, "ambiguous": False, "evidence": "第二句讲当时的感受。"}})
     out = core.check_rules(full_client(memories=[r], compiles=[stored(r, two)], versions=[version(V1)]),
                            PROJ, [V1], user_id=ME)
     (v1,) = out["versions"]

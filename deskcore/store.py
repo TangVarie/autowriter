@@ -3645,6 +3645,22 @@ def projects_written_since(sb, since: str) -> list[dict]:
     return rows
 
 
+def recent_batch_count(sb, project_id: str, *, days: int = 14, now: datetime | None = None) -> int:
+    """近 ``days`` 天这个项目真实产出的成稿批次数(D-232 W3): 排除 TV 补录副本(``params.source == "ingest"``)。
+    只读 batches, 不在写手热路径上(open_project 只在项目还没有 ready 背景卡时才问这一次)。"""
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=max(1, int(days)))).isoformat()
+    count = 0
+    for r in _paged(lambda off, lim: (
+            sb.table("batches").select("id, created_at, params")
+              .eq("project_id", project_id).gte("created_at", since)
+              .order("id").range(off, off + lim - 1))):
+        params = _as_params(r.get("params"))
+        if str(params.get("source") or "") == "ingest":
+            continue
+        count += 1
+    return count
+
+
 def tv_published_note_ids(sb, tv_project_ids: list[str], since: str, until: str) -> list[str]:
     """这几个 TV 项目里 publish_time 落在 [since, until] 的笔记 id(core.desk_gaps 用)。
 

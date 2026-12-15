@@ -134,6 +134,7 @@ def _lesson_exposure_clean(monkeypatch):
     from deskcore import core, store
     monkeypatch.setattr(core, "_lesson_exposure", {})
     monkeypatch.setattr(store, "_snapshot_exposure_state", {"missing_until": 0.0, "warned": False})
+    monkeypatch.setattr(core, "_JUDGE_PROJECT_CTX_MEMO", {})     # D-232 W5: 判定项目上下文 10 分钟缓存, 每条用例从空开始
     yield
 
 
