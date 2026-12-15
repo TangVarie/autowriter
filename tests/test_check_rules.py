@@ -1691,3 +1691,20 @@ def test_check_rules_is_counted_on_the_day_core_fixed_its_group(wired, monkeypat
     d7, d8 = rep["days"]
     assert d7["check_rules"] == {"calls": 0, "must_fix": 0} and d7["group"] == "none"
     assert d8["group"] == "withhold" and d8["check_rules"] == {"calls": 1, "must_fix": 2}
+
+
+def test_high_confidence_soft_answer_survives_dedup_regardless_of_question_order(wired):
+    """Codex P2: 同一软规则多道题都违规, one_per_rule 先合并时不能因为顺序把 p=0.75 留下、把 p=0.99 丢掉。"""
+    r = mem(500, "示例软规则: 多道题都要写出持续时间")
+    two = _multi(r, {"ask": "正文有没有写出持续了多久？", "pass_if": "否", "scope": "body"},
+                 {"ask": "正文有没有写出持续时间？", "pass_if": "否", "scope": "body"})
+    qids = [q["qid"] for q in two["questions"]]
+    for p0, p1 in ((0.75, 0.99), (0.99, 0.75)):
+        wired.judge = answers(**{
+            qids[0]: {"answer": "是", "p": p0, "ambiguous": False, "evidence": "第一句。"},
+            qids[1]: {"answer": "是", "p": p1, "ambiguous": False, "evidence": "第二句。"},
+        })
+        out = core.check_rules(full_client(memories=[r], compiles=[stored(r, two)], versions=[version(V1)]),
+                               PROJ, [V1], user_id=ME)
+        (v1,) = out["versions"]
+        assert [(e["rule_id"], e["p"]) for e in v1["violations"]] == [(r["id"], 0.99)], (p0, p1, v1["violations"])

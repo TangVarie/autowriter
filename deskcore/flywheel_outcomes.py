@@ -259,7 +259,8 @@ def _retention_ratio(row: dict, draft_body=None, published_body=None):
 
     Codex review P2: 句子明细只存前 80 字预览、按字数比也不代表内容保留(等长改写会被误判成未改)。
     这里只用完整原稿 / 发布正文(versions.body 与 truth_vault.notes.raw_content 解析后的正文), 归一化后按
-    SequenceMatcher 的匹配字符数 / 原稿字数算真正留下来的原稿内容; 拿不到完整正文就不算(不拿预览或长度顶替)。"""
+    SequenceMatcher(autojunk=False, 不把高频字当垃圾 — 重复句式不会被误判成零保留) 的匹配字符数 / 原稿字数算真正
+    留下来的原稿内容; 拿不到完整正文就不算(不拿预览或长度顶替)。"""
     if not isinstance(draft_body, str) or not isinstance(published_body, str):
         return None
     a = fp.normalize(tvlink.strip_hashtags(draft_body))
@@ -269,7 +270,7 @@ def _retention_ratio(row: dict, draft_body=None, published_body=None):
     if a == b:
         return 1.0
     try:
-        sm = difflib.SequenceMatcher(None, a, b)
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
         matched = sum(block.size for block in sm.get_matching_blocks())
         return round(max(0.0, min(1.0, matched / float(len(a)))), 4)
     except Exception:                                   # noqa: BLE001 — 算不出来不算, 不猜

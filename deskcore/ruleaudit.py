@@ -476,6 +476,8 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
     # 2.1 max_len: 同一 where(以及同一适用方向)下多条规则
     for i in range(len(active)):
         for j in range(i + 1, len(active)):
+            if not _same_applicability(active[i], active[j]):
+                continue                                # 产品向 / 流量向各管各的稿, 不是同一场冲突
             detail = _max_len_conflict(specs[i], specs[j])
             if detail:
                 add({"type": "max_len_conflict", "rule_ids": [ids[i], ids[j]], "detail": detail,

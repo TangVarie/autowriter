@@ -67,6 +67,8 @@ def test_commit_attaches_inline_rules_check_when_both_finish_in_time(monkeypatch
         return {"project_id": project_id, "status": "checked", "summary": {"not_finished": 0, "must_fix": 0},
                 "versions": [], "rules": {"pool": 1}, "next_step": "规则检查都守住了。", "rules_check_marker": True}
     monkeypatch.setattr(core, "check_rules", fake_check_rules)
+    sent_rows = []
+    monkeypatch.setattr(core.calllog, "submit_row", lambda row: sent_rows.append(row) or True)
     c = _client()
     out = core.commit_drafts(c, PROJ, [{"title": "甲", "body": BODY_A}], user_id=ME)
     rc = out["rules_check"]
@@ -75,12 +77,10 @@ def test_commit_attaches_inline_rules_check_when_both_finish_in_time(monkeypatch
     assert seen["deadline"] is not None
     assert "rules_check" in out["next_step"] and "无需再单独调用 check_rules" in out["next_step"]
     assert "然后调一次 check_rules" not in out["next_step"]
-    # Codex P1: 内联成功后补一条等价 check_rules 工具留痕(meta.rules + 同一场 W-62 归组), 周报/结果统计仍看得到
-    inline_rows = [r for r in c.rows.get("batch_metrics", [])
-                   if isinstance(r.get("meta"), dict) and r["meta"].get("mode") == "tool_call"
-                   and r["meta"].get("tool") == "check_rules"]
-    assert len(inline_rows) == 1
-    meta = inline_rows[0]["meta"]
+    # Codex P1: 内联成功后补一条等价 check_rules 工具留痕(meta.rules + 同一场 W-62 归组), 交给后台写队列不阻塞回包
+    assert len(sent_rows) == 1
+    meta = sent_rows[0]["meta"]
+    assert meta["tool"] == "check_rules" and meta.get("mode") in (None, "tool_call")
     assert meta["rules"]["status"] == "checked" and meta["rules"]["must_fix"] == 0
     assert meta["w62"] == {"g": "give"} and meta["w62_at"] == 1765310400 and meta.get("channel") == "inline"
 
@@ -313,3 +313,11 @@ def test_incomplete_rule_checks_are_not_counted_as_zero_hard_violation_passes():
     })
     out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
     assert out["current"]["rules_zero_must_fix"] == {"checked": 1, "zero_must_fix": 1, "rate": 1.0, "incomplete": 1}
+
+
+def test_retention_repeated_sentence_with_prepended_text_is_not_zero():
+    """Codex P2: autojunk=True 会把 >=200 字里高频重复的字当垃圾; 原稿整段保留只是前面加了开头应保持 100%。"""
+    base = "今天分享我的日常护肤体验坚持温和清洁保湿防晒让皮肤保持舒适状态" * 10
+    row = {"changed": True, "removed_sentences": [], "edited_sentences": []}
+    r = flywheel_outcomes._retention_ratio(row, base, "新增开头" + base)
+    assert r == 1.0, r

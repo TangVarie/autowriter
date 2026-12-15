@@ -8283,9 +8283,11 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                         "outcome": "ok" if rules_check.get("status") != "error" else "error_result",
                         "called_at": int(inline_rules_wall_started) if inline_rules_wall_started else None,
                     })
-                    store.insert_tool_call_metrics(client, **row)
+                    # Codex review P1: 走 calllog 的后台写队列, 不在回包路径上同步等 PostgREST; 队列满/关闭时丢这条留痕
+                    if not calllog.submit_row(row):
+                        logger.warning("commit_drafts: 内联规则检查留痕没进队列(project=%s)", project_id)
                 except Exception as exc:                    # noqa: BLE001 — 留痕失败不碰已成功的存档和规则结果
-                    logger.warning("commit_drafts: 内联规则检查留痕写入失败(%s, project=%s)",
+                    logger.warning("commit_drafts: 内联规则检查留痕失败(%s, project=%s)",
                                    type(exc).__name__, project_id)
         else:
             logger.info("commit_drafts: 内联规则检查这次不挂 rules_check(completed=%s)", bool(completed))

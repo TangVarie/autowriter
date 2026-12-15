@@ -219,3 +219,12 @@ def test_unsafe_regex_is_not_executed_by_audit():
     out = ruleaudit.audit_rules([bad, req])
     assert time.monotonic() - t0 < 1.0, "不安全正则在体检里不能被执行"
     assert out["conflict_counts"].get("required_vs_forbidden", 0) == 0, "被正常检查拒绝的正则不再拿来判冲突"
+
+
+def test_max_len_conflict_skips_different_applicability():
+    flow = _r(80, "流量向正文最多300字", rule_kind="max_len", rule_payload={"max": 300, "where": "body"},
+              applicability="流量向")
+    product = _r(81, "产品向正文至少600字", rule_kind="max_len", rule_payload={"min": 600, "where": "body"},
+                 applicability="产品向")
+    out = ruleaudit.audit_rules([flow, product])
+    assert out["conflict_counts"].get("max_len_conflict", 0) == 0
