@@ -32,12 +32,17 @@
 - **规定页 v4 结果横幅**：成功类（`card_saved` / `muted` / `unmuted` / `undone`）渲染 `class="result ok"`（`--ok` 左边框），未成功 / 告警类渲染 `class="result err"`（`--err` 左边框），中性类（`noop` / `already_undone`）保持 `class="result"`；`<p>` 标签与文案一字不改；对应更新 `tests/test_rules_page_edit.py` 断言与 v3 页面字节快照哈希（D-226 有意改 CSS）。规定页 v2/v3 仍 0 脚本 / 0 `<svg>` / 0 内联样式，CSP 未动。
 - `deskcore/protocol.md`、`tools.py` 与 `protocol_version`（`00ff79b30fcc`）未改动；0 数据库迁移、0 新依赖、0 新增外部付费请求。其余两仓见 DECISIONS D-226（truth-vault/dashboard F1、linkcheck F3）。
 
+## 12-15 `export-audit` 只读分诊增强（D-229 U7，最新）
+
+- `deskcore/feishuexport.py` `export_audit` 每条活跃绑定项目新增 `project_id_short`（pid 前 8 位）、`ingest_target`、只读 `batch_count` / `last_batch_date`（按 <=100 个 project_id 分批只读 `batches` 的 `project_id, created_at`，服务端谓词排除 `params.source = ingest` 的 TV 补录副本，不读 params 内容 / 标题）与未配行 `triage_hint`（`0 批成稿 → 候选归档` / `超 30 天未写 → 核实停投归档` / `近期在写 → 优先核实补绑`；批次查询失败时 `activity_known=false`、`batch_count=null`、提示 `批次活跃度未查到 → 暂缓归档`，不把未查到当 0 批）；新增跨期汇总 `by_code`（同代号跨 phase 合计 + `state` + `phases`）消除 `BJS` 同时落入未配与部分已配的歧义；既有 `missing_export_codes` / `partial_export_codes` / `by_tv` / 脱敏字段保持兼容。`format_export_audit` 增打印 pid 短号 / 批次活跃度 / 分诊建议 / 跨期汇总。
+- 线上执行命令：`railway run -s autowriter python -m deskcore.cli export-audit`（实际服务名 `autowriter`）；`tests/test_export_audit.py` 新增 `test_export_audit_triage_activity_and_by_code` 与 `test_export_audit_batch_lookup_failure_is_unknown_not_zero`；定向 `pytest` 184 passed、1 skipped；协议哈希 `00ff79b30fcc` 与 MCP 工具签名未动；0 迁移、0 新依赖。
+
 ## 12-15 工作流缺口补齐（D-225）
 
 - **规定页本周方向并轨背景卡**：无在用的「评论区：本周方向」团队规则时，若 `DESKCORE_CONTEXT_CARD=1` 且当前项目有 ready 背景卡且卡内 `direction` 非空，规定页顶栏显示「已随项目背景卡同步（见本页下方背景卡方向）」；复用同一次有截止时间的卡片读，不增加慢查询。
 - **个人层评论规则即时提醒**：`record_rule` 最终写入个人层且规则指向评论区时，回包 `warning` 追加提醒（其他写评论的同事看不到；需全员共用请用带团队规则管理权限的钥匙明说『记成团队规则』）。
 - **已配导出项目 `next_step` 轻提示**：飞书应用凭证就绪且项目 `default_params.feishu_export` 已配时，存稿 `next_step` 末尾补一句「定稿后说『导出到飞书』即可自动建行并填撰稿人」；未配导出目标的项目回包逐字不变。
-- **只读 CLI `export-audit`**：`python -m deskcore.cli export-audit` 对比 `tv_project_map` 活跃绑定项目与导出目标并列出 `[已配导出目标]` / `[未配导出目标]` 与未配代号汇总，同时输出 `DESKCORE_KEYS` 16 位短指纹 → name | `team_rule_admin` 与空名 / 疑似占位 / 跨钥匙重名标记（表标识仅前 4 位打码，绝不打印原始 key）。
+- **只读 CLI `export-audit`**：`railway run -s autowriter python -m deskcore.cli export-audit` 对比 `tv_project_map` 活跃绑定项目与导出目标并列出 `[已配导出目标]` / `[未配导出目标]` 与未配代号汇总，同时输出 `DESKCORE_KEYS` 16 位短指纹 → name | `team_rule_admin` 与空名 / 疑似占位 / 跨钥匙重名标记（表标识仅前 4 位打码，绝不打印原始 key）；D-229 起另带 pid 短号、成稿批次活跃度与只读分诊建议。
 - `deskcore/protocol.md`、`deskcore/tools.py` 与 `protocol_version`（`00ff79b30fcc`）未改动。
 
 ## 12-10～12-13 做完的（都已合、已上线）
