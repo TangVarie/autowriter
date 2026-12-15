@@ -42,7 +42,13 @@ def test_embedding_cosine_drives_similarity_and_term_overlap_also_clusters():
     d = _r(13, "丁规则", rule_kind="forbidden_word", rule_payload={"words": ["禁用甲", "禁用乙", "禁用丙", "禁用丁", "别的"]})
     out = ruleaudit.audit_rules([a, b, c, d])
     assert len(out["duplicate_clusters"]) == 2
-    assert len(out["retire_candidates"]) == 2
+    # 自由文本规则原文不同且没有编译约束: 只聚成相似提示, 不推荐归档
+    ab = [x for x in out["duplicate_clusters"] if set(x["members"]) == {a["id"], b["id"]}]
+    assert len(ab) == 1 and ab[0]["retire"] == []
+    assert set(ab[0].get("keep_ids") or [ab[0]["keep"]]) == {a["id"], b["id"]}
+    # 可执行约束(禁词表)完全一致才保留归档建议
+    assert len(out["retire_candidates"]) == 1
+    assert out["retire_candidates"][0] in {c["id"], d["id"]}
 
 
 def test_max_len_conflict_and_required_vs_forbidden():
@@ -344,3 +350,36 @@ def test_public_report_and_cli_strip_stored_rule_text(monkeypatch, capsys):
             assert set(conflict) == {"type", "rule_ids", "description"}
         else:
             assert ruleaudit.CONFLICT_DESCRIPTIONS["required_vs_forbidden"] in out
+
+
+def test_free_text_duplicates_do_not_retire_opposing_compiled_constraints():
+    shared = ("正文写清真实使用体验和产品细节，保持自然口吻，不编造体验，不写绝对化承诺，"
+              "先交代使用场景，再写具体感受和变化，避免空泛形容，不要照搬资料，也不要堆砌卖点，"
+              "段落之间自然衔接，句子长短错落，重点信息说清楚，结尾不要生硬促销，全文保持真实可信，")
+    a = _r(130, shared + "正文必须写出价格", severity="soft")
+    b = _r(131, shared + "正文不要写出价格", severity="hard")
+    compiled = {
+        a["id"]: {"verdict": "questions", "questions": [
+            {"ask": "正文有没有写出价格？", "scope": "body", "pass_if": "是"}]},
+        b["id"]: {"verdict": "questions", "questions": [
+            {"ask": "正文有没有写出价格？", "scope": "body", "pass_if": "否"}]},
+    }
+    out = ruleaudit.audit_rules([a, b], compiled)
+    assert len(out["duplicate_clusters"]) == 1
+    cluster = out["duplicate_clusters"][0]
+    assert out["retire_candidates"] == [], "相似但编译约束相反的 free_text 规则不能推荐归档"
+    assert set(cluster.get("keep_ids") or [cluster["keep"]]) == {a["id"], b["id"]}
+    assert out["conflict_counts"].get("question_reverse", 0) == 1
+
+
+def test_free_text_duplicates_with_identical_compiled_constraints_can_retire():
+    shared = ("正文写清真实使用体验和产品细节，保持自然口吻，不编造体验，不写绝对化承诺，"
+              "先交代使用场景，再写具体感受和变化，避免空泛形容，不要照搬资料，也不要堆砌卖点，"
+              "段落之间自然衔接，句子长短错落，重点信息说清楚，结尾不要生硬促销，全文保持真实可信，")
+    a = _r(140, shared + "正文必须写出价格", severity="soft")
+    b = _r(141, shared + "正文需要写明价格", severity="hard")
+    same = {"verdict": "questions", "questions": [
+        {"ask": "正文有没有写出价格？", "scope": "body", "pass_if": "是"}]}
+    out = ruleaudit.audit_rules([a, b], {a["id"]: same, b["id"]: same})
+    assert len(out["duplicate_clusters"]) == 1
+    assert out["retire_candidates"] == [a["id"]]

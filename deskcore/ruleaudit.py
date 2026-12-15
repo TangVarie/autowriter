@@ -309,6 +309,43 @@ def _spec_covered_by(retire_spec: dict | None, keep_spec: dict | None) -> bool:
     return False
 
 
+def _free_text_key(rule: dict) -> str:
+    """自由文本规则比较键: 忽略空白与标点, 保留字词顺序。"""
+    return re.sub(r"[\W_]+", "", str(rule.get("content") or "").casefold())
+
+
+def _compiled_constraint_signature(rule: dict, compiled: dict | None):
+    """编译约束的规范签名(只取题目问法/范围/正反与代码检查); 没有可执行约束回 None。"""
+    res = _compiled_result(rule, compiled)
+    if not isinstance(res, dict):
+        return None
+    parts: list[tuple] = []
+    for q in sorted(_compiled_questions(res), key=lambda x: (x["scope"], _text(x["ask"]), x["pass_if"])):
+        parts.append(("q", q["scope"], _text(q["ask"]), q["pass_if"]))
+    code = res.get("code")
+    if isinstance(code, dict) and code:
+        try:
+            parts.append(("code", json.dumps(code, ensure_ascii=False, sort_keys=True)))
+        except (TypeError, ValueError):
+            return None
+    if not parts:
+        return None
+    return tuple(parts)
+
+
+def _free_text_covered_by(retire_rule: dict, keep_rule: dict, compiled: dict | None) -> bool:
+    """Codex review P2: 自由文本规则原文不同时, 必须编译约束完全一致才允许建议归档。
+
+    两段相似的长规则可能结尾一正一反(如「必须写价格」/「不要写价格」), 只按文本相似度推荐归档会撤掉一条
+    独立约束; 没有编译结果时不同原文一律只保留相似聚类提示, 不给归档候选。"""
+    ra, rb = _free_text_key(retire_rule), _free_text_key(keep_rule)
+    if ra and ra == rb:
+        return True
+    sig_a = _compiled_constraint_signature(retire_rule, compiled)
+    sig_b = _compiled_constraint_signature(keep_rule, compiled)
+    return sig_a is not None and sig_a == sig_b
+
+
 def _visibility_covers(retire_rule: dict, keep_rule: dict) -> bool:
     """Codex review P2: 建议归档前保留规则的可见范围必须覆盖被归档规则 —— 个人规则只对本人可见, 不能替代
     全员可见的团队规则; 全局规则也不能被只在一个项目里生效的项目规则替代。"""
@@ -531,7 +568,11 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
         # Codex review P2: 一条规则只有在其全部约束都被某条保留规则覆盖时才能建议归档(硬约束较小的禁词表
         # 不能替代软规则更大的禁词表); 覆盖不了的并列保留, 谁都不建议归档。
         def _covers(i: int, k: int) -> bool:
-            return _visibility_covers(active[i], active[k]) and _spec_covered_by(specs[i], specs[k])
+            if not _visibility_covers(active[i], active[k]):
+                return False
+            if specs[i] is None and specs[k] is None:
+                return _free_text_covered_by(active[i], active[k], compiled)
+            return _spec_covered_by(specs[i], specs[k])
         keep_list: list[int] = []
         for i in ordered:
             if not any(_covers(i, k) for k in keep_list):
