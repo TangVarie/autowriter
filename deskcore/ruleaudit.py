@@ -185,6 +185,18 @@ def _ts_key(rule: dict) -> float:
         return 0.0
 
 
+def _directions(rule: dict):
+    tag = _text(rule.get("applicability"))
+    return {t for t in ("产品向", "流量向") if t in tag}
+
+
+def _applicability_overlap(rule_a: dict, rule_b: dict) -> bool:
+    """两条规则有没有可能同时管同一篇稿: 空/不带方向词=通用, 和谁都重叠; 否则方向词要有交集
+    (Codex review P2: 产品向必含与流量向禁用不是同一场冲突)。"""
+    da, db = _directions(rule_a), _directions(rule_b)
+    return True if (not da or not db) else bool(da & db)
+
+
 def _same_applicability(rule_a: dict, rule_b: dict) -> bool:
     """两条规则适用方向一致(空 / 空 视为一致)才谈得上重复归档。"""
     return (_text(rule_a.get("applicability")) == _text(rule_b.get("applicability")))
@@ -481,7 +493,7 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
     # 2.1 max_len: 同一 where(以及同一适用方向)下多条规则
     for i in range(len(active)):
         for j in range(i + 1, len(active)):
-            if not _same_applicability(active[i], active[j]):
+            if not _applicability_overlap(active[i], active[j]):
                 continue                                # 产品向 / 流量向各管各的稿, 不是同一场冲突
             detail = _max_len_conflict(specs[i], specs[j])
             if detail:
@@ -498,6 +510,8 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
             sj = specs[j]
             if not sj or sj.get("kind") not in ("forbidden_word", "forbidden_regex"):
                 continue
+            if not _applicability_overlap(active[i], active[j]):
+                continue                                # 必含只管产品向、禁用只管流量向: 不冲突
             if not (_spec_where(si) & _spec_where(sj)):
                 continue                                # 必含在标题、只在正文禁: 两规并不打架(Codex review P2)
             hits = _phrase_hits_forbidden(terms, sj)
@@ -517,6 +531,8 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
         for y in range(x + 1, len(qs)):
             ib, qb = qs[y]
             if ia == ib:
+                continue
+            if not _applicability_overlap(active[ia], active[ib]):
                 continue
             if qa["scope"] != qb["scope"] or qa["pass_if"] == qb["pass_if"]:
                 continue
@@ -538,7 +554,7 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
                 continue
             sh, sl = specs[i], specs[j]
             hits: list[str] = []
-            if sh and sl:
+            if sh and sl and _applicability_overlap(hi, lj):
                 if (sh.get("kind") == "required_phrase" and sl.get("kind") in ("forbidden_word", "forbidden_regex")
                         and (_spec_where(sh) & _spec_where(sl))):
                     hits += _phrase_hits_forbidden([str(x) for x in sh.get("any") or []], sl)

@@ -250,3 +250,13 @@ def test_required_phrase_disjunction_keeper_must_be_stricter():
                        rule_payload={"any": ["品牌甲", "品牌乙"], "where": ["body"]})
     out = ruleaudit.audit_rules([strong, weaker_keeper])
     assert out["retire_candidates"] == [], "「甲或乙」比「必须甲」弱, 不能替代归档"
+
+
+def test_phrase_conflict_skips_non_overlapping_applicability():
+    req = _r(97, "产品向正文必须写品牌甲", rule_kind="required_phrase",
+             rule_payload={"any": ["品牌甲"], "where": ["body"]}, applicability="产品向")
+    forb = _r(98, "流量向正文不许写品牌甲", rule_kind="forbidden_word",
+              rule_payload={"words": ["品牌甲"], "where": ["body"]}, applicability="流量向")
+    assert ruleaudit.audit_rules([req, forb])["conflict_counts"].get("required_vs_forbidden", 0) == 0
+    general = {**forb, "id": "00000000-0000-4000-8000-000000000099", "applicability": ""}
+    assert ruleaudit.audit_rules([req, general])["conflict_counts"].get("required_vs_forbidden", 0) == 1
