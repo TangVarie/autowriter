@@ -34,8 +34,8 @@
 
 ## 12-15 `export-audit` 只读分诊增强（D-229 U7，最新）
 
-- `deskcore/feishuexport.py` `export_audit` 每条活跃绑定项目新增 `project_id_short`（pid 前 8 位）、`ingest_target`、只读 `batch_count` / `last_batch_date`（按 <=100 个 project_id 分批只读 `batches` 的 `project_id, created_at`，不读 params/标题）与未配行 `triage_hint`（`0 批成稿 → 候选归档` / `超 30 天未写 → 核实停投归档` / `近期在写 → 优先核实补绑`）；新增跨期汇总 `by_code`（同代号跨 phase 合计 + `state` + `phases`）消除 `BJS` 同时落入未配与部分已配的歧义；既有 `missing_export_codes` / `partial_export_codes` / `by_tv` / 脱敏字段保持兼容。`format_export_audit` 增打印 pid 短号 / 批次活跃度 / 分诊建议 / 跨期汇总。
-- 线上执行命令：`railway run -s autowriter python -m deskcore.cli export-audit`（实际服务名 `autowriter`）；`tests/test_export_audit.py` 新增 `test_export_audit_triage_activity_and_by_code`；定向 `pytest` 183 passed、1 skipped；协议哈希 `00ff79b30fcc` 与 MCP 工具签名未动；0 迁移、0 新依赖。
+- `deskcore/feishuexport.py` `export_audit` 每条活跃绑定项目新增 `project_id_short`（pid 前 8 位）、`ingest_target`、只读 `batch_count` / `last_batch_date`（按 <=100 个 project_id 分批只读 `batches` 的 `project_id, created_at`，服务端谓词排除 `params.source = ingest` 的 TV 补录副本，不读 params 内容 / 标题）与未配行 `triage_hint`（`0 批成稿 → 候选归档` / `超 30 天未写 → 核实停投归档` / `近期在写 → 优先核实补绑`；批次查询失败时 `activity_known=false`、`batch_count=null`、提示 `批次活跃度未查到 → 暂缓归档`，不把未查到当 0 批）；新增跨期汇总 `by_code`（同代号跨 phase 合计 + `state` + `phases`）消除 `BJS` 同时落入未配与部分已配的歧义；既有 `missing_export_codes` / `partial_export_codes` / `by_tv` / 脱敏字段保持兼容。`format_export_audit` 增打印 pid 短号 / 批次活跃度 / 分诊建议 / 跨期汇总。
+- 线上执行命令：`railway run -s autowriter python -m deskcore.cli export-audit`（实际服务名 `autowriter`）；`tests/test_export_audit.py` 新增 `test_export_audit_triage_activity_and_by_code` 与 `test_export_audit_batch_lookup_failure_is_unknown_not_zero`；定向 `pytest` 184 passed、1 skipped；协议哈希 `00ff79b30fcc` 与 MCP 工具签名未动；0 迁移、0 新依赖。
 
 ## 12-15 工作流缺口补齐（D-225）
 

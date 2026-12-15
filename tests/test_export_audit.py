@@ -150,6 +150,33 @@ def test_export_audit_triage_activity_and_by_code():
     assert all(c["op"] == "select" for c in client.calls), "只读：不得有任何写调用"
 
 
+def test_export_audit_batch_lookup_failure_is_unknown_not_zero():
+    """Codex D-229 P2：批次查询失败不得把项目误报成「0 批 → 候选归档」。"""
+    from datetime import date
+
+    class _BoomBatches(FakeClient):
+        def table(self, name):
+            if name == "batches":
+                raise RuntimeError("batches unavailable")
+            return super().table(name)
+
+    client = _BoomBatches(rows={
+        "tv_project_map": [
+            {"tv_project_id": "LUMI_phase1", "project_id": "p-lumi-000003", "ingest_target": True, "note": ""},
+        ],
+        "projects": [
+            {"id": "p-lumi-000003", "name": "项目丙", "brand": "牌丙", "default_params": "{}"},
+        ],
+    })
+    out = feishuexport.export_audit(client, env=_env({}), today=date(2026, 12, 15))
+    row = out["projects"][0]
+    assert row["batch_count"] is None and row["activity_known"] is False
+    assert "暂缓归档" in row["triage_hint"] and "候选归档" not in row["triage_hint"]
+    text = feishuexport.format_export_audit(out)
+    assert "批次=未查到" in text and "候选归档" not in text
+    assert all(c["op"] == "select" for c in client.calls)
+
+
 def test_export_audit_cli_command_prints_and_returns_zero(monkeypatch, capsys):
     client = _client()
     monkeypatch.setenv("DESKCORE_KEYS", json.dumps({
