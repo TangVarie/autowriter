@@ -267,8 +267,15 @@ def _visibility_covers(retire_rule: dict, keep_rule: dict) -> bool:
     if _layer(retire_rule) == "personal" and _layer(keep_rule) == "personal" \
             and _text(retire_rule.get("user_id")) != _text(keep_rule.get("user_id")):
         return False
-    if _text(retire_rule.get("scope")) == "global" and _text(keep_rule.get("scope")) != "global":
+    rscope, kscope = _text(retire_rule.get("scope")), _text(keep_rule.get("scope"))
+    if rscope == "global" and kscope != "global":
         return False
+    if rscope == "global" and _layer(retire_rule) == "team" \
+            and _text(retire_rule.get("user_id")) != _text(keep_rule.get("user_id")):
+        return False                                         # 团队全局规则属于哪个团队, 别的团队的全局规则替代不了
+    if rscope == "project" and kscope == "project" \
+            and _text(retire_rule.get("project_id")) != _text(keep_rule.get("project_id")):
+        return False                                         # 别的项目的项目规则替代不了本项目的
     return True
 
 
@@ -379,7 +386,9 @@ def _phrase_hits_forbidden(terms: list[str], spec: dict | None) -> list[str]:
         for term in terms:
             t = str(term).casefold()
             for w in words:
-                if w.casefold() and w.casefold() in t:
+                # Codex review P2: 和 rulecheck 执行期同一个词边界口径(validator.contains_term):
+                # 必含 made / 禁用 ad 不算冲突(英文数字词按词边界认, 不拿裸子串判)
+                if str(w).strip() and validator.contains_term(str(term), str(w)):
                     hits.append(f"「{term}」含禁用词「{w}」")
                     break
     elif kind == "forbidden_regex":
