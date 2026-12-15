@@ -180,7 +180,7 @@ def _raise(message: str, code: str | None = None):
 ])
 def test_a_failed_card_read_is_none_and_the_log_has_no_detail(monkeypatch, caplog, message, code, why):
     monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")                  # 开关开着才写有 / 没有 / 这次没读到(WD-4)
-    monkeypatch.setattr(store, "context_ready_exists", _raise(message, code))
+    monkeypatch.setattr(store, "context_row", _raise(message, code))
     db = _db([_rule(1, "2026-09-06T17:30:00+00:00")])
     with caplog.at_level(logging.WARNING):
         page = core.rules_page_data(db, PROJ, EXP)

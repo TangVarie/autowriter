@@ -20,6 +20,8 @@
                                                     ← 项目的交付版式模板(score_drafts 按它拼交付稿)
   python -m deskcore.cli export-target --project <uuid> (--show | --set <飞书表链接> --content-column <列名> | --clear)
                                                     ← 项目导出到哪张飞书表(export_to_feishu 用; --show 时表标识打码)
+  python -m deskcore.cli export-audit                 ← 只读巡检(0 元): 未配飞书导出目标的活跃项目 + 钥匙短指纹/撰稿人名字
+                                                      (表标识只打前 4 位; 绝不打印原始 key)
   python -m deskcore.cli project-archive --project <uuid> [--unarchive]
                                                     ← 把不用的项目标成归档(list_projects 默认不列,
                                                       跨项目检查不拿它比; open_project 照开)
@@ -1555,6 +1557,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--content-column", default=None, help="配 --set: 正文写进表里的哪一列(列名, 逐字相同)")
     p.add_argument("--probe-feishu", action="store_true",
                    help="配 --audit: 在已授权前提下只读查询飞书列与视图(绝不建列、改视图或写行)")
+    sub.add_parser("export-audit",
+                   help="只读巡检: 未配飞书导出目标的活跃项目 + DESKCORE_KEYS 短指纹/撰稿人名字(0 元)")
 
     # 归档(2026-10-30 发布收尾): 标记存在 projects.default_params.archived, 不加迁移; 什么都不自动写它, 只有这个命令。
     # 归档的项目 list_projects 默认不列、跨项目检查不拿它比; open_project 照开, 只多一句让模型跟用户确认是不是这个项目。
@@ -1694,6 +1698,9 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.cmd == "export-target":
         from . import feishuexport
         return feishuexport.cli(sb, args)
+    if args.cmd == "export-audit":
+        from . import feishuexport
+        return feishuexport.export_audit_cli(sb)
     if args.cmd == "compile-rules":
         return _compile_rules(core, sb, args)
     if args.cmd == "angle-prior":

@@ -1303,3 +1303,175 @@ def _record_pending(client, pid: str, todo: list[dict], t8: str, at: str) -> boo
         logger.error("export_to_feishu: 不确定建进去没有的这一次没记上, 之后换一组有重叠的再导拦不住 (project=%s batches=%d): %s",
                      pid[:8], len(batch_ids), _exc_label(exc))
         return False
+
+
+# ══════════════════════════════════════════════════════════════════════
+# export-audit：只读巡检未配导出项目 + 钥匙撰稿人名字（2026-12-15 加，0 元 / 0 写）
+# ══════════════════════════════════════════════════════════════════════
+
+def _mask4(value) -> str:
+    text = str(value or "")
+    return (text[:4] + "***") if len(text) > 4 else "***"
+
+
+def _short_code(tv_project_id: str) -> str:
+    text = str(tv_project_id or "").strip()
+    return re.split(r"[_\-\s]+", text, maxsplit=1)[0].upper() if text else ""
+
+
+_PLACEHOLDER_NAME_MARKS = ("<", ">", "＜", "＞", "xxx", "示例", "your", "默认", "占位", "…", "...")
+
+
+def _name_flags(name: str) -> list[str]:
+    cleaned = " ".join(str(name or "").split())
+    if not cleaned:
+        return ["名字为空"]
+    low = cleaned.casefold()
+    if low in ("default", "dev") or any(mark in low for mark in _PLACEHOLDER_NAME_MARKS):
+        return ["疑似默认占位符"]
+    return []
+
+
+def _audit_keys(env=None) -> dict:
+    """只读核对 DESKCORE_KEYS：只回短指纹 → name | team_rule_admin，绝不回原始 key / 原始环境变量。"""
+    from . import identity
+    env = os.environ if env is None else env
+    raw = (env.get("DESKCORE_KEYS") or "").strip()
+    errors: list[str] = []
+    if not raw:
+        if (env.get("DESKCORE_API_KEY") or "").strip():
+            single = env.get("DESKCORE_API_KEY")
+            fp = identity.key_fingerprint(single)
+            return {"configured": True, "mode": "single", "keys": [{
+                "fingerprint": fp, "name": "default", "team_rule_admin": True,
+                "flags": ["疑似默认占位符"]}], "duplicate_names": {}, "errors": []}
+        return {"configured": False, "mode": "none", "keys": [], "duplicate_names": {},
+                "errors": ["DESKCORE_KEYS 未设置"]}
+    try:
+        parsed = json.loads(raw)
+    except Exception as exc:                            # noqa: BLE001
+        return {"configured": True, "mode": "invalid", "keys": [], "duplicate_names": {},
+                "errors": [f"DESKCORE_KEYS JSON 解析失败（{type(exc).__name__}）"]}
+    if not isinstance(parsed, dict):
+        return {"configured": True, "mode": "invalid", "keys": [], "duplicate_names": {},
+                "errors": ["DESKCORE_KEYS 不是 JSON 对象"]}
+    entries = []
+    for key, entry in parsed.items():
+        if not isinstance(entry, dict):
+            errors.append("DESKCORE_KEYS 有一条的值不是对象（已跳过）")
+            continue
+        entries.append((key, entry))
+    names = [" ".join(str((entry or {}).get("name") or "").split()) for _k, entry in entries]
+    name_counts: dict[str, int] = {}
+    for name in names:
+        if name:
+            name_counts[name] = name_counts.get(name, 0) + 1
+    keys = []
+    for (key, entry), name in zip(entries, names):
+        user_id = str(entry.get("user_id") or "").strip()
+        team_id = str(entry.get("team_id") or user_id).strip()
+        if "team_rule_admin" in entry and entry.get("team_rule_admin") is not None:
+            admin = bool(entry.get("team_rule_admin"))
+        else:
+            admin = bool(user_id) and team_id == user_id
+        flags = _name_flags(name)
+        if name and name_counts.get(name, 0) > 1:
+            flags.append("跨钥匙重名")
+        keys.append({"fingerprint": identity.key_fingerprint(key), "name": name,
+                     "team_rule_admin": admin, "flags": flags})
+    duplicates = {n: c for n, c in name_counts.items() if c > 1}
+    return {"configured": True, "mode": "keys", "keys": keys, "duplicate_names": duplicates,
+            "errors": errors}
+
+
+def export_audit(client, *, env=None) -> dict:
+    """只读巡检（0 写 / 0 额外付费请求）：
+    ① tv_project_map 中所有活跃绑定项目 vs projects.default_params.feishu_export，按项目代号列出已配 / 未配；
+    ② 当前 DESKCORE_KEYS 的短指纹 → name | team_rule_admin，标出空名 / 疑似占位 / 跨钥匙重名。
+    表标识只回前 4 位打码；原始 key 字符串绝不出现在返回值里。"""
+    env = os.environ if env is None else env
+    rows = store.tv_project_map(client)
+    rows = [r for r in rows if str(r.get("project_id") or "").strip()]
+    pids = sorted({str(r["project_id"]) for r in rows})
+    by_id = {str(p.get("id")): p for p in store.projects_by_ids(client, pids)}
+    projects = []
+    missing_codes: list[str] = []
+    skipped_archived = 0
+    for r in sorted(rows, key=lambda x: (str(x.get("tv_project_id") or ""), str(x.get("project_id") or ""))):
+        pid = str(r["project_id"])
+        proj = by_id.get(pid)
+        if proj is None:
+            continue
+        if core.project_archived(proj):
+            skipped_archived += 1
+            continue
+        tv_id = str(r.get("tv_project_id") or "")
+        code = _short_code(tv_id)
+        try:
+            target = target_of(proj)
+            broken = False
+        except (TargetError, delivery.TemplateError):
+            target, broken = None, True
+        configured = target is not None
+        if not configured and code and code not in missing_codes:
+            missing_codes.append(code)
+        item = {"tv_project_id": tv_id, "project_code": code, "project_id": pid,
+                "project_name": str(proj.get("name") or ""), "export_configured": configured,
+                "config_broken": broken, "target_code": _target8(target) if target else None,
+                "app_token_masked": _mask4(target["app_token"]) if target else None,
+                "table_id_masked": _mask4(target["table_id"]) if target else None,
+                "content_column": target["content_column"] if target else None}
+        projects.append(item)
+    keys = _audit_keys(env)
+    return {"projects": projects, "missing_export_codes": sorted(missing_codes),
+            "skipped_archived": skipped_archived, "keys": keys}
+
+
+def format_export_audit(result: dict) -> str:
+    projects = result.get("projects") or []
+    lines = ["== 活跃绑定项目导出目标核查（只读，0 元）=="]
+    if not projects:
+        lines.append("（tv_project_map 里没有活跃绑定项目）")
+    for p in projects:
+        status = "[已配导出目标]" if p["export_configured"] else "[未配导出目标]"
+        tail = ""
+        if p["export_configured"]:
+            tail = (f" 目标代号={p['target_code']} app_token={p['app_token_masked']} "
+                    f"table_id={p['table_id_masked']} 正文列={p['content_column']}")
+        elif p.get("config_broken"):
+            tail = " （配置解析失败）"
+        lines.append(f"- {p['tv_project_id']}（代号 {p['project_code'] or '-'}） {status}{tail}")
+    missing = result.get("missing_export_codes") or []
+    lines.append("")
+    if missing:
+        lines.append(f"尚未登记飞书导出目标的活跃项目代号清单（{len(missing)} 个）：{'、'.join(missing)}")
+    else:
+        lines.append("尚未登记飞书导出目标的活跃项目代号清单（0 个）：（无）")
+    keys = result.get("keys") or {}
+    lines.append("")
+    lines.append("== 钥匙核对（DESKCORE_KEYS；仅短指纹，不打印原始 key） ==")
+    key_rows = keys.get("keys") or []
+    if not keys.get("configured"):
+        lines.append("DESKCORE_KEYS 未设置。")
+    for k in key_rows:
+        fp = k.get("fingerprint") or "（无指纹）"
+        name = k.get("name") or "（空）"
+        flag_text = (" | ⚠ " + "、".join(k["flags"])) if k.get("flags") else " | 正常"
+        lines.append(f"- {fp} → {name} | team_rule_admin={bool(k.get('team_rule_admin'))}{flag_text}")
+    for err in keys.get("errors") or []:
+        lines.append(f"⚠ {err}")
+    duplicates = keys.get("duplicate_names") or {}
+    if duplicates:
+        lines.append("⚠ 跨钥匙重名：" + "、".join(f"{n}（{c} 把）" for n, c in sorted(duplicates.items())))
+    return "\n".join(lines)
+
+
+def export_audit_cli(client, *, env=None) -> int:
+    """``python -m deskcore.cli export-audit``：只读巡检，把脱敏结果打到终端。"""
+    try:
+        result = export_audit(client, env=env)
+    except Exception as exc:                            # noqa: BLE001 — 不带表里的字 / 原始报错正文
+        print(f"export-audit 失败：{type(exc).__name__}")
+        return 1
+    print(format_export_audit(result))
+    return 0

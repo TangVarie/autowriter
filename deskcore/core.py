@@ -7203,6 +7203,20 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
     return meta
 
 
+FEISHU_EXPORT_NEXT_STEP_HINT = ("（本项目已配好飞书排期表导出：定稿后说「导出到飞书」即可自动建行并填撰稿人）")
+
+
+def _feishu_export_hint(project: dict) -> str:
+    """已配飞书导出目标且线上飞书凭证就绪时，给 next_step 末尾补一句轻量提示；未配 / 读不了一律空串。"""
+    try:
+        from . import feishuexport
+        if feishuexport.credentials() is None:
+            return ""
+        return FEISHU_EXPORT_NEXT_STEP_HINT if feishuexport.target_of(project) is not None else ""
+    except Exception:                                   # noqa: BLE001 — 只是提示，绝不冒泡
+        return ""
+
+
 def commit_drafts(client, project_id: str, drafts: list[dict],
                   *, user_id: str | None = None, team_id: str | None = None,
                   flywheel_arm: str | None = None, tactic: str = "",
@@ -7974,6 +7988,9 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     if out.get("next_step"):
         out["next_step"] = _with_score_report(out["next_step"], out["judge"],
                                               revised={r["index"] for r in out.get("replaced") or []})
+        hint = _feishu_export_hint(project)
+        if hint:
+            out["next_step"] = out["next_step"] + hint
     judge_ms = _ms_since(judge_started)
 
     # 「commit_drafts 现在约 1~2 秒」在仓库里没有依据(设计审查 §5)—— 先量, 攒样本再定
@@ -10131,6 +10148,10 @@ def _rule_said(row) -> str | None:
     return None
 
 
+PERSONAL_COMMENT_RULE_NOTE = ("注意：这条评论规则记在了你的个人层，其他写评论的同事看不到；若需同项目全员共用，"
+                              "请用带团队规则管理权限的钥匙明说『记成团队规则』。")
+
+
 def record_rule(client, project_id: str, content: str, *, severity: str = "soft",
                 scope: str = "project", layer: str = "personal",
                 user_id: str | None = None,
@@ -10309,6 +10330,10 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     out["given_when_writing_comments"] = _is_comment_rule(stored_row) and not muted
     if muted:
         out["muted_note"] = RULE_MUTED_NOTE
+    if stored_layer == "personal" and (
+            _is_comment_rule(stored_row) or _comment_only_text(content)
+            or content.lstrip().startswith("评论区")):
+        out["warning"] = ((str(out.get("warning") or "") + " " + PERSONAL_COMMENT_RULE_NOTE).strip())
 
     # 新记的(或改了原文 / 方向的)规则在后台编译(D-121), 不等冷却; 这个调用不等它。
     _kick_rule_compile(client, project_id, reason="record_rule", bypass_cooldown=True,
@@ -11051,6 +11076,7 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
 #   · 别的出错(本不该有): 整项是 ``{"error": True}``, 页面那一行写「这次没读到」, 别的照出。
 RULES_PAGE_FRESH_BUDGET_SEC = 1.0
 RULES_PAGE_WEEKLY_DIRECTION = "见团队规则里「评论区：本周方向」那条"
+RULES_PAGE_WEEKLY_CARD_DIRECTION = "已随项目背景卡同步（见本页下方背景卡方向）"
 RULES_PAGE_WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
 _RULES_PAGE_FRESH_STATES = ("生效中", "方向不符")
 
@@ -11075,14 +11101,16 @@ def _rules_page_last_added(entries: list[dict]):
     return max(days) if days else None
 
 
-def _rules_page_card(client, pid: str, *, deadline: float) -> bool | None:
-    """这个项目有没有一版整理好的背景卡(store.context_ready_exists)。不抛, 不等过 ``deadline``(time.monotonic 的时刻):
-    读在一个工作线程里跑(同 _rules_page_recent), 到点没回来的放下不等; 截止已经过了就不发。读挂了、表没建、没回来都是 None。"""
+def _rules_page_card(client, pid: str, *, deadline: float) -> dict | None:
+    """这个项目有没有一版整理好的背景卡、卡内 direction 是否非空（``{"ready": bool, "direction": bool}``）。
+    一次只读取最新 ready 行（``store.context_row``：含 card / direction，不碰材料原文），不抛、不等过
+    ``deadline``（time.monotonic 的时刻）：读在一个工作线程里跑（同 _rules_page_recent），到点没回来的放下不等；
+    截止已经过了就不发。读挂了、表没建、没回来都是 None。"""
     fut = None
     if time.monotonic() < deadline:
         ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-card")
         try:
-            fut = ex.submit(contextvars.copy_context().run, store.context_ready_exists, client, pid)
+            fut = ex.submit(contextvars.copy_context().run, store.context_row, client, pid)
             cf.wait([fut], timeout=max(0.0, deadline - time.monotonic()))
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
@@ -11090,11 +11118,23 @@ def _rules_page_card(client, pid: str, *, deadline: float) -> bool | None:
         logger.warning("rules_page_data: 背景卡那一读到点没读完, 写「这次没读到」(project=%s)", pid[:8])
         return None
     try:
-        return bool(fut.result())
+        row = fut.result()
     except Exception as exc:  # noqa: BLE001 — 页面照出, 这一样写「这次没读到」
         why = "表还没建" if store.context_table_missing(exc) else "读失败"
         logger.warning("rules_page_data: 背景卡%s(%s, project=%s)", why, _edit_exc_label(exc), pid[:8])
         return None
+    if not isinstance(row, dict):
+        return {"ready": False, "direction": False}
+    card = row.get("card")
+    if isinstance(card, str):
+        try:
+            card = json.loads(card)
+        except (TypeError, ValueError):
+            card = None
+    direction = str(card.get("direction") or "").strip() if isinstance(card, dict) else ""
+    if not direction:
+        direction = str(row.get("direction") or "").strip()
+    return {"ready": True, "direction": bool(direction)}
 
 
 def _rules_page_freshness(client, project: dict, entries: list[dict], *, deadline: float) -> dict:
@@ -11107,10 +11147,13 @@ def _rules_page_freshness(client, project: dict, entries: list[dict], *, deadlin
                "days_since": max(0, (today - last).days) if last else None}
         if "calibration_notes" in project:
             out["has_shared_baseline"] = bool(str(project.get("calibration_notes") or "").strip())
-        out["has_background_card"] = _rules_page_card(client, pid, deadline=deadline)
+        card = _rules_page_card(client, pid, deadline=deadline)
+        out["has_background_card"] = card["ready"] if card is not None else None
         out["card_in_brief"] = context_card_on()
         if _rules_page_weekly_rule(entries):
             out["weekly_direction"] = RULES_PAGE_WEEKLY_DIRECTION
+        elif context_card_on() and card is not None and card.get("ready") and card.get("direction"):
+            out["weekly_direction"] = RULES_PAGE_WEEKLY_CARD_DIRECTION
         return out
     except Exception as exc:  # noqa: BLE001 — 页面照出, 那一行写「这次没读到」
         logger.warning("rules_page_data: 「多久没更新」那一行没读到(%s, project=%s)", _edit_exc_label(exc), pid[:8])
