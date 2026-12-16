@@ -9,7 +9,15 @@
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
 - **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
-## 12-15 D-232 首屏提速、规则降噪与飞轮闭环（最新）
+## 12-16 D-233 规定页治理摘要与个人卡主题变量（最新）
+
+- **只改规定页**：`deskcore/viewpage.py` 的 `_governance_block` 折叠摘要改为全量计数「规则池治理建议（重复 N 组 · 可归档 M 条 · 疑似冲突 K 处）」；`M` 按 `retire_candidates` 去重 ID 数，`N/K` 按全量组数 / 处数，明细仍各列前 12 项并明确「另有 X 组 / X 处没有列出来」。三项全零且核验成功才显示「生效 N 条 · 暂无明显重复或冲突」；只有聚类没有候选时仍报聚类。
+- **核验失败不补零**：达到 30 条门槛但治理数据缺失、形状不对或带 error / failed / unavailable / `ok=false` 时，摘要显示「暂无法核验」并提示刷新，不写任何 0；低于门槛仍整块不生成。`core.rules_page_data` 在 `ruleaudit.audit_rules` 抛异常时当前仍不写 `governance` 键，本轮按交接边界只改 `viewpage.py`，真实异常到页面的失败标记留作后续 core 侧决定。
+- **样式与边界**：`.gov code` 改为 `1×6px` 内距、4px 圆角、`var(--head-bg)`；个人卡 details 下边线改 `var(--line)`，textarea 改 `var(--btn-line)` / `var(--btn)` / `var(--text)`。保留 16/28 正文、硬约束 / 软规则层次、个人 / 团队可见范围、`_gov_id` 脱敏与 HTML 转义、原生 `<details class="gov">` 纯服务端渲染；0 新脚本、0 内联样式、0 归档入口、0 写操作。
+- **测试**：`tests/test_d233_rules.py` 27 项覆盖 29/30 条门槛、全量摘要、全零、仅重复 / 仅冲突、超过 12 组、13 种缺失 / 失败、特殊字符转义、个人 / 团队可见范围、无脚本 / 无内联样式 / 无写操作和深浅色变量；改前在基线 `63f5c86` 为 21 failed / 6 passed，改后 27 passed。与 `test_ruleaudit` / 规定页相关定向共 289 passed；2 项 `test_rules_page_edit` 日志断言及全量其余环境失败均在未改基线复现（本机 `httpx2` logger、Python 3.14 计时 / 多进程 / 非 git 工作树），以 CI 为准。
+- `deskcore/protocol.md`、MCP 工具签名与 `protocol_version`（`00ff79b30fcc`）未改；0 数据库迁移、0 新依赖、0 新增外部付费请求。
+
+## 12-15 D-232 首屏提速、规则降噪与飞轮闭环
 
 - **W1 `open_project` 提速**：`config.py` `OPEN_PROJECT_BORROW_SEC` 默认 15→1.5（范围 0.5–20），`OPEN_PROJECT_RESPONSE_BUDGET_SEC` 默认 5.0（范围 3–20），`OPEN_PROJECT_TAIL_RESERVE_SEC` 2.5→0.5；`build_writing_brief` 过权限闸 T=0 后台起选卡，本地 4 路只读查库并行（合规规则/正反例/角度债与近期标题/改动摘要），曝光记录 `rules` 由 `_patch_exposure_rules` 后补；`tools.open_project` 不再串行查第二次 `edit_digest`。选卡不取消，动笔前 `borrow_lessons`（18 秒上限保持）兜底。
 - **W2 规则池治理与 `check_rules` 三级降噪**：新增零模型费用只读模块 `deskcore/ruleaudit.py` 与 CLI `rule-audit [--project <uuid>|--all] [--json]`（重复聚类 ≥0.88/词表重合 ≥80%、`max_len`/禁必词/是非题反向/硬软层遮蔽四类冲突、可归档 `memory_id`）；`check_rules` 硬约束全列，软建议按 `(代码命中, 团队层, 把握 p, 近 30 天, 使用次数)` 排序每篇 Top 3（代码命中或 p≥0.82），其余折叠入 `summary.folded_low_priority`，跨篇 ≥2 篇共犯聚簇为 `batch_focus_suggestions`（≤5 条）并在 `next_step` 要求合并汇报；规定页对 ≥30 条规则的项目顶部显示折叠治理建议。
@@ -27,7 +35,7 @@
 - **改稿归档断链防护与模型输出预算收紧**（TangVarie/autowriter#222，`e99b634`）：改稿新指纹入库后若挂接版本行异常，在项目写锁内向所属 batch 记 `revision_gap:{item}`，`tv-sync` 据此跳过把已被替换的旧版指纹误补回库；同时按模型精确钉死 `get_max_output_tokens` 输出预算（`SUP-006`）。
 - **12-09 分层前存量老稿同团队替换放开**（W-76 收口，`docs/deskcore.md` §3.58）：以生产多写手拆分时刻 `2026-12-09T15:43:00Z` 为界，此前入库的本团队存量老稿（含挂在旧写手编号或团队共享 `team_id` 下的记录）允许同团队任意写手通过 `replaces_version_id` 查重 / 替换升版及 `check_rules` 单查；此后新建的稿件继续严格按个人 `items.user_id` 隔离。无迁移、无新增变量、`protocol_version` 不变。
 
-## 12-15 写作台反馈分流与防吞错（D-228，最新）
+## 12-15 写作台反馈分流与防吞错（D-228）
 
 - **纯模块 `ui_feedback.py`**：不 import streamlit / 不依赖 ScriptRunContext；`queue_toast` / `drain_toasts`（队列封顶最新 2 条、drain 后清空）、`push_notice` / `pop_notice` / `get_notice`（按 scope 持久提示，kind 限 error/warning/info/success，文本统一 `logger_utils.mask_secrets`）、`set_undo` / `get_undo` / `clear_undo`（默认 30s，过期静默移除且不消费有效项），并给纯 HTML 片段 `inline_note_html` / `undo_bar_html`。`app.py` 加 `.aw-inline-note` / `.aw-undo-bar` Studio 硬直角（`border-radius:0`）+ 4px 左缘强调条，认证后顶层与审核卡片 / 历史片段开头统一 drain。
 - **`app.py` 反馈接线**：太子自动学习成功排 toast + 持久回执（无新观察也留完成回执），失败写脱敏 warning notice（`重试提炼` / `知道了` 位于审核页批量操作上方，重试清回执并重新学习）；手动保存调教笔记、封窗重开、删除批次在 `st.rerun()` 前的 `st.success` 改为排队 toast；`_run_iteration` 沉淀成功仅一条路由 toast，沉淀异常改 toast + `item_{id}` warning（新版已生成、可去记忆管理手动添加）；手动精修用 `calib_ok` 标记，成功单条 toast，失败 toast + `item_{id}` warning，卡片内可关闭；token / 批次 / 指标面板异常提示均脱敏。
