@@ -974,12 +974,21 @@ GOV_LEAD = "这个项目生效中的规则已有 {n} 条，建议先做一次规
 GOV_DUP = "重复 / 近似规则 {clusters} 组，可归档 {retire} 条"
 GOV_CONFLICT = "疑似冲突 {n} 处"
 GOV_NONE = "暂未发现明显的重复或冲突。"
+# D-233 U8: 折叠摘要把三项计数直接写在标题后面, 计数一律按全量算(明细只列前 GOV_LIST_MAX 组 / 处, 截断不改总数);
+# 可归档按去重后的候选 ID 算。三项全零和「这次没核验成」各有一句, 后者不补零。
+GOV_SUMMARY = GOV_TITLE + "（重复 {clusters} 组 · 可归档 {retire} 条 · 疑似冲突 {conflicts} 处）"
+GOV_SUMMARY_NONE = GOV_TITLE + "（生效 {n} 条 · 暂无明显重复或冲突）"
+GOV_SUMMARY_UNKNOWN = GOV_TITLE + "（暂无法核验）"
+GOV_UNKNOWN = "这次没能核验规则池里的重复和冲突，请刷新页面再看。"
+GOV_MORE_CLUSTERS = "另有 {n} 组没有列出来。"
+GOV_MORE_CONFLICTS = "另有 {n} 处没有列出来。"
+GOV_LIST_MAX = 12
 _GOV_CSS = """
 .gov{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px}
 .gov summary{cursor:pointer;font-weight:600}
 .gov ul{margin:6px 0 0;padding-left:1.2rem}
 .gov li{overflow-wrap:anywhere;margin:2px 0}
-.gov code{font-variant-numeric:tabular-nums}""".rstrip()
+.gov code{padding:1px 6px;border-radius:4px;background:var(--head-bg);font-variant-numeric:tabular-nums}""".rstrip()
 _FRESH_CSS = """
 :root{--warn-bg:#fff3d6;--warn:#7a4f00}
 @media (prefers-color-scheme:dark){:root{--warn-bg:#3d2f0b;--warn:#f2c35a}}
@@ -1075,34 +1084,76 @@ def _gov_id(value) -> str:
     return _e(str(value or "")[:8])
 
 
+def _gov_items(value) -> list:
+    """明细里的一个列表(``retire`` / ``rule_ids``): 不是列表就当空的, 不去切字符串或字典。"""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _gov_verified(gov: dict) -> bool:
+    """这份治理数据是不是一次成功的核验(``ruleaudit.audit_rules`` 的原样回包)。
+
+    门槛是 core.rules_page_data 那边定的(规则池 >= 30 条才带 ``governance``): 带了却凑不出能算的数, 就是「已达门槛但这次
+    没核验成」, 页面上写「暂无法核验」, 缺的项一律不当 0。"""
+    if not isinstance(gov, dict):
+        return False
+    if any(gov.get(k) for k in ("error", "failed", "unavailable")):
+        return False
+    if gov.get("ok") is False or str(gov.get("status") or "").strip().lower() in ("error", "failed", "unavailable"):
+        return False
+    total = gov.get("total")
+    if not (isinstance(total, int) and not isinstance(total, bool) and total >= 0):
+        return False
+    for key in ("duplicate_clusters", "conflicts"):
+        items = gov.get(key)
+        if not isinstance(items, list) or any(not isinstance(c, dict) for c in items):
+            return False
+    retire = gov.get("retire_candidates")
+    return isinstance(retire, list) and all(isinstance(x, str) for x in retire)
+
+
 def _governance_block(gov: dict) -> str:
-    """D-232 W2: 规定页顶部的折叠式治理建议(只读; 项目规则池 >= 30 条时 core.rules_page_data 才带 ``governance``)。"""
+    """D-232 W2: 规定页顶部的折叠式治理建议(只读; 项目规则池 >= 30 条时 core.rules_page_data 才带 ``governance``)。
+
+    D-233 U8: 折叠摘要按全量计数 —— duplicate_clusters 的组数、retire_candidates 去重后的候选数、conflicts 的处数, 明细截断到
+    前 GOV_LIST_MAX 项也不改总数; 三项全零(且核验成功)才写「生效 N 条 · 暂无明显重复或冲突」, 核验不成写「暂无法核验」不补零;
+    低于门槛 core 不带这个键, 这里一个字不出。纯服务端渲染: 没有脚本、没有内联样式、没有归档入口、没有任何写操作。"""
     if not isinstance(gov, dict):
         return ""
-    clusters = [c for c in gov.get("duplicate_clusters") or [] if isinstance(c, dict)]
-    conflicts = [c for c in gov.get("conflicts") or [] if isinstance(c, dict)]
-    retire = gov.get("retire_candidates") or []
-    total = gov.get("total")
-    n = total if isinstance(total, int) and not isinstance(total, bool) else 0
+    if not _gov_verified(gov):
+        return (f"<details class=\"gov\"><summary>{_e(GOV_SUMMARY_UNKNOWN)}</summary>"
+                f"<p class=\"hint\">{_e(GOV_UNKNOWN)}</p></details>")
+    clusters = gov["duplicate_clusters"]
+    conflicts = gov["conflicts"]
+    n = gov["total"]
+    retire_n = len({x for x in gov["retire_candidates"] if x})          # 去重后的候选 ID 数
+    if not clusters and not conflicts and not retire_n:
+        summary = GOV_SUMMARY_NONE.format(n=n)
+    else:
+        summary = GOV_SUMMARY.format(clusters=len(clusters), retire=retire_n, conflicts=len(conflicts))
     lines = [f"<p class=\"hint\">{_e(GOV_LEAD.format(n=n))}</p>"]
     if clusters:
-        lines.append(f"<p>{_e(GOV_DUP.format(clusters=len(clusters), retire=len(retire)))}</p><ul>")
-        for c in clusters[:12]:
+        lines.append(f"<p>{_e(GOV_DUP.format(clusters=len(clusters), retire=retire_n))}</p><ul>")
+        for c in clusters[:GOV_LIST_MAX]:
             keep = _gov_id(c.get("keep"))
-            rest = "、".join(_gov_id(x) for x in (c.get("retire") or [])[:8])
-            more = " 等" if len(c.get("retire") or []) > 8 else ""
+            retire = _gov_items(c.get("retire"))
+            rest = "、".join(_gov_id(x) for x in retire[:8])
+            more = " 等" if len(retire) > 8 else ""
             lines.append(f"<li>保留 <code>{keep}</code>，可归档 <code>{rest}</code>{_e(more)}</li>")
         lines.append("</ul>")
+        if len(clusters) > GOV_LIST_MAX:
+            lines.append(f"<p class=\"hint\">{_e(GOV_MORE_CLUSTERS.format(n=len(clusters) - GOV_LIST_MAX))}</p>")
     if conflicts:
         lines.append(f"<p>{_e(GOV_CONFLICT.format(n=len(conflicts)))}</p><ul>")
-        for c in conflicts[:12]:
-            ids = "、".join(_gov_id(x) for x in (c.get("rule_ids") or [])[:4])
+        for c in conflicts[:GOV_LIST_MAX]:
+            ids = "、".join(_gov_id(x) for x in _gov_items(c.get("rule_ids"))[:4])
             detail = str(c.get("detail") or "")
             lines.append(f"<li><code>{_e(str(c.get('type') or '')[:40])}</code>（<code>{ids}</code>）：{_e(detail[:160])}</li>")
         lines.append("</ul>")
-    if not clusters and not conflicts:
+        if len(conflicts) > GOV_LIST_MAX:
+            lines.append(f"<p class=\"hint\">{_e(GOV_MORE_CONFLICTS.format(n=len(conflicts) - GOV_LIST_MAX))}</p>")
+    if not clusters and not conflicts and not retire_n:
         lines.append(f"<p class=\"empty\">{_e(GOV_NONE)}</p>")
-    return (f"<details class=\"gov\"><summary>{_e(GOV_TITLE)}</summary>"
+    return (f"<details class=\"gov\"><summary>{_e(summary)}</summary>"
             + "".join(lines) + "</details>")
 
 
@@ -1142,7 +1193,7 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     more = (f"<details class=\"sheet blk more\"><summary>{_e(MORE_SUMMARY)}</summary>"
             f"<p class=\"hint\">{_e(_RULE_STATE_HINT)}</p>{use_hint}</details>")
     fresh = page.get("freshness") if isinstance(page.get("freshness"), dict) else None
-    governance = _governance_block(page.get("governance")) if isinstance(page.get("governance"), dict) else ""
+    governance = _governance_block(page.get("governance"))
     body = ["<main class=\"wrap single rules\">",
             f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
             "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
@@ -1174,13 +1225,13 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
         css += _GOV_CSS
     if editing and page.get("card"):
         css += """
-        .writer-card details {border-bottom:1px solid #dadfdd;padding:.8rem 0}
+        .writer-card details {border-bottom:1px solid var(--line);padding:.8rem 0}
         .writer-card summary {cursor:pointer;overflow-wrap:anywhere}
         .writer-card select {max-width:100%;font:inherit;min-height:34px;padding:4px 8px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text)}
         .writer-card p {overflow-wrap:anywhere}
         .writer-card .act {display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0}
         .writer-card textarea {width:100%;box-sizing:border-box;padding:.6rem;font:inherit;
-            border:1px solid #adb9b3;border-radius:8px;resize:vertical}
+            border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);resize:vertical}
         """
     return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
                 css=css + _FRESH_CSS if fresh is not None else css)
