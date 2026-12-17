@@ -77,8 +77,10 @@ def test_cards_delivered_by_the_brief_and_a_follow_up_borrow_are_counted(monkeyp
 def test_a_timed_out_brief_counts_zero_cards_even_if_the_selection_finishes_later(monkeypatch):
     monkeypatch.setattr(config, "OPEN_PROJECT_BORROW_SEC", 0.01)
     done = threading.Event()
+    selecting: list[threading.Thread] = []
 
     def slow(brief, *, status=None):
+        selecting.append(threading.current_thread())
         done.wait(2)
         status.update({"state": lib.BORROW_BORROWED, "count": 1, "elapsed_ms": 900, "detail": "", "patterns": []})
         return [{"source_note_id": "n1"}]
@@ -88,8 +90,11 @@ def test_a_timed_out_brief_counts_zero_cards_even_if_the_selection_finishes_late
         assert brief["lessons_status"]["status"] == lib.BORROW_TIMEOUT
     finally:
         done.set()
-    import time
-    time.sleep(0.05)                                      # 后台那次选卡这时跑完了: 这一份简报里没有它, 不算
+    # 等后台那次选卡真的跑完(线程收场)再存档: 这一份简报里没有它, 不算。固定 sleep 没等到的话, 这条照样过却没验到它要验的
+    assert selecting and all(t is not threading.main_thread() for t in selecting), "选卡确实在后台线程里跑"
+    for t in selecting:
+        t.join(5)
+        assert not t.is_alive(), "后台选卡 5 秒还没收场"
     _out, _params, meta = _commit_out(monkeypatch, flywheel_arm=brief["flywheel_arm"])
     assert meta["flywheel_lessons"] == {"borrows": 1, "shown": 0, "status": "timeout", "shown_max": 0,
                                         "statuses": {"timeout": 1}}

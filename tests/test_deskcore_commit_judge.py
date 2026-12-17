@@ -654,8 +654,10 @@ def test_a_stalled_lookup_before_sending_is_inside_the_shared_deadline(judge_on,
     monkeypatch.setattr(config, "JUDGE_TIMEOUT_SEC", 1.0)
     release = threading.Event()
     real = getattr(store, stalled)
+    stuck_threads: list[threading.Thread] = []
 
     def stuck(*a, **k):
+        stuck_threads.append(threading.current_thread())
         release.wait(10)
         return real(*a, **k)
     # items_for_versions: 入库前那次核对(F05, 拿锁之前、不在判定的截止里)放过去, 卡判定那次
@@ -677,7 +679,11 @@ def test_a_stalled_lookup_before_sending_is_inside_the_shared_deadline(judge_on,
     j = out["judge"]
     assert j["summary"] == {"timeout": 2}, j
     assert "一篇都没发" in j["detail"]
-    time.sleep(0.3)                      # 卡住的查库回来之后, 也不许再把稿子发出去
+    # 卡住的查库回来之后, 也不许再把稿子发出去: 等那个线程真的收场再看(固定 sleep 在慢机器上可能还没等到它回来, 断言就空过了)
+    assert stuck_threads and all(t is not threading.main_thread() for t in stuck_threads), "卡的是判定线程里那次查库"
+    for t in stuck_threads:
+        t.join(10)
+        assert not t.is_alive(), "卡住的那次查库放开之后 10 秒还没收场"
     assert judge_on["payloads"] == []
     assert c.rows["batch_metrics"][0]["counters"]["judge_timeout"] == 2
 
@@ -775,7 +781,8 @@ def test_delivery_and_rule_checks_get_their_own_phase(judge_on, monkeypatch):
     ph = out["phase_ms"]
     parts = sum(v for k, v in ph.items() if k != "total")
     assert ph["total"] - parts < 100, f"各段加起来该约等于 total: {ph}"
-    assert ph.get("delivery_rules", 0) >= 300, ph
+    # 慢的那 0.3 秒落在这一段里; phase 是截断的整毫秒, 实测出过 297, 留 10 毫秒余量(只要不是落到别的段里就行)
+    assert ph.get("delivery_rules", 0) >= 290, ph
     assert c.rows["batch_metrics"][0]["phase_ms"] == ph
 
 
