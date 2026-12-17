@@ -1,6 +1,6 @@
 # autowriter
 
-> **接手先读 [HANDOFF.md](HANDOFF.md) 的最新一节**：线上跑着什么、最近做完的、下一步。待办只有一份，在 TV 的 `OPEN-ITEMS.md`。
+> **接手先读 [HANDOFF.md](HANDOFF.md) 的最新一节**：线上跑着什么、最近做完的、下一步。待办只有一份，在 TV 的 `OPEN-ITEMS.md`；整个扶摇ROC 系统（五个仓）的 1.0 版本说明在 TV 的 [docs/roc-1.0-release.md](https://github.com/TangVarie/truth-vault/blob/main/docs/roc-1.0-release.md)。
 
 BYWOOD（芭梧文化传媒）小红书种草文案的生成与写作台系统。
 
