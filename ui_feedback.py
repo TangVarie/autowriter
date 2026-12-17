@@ -201,7 +201,7 @@ def inline_note_html(notice: Any) -> str:
     if not isinstance(notice, dict):
         return ""
     kind = notice.get("kind") if notice.get("kind") in NOTICE_KINDS else "info"
-    text = _mask(notice.get("text")).replace("\n", "<br>")
+    text = _html.escape(_mask(notice.get("text")), quote=True).replace("\n", "<br>")
     return f"<div class='aw-inline-note aw-note-{kind}' role='status'>{text}</div>"
 
 
