@@ -28,6 +28,8 @@ import threading
 import hashlib
 import re
 import logging
+import traceback
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -253,16 +255,38 @@ def _safe(fn, *args, **kwargs) -> Any:
     它重试一万次也一样, 而包成"只多一个 error 字段的正常结果"会让调用方模型
     继续拿同一个错 project_id 去试下一个工具, 也让 REST 层的 403 变得只对一部分
     工具成立。所以原样上抛。
+
+    ⚠️ 【异常原文不回、也不进日志】(同 app.py 的 X1a)。_safe 在 app 的兜底之前就把异常吞成了正常返回值, X1a 根本拿不到它,
+    所以这里自己守同一条线: error 只回 ``<异常类型> (ref <8 位>)``; 日志只记函数名、类型(+ 错误码)、同一个 ref 和堆栈帧
+    —— PostgREST 的 "Failing row contains (…)" 就是整行稿子, 列名、约束名也不该进写手对话。
     """
     try:
         return fn(*args, **kwargs)
     except PermissionError:
         raise
     except Exception as exc:  # noqa: BLE001 — 故意兜底
-        logger.exception("%s failed", getattr(fn, "__name__", fn))
-        # hint 是念给写手的: 堆栈已经在上面那行日志里, 这里只说"写稿照常"(2026-10-30 发布收尾)
-        return {"error": f"{type(exc).__name__}: {exc}"[:300],
+        ref = uuid.uuid4().hex[:8]
+        _log_safe_failure(getattr(fn, "__name__", None) or "?", exc, ref)
+        # hint 是念给写手的: 堆栈已经在日志里, 这里只说"写稿照常"(2026-10-30 发布收尾)
+        return {"error": f"{type(exc).__name__} (ref {ref})",
                 "hint": "写稿可以继续, 但这次没拿到这部分数据; 已记下, 不用你做什么"}
+
+
+def _log_safe_failure(name: str, exc: BaseException, ref: str) -> None:
+    """_safe 兜住的异常记一行: 函数名、异常类型(带模块, 内置的不带) + 错误码(有才带)、ref、堆栈帧(不含最后那行
+    "类型: 消息")。和 app._exc_label / app._log_tool_failure 同一个口径(这里不 import app: app 反过来 import 本模块)。
+    自己绝不抛 —— 留痕不能改变工具的行为。"""
+    try:
+        t = type(exc)
+        label = t.__qualname__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__qualname__}"
+        code = getattr(exc, "code", None)
+        if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
+            label += f" code={str(code)[:16]}"
+        stack = "".join(traceback.format_tb(exc.__traceback__, limit=-15))
+        logger.error("%s failed (degraded read): %s ref=%s; 堆栈(不含异常消息):\n%s",
+                     name, label, ref, stack.rstrip())
+    except Exception:  # noqa: BLE001
+        logger.warning("%s failed (degraded read) and the failure could not be logged", name)
 
 
 def _require_caller(user_id: str | None, tool: str, what: str) -> None:

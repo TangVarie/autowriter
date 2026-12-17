@@ -228,6 +228,31 @@ def test_safe_read_fallback_hint_is_writer_safe():
     _assert_writer_safe({"hint": out["hint"]}, "_safe hint")
 
 
+def test_safe_read_fallback_never_echoes_exception_text(caplog):
+    # 同 app.py 的 X1a: 异常原文(PostgREST 的 "Failing row contains (…)" 就是整行稿子)不回给模型、也不进日志 —— 只回类型 + ref
+    marker = "MARKER-整行稿子-不该出去"
+
+    class FakeAPIError(Exception):
+        code = "23514"
+
+    def boom():
+        raise FakeAPIError(f'Failing row contains ({marker})')
+
+    with caplog.at_level(logging.DEBUG, logger="deskcore.tools"):
+        out = T._safe(boom)
+    assert out["error"].startswith("FakeAPIError (ref ") and marker not in out["error"]
+    assert out["hint"] == "写稿可以继续, 但这次没拿到这部分数据; 已记下, 不用你做什么"
+    ref = out["error"].split("(ref ", 1)[1].rstrip(")")
+    assert len(ref) == 8
+    logged = "\n".join(r.getMessage() + (r.exc_text or "") for r in caplog.records)
+    assert marker not in logged, "异常消息不进日志"
+    assert ref in logged and "FakeAPIError" in logged and "code=23514" in logged and "boom" in logged
+    assert all(r.exc_info is None for r in caplog.records), "不带 exc_info(那会把 类型: 消息 那一行打出来)"
+    # 归属校验的拒绝照旧原样上抛
+    with pytest.raises(PermissionError):
+        T._safe(lambda: (_ for _ in ()).throw(PermissionError("not yours")))
+
+
 def test_judge_draft_not_configured_is_writer_safe():
     out = core.judge_draft(_rules_client(), PROJ, BODIES[0][0], BODIES[0][1], user_id=ME)
     assert out["judge_status"] == "not_configured"
