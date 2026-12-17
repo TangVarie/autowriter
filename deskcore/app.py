@@ -233,12 +233,24 @@ def _inject_caller(fn, kwargs: dict, needs_user: bool) -> dict:
     return kwargs
 
 
+def _bind_tool_args(fn, kwargs: dict) -> None:
+    """REST 那条路调工具之前先按签名绑一次参数: 缺必填 / 多了不认识的参数 → ``tools.InvalidInput``(400, 说清是哪个名字),
+    不再掉进 ``fn(**kwargs)`` 的 TypeError 变成 500。只绑签名、不调用, 所以工具内部真出 bug 的 TypeError 照旧是 500。
+    (MCP 那条路 FastMCP 先按 schema 校验过参数, 不走这里。) 名字是调用方给的: 去掉控制字符、截短, 免得一行日志被拆开。"""
+    try:
+        inspect.signature(fn).bind(**kwargs)
+    except TypeError as exc:
+        why = "".join(ch for ch in str(exc) if ch.isprintable())[:160]
+        raise tools.InvalidInput(f"参数不对: {why}") from None
+
+
 def _call_tool(name: str, args: dict) -> object:
     entry = tools.TOOLS.get(name)
     if entry is None:
         raise KeyError(name)
     fn, needs_user = entry
     kwargs = _inject_caller(fn, dict(args or {}), needs_user)
+    _bind_tool_args(fn, kwargs)
     # 2026-10-30 发布收尾: 非入口工具不再按身份抽查 skill 版本、捎升级提醒 —— 一个团队共用一个身份, 一个人手上的旧版
     # 会让所有人都收到。提醒只看入口工具这一次报上来的版本(deskcore/skillcheck.py), REST 和 MCP 都原样回工具结果。
     return fn(**kwargs)
@@ -663,6 +675,10 @@ _HEALTH_PROBE_TIMEOUT = float(os.environ.get("DESKCORE_HEALTH_PROBE_TIMEOUT", "5
 _HEALTH_PROBE_CLIENT = None
 _HEALTH_PROBE_LOCK = threading.Lock()
 
+# db.get_service_client 没配 service_role 时那条 RuntimeError 的开头(文案写死在 db.py)。/health 的库探测只把这一条原样回,
+# 别的异常只回类型 + 错误码(见 _collect_health._db_probe)。改了 db.py 那句要一起改这里(tests/test_deskcore_http_status.py 钉着)。
+_HEALTH_DB_CONFIG_HINT = "SUPABASE_SERVICE_ROLE_KEY 未配置"
+
 
 def _health_probe_client():
     """/health 专用的 Supabase client: 带**网络层**超时。
@@ -846,7 +862,16 @@ async def _collect_health() -> dict:
         try:
             _health_probe_client().table("projects").select("id").limit(1).execute()
         except Exception as exc:  # noqa: BLE001
-            return False, f"{type(exc).__name__}: {exc}"[:160]
+            # /health 不要钥匙(_UNAUTHENTICATED_PATHS): 回包里只放异常类型 + 错误码(_exc_label 的口径), 不放异常原文 ——
+            # httpx / PostgREST 的消息里常带主机名、schema、relation 名或 JWT 提示(同 X1a)。只有 db.get_service_client
+            # 自己抛的那条「没配 service_role」原样回: 文案是代码里写死的, 运维要靠它一眼看出缺了哪个变量。
+            msg = str(exc) if isinstance(exc, RuntimeError) else ""
+            if msg.startswith(_HEALTH_DB_CONFIG_HINT):
+                return False, msg[:160]
+            label = _exc_label(exc)
+            stack = "".join(traceback.format_tb(exc.__traceback__, limit=-5))
+            logger.warning("health db probe failed: %s; 堆栈(不含异常消息):\n%s", label, stack.rstrip())
+            return False, label[:160]
         return True, "ok"
 
     # ROB-004: 这次探测是 /health 里唯一会打网络的一步, 放进私有线程额度 +
@@ -1527,9 +1552,15 @@ async def rest_tool(name: str, request: Request):
     """
     if name not in tools.TOOLS:
         raise HTTPException(status_code=404, detail=f"unknown tool: {name}")
-    try:
-        args = await request.json()
-    except Exception:
+    # 空请求体照旧当 {}(curl 不带 -d 也能调参数全可选的工具); 非空却解析不了(截断、编码错、不是 JSON)→ 400。
+    # 原来一律吞成 {}: 参数全可选的工具悄悄回默认结果, 有必填参数的掉成 500 TypeError, 调用方被告知「服务端坏了、重试」。
+    raw = await request.body()
+    if raw.strip():
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="body must be valid JSON") from None
+    else:
         args = {}
     if not isinstance(args, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
