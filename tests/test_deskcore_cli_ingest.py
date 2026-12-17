@@ -99,4 +99,5 @@ def test_fingerprint_failure_points_at_backfill_not_rerun(fake, tmp_path, capsys
     out = capsys.readouterr().out
     assert rc == 1
     assert "backfill --project" in out and "不要重跑本命令" in out
-    assert "PostgREST 502" in out
+    # X1a(D-234): 只打异常类型(+ 错误码), 原文可能是整行稿子
+    assert "RuntimeError" in out and "PostgREST 502" not in out

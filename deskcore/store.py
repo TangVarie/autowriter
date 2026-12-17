@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import time
+import traceback
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
@@ -2789,6 +2790,22 @@ DESKCORE_AI_ENGINE = "deskcore"
 DESKCORE_ITEM_STATUS = "pending"
 
 
+def exc_label(exc: BaseException) -> str:
+    """异常的类型名 + PostgREST / 驱动给的错误码(有才带)。不碰异常消息(外部评审 X1a, 同 app._exc_label 的口径; 这里类型名
+    不带模块, 和原来回包里「类型: 消息」的前半截一样)。写路径 insert 的是带标题和正文的行, 违反约束时 PostgREST 的报错原文就是
+    "Failing row contains (…整行…)": 要回给调用方或写进日志的, 只用这个。"""
+    label = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
+        label += f" code={str(code)[:16]}"
+    return label
+
+
+def exc_frames(exc: BaseException, limit: int = 15) -> str:
+    """异常的堆栈帧(文件 / 行号 / 函数 / 源码行), 不带最后那行「类型: 消息」(同 app._log_tool_failure)。"""
+    return "".join(traceback.format_tb(exc.__traceback__, limit=-limit)).rstrip()
+
+
 def mint_draft_identity(sb, project_id: str, user_id: str, tactic: str,
                         entries: list[dict], *,
                         batch_params: dict | None = None) -> dict:
@@ -2846,11 +2863,12 @@ def mint_draft_identity(sb, project_id: str, user_id: str, tactic: str,
         batch_id = batch["id"]
         _mint_entries(sb, batch_id, user_id, entries, minted, project_id=project_id)
     except Exception as exc:                    # noqa: BLE001
-        logger.exception("mint draft identity failed (project=%s, batch=%s, "
-                         "已建成 %d/%d)", project_id, batch_id,
-                         len(minted), len(entries))
-        return {"batch_id": batch_id, "versions": minted,
-                "error": f"{type(exc).__name__}: {exc}"}
+        # 日志和回包都只带类型 + 错误码(X1a, 见 exc_label): error 原样进 ingest_published / commit_drafts 的回包和日志,
+        # 原文里可能是整行稿子。堆栈只记帧。
+        label = exc_label(exc)
+        logger.warning("mint draft identity failed: %s (project=%s, batch=%s, 已建成 %d/%d); 堆栈(不含异常消息):\n%s",
+                       label, project_id, batch_id, len(minted), len(entries), exc_frames(exc))
+        return {"batch_id": batch_id, "versions": minted, "error": label}
     return {"batch_id": batch_id, "versions": minted, "error": None}
 
 
@@ -3004,8 +3022,9 @@ def _mint_entries(sb, batch_id: str, user_id: str, entries: list[dict],
                     db.delete_items(sb, created_item_ids)
                 except Exception:
                     logger.exception("orphan batch items (%d) cleanup failed", len(created_item_ids))
+            # 只记类型 + 错误码(X1a): 这里 insert 的 versions 行带标题和正文, 报错原文前 200 字就是稿子开头
             logger.warning("batch mint entries failed (batch=%s, n=%d), falling back per-item: %s",
-                           batch_id, len(chunk), f"{type(batch_exc).__name__}: {batch_exc}"[:200])
+                           batch_id, len(chunk), exc_label(batch_exc))
             for e in chunk:
                 if e["version_id"] in minted:
                     continue

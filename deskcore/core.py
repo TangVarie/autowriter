@@ -9938,9 +9938,12 @@ def _ingest_published_unlocked(client, project_id: str, entries: list[dict], *,
         try:
             out["fingerprinted"] += store.write_fingerprints(client, payload)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("ingest: 身份建成 %d 条后写指纹失败 (project=%s, 已写 %d)",
-                             len(done), project_id, out["fingerprinted"])
-            out["fingerprint_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            # 日志和回包都只带类型 + 错误码(X1a, 见 store.exc_label): 指纹行带标题和开头, 报错原文可能是整行;
+            # fingerprint_error 照旧非空(协议只看它有没有值, 处置看 note), 堆栈只记帧
+            label = store.exc_label(exc)
+            logger.warning("ingest: 身份建成 %d 条后写指纹失败: %s (project=%s, 已写 %d); 堆栈(不含异常消息):\n%s",
+                           len(done), label, project_id, out["fingerprinted"], store.exc_frames(exc))
+            out["fingerprint_error"] = label
             break
         embedded_any = embedded_any or bool(vecs)
     out["embedded"] = embedded_any

@@ -265,7 +265,8 @@ def test_fingerprint_write_failure_is_reported_not_raised(monkeypatch):
     out = core.ingest_published(c, PROJ, [{"title": "a", "body": "正文。" * 10}],
                                 user_id=ME, source="x")
     assert out["minted"] == 1 and out["fingerprinted"] == 0
-    assert "PostgREST 502" in out["fingerprint_error"]
+    # X1a(D-234): 只带类型(+ 错误码), 异常原文可能是整行稿子, 不回调用方
+    assert out["fingerprint_error"] == "RuntimeError" and "PostgREST 502" not in out["fingerprint_error"]
     assert len(c.rows["items"]) == 1, "身份建了就是建了, 要如实报"
 
 
@@ -309,4 +310,4 @@ def test_fingerprint_failure_in_a_later_chunk_keeps_the_earlier_count(monkeypatc
                for i in range(150)]
     out = core.ingest_published(c, PROJ, entries, user_id=ME, source="x")
     assert out["minted"] == 150 and out["fingerprinted"] == 100
-    assert out["fingerprint_error"] and "502" in out["fingerprint_error"]
+    assert out["fingerprint_error"] == "RuntimeError"
