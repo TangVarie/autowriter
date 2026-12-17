@@ -248,6 +248,55 @@ def test_a_failed_read_in_my_style_is_reported_not_shown_as_no_notes(monkeypatch
     assert 'CalibrationReadError' in out['error'] and 'my_calibration' not in out
 
 
+# ── D-234: a failed read of the pending edits is not "nothing to distil" ─────────────────────────────────
+
+class EditsReadFailClient(CalibrationClient):
+    """Only the read that fetches the pending edit pairs fails (the counts still answer)."""
+
+    def __init__(self, *, failures=1):
+        super().__init__()
+        self.edit_read_failures = failures
+
+    def _execute(self, q):
+        if (q.table_name == 'style_edits' and q.op == 'select' and 'my_body' in (q.cols or '')
+                and self.edit_read_failures):
+            self.edit_read_failures -= 1
+            raise TimeoutError('synthetic read failure')
+        return super()._execute(q)
+
+
+def test_a_failed_pending_edits_read_raises_instead_of_reading_as_empty(caplog):
+    c = EditsReadFailClient()
+    with caplog.at_level('ERROR', logger='deskcore.store'):
+        with pytest.raises(store.StyleEditsReadError) as err:
+            store.recent_style_edits(c, PID, UID)
+    assert isinstance(err.value, store.CalibrationReadError) and 'my_style' in str(err.value)
+    assert any('read style_edits failed' in r.getMessage() for r in caplog.records), 'the cause stays in the log'
+    assert store.recent_style_edits(EditsReadFailClient(failures=0), PID, UID)[0]['id'] == E1
+    assert store.recent_style_edits(FakeClient(rows={'style_edits': []}), PID, UID) == [], 'nothing pending is still []'
+
+
+def test_record_edit_marks_learning_pending_when_the_pending_edits_cannot_be_read(monkeypatch):
+    c = EditsReadFailClient()
+    monkeypatch.setattr(core, 'sb', lambda: c)
+    out = tools.record_edit(PID, 'synthetic title', 'before', 'synthetic title', 'changed', _user_id=UID)
+    assert out['stored'] is True and out['distillation_status'] == 'pending'
+    assert 'distillation_task' not in out and '没有可蒸馏的材料' not in out['next_step']
+    assert '待吸收的精修' in out['next_step'] and 'my_style' in out['next_step'] and '不要重调 record_edit' in out['next_step']
+    assert len(c.rows['style_edits']) == 2 and all(not e['distilled'] for e in c.rows['style_edits'])
+    assert c.rows['user_calibration_notes'][0]['notes'] == 'old rule'
+
+
+def test_my_style_still_answers_without_a_task_when_the_pending_edits_cannot_be_read():
+    c = EditsReadFailClient()
+    out = core.my_style(c, PID, user_id=UID)
+    assert out['pending_distillation'] == 1 and out['my_calibration'] == 'old rule'
+    assert 'pending_distillation_task' not in out and out['next_step'] == core._MY_STYLE_RETRY_STEP
+    assert '稍后再调 my_style' in out['next_step']
+    again = core.my_style(c, PID, user_id=UID)                   # the read works again: the task is back
+    assert again['pending_distillation_task']['edit_ids'] == [E1]
+
+
 # ── What the removed CI step ("deskcore round-8 回归") asserted and this file did not ─────────────────────
 
 E3 = str(uuid.UUID(int=3))

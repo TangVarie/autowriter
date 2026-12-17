@@ -13633,11 +13633,13 @@ def record_edit(client, project_id: str, *, user_id: str,
         task = build_distillation_task(
             client, project_id, user_id=user_id, team_id=team_id,
             _envelope=({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
-    except store.CalibrationReadError:
-        # 精修已经落库, 不把整次报成"没写"让模型重传同一条; 不发空历史的任务。
-        logger.warning("record_edit: 精修已保存, 旧调校笔记未读成, 学习仍待处理(project=%s)", project_id)
+    except store.CalibrationReadError as exc:
+        # 精修已经落库, 不把整次报成"没写"让模型重传同一条; 不发空历史的任务。读待吸收的精修失败(StyleEditsReadError,
+        # D-234)也走这里: 原来那边吞成 [], 这里就回「没有可蒸馏的材料」, 刚存的那条进不了本轮、也不提示稍后补
+        what = "待吸收的精修" if isinstance(exc, store.StyleEditsReadError) else "已有调校笔记"
+        logger.warning("record_edit: 精修已保存, %s未读成, 学习仍待处理(project=%s)", what, project_id)
         out["distillation_status"] = "pending"
-        out["next_step"] = ("精修已保存, 这次没读到已有调校笔记, 尚未吸收。"
+        out["next_step"] = (f"精修已保存, 这次没读到{what}, 尚未吸收。"
                             "不要重调 record_edit、不要生成新笔记去覆盖旧的; "
                             "稍后调 my_style 取 pending_distillation_task 接着做。")
         return out
@@ -13659,6 +13661,11 @@ _MY_STYLE_NEXT_STEP = (
     "有精修还没被吸收进笔记。按 pending_distillation_task.instruction "
     "提炼出更新后的完整笔记, 调 save_my_style 写回, "
     "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
+
+# 有待吸收的精修、这次却没读成材料时(D-234)。不叫模型重喂精修(那会造重复行), 也不叫它凭空写笔记去覆盖旧的。
+_MY_STYLE_RETRY_STEP = (
+    "有精修还没被吸收进笔记, 这次没读到蒸馏材料, 没带任务。不要重调 record_edit、不要生成新笔记去覆盖旧的; "
+    "稍后再调 my_style 接着学。")
 
 # 精修对子里每篇正文最多给模型看多少字(2026-11-30)。原来是 400 字一刀切、不标 —— 11-30 LUMI那场(DSH)6 对精修里写手改得最多的
 # 正是结尾(收尾一句、括号里的吐槽、「二编」那一段), 而 300~560 字的稿子被截在 400 字, 交给模型的材料里第 1 篇停在半句、
@@ -13886,9 +13893,15 @@ def my_style(client, project_id: str, *, user_id: str,
     # 所以 pending > 0 时把任务原样带上, 恢复就是自明的。
     # (codex review #56 P2)
     if pending:
-        task = build_distillation_task(
-            client, project_id, user_id=user_id, team_id=team_id,
-            _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
+        try:
+            task = build_distillation_task(
+                client, project_id, user_id=user_id, team_id=team_id,
+                _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
+        except store.CalibrationReadError:
+            # 待吸收的精修 / 旧笔记这次没读到(D-234): 其余风格资产照回, 不带任务, 叫模型稍后再来; 不能当成没东西可学
+            logger.warning("my_style: 有待吸收的精修, 这次没取到蒸馏任务(project=%s)", project_id)
+            task = None
+            out["next_step"] = _MY_STYLE_RETRY_STEP
         if task:
             out["pending_distillation_task"] = task
             out["next_step"] = _MY_STYLE_NEXT_STEP
