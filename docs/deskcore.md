@@ -3518,6 +3518,8 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 同一轮的 `open_project` 首屏提速（借卡等待见 §4 环境变量表的 `OPEN_PROJECT_BORROW_SEC`）和 `commit_drafts` 并发内联的 `rules_check`，见 HANDOFF 12-15 那一节。
 
+**W5 内联的修订（D-234，ROC1.0 审查）**：HANDOFF 12-15 那一节写的资格条件（剩余预算 ≥ 4 秒、项目有已编译规则）之外，再加一条：这次要查的篇数 ≤ `min(CHECK_RULES_MAX_VERSIONS, CHECK_RULES_WORKERS)`，也就是 ≤ 4 篇、一波判得完才内联；超过 4 篇不起内联（资格探测和 `check_rules` 都不调），`next_step` 照旧让模型单独调 `check_rules`。理由：Jev 单篇约 4.5 秒、`check_rules` 4 路并发，5 篇起至少两波（约 9 秒），必然越过 6.5 秒软截止；到点 `cancel_futures` 只取消排队的，在途的 Jev 照样判完计费，内联结果却整份丢弃，模型随后单独调 `check_rules` 再整批付一次。所以常见的一批 10 篇不再内联，W5 只对 ≤ 4 篇的小批起作用；付费调用只减不增，工具签名、说明和 skill 文本都没变（`core.commit_drafts`，`tests/test_w5_w6.py`）。
+
 ## 4. 接入
 
 ### 4.1 部署
