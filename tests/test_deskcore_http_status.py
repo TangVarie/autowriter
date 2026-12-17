@@ -156,6 +156,27 @@ def test_health_db_note_keeps_the_fixed_missing_service_role_hint(monkeypatch, c
     assert sup["note"].startswith(A._HEALTH_DB_CONFIG_HINT)
 
 
+@pytest.mark.parametrize("url, said", [("", "supabase_url is required"), ("not-a-url", "Invalid URL")])
+def test_health_db_note_keeps_supabase_url_config_errors(monkeypatch, client, url, said):
+    """SUPABASE_URL 没配 / 写错时 create_client 抛的那几句是 supabase-py 写死的, 不带 URL 本身 —— 同上原样回(ROC1.0 复审)。
+    走真的 _health_probe_client: create_client 在发任何请求之前就校验, 不碰网络。"""
+    import config
+    monkeypatch.setattr(config, "SUPABASE_SERVICE_ROLE_KEY", "fake-service-role", raising=False)
+    monkeypatch.setattr(config, "SUPABASE_URL", url, raising=False)
+    monkeypatch.setattr(A, "_HEALTH_PROBE_CLIENT", None)
+    monkeypatch.setattr(core, "pipeline_leak", lambda *a, **k: {"ok": True})
+    anon = fastapi_testclient.TestClient(A.app, raise_server_exceptions=False)
+    sup = anon.get("/health").json()["config"]["supabase"]                  # 不带钥匙
+    assert sup["ok"] is False
+    assert sup["note"] == f"SupabaseException: {said}", sup["note"]
+    assert A._HEALTH_PROBE_CLIENT is None, "没建成就不留单例, 配好之后下一次探测照常重建"
+    # 别的 SupabaseException(消息不在那几句里)照旧只回类型
+    class SupabaseException(Exception):
+        pass
+    sup = _health_with_probe_error(monkeypatch, SupabaseException("bad host db.secret-host.example"))
+    assert "secret-host" not in sup["note"] and sup["note"].endswith("SupabaseException"), sup["note"]
+
+
 # ══════════════════════════════════════════════════════════════════════
 # REST /tool/{name}: 坏请求体、参数对不上签名 → 400, 不再吞成 {} 或掉成 500(ROC1.0 审查)
 # ══════════════════════════════════════════════════════════════════════

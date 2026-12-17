@@ -678,6 +678,9 @@ _HEALTH_PROBE_LOCK = threading.Lock()
 # db.get_service_client 没配 service_role 时那条 RuntimeError 的开头(文案写死在 db.py)。/health 的库探测只把这一条原样回,
 # 别的异常只回类型 + 错误码(见 _collect_health._db_probe)。改了 db.py 那句要一起改这里(tests/test_deskcore_http_status.py 钉着)。
 _HEALTH_DB_CONFIG_HINT = "SUPABASE_SERVICE_ROLE_KEY 未配置"
+# 同理: supabase-py 的 create_client 在 SUPABASE_URL 没配 / 写错时抛 SupabaseException, 消息是库里写死的这几句(不带 URL 本身)。
+# 只认消息和这几句一字不差的, 原样回「SupabaseException: <那句>」, 运维看得出是 SUPABASE_URL 的事(ROC1.0 复审)。
+_HEALTH_SUPABASE_CONFIG_ERRORS = ("supabase_url is required", "supabase_key is required", "Invalid URL")
 
 
 def _health_probe_client():
@@ -868,6 +871,9 @@ async def _collect_health() -> dict:
             msg = str(exc) if isinstance(exc, RuntimeError) else ""
             if msg.startswith(_HEALTH_DB_CONFIG_HINT):
                 return False, msg[:160]
+            # create_client 那几句写死的配置错(SUPABASE_URL 没配 / 不是 http(s)://)同样原样回, 见 _HEALTH_SUPABASE_CONFIG_ERRORS
+            if type(exc).__name__ == "SupabaseException" and str(exc) in _HEALTH_SUPABASE_CONFIG_ERRORS:
+                return False, f"SupabaseException: {exc}"
             label = _exc_label(exc)
             stack = "".join(traceback.format_tb(exc.__traceback__, limit=-5))
             logger.warning("health db probe failed: %s; 堆栈(不含异常消息):\n%s", label, stack.rstrip())
