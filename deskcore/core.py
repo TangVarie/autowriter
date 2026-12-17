@@ -10801,8 +10801,20 @@ def my_rules(client, project_id: str, *, user_id: str,
     # (cli reembed-rules)才能补上的洞, 不显示出来就没人会想起去跑。
     # None = 查不出来(不是 0)。查不出来就什么都不显示, 别把"不知道"渲染成
     # 一个看起来正常的数字。
-    missing = store.count_rules_missing_embedding(
-        client, user_id=user_id, project_id=project_id, team_id=effective_team)
+    #
+    # 多写手的普通写手(ROC1.0 审查): reembed_my_rules 只补他自己名下的行(个人层), 补不了团队层 —— 原来合在一起报、
+    # 再叫他"调 reembed_my_rules 就能补", 补完回包说已补齐、下次台账还是那个数。分两层数(子查询同原来那四条), 合计照旧进 counts。
+    own_missing = team_missing = None
+    if str(effective_team or "") != str(user_id or "") and not is_admin:
+        own_missing = store.count_rules_missing_embedding(
+            client, user_id=user_id, project_id=project_id, team_id=effective_team, layer="personal")
+        team_missing = store.count_rules_missing_embedding(
+            client, user_id=user_id, project_id=project_id, team_id=effective_team, layer="team")
+        missing = (None if own_missing is None and team_missing is None
+                   else (own_missing or 0) + (team_missing or 0))
+    else:
+        missing = store.count_rules_missing_embedding(
+            client, user_id=user_id, project_id=project_id, team_id=effective_team)
     if missing:
         counts["缺向量"] = missing
 
@@ -10817,7 +10829,20 @@ def my_rules(client, project_id: str, *, user_id: str,
                     "set_direction(设成 产品向 / 流量向 / 通用)"),
         "state_note": MY_RULES_STATE_NOTE,
     }
-    if missing:
+    if missing and (own_missing is not None or team_missing is not None):
+        # 多写手的普通写手: 个人层叫他自己补, 团队层说清只有团队规则管理员补得了, 别让模型反复调。
+        parts = []
+        if own_missing:
+            parts.append(f"你自己的规则有 {own_missing} 条没有向量。它们照常注入, 但**不参与相关性筛选** —— "
+                         "也就是跟本次要写的东西不相干时也会进简报。**调 reembed_my_rules 就能补**(一次 50 条, "
+                         "按返回的 remaining 重复调直到归零), 不用找别人。走 record_rule 新记的规则会在写入时自动算"
+                         "(db.upsert_memory), 所以这个数只会往下走, 不会自己涨。")
+        if team_missing:
+            parts.append(f"{'另有' if own_missing else '有'} {team_missing} 条团队层规则没有向量(照常注入, 但不参与相关性筛选)。"
+                         "reembed_my_rules 只补你自己的规则, 补不了团队层 —— 需要团队规则管理员调一次 reembed_my_rules, "
+                         "你这边不用反复调。")
+        res["note_missing_embedding"] = " ".join(parts)
+    elif missing:
         res["note_missing_embedding"] = (
             f"有 {missing} 条规则没有向量。它们照常注入, 但**不参与相关性筛选** —— "
             "也就是跟本次要写的东西不相干时也会进简报。"

@@ -556,11 +556,16 @@ def _rules_missing_q(sb):
 
 def count_rules_missing_embedding(sb, *, user_id: str,
                                   project_id: str | None = None,
-                                  team_id: str | None = None) -> int | None:
+                                  team_id: str | None = None,
+                                  layer: str | None = None) -> int | None:
     """**台账口径**: 可见的全局规则(团队+个人) + 这个项目的可见规则(团队+个人), 有多少缺向量。
 
     查不出来返回 ``None``(不是 0) —— 台账少显示一个数字无所谓, 但不能让
     调用方把"查不出来"当成"补齐了"。
+
+    ``layer``(只在多写手时有意义, ROC1.0 审查): ``"personal"`` 只数个人层(调用者自己名下, 他自己调 reembed_my_rules
+    补得了), ``"team"`` 只数团队层(只有团队规则管理员补得了); 不给 = 两层合计(原口径)。单写手没有分层, 忽略它。
+    老库没有 layer 列时这些行都挂在团队身份下: 个人层记 0, 团队层记全部。
 
     ⚠️ 用 ``count='exact'`` 单独查, **不要**把 ``embedding`` 加进
     ``_LEDGER_COLS`` 顺手数 —— 那是 768 维浮点数组, 为了数个数把它们全拉
@@ -577,25 +582,33 @@ def count_rules_missing_embedding(sb, *, user_id: str,
                     lambda: _rules_missing_q(sb).eq("scope", "project")
                                                 .eq("project_id", project_id))
             return total
+        want_team, want_personal = layer in (None, "team"), layer in (None, "personal")
         try:
-            total = _count_missing_embedding(
-                lambda: _rules_missing_q(sb).eq("scope", "global")
-                                            .eq("user_id", effective_team).eq("layer", "team"))
-            total += _count_missing_embedding(
-                lambda: _rules_missing_q(sb).eq("scope", "global")
-                                            .eq("user_id", user_id).eq("layer", "personal"))
+            total = 0
+            if want_team:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "global")
+                                                .eq("user_id", effective_team).eq("layer", "team"))
+            if want_personal:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "global")
+                                                .eq("user_id", user_id).eq("layer", "personal"))
             if project_id:
-                total += _count_missing_embedding(
-                    lambda: _rules_missing_q(sb).eq("scope", "project")
-                                                .eq("project_id", project_id).eq("layer", "team"))
-                total += _count_missing_embedding(
-                    lambda: _rules_missing_q(sb).eq("scope", "project")
-                                                .eq("project_id", project_id)
-                                                .eq("layer", "personal").eq("user_id", user_id))
+                if want_team:
+                    total += _count_missing_embedding(
+                        lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                    .eq("project_id", project_id).eq("layer", "team"))
+                if want_personal:
+                    total += _count_missing_embedding(
+                        lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                    .eq("project_id", project_id)
+                                                    .eq("layer", "personal").eq("user_id", user_id))
             return total
         except Exception as exc:
             if not _memory_layer_column_missing(exc):
                 raise
+            if not want_team:
+                return 0
             total = _count_missing_embedding(
                 lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", effective_team))
             if project_id:
