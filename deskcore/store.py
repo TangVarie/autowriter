@@ -1025,6 +1025,24 @@ def rule_set_state(sb, args: dict, *, keep: tuple[str, ...] = RULE_SET_STATE_KEE
             "after": {k: (after or {}).get(k) for k in keep} if after is not None else None}
 
 
+def rule_set_state_missing(exc: Exception) -> bool:
+    """027 的 ``deskcore_rule_set_state`` 是不是还没建(对话里 set_rule_state 的那条直写退路用, D-234)。判据同
+    ``style_cas_missing``, 故意比 ``rpc_missing`` 窄: 那边连 "does not exist" 都认, 缺表(42P01)、缺列(42703)这类真故障
+    也会被当成「没跑 027」, 静默退回不留痕的直写(规定页的撤销也就找不到这次改动)。
+
+    · 带 code 的: 只看 code —— PGRST202, 或 42883 且报错点了这个函数的名字(函数体里调的别的函数不存在也是 42883)。
+    · 不带 code 的: 只认 pgrst202, 或点了函数名的 "could not find the function" / 带引号的 "42883"。
+    """
+    msg = str(exc).lower()
+    named = RULE_SET_STATE_FN in msg
+    code = str(getattr(exc, "code", "") or "").upper()
+    if code:
+        return code == "PGRST202" or (code == "42883" and named)
+    if "pgrst202" in msg:
+        return True
+    return named and ("could not find the function" in msg or '"42883"' in msg or "'42883'" in msg)
+
+
 # ── 规定页上「最近改过的」和撤销(2026-12-11, docs/deskcore.md §3.51) ─────────────────────────────────────────────
 # 撤销同样只走 027 的 deskcore_rule_undo: 按编号锁那条规则、核归属和分层权限、核「之后没再改过、留痕之外没改过、没撤过、
 # 没挪过」、改回去、记一行(undoes 指着被撤的那一次)。应用自己不 UPDATE memories、不往 rule_edits 插行。

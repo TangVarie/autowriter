@@ -11967,11 +11967,14 @@ def set_rule_state(client, memory_id: str, action: str, *,
                  and (saved.get("applicability") or "").strip() != (row.get("applicability") or "").strip()))):
         compile_project = row.get("project_id")
         if scope == "global":
-            # 全局缓存跨项目共用; 选择当前团队已接 TV 的项目, 避免第一批先漏查。
+            # 全局缓存跨项目共用; 选择当前团队已接 TV 的项目, 避免第一批先漏查。对照表一次读全(D-234: 原来逐个项目
+            # 查 tv_projects_of, 休眠项目排在前面时这一步在同步路径上串行查几十次), 按项目列表原来的顺序取第一个接了的
             compile_project = None
             try:
+                mapped = {str(m.get("project_id")) for m in store.tv_project_map(client)
+                          if m.get("tv_project_id") and m.get("project_id")}
                 for project in store.list_all_projects(client, owner_id=effective_team):
-                    if any(m.get("tv_project_id") for m in store.tv_projects_of(client, project["id"])):
+                    if str(project["id"]) in mapped:
                         compile_project = project["id"]
                         break
             except Exception:                      # 后台增强失败不能把已保存的修改报成失败
@@ -12026,7 +12029,7 @@ def _chat_rule_set_state(client, memory_id: str, row: dict, fields: dict, *, use
         if refused is not None:
             logger.warning("set_rule_state: 库里没让改(%s, memory=%s)", _edit_exc_label(exc), mid8)
             raise refused from None
-        if store.rpc_missing(exc):
+        if store.rule_set_state_missing(exc):           # 只认「027 的函数不在」; 缺表 / 缺列等别的错原样上抛(D-234)
             logger.warning("set_rule_state: 027 的 deskcore_rule_set_state 不在, 对话里这次改动没留痕(memory=%s)", mid8)
             return store.update_memory_fields(client, memory_id, fields)
         logger.warning("set_rule_state: 留痕的改动没成(%s, memory=%s)", _edit_exc_label(exc), mid8)
