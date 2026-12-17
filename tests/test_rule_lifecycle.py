@@ -602,6 +602,59 @@ def test_the_ledger_hides_the_number_when_it_cannot_be_read(monkeypatch):
     assert "note_missing_embedding" not in out
 
 
+TEAM = "10000000-0000-4000-8000-000000000000"
+
+
+def _team_rules_client():
+    """多写手: 团队层缺 2 条(全局 1 + 本项目 1), 我自己的个人层缺 1 条, 另有一条有向量的个人规则。"""
+    rows = [_rule(1, user_id=TEAM, layer="team", embedding=None),
+            _rule(2, scope="global", project_id=None, user_id=TEAM, layer="team", embedding=None),
+            _rule(3, layer="personal", embedding=None),
+            _rule(4, layer="personal", embedding=[0.1] * 3)]
+    return _client(rows, projects=[{"id": PID, "name": "WTG-产品内裤", "brand": "WTG", "owner_id": TEAM}])
+
+
+def test_non_admin_note_does_not_promise_fixing_the_team_layer(monkeypatch):
+    """ROC1.0 审查: 多写手的普通写手, reembed_my_rules 只补他自己名下的行。原来台账把团队层一起数进来、叫他"调
+    reembed_my_rules 就能补", 补完回包说已补齐、下次台账还是那个数。现在分开说: 个人层他自己补(数和 reembed 的
+    remaining 对得上), 团队层要团队规则管理员补。合计照旧进 counts。"""
+    c = _team_rules_client()
+    out = core.my_rules(c, PID, user_id=ME, team_id=TEAM, team_rule_admin=False)
+    assert out["counts"].get("缺向量") == 3, out["counts"]
+    note = out["note_missing_embedding"]
+    assert "你自己的规则有 1 条没有向量" in note and "reembed_my_rules 就能补" in note
+    assert "另有 2 条团队层规则没有向量" in note and "团队规则管理员" in note and "补不了团队层" in note
+    _with_backfill(monkeypatch, [{"status": "ok", "updated": 0}])
+    re = core.reembed_my_rules(c, user_id=ME, team_id=TEAM, team_rule_admin=False)
+    assert re["remaining"] == 1, "个人层的数要和 reembed_my_rules 的 remaining 对得上"
+
+
+def test_non_admin_with_only_team_gaps_is_not_told_to_reembed_himself():
+    c = _team_rules_client()
+    c.rows["memories"] = [m for m in c.rows["memories"] if m.get("layer") != "personal" or m.get("embedding")]
+    out = core.my_rules(c, PID, user_id=ME, team_id=TEAM, team_rule_admin=False)
+    note = out["note_missing_embedding"]
+    assert "你自己的规则有" not in note and "reembed_my_rules 就能补" not in note
+    assert note.startswith("有 2 条团队层规则没有向量") and "需要团队规则管理员调一次 reembed_my_rules" in note
+
+
+def test_team_rule_admin_keeps_the_combined_note():
+    """团队规则管理员的 reembed 会顺带补团队层: 原文不变。"""
+    out = core.my_rules(_team_rules_client(), PID, user_id=ME, team_id=TEAM, team_rule_admin=True)
+    assert out["counts"].get("缺向量") == 3
+    note = out["note_missing_embedding"]
+    assert note.startswith("有 3 条规则没有向量") and "不用找别人" in note
+
+
+def test_layer_split_counts_add_up_to_the_combined_count():
+    c = _team_rules_client()
+    kw = dict(user_id=ME, project_id=PID, team_id=TEAM)
+    both = store.count_rules_missing_embedding(c, **kw)
+    own = store.count_rules_missing_embedding(c, layer="personal", **kw)
+    team = store.count_rules_missing_embedding(c, layer="team", **kw)
+    assert (both, own, team) == (3, 1, 2)
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 重复定义 —— 后一个静默覆盖前一个
 # ══════════════════════════════════════════════════════════════════════

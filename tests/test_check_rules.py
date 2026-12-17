@@ -660,7 +660,7 @@ def test_long_lists_are_capped_but_counts_stay_whole(wired):
 def test_must_fix_is_never_cut_even_past_the_cap(wired):
     """必须改全列(同 score_drafts 的 rule_checks / rulecheck.top_hits): 截掉的只剩个数, 写手不知道是哪条, 会当没问题交出去。
     D-232 W2: 必须改全列不受软建议 Top 3 影响, 软建议仍按重要度列最关键的 3 条。"""
-    hard = [mem(100 + i, f"示例硬规则第 {i} 条", severity="hard") for i in range(core.CHECK_RULES_MAX_LISTED + 3)]
+    hard = [mem(100 + i, f"示例硬规则第 {i} 条", severity="hard") for i in range(15)]
     soft = [mem(130 + i, f"示例软规则第 {i} 条") for i in range(4)]
 
     def q(r):
@@ -1233,7 +1233,7 @@ def test_an_empty_body_is_not_said_to_have_kept_the_rule_questions(wired):
 def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
     """D-232 W2 起每篇只列高把握建议改 Top 3, 其余折叠进 folded_low_priority(后台统计), 不再在 next_step 里叫模型
     报「还有 N 条没列出来」。"""
-    soft = [mem(140 + i, f"示例软规则第 {i} 条") for i in range(core.CHECK_RULES_MAX_LISTED + 2)]
+    soft = [mem(140 + i, f"示例软规则第 {i} 条") for i in range(14)]
     shaky = [mem(170 + i, f"示例软规则(拿不准)第 {i} 条") for i in range(core.CHECK_RULES_MAX_UNSURE + 1)]
 
     def q(r):
@@ -1251,6 +1251,26 @@ def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
     assert out["summary"]["unsure"] == 2 * (core.CHECK_RULES_MAX_UNSURE + 1)
     assert "batch_focus_suggestions" in out, "同一批多篇都犯的软规则合并成跨篇聚簇"
     assert "more" in tools.check_rules.__doc__ and "Top 3" in tools.check_rules.__doc__
+
+
+def test_only_folded_low_confidence_suggestions_do_not_ask_to_tell_the_user(wired):
+    """D-235: 软建议全是低把握(0.70 <= p < 0.82)时一条都不列, next_step 不再叫模型「「建议改」的告诉用户」(它拿不出是哪一条);
+    折叠的照计进 summary.folded_low_priority, 也不能说成都守住了。列出来的条数在 summary.listed_suggest(有折叠才带)。"""
+    soft = [mem(190 + i, f"示例低把握软规则第 {i} 条") for i in range(2)]
+
+    def q(r):
+        return question_result(r["id"], jev_sha(r["content"]), ask=f"正文有没有违反{r['content']}？", pass_if="否")
+    wired.judge = answers(**{q(r)["questions"][0]["qid"]: {"answer": "是", "p": 0.75, "ambiguous": False} for r in soft})
+    out = core.check_rules(full_client(memories=soft, compiles=[stored(r, q(r)) for r in soft],
+                                       versions=[version(V1)]), PROJ, [V1], user_id=ME)
+    (v1,) = out["versions"]
+    assert v1["violations"] == [] and v1["counts"]["suggest"] == 2 and v1["counts"]["folded_low_priority"] == 2
+    assert out["summary"]["suggest"] == 2 and out["summary"]["folded_low_priority"] == 2
+    assert out["summary"]["listed_suggest"] == 0
+    assert "「建议改」的告诉用户" not in out["next_step"]
+    assert "都守住了" not in out["next_step"] and "另有 2 条把握不高的建议改没逐篇列出来" in out["next_step"]
+    assert "还有" not in out["next_step"] and "没列出来(" not in out["next_step"]
+    assert "batch_focus_suggestions" not in out
 
 
 # ══════════════════════════════════════════════════════════════════════

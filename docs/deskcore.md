@@ -10,8 +10,8 @@
 
 > **给谁看**：要把写作能力挂到 WorkBuddy / Claude Code / CodeBuddy 的人；以及以后维护 deskcore 的人。
 >
-> **一句话**：Streamlit 界面【计划】停用，内核做成 MCP 工具继续用。库里几年的积累一条不迁。
-> （停服**尚未执行**，前置取舍见 §3 与 runbook 待办 P1 #5。）
+> **一句话**：Streamlit 界面停用，内核做成 MCP 工具继续用。库里几年的积累一条不迁。
+> （Streamlit 工作台 **2026-10-16 已停服**：在 Railway 上停掉，代码不删仓，Supabase 一行不动；见 runbook 待办 P1 #5。）
 >
 > 决策在 truth-vault：`DECISIONS.md` D-041 · `docs/10-sister-repo-followups.md` R-034
 
@@ -78,7 +78,7 @@ deskcore 是**薄的**。本仓已有的一律直接调：
 | 入库判定（§3.8） | `judge_client.build_draft_request` / `judge_draft`（HTTP 拿事实，deskcore 仍然零 LLM） |
 | pgvector 反序列化 | `db._parse_pgvector` ⚠️ 见 §5 |
 
-deskcore 自己只有六个模块：
+deskcore 最早的几个模块如下表。这只是最初的分工，后来又拆出了很多模块，`core.py` 本身也写得很大，完整清单以 `deskcore/` 目录为准：
 
 | 模块 | 干什么 |
 |---|---|
@@ -89,7 +89,7 @@ deskcore 自己只有六个模块：
 | `identity.py` | API key → user_id |
 | `tools.py` / `app.py` / `cli.py` | MCP / HTTP / CLI 三个 adapter |
 
-为什么新查询不塞进 `db.py`：R-020 已经把 `db.py`（3376 行）/ `memory.py` / `app.py` 标为"改动成本高的巨型文件"，再往里加只会更糟。
+为什么新查询不塞进 `db.py`：R-020 已经把 `db.py` / `memory.py` / `app.py` 标为"改动成本高的巨型文件"，再往里加只会更糟。
 
 ### 2.2 隔离口径
 
@@ -112,8 +112,8 @@ deskcore 持 service_role 绕 RLS，**由服务端自己执行口径**——`db.
 |---|---|
 | 全部 MCP 工具 | `TOOLS` 里 `needs_user` **全部为 True**；`core.assert_project_access` 是唯一实现，每个项目级入口以它开头。`create_project` 不打开已有项目，所以不过这道闸——它的等价保证是**签名里没有 owner 参数**，归属只能是调用者。`get_protocol` 也不过闸——它不碰项目，只下发一份对所有人一样的流程文本（`needs_user` 仍是 True，不给那条机械保险开例外） |
 | `label_example` | **按 `items.user_id` 校验**，比项目粒度更细——同一项目里 A 的正负例是 A 的个人资产 |
-| REST/MCP 层 | `PermissionError` → **403**（不是 401，也不是 500）。401 = key 那一层没过；403 = key 过了但项目不是你的；500 = 服务端真的坏了。**500 / MCP 的真故障只回 `<异常类型> (ref <8 位>)`**（外部评审 11-04 X1a，2026-11-04）：异常原文（PostgREST 的 `Failing row contains (…)` 就是整行稿子）不回给调用方、也不进日志，服务端那行日志记类型、错误码、堆栈帧和同一个 ref，拿 ref 对日志；400 / 403 / 404 / 409 那几类正常拒绝的消息照旧原样回。core 里给调用方看的参数提示是普通 `ValueError`（`set_rule_state` 的 action / 天数 / direction、`save_my_style` 的空笔记、`record_edit` 两边都空、`label_example` 的 label、`create_project` 的空名字），在 tools 那层收成 `InvalidInput`（400，消息原样回），不然模型只看到 `ValueError (ref …)`、不知道该改哪个参数（复审 11-04）。根 logger 的 handler 启动时装上 `logger_utils.SecretMaskingFormatter`（key / JWT 形状的串打码） |
-| CLI 的 `projects` / `open` / `draw` / `check` | 走同一个 `core` 函数，所以 `--user` 从可选变成**必填** |
+| REST/MCP 层 | `PermissionError` → **403**（不是 401，也不是 500）。401 = key 那一层没过；403 = key 过了但项目不是你的；500 = 服务端真的坏了。**500 / MCP 的真故障只回 `<异常类型> (ref <8 位>)`**（外部评审 11-04 X1a，2026-11-04）：异常原文（PostgREST 的 `Failing row contains (…)` 就是整行稿子）不回给调用方、也不进日志，服务端那行日志记类型、错误码、堆栈帧和同一个 ref，拿 ref 对日志；400 / 403 / 404 / 409 那几类正常拒绝的消息照旧原样回。core 里给调用方看的参数提示是普通 `ValueError`（`set_rule_state` 的 action / 天数 / direction、`save_my_style` 的空笔记、`record_edit` 两边都空、`label_example` 的 label、`create_project` 的空名字），在 tools 那层收成 `InvalidInput`（400，消息原样回），不然模型只看到 `ValueError (ref …)`、不知道该改哪个参数（复审 11-04）。根 logger 的 handler 启动时装上 `logger_utils.SecretMaskingFormatter`（key / JWT 形状的串打码）。REST 的请求体非空却不是合法 JSON、或参数对不上工具签名（缺必填 / 多了不认识的）回 **400**（ROC1.0 审查；原来前者吞成 `{}` 照常跑，后者掉成 500 `TypeError`），空请求体照旧当 `{}`。不要钥匙的 `/health` 库探测失败时 `config.supabase.note` 只回异常类型 + 错误码，只有没配 `SUPABASE_SERVICE_ROLE_KEY` 那句写死的提示、`SUPABASE_URL` 没配 / 写错时 supabase-py 写死的那几句（`supabase_url is required`、`Invalid URL`，不带 URL 本身）原样回 |
+| CLI 的 `projects` / `open` / `draw` / `check` | 走同一个 `core` 函数，所以 `--user` 从可选变成**必填**。W-76 之后另有可选 `--team`（`ingest` 也有，默认同 `--user`）：归属按 `--team` 核，`--user` 只管是谁（`draw` 的牌记在他名下），同工具层分开传 `user_id` / `team_id` |
 | CLI 的 `backfill` / `reembed` / `delivery-format`（2026-10-20）/ `project-archive`（2026-10-30） | **刻意不校验**——它们是运维命令，跑它们的人手里握着 service_role key（等价于直连库），加校验挡不住任何人，只会挡住"帮同事补一下指纹"，还会给人"运维路径也隔离了"的错觉 |
 
 **要改成团队共享时改哪儿**：`core.assert_project_access` 的函数体（加一张 `project_members` 表就是把那个 `!=` 换成一次成员查询），调用方一行不动。判据刻意收敛成一处，就是因为归属是会变的产品决策——散在每个工具里意味着改一次口径要改十几处，而漏掉的那处不会报错，只会继续放行。
@@ -438,7 +438,7 @@ vendor 的副本带 sha256，CI 和 `/health` 都校验——手改会被抓出�
 | 飞书已删 | TV 的 `v_notes_vanished` 里的篇（飞书里删掉或挪去别的表、TV 那一行还留着）`deskcore_tv_notes` 不返回（`016`）：不重对、不补录、不计数，已有的对照一行不动。缺席满一天半的（视图里本项目最近一次完整同步比这篇最后被看到晚 ≥ 36 小时，`TV_VANISHED_GRACE`），按当前口径算过的改动差异降回旧口径（W-37，10-28），摘要不再读。只查这晚没读到的那几条：`--since` 窗口外、视图里没有的不降；TV 两次完整同步重叠、或某次写库写一半，活着的篇也会短暂进视图（不到一天），不降。降了之后那篇又读到了，按「口径过时」重算（那一版还在对照索引里才算得了），`computed_at` 留旧值（同一版不推），中间若确认过摘要，它不会再进摘要。视图查不了这晚不降、退出码 1；视图不在（新库，`PGRST205`）不降、不报。评论按链接找帖（`comments_for` / `score_comments`）不走这个 RPC，由 `core._note_from_link` 自己查视图：同一条链接有活的一行就不用已删那行，只剩已删那行时回包带 `tv_note_vanished`、给的项目对不上时走贴正文那条路（代码，不依赖 016） | 2026-10-26：79 篇成人藻油从 BJS_phase1 挪去新表（TV 记为 BJS_phase2），其中 14 篇是 unmatched，补录目标一打开就会被补录进儿童藻油的项目；视图不在（新库）时照旧全给 |
 | 正文换了 | 有版本的对照（`ingested` 和人定过的除外；`ingested` 见本格末尾）每晚比一次 TV 正文的指纹（`tv_note_links.tv_text_fp`，`017`；16 位，前 8 位是标题、后 8 位是剥话题的正文，各自去标点后 sha1，只改标点、空格、话题不算）。指纹变了才核：只改了标题（正文那一半没变），或还是那一篇（开头 40 字相同、开头之后也沾边（F02：开头一样、后面和标题都换了的算整篇换了） / 四字串 ≥ 0.30 在原版里 / 原版只有标题而标题相同或四字串过半还在）→ 只记新指纹、改动差异按现在的正文重算（同一版不推 `computed_at`；017 之前的对照第一次记指纹时也重算一遍）。指纹等差异算好了才记，差异这晚没算成的明晚再核。**整篇换了** → 按内容重对，TV 里那条 lineage 若正是我们写回去的旧版就不当证据。挪之前先把这几条对照标成「没回填过」，再用 `deskcore_tv_clear_lineage` 撤回 TV 里我们写的那一对（两列都还等于才清），撤成了才挪，同一晚的回填写新版本。撤回失败、TV 里已是别的值、或一晚超过 `TV_SYNC_RELINK_MAX`（默认 5，按 TV 项目）的都不挪，差异先隔离（降回旧口径），退出码 1 等人看；没开 `--write-tv` 的也不挪、差异隔离，但只报（退出码 0），下次带 `--write-tv` 跑时挪。`tv_lineage` 而 TV 还指着这一版的，正文换了不挪、只报（退出码 0），TV 改了 lineage 之后再按 TV / 内容走。`--rematch` 同样按内容重对、受同一套限制；连着的那版已不是 item 的 best 时，正文还是那一篇就留着。**以前按标题连上、正文其实不像的**（`title_exact`，两边正文都够长、包含度不到 0.30，F04）指纹没变也每晚核：走上面「整篇换了」那条路（上限、先撤回 TV 里我们写的血缘、差异降回旧口径），重对多半是只有标题一样的分不出（见「分不出」那一行），原来那版只作为 `weak_title` 候选列着、不算还对回原来那版；候选前面记一条 `F04 <日期>: 原来只是标题一样…` 的备注（不钉死）。存着的包含度不到 0.30 的 `title_exact`，连着的那一版后来不是 best 了也去库里取它的正文来核（F04 复审，否则核不了、错的对照一直挂着）。**补录的帖（`ingested`）正文改了**（外部评审 11-04 F07，2026-11-04）：身份那条线不动（不重对、不回填血缘，对照和版本都不改），但 TV 正文的指纹变了就记 `drift.ingested_text_changed` 和一条样本（`why` 以 `ingested_drift` 开头，不带正文），改后的文字按「帖的文字进指纹库」那一套记一行在补录的那一版下（按文字幂等），记上了才更新 `tv_text_fp`（没记上的明晚再补）。017 之前没记过指纹的补录对照拿那一版的正文比一次：正文一样只记指纹（`drift.ingested_seeded`，上线首晚约两千条、之后为 0），不一样算改过 | W-34（2026-10-27）。D-129 那 14 条：10-20 对上儿童稿，飞书正文后来整篇换成成人帖（重叠 ≤ 0.06），对照、TV 血缘和改动差异一直挂着，10 条差异进了儿童藻油项目的改稿摘要。10-27 生产库 501 条读得到的对照里，没换过的最低 0.481，中间 0.078~0.481 一条都没有。成批的换（运营把一张表挪作他用）由人定，所以有上限 |
 | 互斥 | 补录走 `core.ingest_published`，它先拿库里的项目锁（`ingest_locks`，TTL 10 分钟、到期可接管），拿不到等 90 秒后报「另一个补录正在跑」（REST 409） | 服务进程的工具与 CLI/cron 的 `tv-sync` 是两个进程，进程内锁管不到对方；advisory lock 跨不过 PostgREST 的多次请求 |
-| 补标题向量 | `--all` 且不是 `--dry-run` 时，所有 TV 项目同步完（删过期底稿之后）跑一次 `core.reembed_after_sync`：有标题、没有当前模型向量的指纹行（缺向量 / 来路不明 / 换模型作废三种，`store.fingerprints_needing_vectors`，**不分项目**，不只是 `tv_project_map` 里的），缺向量的排前面，每晚最多 `TV_SYNC_REEMBED_MAX`（200）行、最多跑 `TV_SYNC_REEMBED_BUDGET_SEC`（90）秒（embedding 客户端没设请求超时，到点在块与块之间停，剩下的不算失败），没轮到的明晚接着补；CLI 报补了几行、涉及几个项目。尽力而为：embedding 调用失败或读库出错报 ⚠️、退出码 1，这晚写进去的对照一行不动；没配 embedding 只说一句、退出码不变 | 2026-10-30 复审：一个项目 有一条有标题、没向量的指纹，之后每一批查重都报 `semantic_degraded`；补它的 `reembed` 是运维命令，没有任何东西排着跑。cron 本来就带着 `GOOGLE_API_KEY`（tv-sync cron 服务的变量） |
+| 补标题向量 | `--all` 且不是 `--dry-run` 时，所有 TV 项目同步完（删过期底稿之后）跑一次 `core.reembed_after_sync`：有标题、没有当前模型向量的指纹行（缺向量 / 来路不明 / 换模型作废三种，`store.fingerprints_needing_vectors`，**不分项目**，不只是 `tv_project_map` 里的），缺向量的排前面，每晚最多 `TV_SYNC_REEMBED_MAX`（200）行、最多跑 `TV_SYNC_REEMBED_BUDGET_SEC`（90）秒（到点在块与块之间停，剩下的不算失败；embedding 单次请求另有 `GOOGLE_HTTP_TIMEOUT_SEC`（默认 10 秒）的超时，到点算这块调用失败），没轮到的明晚接着补；CLI 报补了几行、涉及几个项目。尽力而为：embedding 调用失败或读库出错报 ⚠️、退出码 1，这晚写进去的对照一行不动；没配 embedding 只说一句、退出码不变 | 2026-10-30 复审：一个项目 有一条有标题、没向量的指纹，之后每一批查重都报 `semantic_degraded`；补它的 `reembed` 是运维命令，没有任何东西排着跑。cron 本来就带着 `GOOGLE_API_KEY`（tv-sync cron 服务的变量） |
 
 实测（2026-09-17 的库，按全部 5000 多个版本对）：WTG 724 篇对上 229、BJS 182 对上 143、
 TXQ 127 对上 51、SPX 492 对上 26、LNKT 374 对上 17、TUGE 127 对上 17；
@@ -1114,7 +1114,7 @@ python -m deskcore.cli compile-rules --project <uuid> --force   # 全部重编�
 外加 `summary`（必须改 / 建议改 / 拿不准 / 没判完各几处、没判出来几道题；有才带：`more` 没列出来几条、`evidence_not_found` 几道题指不出依据句、`empty_body` 几篇正文是空的、`code_unchecked` 几处没查完）、`unsure_rules`（有才带，见下）、`rules`（池子几条、Jev 查几条、代码查几条、查不了几条、
 还没编几条和为什么、话题评论查不了几条、编不了几条、编出来没跑几条、只查了一部分几条、人设过 check 由 `score_drafts` 查的几条、撤掉了代码检查又没有题的几条、正则没查完几条）、`uncompiled_rules`、这次没查到的 `remaining_version_ids`（有才带）
 和一句 `next_step`。`summary.more` 不是 0 时 `next_step` 说还有这么多条建议改没列出来、如实告诉用户（独立复审 on aw E：原来
-只在每篇的 `more` 里，`next_step` 和工具说明一字不提，写手照列出来的说完就算了；同 §3.10 的 `rule_checks_more`）。没有可查的规则时回
+只在每篇的 `more` 里，`next_step` 和工具说明一字不提，写手照列出来的说完就算了；同 §3.10 的 `rule_checks_more`）。D-232 W2 起每篇只列 Top 3 高把握建议改，没列的折叠进 `summary.folded_low_priority`（`summary.more` 同数），`next_step` 不再叫模型报这个数；D-235 起软建议全被折叠时也不再说「「建议改」的告诉用户」，改说不能算全守住；有折叠时 `summary.listed_suggest` 是逐条列出来的条数。没有可查的规则时回
 `status: nothing_to_check` 和一句话，什么都不发。
 
 **只逐条列要动手的**（2026-11-11，审计 F1 / JP-6）。11-11 线上判过规则题的 43 版，一篇平均 5.0 条拿不准（上限就是 5，所以 `more`
@@ -3233,7 +3233,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 
 **做了什么。**
 
-- **v4 链接**（`viewpage.make_rules_edit_token`）：v3 那几样（项目 id、查看者 user_id、到期时间）再加发链接那把钥匙的指纹（`identity.key_fingerprint`，16 位十六进制，8 字节），**不带**管理员标记。和 v2 / v3 / 按批的令牌分得开：版本号（4）、签名垫的标签、长度（61 字节）都不同，只改版本号那一个字节签名就对不上。`my_rules` 拿到调用这一次的钥匙指纹（`_caller_key_fp`，服务端注入，原来就有）时发 v4，`page.note` 那一句换成「排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复): 链接」（开头同原来，§3.29 认页面链接的正则照样整行拿掉）。没有指纹、开关关着、指纹没有服务端秘密（见下）时照旧发 v3（只读）。
+- **v4 链接**（`viewpage.make_rules_edit_token`）：v3 那几样（项目 id、查看者 user_id、到期时间）再加发链接那把钥匙的指纹（`identity.key_fingerprint`，16 位十六进制，8 字节），**不带**管理员标记。和 v2 / v3 / 按批的令牌分得开：版本号（4）、签名垫的标签、长度（61 字节）都不同，只改版本号那一个字节签名就对不上。`my_rules` 拿到调用这一次的钥匙指纹（`_caller_key_fp`，服务端注入，原来就有）时发 v4，`page.note` 那一句换成「排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复; 链接能改你的规则, 别转给别人): 链接」（开头同原来，§3.29 认页面链接的正则照样整行拿掉）。没有指纹、开关关着、指纹没有服务端秘密（见下）时照旧发 v3（只读）。
 - **每次打开、每次点都查现在的钥匙记录**（`identity.caller_for_key_fp`）：按令牌里的指纹去**现在的** `DESKCORE_KEYS` 里找那一把（`hmac.compare_digest` 逐个比；单钥匙模式比 `DESKCORE_API_KEY`），名字、user_id、团队、是不是团队规则管理员一律从这一条拿，不信令牌里的、也不信请求里的。对不上（钥匙删了）或者那一把现在是别人的 user_id：出错页，一次库都不碰。那一把现在属于别的团队：读一次项目行（要它的 owner 才知道）之后出错页，规则一条不读。
 - **页面**（只有 v4）：顶上那一行换成「本项目里你能改的规则可以在这里停用、恢复; 别的照旧在写作台的对话里改 · 这个链接能改你的规则, 别转给别人 · 链接到 M 月 D 日前有效」；能改的规则下面是一个普通的 HTML 表单（没有脚本、没有 cookie、没有 `action`，交回页面自己的地址）：生效中 / 方向不符的是「停用 90 天」+「停用后写稿、写评论都不带它; 到 M 月 D 日自动恢复, 随时能点恢复」，已停用的是「恢复」+「恢复后下一批起照常用」，这几条原来复制回对话的那一句换成「也可以在写作台的对话里改。」；页脚换成「改完刷新这个页面就是最新的。改字、删除、试用转生效、改方向还在写作台的对话里说。」。CSP 只有 `form-action 'none'` → `'self'` 这一处不同。v2 / v3 的页面、响应头一个字不变。读页面（GET）照旧只有 `select`、不写库；2026-12-11 起改规则的开关开着的 v4 页面多读一次 `rule_edits`（「最近改过的」），只取几个普通列和 JSON 路径上的几个状态字段（`before->>status` 之类），不取整列 `before` / `after`，见 §3.51。
 - **`POST /v/{令牌}`**（`app.view_page_edit`），顺序是死的：① 验令牌，不是 v4（按批的、v2、v3 一律）或者页面总开关关着 → 出错页，请求体不读、库不碰；② 查现在的钥匙记录，对不上 → 出错页；③ 改规则的开关关着 → 303 `r=off`；④ 只收 `application/x-www-form-urlencoded`，请求体最多 2048 字节（边读边数）、最多 10 个字段，不对 → 303 `r=bad`、不碰库；⑤ 只看 `op`（`mute` / `unmute`）、`memory_id`（UUID）、`seen_status`、`seen_muted_until` 四个字段（2026-12-11 起多一个 `op=undo`，它只看 `edit_id`，见 §3.51），别的（名字、钥匙、via、user、团队……）一律不看；⑥ 同 GET 那一套名额、线程额度、8 秒墙钟上限，调 `core.rules_page_edit`；⑦ 303 回 `./{令牌}?r=<代号>`（相对这一页的地址，服务挂在 `DESKCORE_PUBLIC_URL` 的路径前缀下也回得到这一页），页面顶上照代号出一句。PUT / PATCH / DELETE / HEAD 照旧要钥匙。
@@ -3375,7 +3375,7 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 先看错误码再看函数在不在：报错原文里碰巧带 "does not exist" 的 42501 也不会被当成没跑 027。
 
-**唯一的退路。** 函数不在（`store.rpc_missing`：PostgREST 找不到这个签名、PG 说函数不存在，也就是没跑 027）时退回原来的 `store.update_memory_fields` 直写，日志一行警告「set_rule_state: 027 的 deskcore_rule_set_state 不在, 对话里这次改动没留痕(memory=<前 8 位>)」，对话照样改得了。别的错一律不退；页面那一路照旧没有退路（§3.50）。生产库 027 12-09 就跑了，这条退路实际碰不到。`RULE_EDITS_IMPACT`（doctor 里 025 / 027 那几行的「缺了会怎样」）改成「规定页的停用 / 恢复和「最近改过的」撤销用它, 对话里改档位也靠它留痕; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, 「最近改过的」那一块写「这次没读到」, 对话里照样改得了, 只是不留痕」。
+**唯一的退路。** 函数不在（D-235 起用 `store.rule_set_state_missing`：只认 PGRST202，或点名这个函数的 42883，也就是没跑 027；原来的 `store.rpc_missing` 连缺表 42P01 / 缺列 42703 的 "does not exist" 都认，会把真故障静默降成不留痕的直写）时退回原来的 `store.update_memory_fields` 直写，日志一行警告「set_rule_state: 027 的 deskcore_rule_set_state 不在, 对话里这次改动没留痕(memory=<前 8 位>)」，对话照样改得了。别的错一律不退；页面那一路照旧没有退路（§3.50）。生产库 027 12-09 就跑了，这条退路实际碰不到。`RULE_EDITS_IMPACT`（doctor 里 025 / 027 那几行的「缺了会怎样」）改成「规定页的停用 / 恢复和「最近改过的」撤销用它, 对话里改档位也靠它留痕; 缺了页面上的按钮点了会说『这个链接现在不能改规则』, 「最近改过的」那一块写「这次没读到」, 对话里照样改得了, 只是不留痕」。
 
 **规定页跟着改的两处。**
 
@@ -3498,6 +3498,28 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 - **12-09 分层后的新稿（维持个人严格隔离）**：`2026-12-09T15:43:00Z` 及之后新建的 `item`（以及未带时间戳的单测假库新稿）严格核对 `items.user_id == 调用者 user_id`，同团队其他写手不得替换或单查他人新稿。自带 `version_id` 挂靠路径（`_caller_version_problems`）保持严格校验不变。
 - 不改数据库结构、不加环境变量、不动 MCP 工具签名与 `protocol_version`（仍为 `00ff79b30fcc`），写手无需重导 skill。回归见 `tests/test_writer_layers.py`。
 
+### 3.59 D-232：三个只读运维命令；`check_rules` 降噪（2026-12-15）
+
+三个命令都只读，不调模型、不花钱。输出脱敏：项目只给 id 短号或映射代号，不带规则原文、稿子正文和人名。
+
+- `python -m deskcore.cli rule-audit [--project <uuid> | --all] [--json]`（`deskcore/ruleaudit.py`）：规则池体检。列出重复聚类（相似度 ≥ 0.88 或词表重合 ≥ 80%）和四类冲突：字数上下限、必含词与禁用词、是非题问法相近但正反相反、团队硬约束与个人软约束反向。另给可归档的 `memory_id`。只给建议，不改规则。规则池 ≥ 30 条的项目，规定页顶上折叠显示同一份治理建议。池子按项目 owner 取（团队层 + owner 本人的个人层），**不含其他写手的个人规则**，输出里带 `scope` / `scope_note` 写明这一点；按写手逐个汇总留到 1.0 之后。
+- `python -m deskcore.cli desk-readiness [--days 14] [--json]`（`deskcore/feishuexport.py`）：近 N 天真在写稿的项目齐不齐。活跃项目看真实批次和工具调用留痕，没进 `tv_project_map` 的也算。逐个列背景卡状态、飞书导出配置和规则池条数（口径同 `rule-audit`：团队层 + owner 个人层；≥ 30 条标「建议瘦身」，和 `rule-audit` 同一条线 `ruleaudit.SLIM_THRESHOLD`）。另外，近 14 天已存 ≥ 2 批仍没有 ready 背景卡的项目，`open_project` 会在 `counts.context` 标 `nudge_ops: true`，只给后台和规定页看。
+- `python -m deskcore.cli flywheel-outcomes [--lag-days 7] [--json]`（`deskcore/flywheel_outcomes.py`）：飞轮结果分三块。
+  - 近 7 天交付质量：正式存稿批数 / 篇数、查重单次调用通过率、Jev 通用评分一次通过率、规则检查零硬伤率、改稿返工率。查重通过率含重写后的复查，因为调用留痕不记轮次，所以比真正的首轮通过率偏高。
+  - 成熟窗口（距今 7～21 天的存稿）：匹配上发布的篇数、原稿保留率中位数、轻改 / 重写占比，按写作时有没有 ready 背景卡、规则池大小分组。W-62 只报各组批次数（看 `lesson_exposure.holdout`），2027-02-08 之前不按组拆效果。更早的飞轮分臂 `flywheel_arm` 另列，它不是 W-62。
+  - 发布满 7 天：曝光中位数、有效评论率、高表现档位篇数。有效评论率的分子是平台总评论数，含我方铺评，不是读者评论。
+
+  `--days` 只是当期窗口的上限，当期最多 7 天。哪一块读挂了就报 n/a，不报 0。
+
+`check_rules` 的回包多了两个字段，协议和工具签名都没变：
+
+- `summary.folded_low_priority`：硬约束每篇全列。软建议只列高把握的（代码确定性命中，或 Jev 把握 p ≥ 0.82），按重要度每篇最多 3 条。其余软建议（低置信 0.70 ≤ p < 0.82 的、排在前 3 条之后的）只在这里计数，不逐篇列。
+- `batch_focus_suggestions`：同一批里 ≥ 2 篇都犯的同一条高把握软建议，按命中篇数排，最多 5 条。`next_step` 让模型合并成一次向写手汇报。
+
+同一轮的 `open_project` 首屏提速（借卡等待见 §4 环境变量表的 `OPEN_PROJECT_BORROW_SEC`）和 `commit_drafts` 并发内联的 `rules_check`，见 HANDOFF 12-15 那一节。
+
+**W5 内联的修订（D-235，ROC1.0 审查）**：HANDOFF 12-15 那一节写的资格条件（剩余预算 ≥ 4 秒、项目有已编译规则）之外，再加一条：这次要查的篇数 ≤ `min(CHECK_RULES_MAX_VERSIONS, CHECK_RULES_WORKERS)`，也就是 ≤ 4 篇、一波判得完才内联；超过 4 篇不起内联（资格探测和 `check_rules` 都不调），`next_step` 照旧让模型单独调 `check_rules`。理由：Jev 单篇约 4.5 秒、`check_rules` 4 路并发，5 篇起至少两波（约 9 秒），必然越过 6.5 秒软截止；到点 `cancel_futures` 只取消排队的，在途的 Jev 照样判完计费，内联结果却整份丢弃，模型随后单独调 `check_rules` 再整批付一次。所以常见的一批 10 篇不再内联，W5 只对 ≤ 4 篇的小批起作用；付费调用只减不增，工具签名、说明和 skill 文本都没变（`core.commit_drafts`，`tests/test_w5_w6.py`）。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3513,8 +3535,9 @@ env：
 | `DESKCORE_DEFAULT_TEAM_ID` | 可选 | 单 key 模式（`DESKCORE_API_KEY` + `DESKCORE_DEFAULT_USER_ID`）的默认团队归属 UUID；不设则等同 `DESKCORE_DEFAULT_USER_ID` |
 | `DESKCORE_WRITER_NOTICE` | 可选 | 写作台全员更新通知 JSON（`{"id":"...","message":"...","expires_at":"...","audience":"all|posts|comments","repeat_hours":0}`）。不设或为空 = 关闭；开启后在 `list_projects` / `open_project` / `comments_for` 入口按受众向写手（含仅写评论的写手）广播，`/health` 仅回显 `enabled / status / id / audience`，不回显正文 |
 | `GOOGLE_API_KEY` | 强烈建议 | embedding。不设则查重降级为纯确定性 |
+| `GOOGLE_HTTP_TIMEOUT_SEC` | 可选 | 默认 `10`，夹在 1–120（写坏了、`nan` / `inf` 都退回默认）。google-genai 客户端每次请求的超时（连接、每次读各算一次，不是总时长）；embedding 端点挂住时到点算调用失败，查重走 `semantic_degraded` 降级，不再把 `open_project`、存档（项目写锁里）和夜里的 `tv-sync` 一起卡死 |
 | `LIBRARIAN_URL` / `LIBRARIAN_API_KEY` | 可选 | 借爆款经验卡；不设则 `open_project` 的 `lessons` 与 `borrow_lessons` 都返回空，`status` 为 `not_configured`，服务日志记 WARN。馆员回 200 但 `status` 是 `degraded` / `error`（TV 侧选卡失败）记 `error` 不记 `empty` |
-| `OPEN_PROJECT_BORROW_SEC` | 可选 | 默认 `15`（2026-10-30 起，原 10；最近冷借 14–18 秒），夹在 1–20。`open_project` 随简报借卡**最多等这么久**，而且不超过整次回包目标 `OPEN_PROJECT_RESPONSE_BUDGET_SEC`（20 秒，不开 env）扣掉借阅之前已用的时间和借阅之后几步的预留（`core.OPEN_PROJECT_TAIL_RESERVE_SEC`，2.5 秒）剩下的那段；到点先交简报（`lessons_status.status=timeout`，`detail` 里叫模型动笔之前用同样的参数调一次 `borrow_lessons`，命中缓存即回；只调一次，还没有就照常写）；借阅线程继续跑完，TV 那边照样写缓存。MCP 客户端只容忍 ~22 秒，超过的是整份简报连 P0 一起丢。`borrow_lessons` 工具有自己的等待上限（下一行；2026-11-11 之前等满 `LIBRARIAN_TIMEOUT_SEC`），2026-10-30 起也收 `extra_instructions`（它在馆员的缓存键里） |
+| `OPEN_PROJECT_BORROW_SEC` | 可选 | 默认 `1.5`（2026-12-15 D-232 起，原 15，更早是 10），夹在 0.5–20。`open_project` 过了权限闸就在后台起选卡，随简报借卡**最多等这么久**，而且不超过整次回包目标 `OPEN_PROJECT_RESPONSE_BUDGET_SEC`（默认 5 秒，可用同名环境变量调，夹在 3–20）扣掉借阅之前已用的时间和借阅之后几步的预留（`core.OPEN_PROJECT_TAIL_RESERVE_SEC`，0.5 秒）剩下的那段；到点先交简报（`lessons_status.status=timeout`，`detail` 里叫模型动笔之前用同样的参数调一次 `borrow_lessons`，命中缓存即回；只调一次，还没有就照常写）；借阅线程继续跑完，TV 那边照样写缓存。MCP 客户端只容忍 ~22 秒，超过的是整份简报连 P0 一起丢。`borrow_lessons` 工具有自己的等待上限（下一行；2026-11-11 之前等满 `LIBRARIAN_TIMEOUT_SEC`），2026-10-30 起也收 `extra_instructions`（它在馆员的缓存键里） |
 | `BORROW_LESSONS_WAIT_SEC` | 可选 | 默认 `18`（2026-11-11），夹在 1–20。`borrow_lessons` **最多等这么久**：同一个（项目、brief、臂）的选卡还在跑（多半是 `open_project` 起的那次）就等它，不向馆员发第二次；到点回 `status=timeout`，`detail` 是「卡还在选，照常写，不用再调」，选卡不取消、选完照样进 TV 的缓存。馆员那次请求自己的超时还是 `LIBRARIAN_TIMEOUT_SEC`（默认 60），不跟着改（§3.26） |
 | `JUDGE_URL` / `JUDGE_API_KEY` | 可选 | 入库判定（§3.8，影子期）。key 发在 `X-Judge-Key` 头里；它是自定义格式，登记在 `logger_utils` 的值级脱敏名单里（judge 的错误体会被抄进 detail / 遥测 / `batch_metrics`）。不设则 `commit_drafts` 照常，返回里每篇 `judge_status=not_configured`，一个请求都不发、一次库都不多查。⚠️ 设了也要项目接上 `tv_project_map` 才会发（出境口径要 TV 项目号） |
 | `JUDGE_TIMEOUT_SEC` | 可选 | 默认 `8`，夹在 1–15（写坏了、`nan` / `inf` 都退回默认）。**整批判定的共同截止**，不是每篇各 8 秒；入库慢时实际截止更短（整次 commit 回包目标 20 秒，见 §3.8，J-08） |
@@ -3651,10 +3674,11 @@ python -m deskcore.cli backfill --project <uuid>    # 每个项目跑一次
 
 ```bash
 python -m deskcore.cli selftest      # 不连库不联网, 只用标准库
-python -m deskcore.cli projects --user <uuid>          # 需要 SUPABASE_* env
-python -m deskcore.cli draw --project <uuid> --user <uuid> -n 20 --block
+python -m deskcore.cli projects --user <uuid> --team <uuid>          # 需要 SUPABASE_* env
+python -m deskcore.cli draw --project <uuid> --user <uuid> --team <uuid> -n 20 --block   # ⚠️ 真写台账
 # ⚠️ --user 是必填(审计 COR-015): 归属校验在 core 层, CLI 与 MCP 同一个函数。
-#    传 projects.owner_id 里【已有的】那个 UUID, 与 DESKCORE_KEYS 里配的同源。
+#    W-76 之后归属按团队核: --team 传 projects.owner_id 里【已有的】那个 UUID(与 DESKCORE_KEYS 里配的 team_id 同源),
+#    --user 传写手本人(draw 抽的牌记在他名下, 算进他的欠账); 不给 --team 时同 --user。
 #    backfill / reembed 是运维命令, 刻意不需要 --user。
 
 curl -sS "$DESKCORE_URL/health" | jq        # 每个依赖的 ok
@@ -3694,7 +3718,7 @@ skill 从本仓直接装：`TangVarie/autowriter → skills/bywood-writing-desk`
 > **让写作台在各种说法下都被调起来（2026-10-19）。** 操作的人不懂架构，不会说「用写作台」；10-19 查到同一位写手的写作台是连着的，写TUGE的那批对话却一次都没调到它。owner 确认 WorkBuddy 的写作台连接是**全局**的（随便开个新对话都能列出项目），那一波是 **skill 没被调起来**（写手点的是 human-writing），后面整套流程就没走。所以「被调起来」不能靠人记，三层各兜一层：
 > ① **skill 的 `description`**（平台据它决定要不要加载 skill，常驻上下文）：写成「只要产出给品牌发的小红书内容就用」，列出只报品牌名 / 只贴 brief / 只点 human-writing 这些最容易漏的说法，并点了现有品牌名；
 > ② **服务端**：MCP `instructions` 和 `open_project` / `list_projects` 的说明里写着「写稿先开项目，没提写作台也一样」——只要连着写作台，skill 没被加载也在模型眼前，部署即生效、不用重新导入；
-> ③ **事后提醒**：`open_project` / `list_projects` 回包里的 `desk_gap`——你名下哪个项目近 7 天发出去的帖写作台没接住（口径同 TV 角度台账灯判据 C：按发布时间、对上只认写作台那版早于发布的、项目用过写作台就算），原话告诉运营下次在连着写作台的对话里写、先说「打开某某」。漏接的那些对话自己连不到写作台，只能在下一次连着的对话里说。**2026-10-30 发布收尾起不再带**：一个团队共用一个身份，每个写手每场开头都听到别人项目的这段提醒，还推断「写的时候没调起写作台」；可对不回来的多半是 W-38 之前写的（那时查重不记稿子），正在写作台里写的人还被叫「这次就在写作台里写」。计算 `core.desk_gaps` 留着、不进回包；看漏接走 TV 角度台账灯判据 C。
+> ③ **事后提醒**：`open_project` / `list_projects` 回包里的 `desk_gap`——你名下哪个项目近 7 天发出去的帖写作台没接住（口径同 TV 角度台账灯判据 C：按发布时间、对上只认写作台那版早于发布的、项目用过写作台就算），原话告诉运营下次在连着写作台的对话里写、先说「打开某某」。漏接的那些对话自己连不到写作台，只能在下一次连着的对话里说。**2026-10-30 发布收尾起不再带**：一个团队共用一个身份，每个写手每场开头都听到别人项目的这段提醒，还推断「写的时候没调起写作台」；可对不回来的多半是 W-38 之前写的（那时查重不记稿子），正在写作台里写的人还被叫「这次就在写作台里写」。计算 `core.desk_gaps` 原先留着、不进回包，D-235 连同只服务它的 store 读数一并删掉；看漏接走 TV 角度台账灯判据 C。
 > 新品牌上线时记得把品牌名加进 `description`（改的是 skill 头，`sync-skill` 后版本号会变）。owner 10-19 说 WorkBuddy 现在会自动更新从仓库装的 skill；没更新到的那份，开场 `get_protocol` 核版本时模型会提醒运营重新导入——两条路都在，但描述里的新品牌名只有更新到了才生效，上新品牌时顺口跟运营确认一句。
 >
 > **"按本地那份继续"只在 `open_project` 通的时候成立（2026-10-19）。** 正文进了 skill 之后多了一种失效：写作台的 MCP 没连上（地址 / key 不对），模型照样拿到整份协议，原来那句「核不上版本就按本地这份继续、不要停下来不写」让它把整套流程走完，稿子写得和真用了写作台一模一样，服务端却一条记录都没有。（TUGE 9-16 之后写作台没收到任何调用，最初怀疑是这一种；后来确认连接是全局的、原因是 skill 没被调起来，见上一段。这条硬闸照样留着，堵的是真断线的那种。）现在 skill 头和协议「一、动笔前」第 1 条都写死：`open_project`（写评论时是 `comments_for`）找不到、或者重试一次还失败，就不写，原话告诉用户去查连接。判据是真去调，不是看眼前的工具列表——按需加载工具的客户端里，连上了列表里也可能一开始看不到它。服务端这边由 TV 的角度台账那盏灯补一种形状（项目在发帖、写作台却没接住），见 TV `scripts/check_angle_ledger_leak.py`。
@@ -3810,6 +3834,8 @@ Claude Code：`claude mcp add --transport http deskcore <url>/mcp --header "X-De
 6. **"个人风格私有"与团队协作的张力。** 同一项目两个人各自驯化，风格会分叉。指纹库共享（互相避重），调校笔记不共享。跑一段时间如果分叉太严重，可能需要"把我的调校笔记提升为项目基线"的操作。第一期不做。
 
    ⚠️ **按 `owner_id` 隔离之后这条张力换了形态**（见 §2.2.1）。原来的设想是"两个人打开同一个项目"，而现在一个项目只有一个 owner，跨人协作要么共用一个 `user_id`（那样个人层就退化没了），要么等真正的团队模型。真要做团队共享时，改的是 `core.assert_project_access` 一处——但那是个产品决策，不是顺手改。
+
+   **现状（2026-12-09 起，D-208 / W-76）**：多写手分层已经上线。每个写手一把钥匙、各自的 `user_id`，同团队共享 `team_id`；`assert_project_access` 按 `projects.owner_id == team_id` 校验，同团队的写手都能打开项目。规则分团队层和个人层（迁移 `027_writer_layers.sql`），个人规则只有本人能改，团队规则要团队规则管理员才能改；调校笔记仍按 `user_id` 私有。12-09 分层后的新稿只有本人能替换或单查，分层前的存量老稿同团队都可以（§3.58）。
 7. **native 正例的 essence 不可测。** 运营手标的正例没有 `external_source_id`，join 不到 `truth_vault.notes`，拿不到 `emotional_lever`，所以 TV 的饱和度监控对它们只能报"无法评估"。想让它可测需要给这些正例补 essence 标注。
 
 **10-21 审查补充。** `set_rule_state` 把项目规则升成生效、恢复停用规则或修改生效规则的方向后，立即触发后台补编并绕过冷却。排队的判定任务在开始请求时重算整次剩余时间，截止后不再发送。缓存中形状不对、题号重复或缺少题目列表的规则列入 `rules.questions_unchecked` / `rules.questions_unchecked_rules`；幸存题目即使都通过，也不能声称整条规则守住。`doctor` 对规则缓存表的权限缺失指向迁移 015。CI 在安装全部接口依赖后重跑整个测试目录。

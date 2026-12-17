@@ -41,3 +41,51 @@ def test_elided_key_never_authenticates(monkeypatch):
         pass
     else:  # pragma: no cover
         raise AssertionError("a full key must not match an elided entry")
+
+
+# ── 单钥匙模式(只配 DESKCORE_API_KEY): 比对走 hmac.compare_digest, 含非 ASCII 的输入照样 401、不抛 TypeError ──
+SINGLE = "k-single-0123456789abcdefABCDEF"
+
+
+def _set_single(monkeypatch, single: str = SINGLE) -> None:
+    monkeypatch.delenv("DESKCORE_KEYS", raising=False)
+    monkeypatch.delenv("DESKCORE_ALLOW_ANONYMOUS", raising=False)
+    monkeypatch.setenv("DESKCORE_API_KEY", single)
+    monkeypatch.setenv("DESKCORE_DEFAULT_USER_ID", UID)
+
+
+def _rejected(provided: str) -> identity.AuthError:
+    try:
+        identity.resolve(provided)
+    except identity.AuthError as exc:
+        return exc
+    raise AssertionError("expected AuthError")  # pragma: no cover
+
+
+def test_single_key_exact_and_trimmed_pass(monkeypatch):
+    _set_single(monkeypatch)
+    for provided in (SINGLE, f"  {SINGLE}\t", f"\u00a0{SINGLE}\u3000"):
+        caller = identity.resolve(provided)
+        assert caller.user_id == UID and caller.authenticated
+
+
+def test_single_key_off_by_one_is_rejected(monkeypatch):
+    _set_single(monkeypatch)
+    for provided in (SINGLE[:-1] + "G", SINGLE[:-1], SINGLE + "0", f"Bearer {SINGLE}"):
+        exc = _rejected(provided)
+        assert exc.reason.startswith("invalid")
+
+
+def test_single_key_non_ascii_input_rejected_without_typeerror(monkeypatch):
+    _set_single(monkeypatch)
+    for provided in (SINGLE + "…", "钥匙" + SINGLE, SINGLE[:-1] + "é"):
+        exc = _rejected(provided)
+        assert exc.reason.startswith("invalid")
+
+
+def test_single_key_non_ascii_configured_key_still_matches_itself(monkeypatch):
+    # 配置里那把本身带非 ASCII(配错了也一样): 原样发过来照旧对上, 别的照旧 401, 都不抛 TypeError
+    configured = SINGLE + "…"
+    _set_single(monkeypatch, configured)
+    assert identity.resolve(configured).user_id == UID
+    assert _rejected(SINGLE).reason.startswith("invalid")

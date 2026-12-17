@@ -498,13 +498,6 @@ def test_context_category_hint_maps_the_brand_table_to_tv_words():
         {"tv": "保健品", "basis": "brand"}
 
 
-def test_ref_last_used_reads_the_draw_block():
-    rows = [{"dims": {"_draw": {"ref": "ext:a"}}, "drawn_at": (NOW - timedelta(days=3)).isoformat()},
-            {"dims": {"_draw": {"ref": "ext:a"}}, "drawn_at": (NOW - timedelta(days=1)).isoformat()},
-            {"dims": {"emotional_lever": "x"}, "drawn_at": NOW.isoformat()}]
-    assert priors.ref_last_used(rows) == {"ext:a": NOW - timedelta(days=1)}
-
-
 # ── 快照 ──────────────────────────────────────────────────────────────────
 
 def test_vendored_snapshot_is_aggregate_only_and_usable():

@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import time
 
 import pytest
@@ -440,6 +442,20 @@ def short_timeout(monkeypatch):
     return _TIMEOUT
 
 
+@contextlib.contextmanager
+def _gc_paused():
+    """计时窗口里不让自动垃圾回收插进来(同 test_compiling_a_long_boundary_pattern… 那一套, W-44): 整套跑到后面进程里有几十万个
+    对象, 一次全量回收约 0.3 秒, 落进 0.1 秒的预算就偶发红 —— 那是前面几千条用例留下的, 不是正则的开销。先收一次, 结束恢复原状。"""
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 @pytest.mark.parametrize("pattern, text", _SLIPS_PAST_THE_GATE, ids=lambda v: v[:12] if isinstance(v, str) else None)
 def test_a_slow_pattern_that_slips_past_the_gate_is_cut_off_at_execution(short_timeout, pattern, text):
     from deskcore import rulecheck
@@ -470,10 +486,12 @@ def test_the_budget_is_shared_by_every_search_of_a_rule(short_timeout):
     with pytest.raises(V.RegexTimeout):
         V.search_user_regex("a*aaa*aaa*aaa*aaa*aaa*aaa*aaa*b", "a" * 2000, budget)
     assert budget.timed_out and budget.left <= 0
-    t0 = time.perf_counter()
-    with pytest.raises(V.RegexTimeout):
-        V.search_user_regex("最", "最", budget)
-    assert time.perf_counter() - t0 < 0.01
+    with _gc_paused():
+        t0 = time.perf_counter()
+        with pytest.raises(V.RegexTimeout):
+            V.search_user_regex("最", "最", budget)
+        elapsed = time.perf_counter() - t0
+    assert elapsed < 0.01
 
 
 @pytest.mark.parametrize("pattern", [
@@ -540,7 +558,8 @@ def test_ordinary_rules_finish_a_normal_batch_with_the_same_hits_as_re(short_tim
     drafts = [{"title": f"示例标题第{i}期", "body": (_POST * 20)[:1500]} for i in range(20)]
     drafts[17]["body"] += " 示例联系方式 vx 123456 13912345678 WeChat：12 dm me"
     rule = {"id": "m-1", "severity": "hard", "rule_kind": "forbidden_regex", "rule_payload": {"pattern": pattern}}
-    hits, stats = rulecheck.check([rule], drafts)
+    with _gc_paused():
+        hits, stats = rulecheck.check([rule], drafts)
     assert "timed_out" not in stats
     want = {i for i, d in enumerate(drafts) if any(re.search(pattern, x) for x in (d["title"], d["body"]))}
     assert {h["index"] for h in hits} == want and 17 in want

@@ -309,7 +309,7 @@ def _server_texts() -> dict[str, str]:
     for const in ("EDIT_DIGEST_TASK", "EDIT_DIGEST_MESSAGE", "ARCHIVE_PENDING_NEXT_STEP", "SCORE_NOTE",
                   "ARCHIVED_STEP_HEAD", "IDENTITY_REFUSED", "PROJECT_REFUSED_NEXT",
                   "DELIVERY_NEXT_STEP", "RULE_CHECKS_NEXT_STEP", "CHECK_RULES_NOTE", "ACK_THROUGH_UNKNOWN",
-                  "_CALIB_SYSTEM", "DRAFT_CHECKS_NEXT_STEP", "DRAFT_CHECKS_ONCE_NEXT_STEP", "BATCH_HINTS_NEXT_STEP"):
+                  "_CALIB_SYSTEM", "_CALIB_SYSTEM_PERSONAL", "DRAFT_CHECKS_NEXT_STEP", "DRAFT_CHECKS_ONCE_NEXT_STEP", "BATCH_HINTS_NEXT_STEP"):
         texts[f"core.{const}"] = getattr(core, const)
     texts["core._check_rules_next_step(must_fix)"] = core._check_rules_next_step({"must_fix": 1}, 0)
     texts["core.PROJECT_NOT_FOUND_NEXT"] = core.PROJECT_NOT_FOUND_NEXT
@@ -454,6 +454,25 @@ def test_calibration_notes_are_the_projects_not_one_persons(monkeypatch):
     with pytest.raises(ValueError) as exc:
         core.save_my_style(None, "p", "  ", user_id="u")
     assert "这个项目已有的调校笔记" in str(exc.value) and "个人" not in str(exc.value)
+
+
+def test_multi_writer_distillation_instruction_is_the_writers_own(monkeypatch):
+    """ROC1.0 审查(D-208): 多写手(team_id 与 user_id 不同)时调校笔记按写手各记一份, 提炼口径换成只属于这位写手的那份;
+    单写手 / 共用一个身份时逐字还是 _CALIB_SYSTEM。铁律照旧。"""
+    edit = {"id": "e1", "ai_title": "甲", "ai_body": "原", "my_title": "甲", "my_body": "改", "note": ""}
+    monkeypatch.setattr(store, "recent_style_edits", lambda *a, **k: [edit])
+    monkeypatch.setattr(store, "get_user_calibration", lambda *a, **k: ("", None))
+    monkeypatch.setattr(store, "count_pending_distillation", lambda *a, **k: 1)
+    single = core.build_distillation_task(None, "p", user_id="u")
+    same = core.build_distillation_task(None, "p", user_id="u", team_id="u")
+    multi = core.build_distillation_task(None, "p", user_id="u", team_id="t")
+    assert single["instruction"] == same["instruction"] == core._CALIB_SYSTEM
+    personal = multi["instruction"]
+    assert personal == core._CALIB_SYSTEM_PERSONAL != core._CALIB_SYSTEM
+    assert "共用这一份" not in personal and "不止一个人" not in personal and "只属于他本人" in personal
+    for keep in ("以新观察为准", "以动词开头", "20 行以内", "expected_revision", "调 my_style 重取材料"):
+        assert keep in personal, keep
+    assert multi["edit_ids"] == ["e1"]
 
 
 def test_upgrade_notice_goes_after_the_project_name():

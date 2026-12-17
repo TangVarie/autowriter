@@ -250,3 +250,38 @@ def test_bad_input_is_a_400_over_rest_not_a_500(monkeypatch):
                     json={"project_id": PROJ, "drafts": [{"title": "没正文"}]})
     assert r.status_code == 400 and "正文" in r.json()["detail"]
     assert not c.rows.get("versions")
+
+
+class _FailingRow(Exception):
+    """仿 postgrest 的 APIError: 带错误码, 消息里是 PostgREST 的 "Failing row contains (…整行…)"。"""
+
+    def __init__(self, msg, code):
+        super().__init__(msg)
+        self.code = code
+
+
+def test_write_failures_return_and_log_only_type_and_code_not_the_row(fake, monkeypatch, caplog):
+    """X1a(D-235): 建身份 / 写指纹失败时异常原文里是整行稿子。回给 MCP / REST 调用方的 identity_error / fingerprint_error
+    和服务端日志都只带类型 + 错误码; 两个字段照旧非空(协议只看有没有值, 处置看 note)。"""
+    secret = "SECRET稿子正文"
+    real_execute = fake._execute
+
+    def _execute(q):
+        # 第 2 篇的 versions 行插不进去(批量那一次带着它也挂, 回退逐条时第 1 篇能建成)
+        if q.table_name == "versions" and q.op == "insert" and "发过的1" in str(q.payload):
+            raise _FailingRow(f'null value violates not-null constraint. Failing row contains ({secret}, 发过的1).',
+                              "23502")
+        return real_execute(q)
+    monkeypatch.setattr(fake, "_execute", _execute)
+
+    def _boom(sb, rows):
+        raise _FailingRow(f"Failing row contains ({secret}).", "23505")
+    monkeypatch.setattr(core.store, "write_fingerprints", _boom)
+    with caplog.at_level(logging.DEBUG):
+        out = T.ingest_published(PROJ, _rows(2), _user_id=ME)
+    assert out["minted"] == 1 and out["fingerprinted"] == 0
+    assert out["identity_error"] == "_FailingRow code=23502"
+    assert out["fingerprint_error"] == "_FailingRow code=23505"
+    assert secret not in str(out)
+    assert caplog.records and secret not in caplog.text
+    assert "_FailingRow code=23502" in caplog.text and "_FailingRow code=23505" in caplog.text

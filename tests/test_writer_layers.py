@@ -411,6 +411,9 @@ def test_personal_calibration_edits_and_examples_isolated_with_shared_baseline()
                           ai_title="AI 标题", ai_body="AI 原文正文" * 10,
                           my_title="写手 A 改后标题", my_body="写手 A 改后口语化正文" * 10, note="更口语")
     task = ed["distillation_task"]
+    # ROC1.0 审查(D-208): 多写手时笔记按写手各记一份, 提炼口径不再说「写这个项目的人共用这一份」「改稿的可能不止一个人」
+    assert task["instruction"] == core._CALIB_SYSTEM_PERSONAL
+    assert "共用这一份" not in task["instruction"] and "不止一个人" not in task["instruction"]
     saved = core.save_my_style(c, PROJ, "写手 A 个人偏好：短句口语化",
                                user_id=WRITER_A, team_id=TEAM,
                                edit_ids=task["edit_ids"], expected_revision=task["expected_revision"])

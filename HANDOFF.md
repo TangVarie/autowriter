@@ -1,6 +1,6 @@
 # autowriter / deskcore（aw）交接（2026-12-09 起）
 
-> **先读 TV 的 [docs/handoff-2026-12-09-four-repos.md](https://github.com/TangVarie/truth-vault/blob/main/docs/handoff-2026-12-09-four-repos.md)**：四个库、两个会话的分工、等 owner 的、排了日子的都在那份里。待办只有一份，在 TV 的 `OPEN-ITEMS.md`；决定在 TV 的 `DECISIONS.md`。这一页只写 aw 自己的。
+> **先读 TV 的 [docs/roc-1.0-release.md](https://github.com/TangVarie/truth-vault/blob/main/docs/roc-1.0-release.md)（扶摇ROC 1.0 版本说明，2026-12-17）**：五个仓各管什么、1.0 审查结论与修复、已知限制、等 owner 拍板的都在那份里；12-09 那份四库交接留作历史。待办只有一份，在 TV 的 `OPEN-ITEMS.md`；决定在 TV 的 `DECISIONS.md`。这一页只写 aw 自己的。
 > 以前的交接（10 月到 11-23）原样挪到了 [docs/history/HANDOFF-aw-2026-10-to-11-23.md](docs/history/HANDOFF-aw-2026-10-to-11-23.md)。默认分支是 `claude/xhs-content-workstation-BSEuH`（不是 main）。
 
 ## 线上跑着什么
@@ -9,7 +9,20 @@
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
 - **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
-## 12-16 D-233 规定页治理摘要与个人卡主题变量（最新）
+## 12-17 扶摇ROC 1.0 审查修复（D-235，最新）
+
+全系统 1.0 阶段审查在 aw 的修复，系统级的结论、已知限制和等 owner 拍板的事见 TV 的 `docs/roc-1.0-release.md`。**协议 `00ff79b30fcc` 不变**（工具名、参数、说明、`protocol.md`、skill 一个字没动，`sync-skill --check` 通过），写手不用重导 skill；W-62 分组、借卡、曝光写入没动；0 迁移、0 新必填变量、0 新付费调用。
+
+- **超时与卡死**：Gemini 向量客户端加请求超时（可选 `GOOGLE_HTTP_TIMEOUT_SEC`，默认 10 秒），超时走已有的查重降级；项目写锁的进程内锁改成限时获取，拿不到回 409，不再无限期挂起。
+- **W5 内联规则检查收窄（修订 D-232 第 5 条）**：只有一波判得完（篇数 ≤ `CHECK_RULES_WORKERS`，即 ≤4 篇）才内联；5 篇起必然越过 6.5 秒软截止，以前是照付 Jev 的钱、结果作废，现在不调，照旧由模型单独调 `check_rules`。见 `docs/deskcore.md` §3.59 末尾。
+- **出错信息**：`/health`、MCP 兜底、存稿身份、补录指纹这几处不再把异常原文（可能带库里的行）回给调用方或写进日志，只回类型 + 错误码 + ref；写给模型的正常拒绝（项目不存在、隔离、忙、调校笔记读不到、参数错）照旧原话回；REST 坏请求体回 400，不再当空参数执行。
+- **多写手口径**：缺向量提示分个人层 / 团队层（团队层要管理员补）；调校笔记提炼在多写手时用「只属于你」的口径；CLI 的 `projects/open/draw/check/ingest` 加可选 `--team`。
+- **读数与报告**：飞轮结果报告的查重分母、分页少算、读失败显示 n/a 不显示 0、「W-62 样本健康度」改数 W-62 七类、有效评论率写明含我方铺评；规则体检冲突只报真不可同时满足的、`desk-readiness` 的瘦身线和规定页一致（≥30）。
+- **测试与守卫**：D-232 并行读库让两条用例时红时绿，改按多重集比较；新增 MCP 工具面快照守卫（29 个工具的名字、参数、说明 sha256）；`relay_failover.py` 的 sha256 钉进测试（TV、Jev 同值）。
+- **清理**：删掉没人调用的 `desk_gaps` 计算和几处死代码；README 开头、`docs/deskcore.md`、`migrations/README`、vendor 说明按现状改；deskcore 里 8 个文件的换行改回 LF，加 `.gitattributes`。
+- 全量 pytest **7435 passed / 5 xfailed**（基线 7330 passed / 1 failed），`ci.yml` 里 10 段内嵌回归本地全过。
+
+## 12-16 D-233 规定页治理摘要与个人卡主题变量
 
 - **只改规定页**：`deskcore/viewpage.py` 的 `_governance_block` 折叠摘要改为全量计数「规则池治理建议（重复 N 组 · 可归档 M 条 · 疑似冲突 K 处）」；`M` 按 `retire_candidates` 去重 ID 数，`N/K` 按全量组数 / 处数，明细仍各列前 12 项并明确「另有 X 组 / X 处没有列出来」。三项全零且核验成功才显示「生效 N 条 · 暂无明显重复或冲突」；只有聚类没有候选时仍报聚类。
 - **核验失败不补零**：达到 30 条门槛但治理数据缺失、形状不对或带 error / failed / unavailable / `ok=false` 时，摘要显示「暂无法核验」并提示刷新，不写任何 0；低于门槛仍整块不生成。`core.rules_page_data` 在 `ruleaudit.audit_rules` 抛异常时当前仍不写 `governance` 键，本轮按交接边界只改 `viewpage.py`，真实异常到页面的失败标记留作后续 core 侧决定。
@@ -22,7 +35,7 @@
 - **W1 `open_project` 提速**：`config.py` `OPEN_PROJECT_BORROW_SEC` 默认 15→1.5（范围 0.5–20），`OPEN_PROJECT_RESPONSE_BUDGET_SEC` 默认 5.0（范围 3–20），`OPEN_PROJECT_TAIL_RESERVE_SEC` 2.5→0.5；`build_writing_brief` 过权限闸 T=0 后台起选卡，本地 4 路只读查库并行（合规规则/正反例/角度债与近期标题/改动摘要），曝光记录 `rules` 由 `_patch_exposure_rules` 后补；`tools.open_project` 不再串行查第二次 `edit_digest`。选卡不取消，动笔前 `borrow_lessons`（18 秒上限保持）兜底。
 - **W2 规则池治理与 `check_rules` 三级降噪**：新增零模型费用只读模块 `deskcore/ruleaudit.py` 与 CLI `rule-audit [--project <uuid>|--all] [--json]`（重复聚类 ≥0.88/词表重合 ≥80%、`max_len`/禁必词/是非题反向/硬软层遮蔽四类冲突、可归档 `memory_id`）；`check_rules` 硬约束全列，软建议按 `(代码命中, 团队层, 把握 p, 近 30 天, 使用次数)` 排序每篇 Top 3（代码命中或 p≥0.82），其余折叠入 `summary.folded_low_priority`，跨篇 ≥2 篇共犯聚簇为 `batch_focus_suggestions`（≤5 条）并在 `next_step` 要求合并汇报；规定页对 ≥30 条规则的项目顶部显示折叠治理建议。
 - **W3/W4 齐套巡检**：`feishuexport.py` 新增只读 `desk-readiness [--days 14] [--json]`（近 N 天真实 batches 与工具调用留痕识别活跃写稿项目，含未入 `tv_project_map` 的野生活跃工作区；输出脱敏 pid 短号 / 映射代号 / 存稿批篇 / 背景卡状态 / 飞书导出配置 / 规则池条数）；`open_project` 对近 14 天已存 ≥2 批仍无 ready 卡的项目在 `counts.context` 标 `nudge_ops: true`（仅后台/规定页可见）。
-- **W5 存稿并发内联规则检查**：`_judge_project_context` 加 10 分钟进程内 TTL 缓存（只缓存查到项目号的结果）；`commit_drafts` 放锁后若剩余预算 ≥4 秒且项目有已编译规则（`rule_compiles` inner join `memories` 一行探测），与通用评分并发跑轻量 `check_rules`（软截止 6.5 秒）；两者按时完成且无未判完规则题时回包挂 `rules_check` 并改写 `next_step` 无需再单独调 `check_rules`，否则不挂、维持原兜底。
+- **W5 存稿并发内联规则检查**：`_judge_project_context` 加 10 分钟进程内 TTL 缓存（只缓存查到项目号的结果）；`commit_drafts` 放锁后若剩余预算 ≥4 秒且项目有已编译规则（`rule_compiles` inner join `memories` 一行探测），与通用评分并发跑轻量 `check_rules`（软截止 6.5 秒）；两者按时完成且无未判完规则题时回包挂 `rules_check` 并改写 `next_step` 无需再单独调 `check_rules`，否则不挂、维持原兜底。**D-235 修订**：另加篇数 ≤ `CHECK_RULES_WORKERS`（4，一波判得完）才内联，更多篇照旧由模型单独调 `check_rules`（理由见 `docs/deskcore.md` §3.59 末尾）。
 - **W6 飞轮结果 Cohort**：新增只读零模型 `deskcore/flywheel_outcomes.py` 与 CLI `flywheel-outcomes [--days 28] [--lag-days 7] [--json]`：当期近 7 天交付质量（正式批/篇、首轮查重直接通过率、Jev 通用评分一次通过率、规则检查零硬伤率、改稿返工率）、成熟窗口 T-21～T-7 匹配发布/保留率中位数/轻改 vs 重写及按背景卡与规则池规模分组、发布满 7 天曝光中位数/有效评论率/高表现档位篇数；W-62 只报样本量不按臂拆效果。
 - **验证**：`autowriter` 定向 pytest（W1/W2/W3/W5/W6 + 契约/规定页/ownership/rulecheck/commit judge）550 passed、6 skipped；全量此前仅余与本批无关的本机环境/计时抖动项（`phrase_dryrun` 非 git 工作树、`regex_safety` 0.1s 计时、`relay_failover` 多进程文件锁、commit 0.3s sleep 297ms 边界，均在未改该模块的用例复现）；`compileall`、`sync-skill --check`（`00ff79b30fcc` 一致）通过。`truth-vault` 侧 `librarian/core.py` 新增空 delta 基线预热（`warm_active_projects` / `/librarian/warm` / `python -m librarian.cli warm-active --days 30`；curate 整库手动真跑收尾带一次，`daily-sync.yml` 夜跑步骤待有 workflow 权限的提交补入），`HANDOFF.md` 已更正首图 `--apply` 线上已执行口径（修复 101/103，有效带字样本 72/150）；`check_librarian_shortlist.py`、`check_shelf_reads.py`、`check_system_map.py` 过。0 SQL 迁移、0 新依赖、0 改 `protocol_version` 与 `surfaced_questions`。
 

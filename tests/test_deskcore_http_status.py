@@ -111,3 +111,118 @@ def test_both_endpoints_report_the_same_ok(monkeypatch, client):
         _force_health(monkeypatch, ok=ok)
         assert client.get("/health").json()["ok"] is ok
         assert client.get("/ready").json()["ok"] is ok
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 不要钥匙的 /health 不回库探测的异常原文(ROC1.0 审查, 同 X1a)
+# ══════════════════════════════════════════════════════════════════════
+
+def _health_with_probe_error(monkeypatch, exc):
+    class _Dead:
+        def table(self, *_a, **_k):
+            raise exc
+    monkeypatch.setattr(A, "_health_probe_client", lambda: _Dead())
+    monkeypatch.setattr(core, "pipeline_leak", lambda *a, **k: {"ok": True})
+    anon = fastapi_testclient.TestClient(A.app, raise_server_exceptions=False)
+    return anon.get("/health").json()["config"]["supabase"]                 # 不带钥匙
+
+
+def test_health_db_note_carries_only_the_exception_type_and_code(monkeypatch, client, caplog):
+    class APIError(Exception):
+        code = "42P01"
+    for exc, label in (
+        (OSError("[Errno -2] Name or service not known: db.secret-host.example:5432"), "OSError"),
+        (APIError('relation "autowriter.secret_table" does not exist; hint: JWT expired'), "APIError code=42P01"),
+    ):
+        caplog.clear()
+        sup = _health_with_probe_error(monkeypatch, exc)
+        assert sup["ok"] is False
+        assert sup["note"].endswith(label), sup["note"]
+        for leaked in ("Errno", "secret-host", "secret_table", "JWT", "relation"):
+            assert leaked not in sup["note"], (leaked, sup["note"])
+            assert leaked not in caplog.text, "日志也只记类型 + 错误码 + 堆栈帧, 不记异常消息"
+        assert "health db probe failed" in caplog.text
+
+
+def test_health_db_note_keeps_the_fixed_missing_service_role_hint(monkeypatch, client):
+    """db.get_service_client 自己那条「没配 service_role」是写死的文案, 运维靠它一眼看出缺了哪个变量 —— 原样回。"""
+    import config
+    import db
+    monkeypatch.setattr(config, "SUPABASE_SERVICE_ROLE_KEY", "", raising=False)
+    with pytest.raises(RuntimeError) as got:
+        db.get_service_client()
+    assert str(got.value).startswith(A._HEALTH_DB_CONFIG_HINT), "db.py 那句改了, app._HEALTH_DB_CONFIG_HINT 要一起改"
+    sup = _health_with_probe_error(monkeypatch, got.value)
+    assert sup["note"].startswith(A._HEALTH_DB_CONFIG_HINT)
+
+
+@pytest.mark.parametrize("url, said", [("", "supabase_url is required"), ("not-a-url", "Invalid URL")])
+def test_health_db_note_keeps_supabase_url_config_errors(monkeypatch, client, url, said):
+    """SUPABASE_URL 没配 / 写错时 create_client 抛的那几句是 supabase-py 写死的, 不带 URL 本身 —— 同上原样回(ROC1.0 复审)。
+    走真的 _health_probe_client: create_client 在发任何请求之前就校验, 不碰网络。"""
+    import config
+    monkeypatch.setattr(config, "SUPABASE_SERVICE_ROLE_KEY", "fake-service-role", raising=False)
+    monkeypatch.setattr(config, "SUPABASE_URL", url, raising=False)
+    monkeypatch.setattr(A, "_HEALTH_PROBE_CLIENT", None)
+    monkeypatch.setattr(core, "pipeline_leak", lambda *a, **k: {"ok": True})
+    anon = fastapi_testclient.TestClient(A.app, raise_server_exceptions=False)
+    sup = anon.get("/health").json()["config"]["supabase"]                  # 不带钥匙
+    assert sup["ok"] is False
+    assert sup["note"] == f"SupabaseException: {said}", sup["note"]
+    assert A._HEALTH_PROBE_CLIENT is None, "没建成就不留单例, 配好之后下一次探测照常重建"
+    # 别的 SupabaseException(消息不在那几句里)照旧只回类型
+    class SupabaseException(Exception):
+        pass
+    sup = _health_with_probe_error(monkeypatch, SupabaseException("bad host db.secret-host.example"))
+    assert "secret-host" not in sup["note"] and sup["note"].endswith("SupabaseException"), sup["note"]
+
+
+# ══════════════════════════════════════════════════════════════════════
+# REST /tool/{name}: 坏请求体、参数对不上签名 → 400, 不再吞成 {} 或掉成 500(ROC1.0 审查)
+# ══════════════════════════════════════════════════════════════════════
+
+def _tool_needs_project(project_id: str, tactic: str = "", _user_id=None):
+    return {"project_id": project_id, "tactic": tactic}
+
+
+def _tool_all_optional(include_archived: bool = False, _user_id=None):
+    return {"include_archived": include_archived}
+
+
+def _tool_buggy(_user_id=None):
+    return len(None)                                    # 工具内部真出 bug 的 TypeError
+
+
+@pytest.fixture()
+def fake_tools(monkeypatch):
+    monkeypatch.setitem(tools.TOOLS, "t_needs_project", (_tool_needs_project, True))
+    monkeypatch.setitem(tools.TOOLS, "t_all_optional", (_tool_all_optional, True))
+    monkeypatch.setitem(tools.TOOLS, "t_buggy", (_tool_buggy, True))
+
+
+def test_empty_body_is_still_an_empty_argument_object(client, fake_tools):
+    r = client.post("/tool/t_all_optional", headers=AUTH)
+    assert r.status_code == 200 and r.json()["result"] == {"include_archived": False}
+    r = client.post("/tool/t_all_optional", headers={**AUTH, "content-type": "application/json"}, content=b"  \n")
+    assert r.status_code == 200, "只有空白也当空对象"
+
+
+def test_a_body_that_is_not_json_is_400_not_silently_empty(client, fake_tools):
+    for raw in (b'{"include_archived": tr', b"include_archived=true", "{\"x\": \"\xe4\"}".encode("latin-1")):
+        r = client.post("/tool/t_all_optional", headers={**AUTH, "content-type": "application/json"}, content=raw)
+        assert r.status_code == 400, (raw, r.status_code)
+        assert r.json()["detail"] == "body must be valid JSON"
+
+
+def test_argument_binding_errors_are_400_and_name_the_parameter(client, fake_tools):
+    r = client.post("/tool/t_needs_project", json={}, headers=AUTH)
+    assert r.status_code == 400 and "project_id" in r.json()["detail"], "缺必填"
+    r = client.post("/tool/t_needs_project", json={"project_id": "p", "nope": 1}, headers=AUTH)
+    assert r.status_code == 400 and "nope" in r.json()["detail"], "多了不认识的参数"
+    r = client.post("/tool/t_needs_project", json={"project_id": "p", "_user_id": "冒名"}, headers=AUTH)
+    assert r.status_code == 200, "注入参数照旧先摘掉再由服务端填, 不算多出来的参数"
+
+
+def test_a_type_error_inside_the_tool_is_still_a_500(client, fake_tools):
+    r = client.post("/tool/t_buggy", json={}, headers=AUTH)
+    assert r.status_code == 500 and r.json()["detail"].startswith("TypeError (ref "), r.text

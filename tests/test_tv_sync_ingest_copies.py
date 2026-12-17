@@ -150,6 +150,33 @@ def test_tv_sync_all_continues_past_a_project_that_raises(monkeypatch, capsys):
     assert f"{TV}:" in out and "对上" in out, "好的项目照常出报表"
 
 
+def test_tv_sync_all_prints_only_the_exception_type_and_code_not_its_text(monkeypatch, capsys):
+    """每晚的 cron 日志进 Railway: 失败那行只带异常类型 + 错误码, 不带异常原文(PostgREST 的
+    "Failing row contains (…)" 是整行数据, 同 feishuexport._exc_label / X1a)。退出码和「接着跑下一个」不变。"""
+    c = _client(NOTES)
+    c.rows["tv_project_map"].append({"tv_project_id": "AAA_phase1", "project_id": P1,
+                                     "ingest_target": True, "note": ""})
+    real = core.tv_sync
+
+    class _ApiError(Exception):
+        code = "23502"
+
+    def one_bad(sb, tv, **kw):
+        if tv == "AAA_phase1":
+            raise _ApiError("null value violates not-null constraint; Failing row contains (秘密标题, 秘密正文)")
+        return real(sb, tv, **kw)
+    monkeypatch.setattr(core, "tv_sync", one_bad)
+    monkeypatch.setattr(core, "sb", lambda: c)
+
+    rc = cli.main(["tv-sync", "--all"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "AAA_phase1: ❌ tv-sync 失败: _ApiError code=23502" in out
+    for leaked in ("Failing row", "秘密标题", "秘密正文", "not-null"):
+        assert leaked not in out, leaked
+    assert f"{TV}:" in out and "对上" in out, "后面的项目照跑"
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 4. 清单 / 核对 / 审核页把"真写"和"补录副本"分开说 (TV 审计 B-19)
 # ══════════════════════════════════════════════════════════════════════

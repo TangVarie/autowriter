@@ -370,7 +370,7 @@ def test_mint_rules_signs_v4_only_with_a_fingerprint_a_server_secret_and_the_swi
         return viewpage.open_rules_viewer_token(token, KEY, NOW)["version"], out["note"]
 
     v, note = version(viewer_user_id=WRITER_B, key_fp=fp)
-    assert v == 4 and note.startswith("排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复): ")
+    assert v == 4 and note.startswith("排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复; 链接能改你的规则, 别转给别人): ")
     assert version(viewer_user_id=WRITER_B)[0] == 3
     assert version(viewer_user_id=WRITER_B, key_fp="")[0] == 3
     assert version(key_fp=fp)[0] == 2, "没有查看者就没有 v4"

@@ -135,6 +135,9 @@ def test_ui_feedback_display_helpers_escape_html_and_mask_toast():
     assert "<script>" not in html and "&lt;script&gt;" in html
     assert SECRET not in html and "***REDACTED***" in html
     assert "aw-undo-bar" in html and "aw-undo-hint" in html
+    note = ui_feedback.inline_note_html({"kind": "warning", "text": "<script>x</script>\n第二行"})
+    assert "<script>" not in note and "&lt;script&gt;" in note
+    assert "<br>第二行" in note, "换行照旧变 <br>"
 
 
 # ══════════════════════════════════════════════════════════════════════

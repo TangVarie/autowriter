@@ -1203,6 +1203,24 @@ def test_global_activation_uses_an_owned_mapped_project(monkeypatch):
     assert kicks == [PROJ]
 
 
+def test_global_activation_reads_the_map_once_and_keeps_the_project_order(monkeypatch):
+    """D-235: 找编译项目时对照表一次读全, 不再逐个项目查 tv_projects_of(休眠项目排在前面时是同步路径上的 N+1);
+    仍按项目列表原来的顺序(名称、id)取第一个接了 TV 的, 对照行里 tv_project_id 是空的不算接了。"""
+    kicks = []
+    monkeypatch.setattr(core, '_kick_rule_compile', lambda client, pid, **kw: kicks.append(pid))
+    monkeypatch.setattr(store, 'tv_projects_of', lambda *a, **k: pytest.fail('不该逐个项目查对照表'))
+    projects = [{'id': PROJ3, 'name': 'C mapped too', 'owner_id': ME},
+                {'id': OTHER_PROJ, 'name': 'A unmapped', 'owner_id': ME},
+                {'id': PROJ2, 'name': 'A2 empty tv id', 'owner_id': ME},
+                {'id': PROJ, 'name': 'B mapped', 'owner_id': ME}]
+    c = make_client([mem(19, status='candidate', scope='global')], projects=projects)
+    c.rows['tv_project_map'] += [{'tv_project_id': 'ZZZ_phase1', 'project_id': PROJ3, 'ingest_target': True},
+                                 {'tv_project_id': '', 'project_id': PROJ2, 'ingest_target': False}]
+    core.set_rule_state(c, mem(19)['id'], 'promote', user_id=ME)
+    assert kicks == [PROJ]
+    assert sum(1 for q in c.calls if q['table'] == 'tv_project_map') == 1
+
+
 def test_global_activation_without_an_owned_mapped_project_starts_nothing(monkeypatch):
     kicks = []
     monkeypatch.setattr(core, '_kick_rule_compile', lambda client, pid, **kw: kicks.append(pid))

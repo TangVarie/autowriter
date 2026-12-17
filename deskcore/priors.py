@@ -950,18 +950,6 @@ def external_pool(rows, answers, *, category: str | None = None, now: datetime |
     }
 
 
-def ref_last_used(ledger_rows) -> dict[str, datetime]:
-    """台账里每个参考帖(_draw.ref)最近一次被发出去的时间 —— 外部参考 21 天、起量帖 14 天的冷却靠它(drawpolicy 用)。"""
-    out: dict[str, datetime] = {}
-    for r in ledger_rows or ():
-        d = (r.get("dims") or {}).get("_draw") if isinstance(r.get("dims"), dict) else None
-        ref = (d or {}).get("ref") if isinstance(d, dict) else None
-        t = _ts(r.get("drawn_at"))
-        if ref and t is not None and (ref not in out or t > out[ref]):
-            out[str(ref)] = t
-    return out
-
-
 # ══════════════════════════════════════════════════════════════════════
 # 项目块 ④⑤: 本项目近 60 天
 # ══════════════════════════════════════════════════════════════════════

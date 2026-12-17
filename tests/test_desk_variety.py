@@ -362,7 +362,8 @@ def test_title_length_line_costs_no_extra_query(monkeypatch):
     assert _brief(said)["recent_titles"]["task"].endswith(core.TITLE_LEN_TAIL)
     assert _brief(silent)["recent_titles"]["task"] == core.RECENT_TITLES_TASK
     shape = lambda c: [(q["table"], q["op"], q["cols"]) for q in c.calls]      # noqa: E731
-    assert shape(said) == shape(silent)
+    # D-232 W1 起简报几路读库并行(core._read_brief_lanes), 几路请求在假库里的先后不固定: 按多重集比, 不按顺序比
+    assert Counter(map(repr, shape(said))) == Counter(map(repr, shape(silent)))
 
 
 def test_title_length_line_is_advice_that_yields_to_rules_and_the_user():

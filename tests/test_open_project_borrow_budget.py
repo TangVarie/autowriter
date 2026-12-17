@@ -15,6 +15,10 @@
 2026-10-30 发布收尾: 默认 10 → 15 秒(最近冷借 14~18 秒)。放得下是因为借阅实际等的是
 min(OPEN_PROJECT_BORROW_SEC, 回包目标 20 秒 − 借阅之前已用 − 借阅之后的预留), 前面慢了借阅就少等;
 到点时那句话叫模型动笔之前用同样的参数调一次 borrow_lessons, 不再是"稍后再调"。
+
+2026-12-15 D-232 W1(现状): 默认 15 → 1.5 秒(config.OPEN_PROJECT_BORROW_SEC, 下限 0.5、上限 20), 回包目标 20 → 5 秒
+(config.OPEN_PROJECT_RESPONSE_BUDGET_SEC, 范围 [3, 20])。权限闸一过就在后台起选卡、本地查库并行; 到点先交简报,
+选卡线程照旧不取消, 动笔前 borrow_lessons 接棒。上面 10 → 15 秒那段是当时的数, 留作来历。
 """
 
 from __future__ import annotations
@@ -254,6 +258,42 @@ def test_the_four_local_read_lanes_run_concurrently_and_digest_is_inline(monkeyp
     out = T.open_project(PID, _user_id=ME)
     assert out["edit_digest"] == {"message": "改动摘要", "task": "归纳"} and calls["n"] == 1
     assert "_inline_edit_digest_done" not in out
+
+
+def test_each_parallel_read_lane_runs_in_its_own_copy_of_the_callers_context(monkeypatch):
+    """D-235: 4 路并行读和借卡线程(_launch_brief_borrow)一样带调用方 contextvars 的副本 —— calllog 的收数 sink 在每一路里
+    都拿得到(原来直接 submit, 线程里是空上下文, 以后在这几路里记的 calllog.note 会悄悄丢)。每路各一份副本: 一路里改了
+    ContextVar 不串到别的路, 也不回到调用方; 共用一份的话两路同时进入会抛 RuntimeError。"""
+    import contextvars
+
+    from deskcore import calllog
+    probe = contextvars.ContextVar("test_brief_lane_probe", default=None)
+    seen: dict = {}
+
+    def lane(name, ret):
+        def fn(*a, **k):
+            seen[name] = (calllog.active(), probe.get())
+            probe.set(name)
+            calllog.note(**{f"lane_{name}": True})
+            time.sleep(0.05)                            # 让 4 路同时在场
+            return ret
+        return fn
+    monkeypatch.setattr(core, "_brief_lane_rules_ctx", lane("rules", ("规则",)))
+    monkeypatch.setattr(core, "_brief_lane_examples", lane("examples", ("案例",)))
+    monkeypatch.setattr(core, "_brief_lane_history", lane("history", ("历史",)))
+    monkeypatch.setattr(core, "_brief_lane_edit_digest", lane("digest", {"message": "改动摘要"}))
+    sink: dict = {}
+    tok = probe.set("caller")
+    try:
+        out = calllog.collecting(sink, core._read_brief_lanes, None, {"id": PID}, PID, ME, ME, {},
+                                 want_edit_digest=True)
+        assert probe.get() == "caller", "线程里改的 ContextVar 回到了调用方"
+    finally:
+        probe.reset(tok)
+    assert out == (("规则",), ("案例",), ("历史",), {"message": "改动摘要"})
+    names = ("rules", "examples", "history", "digest")
+    assert seen == {n: (True, "caller") for n in names}, seen
+    assert sink == {f"lane_{n}": True for n in names}
 
 
 def test_the_timeout_note_says_call_borrow_lessons_once_before_drafting_with_the_same_arguments(monkeypatch):

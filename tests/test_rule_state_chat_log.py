@@ -397,6 +397,48 @@ def test_other_errors_are_raised_as_is_without_a_direct_write(err, direct_writes
     assert f"set_rule_state: 留痕的改动没成({type(err).__name__}" in logged
 
 
+@pytest.mark.parametrize("err", [
+    _PgError("42P01", 'relation "autowriter.rule_edits" does not exist'),
+    _PgError("42703", 'column "applicability" does not exist'),
+    _PgError("42883", "function autowriter.some_helper(uuid) does not exist"),
+    RuntimeError('relation "autowriter.rule_edits" does not exist'),
+], ids=["42P01", "42703", "42883-other-function", "no-code-relation"])
+def test_a_missing_table_or_column_is_not_a_missing_function(err, direct_writes, caplog):
+    """D-235: 只有「027 的函数不在」才退回直写。缺表 / 缺列 / 函数体里别的函数不在, 报错里也有 "does not exist", 原来
+    rpc_missing 一律当成没跑 027, 静默改成不留痕的直写(规定页撤销找不到这次改动)。现在原样上抛、不直写、不记 rule_edits。"""
+    c = _db()
+
+    def boom(_a):
+        raise err
+    c.rpc_impl["deskcore_rule_set_state"] = boom
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(type(err)) as got:
+            _as_b(c, R_B, "mute", days=30)
+    assert got.value is err
+    assert direct_writes == [] and _row(c, R_B)["muted_until"] is None and c.rows["rule_edits"] == []
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "没留痕" not in logged and "set_rule_state: 留痕的改动没成(" in logged
+
+
+@pytest.mark.parametrize("exc, missing", [
+    (RuntimeError("PGRST202 Could not find the function in the schema cache"), True),
+    (RuntimeError("Could not find the function autowriter.deskcore_rule_set_state(_fields) in the schema cache"), True),
+    (RuntimeError('{"code":"42883","message":"function autowriter.deskcore_rule_set_state(uuid) does not exist"}'), True),
+    (RuntimeError('relation "autowriter.rule_edits" does not exist'), False),
+    (RuntimeError('column "applicability" does not exist'), False),
+    (RuntimeError('{"code":"42883","message":"function autowriter.some_helper(uuid) does not exist"}'), False),
+    (_PgError("PGRST202", "Could not find the function"), True),
+    (_PgError("42883", "function autowriter.deskcore_rule_set_state(uuid) does not exist"), True),
+    (_PgError("42883", "operator does not exist: text = uuid"), False),
+    (_PgError("42P01", "relation does not exist"), False),
+    (_PgError("42703", "column does not exist"), False),
+    (TimeoutError("timed out"), False),
+], ids=["text-pgrst202", "text-named", "text-42883-named", "text-relation", "text-column", "text-42883-other",
+        "code-PGRST202", "code-42883-named", "code-42883-operator", "code-42P01", "code-42703", "timeout"])
+def test_the_missing_function_check_is_narrow(exc, missing):
+    assert store.rule_set_state_missing(exc) is missing
+
+
 def test_an_unexpected_return_shape_is_raised_too():
     c = _db()
     c.rpc_impl["deskcore_rule_set_state"] = lambda a: []

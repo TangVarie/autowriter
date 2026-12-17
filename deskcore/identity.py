@@ -438,7 +438,10 @@ def resolve(provided: str | None) -> Caller:
             raise _invalid_key(provided)
         return _caller_from_entry(matched, keys[matched])
 
-    if single not in forms:
+    # 比对用 hmac.compare_digest(和 caller_for_key_fp、/ops 门同一口径), 不用 list 的 in(逐字节比、第一个不同就停)。
+    # 先 encode: compare_digest 遇到含非 ASCII 的 str 会抛 TypeError, 而原样那一份可能带非 ASCII。
+    single_b = single.encode("utf-8")
+    if not any(hmac.compare_digest(f.encode("utf-8"), single_b) for f in forms):
         raise _invalid_key(provided)
     return _single_key_caller(single)
 

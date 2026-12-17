@@ -2,7 +2,7 @@
 标题, A5 补录副本不当正负例。判法在 tests/test_postgate.py, tv-sync 那一步在 tests/test_tv_sync_gate.py。
 
 这里盯的几件事:
-  · 开关 config.RETURN_GATE_ENFORCE 是代码里的默认值(关), 环境变量只是覆盖;
+  · 开关 config.RETURN_GATE_ENFORCE 是代码里的默认值(2026-11-16 起默认开, RETURN_GATE_ENFORCE=0 应急关), 环境变量只是覆盖;
   · 关着、或者 020 没跑(读不到那几列)、或者那几列读挂了 —— 简报、项目块、发牌的回包同今天一字不差(整块比), 关着时连
     发出去的请求都一样;
   · 开着: working 标题和起量帖参照不用被挡的帖; published 那一栏、配比 / 计数 / 标签 / 提升一个数不变;
@@ -18,6 +18,7 @@ import json
 import os
 import re
 import runpy
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -757,7 +758,8 @@ def test_the_whole_brief_is_identical_with_the_flag_off(monkeypatch):
     assert judged == today
     c0, c1 = w.client(gate_columns=False), w.client()
     _fresh(lambda: _brief(c0)), _fresh(lambda: _brief(c1))
-    assert _calls(c1) == _calls(c0), "关着时发出去的请求也和今天一样"
+    # D-232 W1 起简报几路读库并行(core._read_brief_lanes), 几路请求在假库里的先后不固定: 按多重集比, 不按顺序比
+    assert Counter(map(repr, _calls(c1))) == Counter(map(repr, _calls(c0))), "关着时发出去的请求也和今天一样"
 
 
 @pytest.mark.parametrize("how", ["missing", "denied"])

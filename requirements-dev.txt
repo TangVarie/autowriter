@@ -9,7 +9,8 @@
 #   python -m pytest tests/ -q
 #
 # 版本按 R-017 的规矩钉到下一个 major 之前: pytest 9 会改 xfail(strict) 的
-# 默认值与 assert 重写的入口, 而 tests/test_known_gaps.py 正靠 strict xfail
-# 在"被人修好了就变红"上做文章 —— 那个语义变了必须是显式升级, 不能是某天
+# 默认值与 assert 重写的入口, 而 tests/test_regex_safety.py 正靠 strict xfail
+# 在"被人修好了就变红"上做文章(tests/test_known_gaps.py 原来那条已经摘掉)
+# —— 那个语义变了必须是显式升级, 不能是某天
 # CI 自己拉到新版后悄悄失效。
 pytest>=8.0,<9.0

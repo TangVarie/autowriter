@@ -231,8 +231,14 @@ def get_genai_client():
         if _genai_client is not None:
             return _genai_client
         kwargs: dict = {"api_key": config.GOOGLE_API_KEY}
+        # 请求超时(毫秒, google-genai 0.8.0 的单位): 不传时 requests 一直等, 向量端点挂住会把查重、
+        # 项目写锁和夜里的 tv-sync 一起卡死。取值与理由见 config.GOOGLE_HTTP_TIMEOUT_SEC。
+        http_options: dict = {
+            "timeout": int(float(getattr(config, "GOOGLE_HTTP_TIMEOUT_SEC", 10.0)) * 1000),
+        }
         if getattr(config, "GOOGLE_BASE_URL", ""):
-            kwargs["http_options"] = {"base_url": config.GOOGLE_BASE_URL}
+            http_options["base_url"] = config.GOOGLE_BASE_URL
+        kwargs["http_options"] = http_options
         try:
             _genai_client = _google_genai.Client(**kwargs)
         except Exception:

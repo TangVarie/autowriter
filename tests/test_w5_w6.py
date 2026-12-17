@@ -126,6 +126,44 @@ def test_commit_skips_inline_rules_when_no_compiled_rules(monkeypatch):
     assert "然后调一次 check_rules" in out["next_step"]
 
 
+def test_commit_skips_inline_rules_when_more_than_one_wave(monkeypatch):
+    """D-232 W5 修订(ROC1.0 审查): 篇数超过 CHECK_RULES_WORKERS(一波判不完)就不起内联 —— 5 篇起至少两波, 必然越过
+    6.5 秒软截止, 在途的 Jev 照样计费、内联结果却整份丢弃, 随后单独调 check_rules 再付一次。资格查询和 check_rules 都不调,
+    回包不挂 rules_check, next_step 保留单独调用的提示。"""
+    from tests.test_check_rules import _synthetic_drafts
+    _stub_judge(monkeypatch)
+    probed, called = [], []
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: probed.append(1) or True)
+    monkeypatch.setattr(core, "check_rules", lambda *a, **k: called.append(1) or {"status": "checked", "summary": {}})
+    n = core.CHECK_RULES_WORKERS + 1
+    c = _client()
+    out = core.commit_drafts(c, PROJ, _synthetic_drafts(n), user_id=ME)
+    assert out["written"] == n and len(out["check_rules_version_ids"]) == n
+    assert called == [] and probed == [], "超过一波不起内联, 不发任何付费判定"
+    assert "rules_check" not in out
+    assert "然后调一次 check_rules" in out["next_step"]
+
+
+def test_commit_still_inlines_a_full_single_wave(monkeypatch):
+    """恰好一波(= CHECK_RULES_WORKERS 篇)仍内联, 原有 1~4 篇的行为不变。"""
+    from tests.test_check_rules import _synthetic_drafts
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: True)
+    seen = []
+
+    def fake_check_rules(client, project_id, version_ids, **kw):
+        seen.append(list(version_ids))
+        return {"project_id": project_id, "status": "checked", "summary": {"not_finished": 0, "must_fix": 0},
+                "versions": [], "rules": {}}
+    monkeypatch.setattr(core, "check_rules", fake_check_rules)
+    monkeypatch.setattr(core.calllog, "submit_row", lambda row: True)
+    n = core.CHECK_RULES_WORKERS
+    out = core.commit_drafts(_client(), PROJ, _synthetic_drafts(n), user_id=ME)
+    assert len(seen) == 1 and seen[0] == out["check_rules_version_ids"] and len(seen[0]) == n
+    assert out["rules_check"]["status"] == "checked"
+    assert "无需再单独调用 check_rules" in out["next_step"]
+
+
 # ══════════════════════════════════════════════════════════════════════
 # W6: flywheel-outcomes Cohort 统计
 # ══════════════════════════════════════════════════════════════════════
@@ -346,6 +384,74 @@ def test_first_round_dedup_rate_uses_check_drafts_log_not_commit_success():
     out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
     assert out["current"]["first_round_dedup"] == {"checked": 10, "passed": 0, "warn": 0, "rejected": 10,
                                                    "rate": 0.0}
+
+
+def test_flywheel_outcomes_text_denominators_and_caliber_labels():
+    """D-235: 查重那一行的分母是 checked(原来取不存在的 submitted, 永远打印 None), 口径写明含重写后复查;
+    评论率写明是平台总评论数、含我方铺评; W-62 那一行不再拿 flywheel_arm 的计数冒充。"""
+    out = flywheel_outcomes.flywheel_outcomes(_fw_client(), days=28, lag_days=7, now=NOW)
+    text = flywheel_outcomes.format_flywheel_outcomes(out)
+    assert "查重单次调用通过率（含重写后复查）：75.0%（3/4）" in text
+    assert "/None" not in text
+    assert "平台总评论数/曝光，含我方铺评" in text and "含我方铺评" in out["t7"]["comment_rate_note"]
+    assert "W-62 各组批次数" in text and "旧飞轮分臂 flywheel_arm 批次数" in text
+    assert "W-62 样本健康度" not in text
+
+
+def test_flywheel_w62_sample_health_counts_holdout_groups_not_flywheel_arm():
+    """W-62 的组看 lesson_exposure.holdout(同 exposurereport.batch_class), 不看 flywheel_arm(D-116 的旧分臂);
+    只由 record_edit 转正的批次不算进 W-62(同 store.report_exposure_batches)。只数批次, 不按组拆效果。"""
+    c = _fw_client()
+
+    def _b(bid, params):
+        return {"id": bid, "project_id": P1, "created_at": _iso_days_ago(9),
+                "params": {"source": "deskcore", **params}}
+    c.rows["batches"] += [
+        _b("w-give1", {"flywheel_arm": "explore", "lesson_exposure": {"cards": [], "holdout": {"group": "give"}}}),
+        _b("w-give2", {"lesson_exposure": {"holdout": {"group": "give"}}}),
+        _b("w-hold", {"flywheel_arm": "patterns", "lesson_exposure": {"holdout": {"group": "withhold"}}}),
+        _b("w-mixed", {"lesson_exposure": {"holdout": {"group": "give", "mixed": True}}}),
+        _b("w-unmapped", {"lesson_exposure": {"holdout": {"group": "unmapped"}}}),
+        _b("w-null", {"lesson_exposure": None}),
+        _b("w-before", {}),
+        _b("w-edit", {"via": "record_edit"}),
+    ]
+    out = flywheel_outcomes.flywheel_outcomes(c, days=28, lag_days=7, now=NOW)
+    health = out["mature"]["experiment_sample_health"]
+    assert health["batches_by_w62_group"] == {"give": 2, "withhold": 1, "mixed": 1, "off": 0, "unmapped": 1,
+                                              "unknown": 1, "before": 1}
+    assert health["batches_with_arm"] == {"patterns": 2, "explore": 2, "unknown": 6}
+    assert "by_arm" not in health and "by_group" not in health, "W-62 冻结期不按组拆业务效果"
+    text = flywheel_outcomes.format_flywheel_outcomes(out)
+    assert "give 2 / withhold 1 / mixed 1 / off 0 / unmapped 1 / unknown 1 / before 1" in text
+
+
+def test_fetch_table_by_ids_keeps_paging_past_server_max_rows_clamp():
+    """服务端 max-rows 比 _FETCH_PAGE 小时每页都是短页: 按短页收工会静默少算, 要翻到空页才停(同 store._paged)。"""
+    rows = [{"id": f"it-{i:02d}", "batch_id": "b1"} for i in range(7)]
+    c = FakeClient(rows={"items": rows}, max_rows=3)
+    got = flywheel_outcomes._fetch_table_by_ids(c, "items", "id, batch_id", "batch_id", ["b1"])
+    assert sorted(r["id"] for r in got) == [r["id"] for r in rows]
+
+
+@pytest.mark.parametrize("boom, drafts, err", [
+    ("items", None, "mature_versions"),
+    ("tv_note_links", 3, "tv_note_links"),
+])
+def test_flywheel_mature_read_failure_reports_none_not_zero(boom, drafts, err):
+    """读挂了的篇数报 None(文本 n/a), 不报 0 —— 0 篇会被读成这段时间没人写稿, 和末尾「未伪造 0」自相矛盾。"""
+    class _Boom(FakeClient):
+        def _execute(self, q):
+            if q.table_name == boom:
+                raise RuntimeError("PostgREST 502")
+            return super()._execute(q)
+    out = flywheel_outcomes.flywheel_outcomes(_Boom(rows=_fw_client().rows), days=28, lag_days=7, now=NOW)
+    mat = out["mature"]
+    assert err in out["errors"]
+    assert mat["drafts"] == drafts and mat["matched_notes"] is None
+    text = flywheel_outcomes.format_flywheel_outcomes(out)
+    line = next(ln for ln in text.splitlines() if ln.startswith("- 存稿批数"))
+    assert "已匹配发布篇数：n/a" in line and "None" not in line
 
 
 def test_inline_rules_success_keeps_unminted_warning_and_limits_scope(monkeypatch):

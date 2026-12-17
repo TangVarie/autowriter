@@ -124,7 +124,23 @@ def test_desk_readiness_text_is_desensitized_no_brand_or_full_target():
                    "bascSECRETTOKEN", "tblSECRETTABLE"):
         assert secret not in text, secret
     assert "LUMI" in text and "UNMAPPED" in text and "背景卡 ready v2" in text
-    assert ">40 建议瘦身" in text and "需补背景卡" in text and "需配导出" in text
+    assert "≥30 建议瘦身" in text and "需补背景卡" in text and "需配导出" in text
+    assert "规则数口径：" in text and "不含其他写手的个人规则" in text
+
+
+def test_desk_readiness_slimming_line_is_the_same_as_rule_audit():
+    """「建议瘦身」只有一条线: 和 rule-audit / 规定页同一个 ruleaudit.SLIM_THRESHOLD(≥ 30), 不再另设 > 40(ROC1.0 审查)。
+    规则数的口径(团队层 + owner 个人层)写进输出。"""
+    from deskcore import ruleaudit
+    assert feishuexport.DESK_READINESS_SLIM_RULES == ruleaudit.SLIM_THRESHOLD == 30
+    c = _client()
+    c.rows["memories"] = _memories(P1, 10, 20) + _memories(P2, 10, 19)
+    out = feishuexport.desk_readiness(c, days=14, now=NOW)
+    got = {p["project_id_short"]: p for p in out["projects"]}
+    assert got["11111111"]["rules_total"] == 30 and got["11111111"]["slimming_warning"] is True, "30 条就是该瘦身"
+    assert got["22222222"]["rules_total"] == 29 and got["22222222"]["slimming_warning"] is False
+    assert out["slimming_project_ids"] == ["11111111"]
+    assert out["rules_scope"] == "team+owner_personal" and "不含其他写手的个人规则" in out["rules_scope_note"]
 
 
 def test_open_project_marks_nudge_ops_when_two_recent_batches_have_no_ready_card(monkeypatch):

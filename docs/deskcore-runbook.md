@@ -19,7 +19,7 @@
 
 ## 0. 一句话现状
 
-**整条链路已经跑通并验证过**：八个迁移全部落库（08-26 当时一共八个；现在到 `026`：2026-11-04 只读核过生产库 `001`–`018` 都在，2026-11-23 只读核过 `019`–`023` 也都在，2026-12-08 只读核过 `024`、`025`，`026` 12-08 合并（aw#200）后在生产跑了、当天只读核过，见 §1.15–§1.22；以 `doctor` 为准）、服务在 Railway 上线、指纹库
+**整条链路已经跑通并验证过**：八个迁移全部落库（08-26 当时一共八个；现在到 `028`：2026-11-04 只读核过生产库 `001`–`018` 都在，2026-11-23 只读核过 `019`–`023` 也都在，2026-12-08 只读核过 `024`、`025`，`026` 12-08 合并（aw#200）后在生产跑了、当天只读核过，`027` 12-09、`028` 12-15（TV DECISIONS D-224 第 1 条）也已在生产执行，见 §1.15–§1.24；以 `doctor` 为准）、服务在 Railway 上线、指纹库
 回填完 **3,678 行 / 44 个项目**、四路查重信号全部到齐。剩下的只有一件是**你要做**
 的——把 deskcore 挂到客户端（见 §2 第 3 步），不挂上去这一整套没人用。
 
@@ -321,12 +321,12 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
-### 1.24 `028_batch_commit_helpers` —— 存稿小批写入辅助 RPC（2026-12-14，Card I，**待负责人确认后在生产库执行**）
+### 1.24 `028_batch_commit_helpers` —— 存稿小批写入辅助 RPC（2026-12-14，Card I，**生产库 12-15 已执行（TV DECISIONS D-224 第 1 条）**）
 
 建 `deskcore_consume_angles(UUID, UUID, JSONB)` 与 `deskcore_supersede_snapshots(UUID, JSONB)` 两个函数（`SECURITY INVOKER`，只授 `service_role`，不改表结构与锁内查重函数），配合应用层批量插入 `items`（直接携带 `best_version_id`）与 `versions`，将 10 篇新稿三段 DB 往返从 `61` 趟降至 `5` 趟。
 
-- **安全降级**：代码先于 `028_batch_commit_helpers.sql` 部署完全安全；生产库尚未执行时，应用层通过 `store.rpc_missing` 自动回退纯 PostgREST / 逐篇路径（且中途失败不重放已成功条目）。
-- **上线核验（待负责人单独确认授权生产库执行后）**：整份执行 `migrations/028_batch_commit_helpers.sql`，运行 `python -m deskcore.cli doctor` 确认 `deskcore_consume_angles` 与 `deskcore_supersede_snapshots` 均为 `applied`。
+- **安全降级**：代码先于 `028_batch_commit_helpers.sql` 部署完全安全；库里还没跑 028 时，应用层通过 `store.rpc_missing` 自动回退纯 PostgREST / 逐篇路径（且中途失败不重放已成功条目）。
+- **上线核验（12-15 已做）**：负责人确认后在生产库整份执行了 `migrations/028_batch_commit_helpers.sql`，复核过 `deskcore_consume_angles` 与 `deskcore_supersede_snapshots` 两个函数都已建、只有 `service_role` 有 EXECUTE（TV DECISIONS D-224 第 1 条）。新库照编号跑完后用 `python -m deskcore.cli doctor` 确认这两个函数均为 `applied`。
 - **回滚**：`DROP FUNCTION IF EXISTS autowriter.deskcore_consume_angles(UUID, UUID, JSONB); DROP FUNCTION IF EXISTS autowriter.deskcore_supersede_snapshots(UUID, JSONB);`（应用层自动切回纯 PostgREST 路径，无需回滚代码）。
 
 ### 1.23 `027_writer_layers` —— 多写手团队层 / 个人层隔离（2026-12-09，D-208 / W-76，**生产库 12-09 已执行**）
@@ -1255,7 +1255,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 | env | 必需 | 说明 |
 |---|---|---|
 | `SUPABASE_URL` | ✅ | 与主服务同一套 |
-| `SUPABASE_SERVICE_ROLE_KEY` | ✅ | service_role，绕 RLS |
+| `SUPABASE_SERVICE_ROLE_KEY` | ✅ | service_role，绕 RLS。它还兼两件事：钥匙指纹 `key_fp` 的 HMAC 根（`deskcore/identity.py` 的 `key_fingerprint`，先用它、没有才用 `DESKCORE_VIEW_SECRET`），以及查看链接签名钥匙的回退（`deskcore/viewpage.py`，先用 `DESKCORE_VIEW_SECRET`、没配才从它派生；两处优先顺序相反，别为了统一去调换 identity 那边，那样线上所有 `key_fp` 当场全变）。**轮换的后果**：所有 `key_fp` 一起变，`rule_edits.by_key` 这类按指纹记的留痕前后对不上；规定页能改规则的 v4 链接全部失效；没配 `DESKCORE_VIEW_SECRET` 时，稿子页和规定页发出去的所有链接也一起失效。建议另配 `DESKCORE_VIEW_SECRET`（可选），让查看链接不跟着轮换 |
 | `DESKCORE_KEYS` | ✅ **必需** | 见下方格式。不配 = 所有请求 401（ROB-003 起 fail-closed，不再匿名放行） |
 | `GOOGLE_API_KEY` | 强烈建议 | 没有的话查重降级成纯确定性，同角度换说法的标题会漏 |
 | `LIBRARIAN_URL` | 建议 | `https://truth-vault-production.up.railway.app`（已验活） |
@@ -1738,6 +1738,8 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 ---
 
 ## 4. 待办
+
+> **这一节已冻结，只留作历史记录；待办以 TV 的 `OPEN-ITEMS.md` 为准**（只有那一份）。
 
 ### P0 · 挡着上线的
 

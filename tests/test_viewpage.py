@@ -413,6 +413,7 @@ def test_error_pages_are_static_and_scriptless():
     assert "重新给一个页面链接" not in error + busy
     assert "完整地再复制一次" in error and "改其中任意一篇" in error and "新的链接" in error
     assert "过一会儿刷新一下" in busy and "链接" not in busy.split("<main", 1)[1], "读不出来时换一个链接没有用"
+    assert "稿子" not in busy.split("<main", 1)[1], "规定页读不出来也出这一页, 不能说「稿子都还在」"
 
 
 def test_the_page_does_not_use_the_words_the_desk_never_says_to_a_writer():

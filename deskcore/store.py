@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import time
+import traceback
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
@@ -556,11 +557,16 @@ def _rules_missing_q(sb):
 
 def count_rules_missing_embedding(sb, *, user_id: str,
                                   project_id: str | None = None,
-                                  team_id: str | None = None) -> int | None:
+                                  team_id: str | None = None,
+                                  layer: str | None = None) -> int | None:
     """**台账口径**: 可见的全局规则(团队+个人) + 这个项目的可见规则(团队+个人), 有多少缺向量。
 
     查不出来返回 ``None``(不是 0) —— 台账少显示一个数字无所谓, 但不能让
     调用方把"查不出来"当成"补齐了"。
+
+    ``layer``(只在多写手时有意义, ROC1.0 审查): ``"personal"`` 只数个人层(调用者自己名下, 他自己调 reembed_my_rules
+    补得了), ``"team"`` 只数团队层(只有团队规则管理员补得了); 不给 = 两层合计(原口径)。单写手没有分层, 忽略它。
+    老库没有 layer 列时这些行都挂在团队身份下: 个人层记 0, 团队层记全部。
 
     ⚠️ 用 ``count='exact'`` 单独查, **不要**把 ``embedding`` 加进
     ``_LEDGER_COLS`` 顺手数 —— 那是 768 维浮点数组, 为了数个数把它们全拉
@@ -577,25 +583,33 @@ def count_rules_missing_embedding(sb, *, user_id: str,
                     lambda: _rules_missing_q(sb).eq("scope", "project")
                                                 .eq("project_id", project_id))
             return total
+        want_team, want_personal = layer in (None, "team"), layer in (None, "personal")
         try:
-            total = _count_missing_embedding(
-                lambda: _rules_missing_q(sb).eq("scope", "global")
-                                            .eq("user_id", effective_team).eq("layer", "team"))
-            total += _count_missing_embedding(
-                lambda: _rules_missing_q(sb).eq("scope", "global")
-                                            .eq("user_id", user_id).eq("layer", "personal"))
+            total = 0
+            if want_team:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "global")
+                                                .eq("user_id", effective_team).eq("layer", "team"))
+            if want_personal:
+                total += _count_missing_embedding(
+                    lambda: _rules_missing_q(sb).eq("scope", "global")
+                                                .eq("user_id", user_id).eq("layer", "personal"))
             if project_id:
-                total += _count_missing_embedding(
-                    lambda: _rules_missing_q(sb).eq("scope", "project")
-                                                .eq("project_id", project_id).eq("layer", "team"))
-                total += _count_missing_embedding(
-                    lambda: _rules_missing_q(sb).eq("scope", "project")
-                                                .eq("project_id", project_id)
-                                                .eq("layer", "personal").eq("user_id", user_id))
+                if want_team:
+                    total += _count_missing_embedding(
+                        lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                    .eq("project_id", project_id).eq("layer", "team"))
+                if want_personal:
+                    total += _count_missing_embedding(
+                        lambda: _rules_missing_q(sb).eq("scope", "project")
+                                                    .eq("project_id", project_id)
+                                                    .eq("layer", "personal").eq("user_id", user_id))
             return total
         except Exception as exc:
             if not _memory_layer_column_missing(exc):
                 raise
+            if not want_team:
+                return 0
             total = _count_missing_embedding(
                 lambda: _rules_missing_q(sb).eq("scope", "global").eq("user_id", effective_team))
             if project_id:
@@ -1012,6 +1026,24 @@ def rule_set_state(sb, args: dict, *, keep: tuple[str, ...] = RULE_SET_STATE_KEE
             "after": {k: (after or {}).get(k) for k in keep} if after is not None else None}
 
 
+def rule_set_state_missing(exc: Exception) -> bool:
+    """027 的 ``deskcore_rule_set_state`` 是不是还没建(对话里 set_rule_state 的那条直写退路用, D-235)。判据同
+    ``style_cas_missing``, 故意比 ``rpc_missing`` 窄: 那边连 "does not exist" 都认, 缺表(42P01)、缺列(42703)这类真故障
+    也会被当成「没跑 027」, 静默退回不留痕的直写(规定页的撤销也就找不到这次改动)。
+
+    · 带 code 的: 只看 code —— PGRST202, 或 42883 且报错点了这个函数的名字(函数体里调的别的函数不存在也是 42883)。
+    · 不带 code 的: 只认 pgrst202, 或点了函数名的 "could not find the function" / 带引号的 "42883"。
+    """
+    msg = str(exc).lower()
+    named = RULE_SET_STATE_FN in msg
+    code = str(getattr(exc, "code", "") or "").upper()
+    if code:
+        return code == "PGRST202" or (code == "42883" and named)
+    if "pgrst202" in msg:
+        return True
+    return named and ("could not find the function" in msg or '"42883"' in msg or "'42883'" in msg)
+
+
 # ── 规定页上「最近改过的」和撤销(2026-12-11, docs/deskcore.md §3.51) ─────────────────────────────────────────────
 # 撤销同样只走 027 的 deskcore_rule_undo: 按编号锁那条规则、核归属和分层权限、核「之后没再改过、留痕之外没改过、没撤过、
 # 没挪过」、改回去、记一行(undoes 指着被撤的那一次)。应用自己不 UPDATE memories、不往 rule_edits 插行。
@@ -1090,7 +1122,7 @@ def labeled_examples(sb, project_id: str, label: str,
     """取正/负例候选。简报只展示反例的标题和正文节选，传 vectors=False 不取向量。
 
     走 PostgREST embedded inner join(``batches!inner(project_id)``) —— 与
-    db.list_example_items:2176-2180 同一个做法, 绕开「最近 50 batch 窗口」那个坑
+    db.list_example_items 同一个做法, 绕开「最近 50 batch 窗口」那个坑
     (TV 同步进来的 special batch 一滚出窗口就读不到, 飞轮中断)。
 
     user_id 非空时只取本人的: 正负例是个人风格资产, 属私有层。
@@ -2758,6 +2790,22 @@ DESKCORE_AI_ENGINE = "deskcore"
 DESKCORE_ITEM_STATUS = "pending"
 
 
+def exc_label(exc: BaseException) -> str:
+    """异常的类型名 + PostgREST / 驱动给的错误码(有才带)。不碰异常消息(外部评审 X1a, 同 app._exc_label 的口径; 这里类型名
+    不带模块, 和原来回包里「类型: 消息」的前半截一样)。写路径 insert 的是带标题和正文的行, 违反约束时 PostgREST 的报错原文就是
+    "Failing row contains (…整行…)": 要回给调用方或写进日志的, 只用这个。"""
+    label = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
+        label += f" code={str(code)[:16]}"
+    return label
+
+
+def exc_frames(exc: BaseException, limit: int = 15) -> str:
+    """异常的堆栈帧(文件 / 行号 / 函数 / 源码行), 不带最后那行「类型: 消息」(同 app._log_tool_failure)。"""
+    return "".join(traceback.format_tb(exc.__traceback__, limit=-limit)).rstrip()
+
+
 def mint_draft_identity(sb, project_id: str, user_id: str, tactic: str,
                         entries: list[dict], *,
                         batch_params: dict | None = None) -> dict:
@@ -2815,11 +2863,12 @@ def mint_draft_identity(sb, project_id: str, user_id: str, tactic: str,
         batch_id = batch["id"]
         _mint_entries(sb, batch_id, user_id, entries, minted, project_id=project_id)
     except Exception as exc:                    # noqa: BLE001
-        logger.exception("mint draft identity failed (project=%s, batch=%s, "
-                         "已建成 %d/%d)", project_id, batch_id,
-                         len(minted), len(entries))
-        return {"batch_id": batch_id, "versions": minted,
-                "error": f"{type(exc).__name__}: {exc}"}
+        # 日志和回包都只带类型 + 错误码(X1a, 见 exc_label): error 原样进 ingest_published / commit_drafts 的回包和日志,
+        # 原文里可能是整行稿子。堆栈只记帧。
+        label = exc_label(exc)
+        logger.warning("mint draft identity failed: %s (project=%s, batch=%s, 已建成 %d/%d); 堆栈(不含异常消息):\n%s",
+                       label, project_id, batch_id, len(minted), len(entries), exc_frames(exc))
+        return {"batch_id": batch_id, "versions": minted, "error": label}
     return {"batch_id": batch_id, "versions": minted, "error": None}
 
 
@@ -2973,8 +3022,9 @@ def _mint_entries(sb, batch_id: str, user_id: str, entries: list[dict],
                     db.delete_items(sb, created_item_ids)
                 except Exception:
                     logger.exception("orphan batch items (%d) cleanup failed", len(created_item_ids))
+            # 只记类型 + 错误码(X1a): 这里 insert 的 versions 行带标题和正文, 报错原文前 200 字就是稿子开头
             logger.warning("batch mint entries failed (batch=%s, n=%d), falling back per-item: %s",
-                           batch_id, len(chunk), f"{type(batch_exc).__name__}: {batch_exc}"[:200])
+                           batch_id, len(chunk), exc_label(batch_exc))
             for e in chunk:
                 if e["version_id"] in minted:
                     continue
@@ -3418,6 +3468,11 @@ class CalibrationReadError(ValueError):
     """
 
 
+class StyleEditsReadError(CalibrationReadError):
+    """读待吸收的精修(style_edits)失败(D-235): 不能冒充「没有可蒸馏的材料」—— record_edit 刚存的那条会被说成没东西可学,
+    也不提示稍后补。继承 CalibrationReadError: record_edit / my_style 已有的「精修已保存、稍后再学」那条路照接。"""
+
+
 def get_user_calibration(sb, project_id: str, user_id: str, *, strict: bool = True) -> tuple[str, str | None]:
     """读调校笔记, 回 (笔记, 版本)。
 
@@ -3524,6 +3579,8 @@ def add_style_edit(sb, project_id: str, user_id: str, **fields) -> None:
 def recent_style_edits(sb, project_id: str, user_id: str, limit: int = 8) -> list[dict]:
     """取最近的未吸收精修。**必须带 id** —— 销账要按这批的确切 id 来:
     save_user_calibration_cas 的事务只销这批 id, 不会吞掉快照外的精修(说明见 mark_edits_distilled)。
+
+    读不到抛 StyleEditsReadError(D-235), 不回 []: 空列表只表示真的没有待吸收的精修。
     """
     try:
         res = (sb.table("style_edits")
@@ -3532,9 +3589,9 @@ def recent_style_edits(sb, project_id: str, user_id: str, limit: int = 8) -> lis
                  .eq("distilled", False)
                  .order("created_at", desc=True).limit(limit).execute())
         return res.data or []
-    except Exception:
+    except Exception as exc:
         logger.exception("read style_edits failed")
-        return []
+        raise StyleEditsReadError("这次没读到待吸收的精修, 所以没有生成蒸馏任务; 稍后再调 my_style") from exc
 
 
 def mark_edits_distilled(sb, project_id: str, user_id: str,
@@ -3659,44 +3716,6 @@ def recent_batch_count(sb, project_id: str, *, days: int = 14, now: datetime | N
             continue
         count += 1
     return count
-
-
-def tv_published_note_ids(sb, tv_project_ids: list[str], since: str, until: str) -> list[str]:
-    """这几个 TV 项目里 publish_time 落在 [since, until] 的笔记 id(core.desk_gaps 用)。
-
-    只取 id 两列, 直接读 truth_vault.notes(同 tv_notes_by_link_token): deskcore_tv_notes 那个 RPC 会把正文一起带回来,
-    一个写手名下九个 TV 项目、一个月的笔记就是一两兆, 而这里只要数个数。按 note_id 翻页(唯一)。"""
-    if not tv_project_ids:
-        return []
-    return [r["note_id"] for r in _paged(lambda off, lim: (
-        sb.schema("truth_vault").table("notes")
-          .select("note_id, project_id")
-          .in_("project_id", list(tv_project_ids))
-          .gte("publish_time", since)
-          .lte("publish_time", until)
-          .order("note_id")
-          .range(off, off + lim - 1)))]
-
-
-def tv_link_kinds_for_notes(sb, note_ids: list[str]) -> list[dict]:
-    """这些笔记各对上了哪个写作台项目、怎么对上的(core.desk_gaps 用)。按 100 个一批 .in_(), 单批 URL 不会过长。"""
-    out: list[dict] = []
-    ids = list(dict.fromkeys(note_ids))
-    for i in range(0, len(ids), 100):
-        out.extend((sb.table("tv_note_links")
-                      .select("note_id, tv_project_id, project_id, match_kind, lag_days")
-                      .in_("note_id", ids[i:i + 100]).execute()).data or [])
-    return out
-
-
-def any_draw(sb, project_ids: list[str]) -> bool:
-    """这几个写作台项目有没有发过牌(谁发的、什么时候发的都算)。"""
-    if not project_ids:
-        return False
-    rows = (sb.table("angle_ledger").select("id")
-              .in_("project_id", list(project_ids))
-              .limit(1).execute()).data or []
-    return bool(rows)
 
 
 def tv_map_upsert(sb, tv_project_id: str, project_id: str, *,

@@ -4,8 +4,9 @@ TV 飞轮馆员客户端 (R-032) —— 通道2 pull 模型的消费侧。
 背景
 ────
 通道2 已从 push(TV 预先把爆款塞进 ``autowriter.items``)改为 pull:TV 当
-图书馆,autowriter 写稿时按本次 brief 来"借阅"匹配的真实爆款经验,注入
-system prompt 的 P2 会话层(不缓存)。TV 侧的馆员服务已上线 Railway,本模块
+图书馆,autowriter 写稿时按本次 brief 来"借阅"匹配的真实爆款经验:写作台(deskcore)
+放进简报回给调用方模型;已停的老生成链路经 user turn 注入(R-038 起,原先在 system
+prompt 的 P2 会话层)。TV 侧的馆员服务已上线 Railway,本模块
 只负责发 brief、收 selected,其余(结果缓存 / Anthropic prompt caching /
 走中转站)都在馆员服务内部,autowriter 不关心。
 
@@ -27,8 +28,9 @@ system prompt 的 P2 会话层(不缓存)。TV 侧的馆员服务已上线 Railw
 实现说明
 ────────
 用同步 ``requests``(不是 httpx):仓库已直接依赖 requests(exporter.py 的
-飞书 webhook 就用它),httpx 只是 supabase 的传递依赖。generate_batch 本就在
-worker daemon 线程里同步跑,同步 HTTP 即可。
+飞书 webhook 就用它),httpx 只是 supabase 的传递依赖。写作台在后台线程里调、
+限时等(core._borrow_for_brief_bounded),老链路的 generate_batch 在 worker daemon
+线程里,同步 HTTP 即可。
 """
 
 from __future__ import annotations

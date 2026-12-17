@@ -46,6 +46,7 @@ import exporter
 from logger_utils import mask_secrets
 
 from . import core, delivery, feishu, store
+from .ruleaudit import POOL_SCOPE, POOL_SCOPE_NOTE, SLIM_THRESHOLD
 
 logger = logging.getLogger("deskcore.feishuexport")
 
@@ -1447,7 +1448,6 @@ def export_audit(client, *, env=None, today=None) -> dict:
     by_id = {str(p.get("id")): p for p in store.projects_by_ids(client, pids)}
     activity, unknown_activity = _batch_activity(client, list(by_id))
     projects = []
-    missing_codes: list[str] = []
     skipped_archived = 0
     for r in sorted(rows, key=lambda x: (str(x.get("tv_project_id") or ""), str(x.get("project_id") or ""))):
         pid = str(r["project_id"])
@@ -1465,8 +1465,6 @@ def export_audit(client, *, env=None, today=None) -> dict:
         except (TargetError, delivery.TemplateError):
             target, broken = None, True
         configured = target is not None
-        if not configured and code and code not in missing_codes:
-            missing_codes.append(code)
         act_unknown = pid in unknown_activity
         if act_unknown:
             act = {"batch_count": None, "last_batch_date": None}
@@ -1607,7 +1605,9 @@ def export_audit_cli(client, *, env=None) -> int:
 DESK_READINESS_READY = "ready"
 DESK_READINESS_UNMAPPED = "UNMAPPED"
 DESK_READINESS_TOOLS = ("open_project", "score_drafts", "commit_drafts")
-DESK_READINESS_SLIM_RULES = 40
+# 「规则池过大、建议瘦身」和 rule-audit / 规定页同一条线(ruleaudit.SLIM_THRESHOLD, ≥ 30 条, D-232): 原来这里另设 > 40,
+# 同一个项目 rule-audit 说该瘦身、desk-readiness 却显示正常(ROC1.0 审查)。
+DESK_READINESS_SLIM_RULES = SLIM_THRESHOLD
 
 
 def _recent_desk_activity(client, *, days: int = 14, now: datetime | None = None) -> tuple[dict[str, dict], dict[str, tuple[str, bool]], set[str], dict[str, bool]]:
@@ -1808,7 +1808,7 @@ def desk_readiness(client, *, days: int = 14, now: datetime | None = None) -> di
             "export_configured": configured, "export_target_short": target_short,
             "export_config_broken": broken,
             "rules_hard": rules_hard, "rules_soft": rules_soft, "rules_total": total_rules,
-            "slimming_warning": bool(total_rules is not None and total_rules > DESK_READINESS_SLIM_RULES),
+            "slimming_warning": bool(total_rules is not None and total_rules >= DESK_READINESS_SLIM_RULES),
             "needs_context": ctx_status != DESK_READINESS_READY,
             "needs_export": not configured,
         })
@@ -1837,6 +1837,9 @@ def desk_readiness(client, *, days: int = 14, now: datetime | None = None) -> di
         "missing_context_ids": missing_context,
         "missing_export_ids": missing_export,
         "slimming_project_ids": slim,
+        # 规则数的口径: 按 owner 取的 shared_memories, 其他写手的个人规则不算在内(同 rule-audit)
+        "rules_scope": POOL_SCOPE,
+        "rules_scope_note": POOL_SCOPE_NOTE,
         "skipped_archived": skipped_archived,
         "activity_errors": sorted(errors),
     }
@@ -1861,7 +1864,7 @@ def format_desk_readiness(result: dict) -> str:
         else:
             rule_text = f"规则 硬{p.get('rules_hard')}/软{p.get('rules_soft')}"
             if p.get("slimming_warning"):
-                rule_text += "(>40 建议瘦身)"
+                rule_text += f"(≥{DESK_READINESS_SLIM_RULES} 建议瘦身)"
         flags = []
         if p.get("needs_context"):
             flags.append("需补背景卡")
@@ -1884,7 +1887,9 @@ def format_desk_readiness(result: dict) -> str:
     if result.get("missing_export_ids"):
         lines.append("未配飞书导出（pid 短号）：" + "、".join(result["missing_export_ids"]))
     if result.get("slimming_project_ids"):
-        lines.append("规则池 >40 条建议瘦身（pid 短号）：" + "、".join(result["slimming_project_ids"]))
+        lines.append(f"规则池 ≥{DESK_READINESS_SLIM_RULES} 条建议瘦身（pid 短号）：" + "、".join(result["slimming_project_ids"]))
+    if projects:
+        lines.append("规则数口径：" + str(result.get("rules_scope_note") or POOL_SCOPE_NOTE))
     if result.get("activity_errors"):
         lines.append("部分读数失败（不伪造 0）：" + "、".join(result["activity_errors"]))
     return "\n".join(lines)
