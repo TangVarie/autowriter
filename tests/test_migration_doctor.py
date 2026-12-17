@@ -439,6 +439,15 @@ def test_every_migration_is_listed_in_the_deployment_docs(doc):
     assert not missing, f"{doc} 里没提到这些迁移: {missing}"
 
 
+def test_the_migrations_readme_lists_them_in_file_order():
+    """migrations/README.md「清单」那张表按编号排, 和目录里的文件一一对上(ROC1.0 审查: 原来 023 排在 022 前面,
+    019 / 012 / 011 排在 024 后面, 照着表找状态容易看漏)。"""
+    text = (REPO_ROOT / "migrations" / "README.md").read_text(encoding="utf-8")
+    table = text.split("## 清单", 1)[1]
+    listed = re.findall(r"^\| `(\d{3}_[^`]+\.sql)` \|", table, flags=re.M)
+    assert listed == ["000_baseline.sql"] + _migration_files()
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 5 · 缺列时的报错要看得懂
 # ══════════════════════════════════════════════════════════════════════
