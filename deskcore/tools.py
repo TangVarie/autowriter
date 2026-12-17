@@ -259,11 +259,19 @@ def _safe(fn, *args, **kwargs) -> Any:
     ⚠️ 【异常原文不回、也不进日志】(同 app.py 的 X1a)。_safe 在 app 的兜底之前就把异常吞成了正常返回值, X1a 根本拿不到它,
     所以这里自己守同一条线: error 只回 ``<异常类型> (ref <8 位>)``; 日志只记函数名、类型(+ 错误码)、同一个 ref 和堆栈帧
     —— PostgREST 的 "Failing row contains (…)" 就是整行稿子, 列名、约束名也不该进写手对话。
+    正常拒绝那几类(同 app._EXPECTED_TOOL_ERRORS, 去掉上面原样上抛的 PermissionError, 加上 my_style 读调校笔记的
+    CalibrationReadError)不在此列: 消息是写给调用方模型的下一步(PROJECT_NOT_FOUND_NEXT、「稍后再调 my_style」)加调用方自己传的
+    project_id, 不含库里的行, 照旧回 ``类型: 消息``; 日志按 app 对正常拒绝的口径记一行 warning、不带堆栈(ROC1.0 复审)。
     """
     try:
         return fn(*args, **kwargs)
     except PermissionError:
         raise
+    except (core.ProjectNotFound, core.ProjectIsolationRejected, core.IngestBusy,
+            core.store.CalibrationReadError, InvalidInput) as exc:
+        _log_safe_failure(getattr(fn, "__name__", None) or "?", exc, None)
+        return {"error": f"{type(exc).__name__}: {exc}"[:300],
+                "hint": "写稿可以继续, 但这次没拿到这部分数据; 已记下, 不用你做什么"}
     except Exception as exc:  # noqa: BLE001 — 故意兜底
         ref = uuid.uuid4().hex[:8]
         _log_safe_failure(getattr(fn, "__name__", None) or "?", exc, ref)
@@ -272,9 +280,10 @@ def _safe(fn, *args, **kwargs) -> Any:
                 "hint": "写稿可以继续, 但这次没拿到这部分数据; 已记下, 不用你做什么"}
 
 
-def _log_safe_failure(name: str, exc: BaseException, ref: str) -> None:
+def _log_safe_failure(name: str, exc: BaseException, ref: str | None) -> None:
     """_safe 兜住的异常记一行: 函数名、异常类型(带模块, 内置的不带) + 错误码(有才带)、ref、堆栈帧(不含最后那行
     "类型: 消息")。和 app._exc_label / app._log_tool_failure 同一个口径(这里不 import app: app 反过来 import 本模块)。
+    ``ref`` 为 None = 正常拒绝(见 _safe): 同 app 对正常拒绝的口径, 记一行 warning、不带堆栈。
     自己绝不抛 —— 留痕不能改变工具的行为。"""
     try:
         t = type(exc)
@@ -282,6 +291,9 @@ def _log_safe_failure(name: str, exc: BaseException, ref: str) -> None:
         code = getattr(exc, "code", None)
         if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
             label += f" code={str(code)[:16]}"
+        if ref is None:
+            logger.warning("%s refused (degraded read): %s", name, label)
+            return
         stack = "".join(traceback.format_tb(exc.__traceback__, limit=-15))
         logger.error("%s failed (degraded read): %s ref=%s; 堆栈(不含异常消息):\n%s",
                      name, label, ref, stack.rstrip())

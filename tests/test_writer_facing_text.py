@@ -253,6 +253,31 @@ def test_safe_read_fallback_never_echoes_exception_text(caplog):
         T._safe(lambda: (_ for _ in ()).throw(PermissionError("not yours")))
 
 
+def test_safe_read_refusals_keep_their_next_step(monkeypatch, caplog):
+    # ROC1.0 复审: 上面那条只管真故障。正常拒绝(同 app._EXPECTED_TOOL_ERRORS)的消息是写给模型的下一步, 不含库里的行,
+    # 照旧回「类型: 消息」—— project_id 抄错时 my_rules / my_style / borrow_lessons 都要带上 PROJECT_NOT_FOUND_NEXT
+    c = make_client([], [])
+    monkeypatch.setattr(core, "sb", lambda: c)
+    missing = "proj-not-in-desk"
+    with caplog.at_level(logging.DEBUG, logger="deskcore.tools"):
+        for name, call in (("my_rules", lambda: T.my_rules(missing, _user_id=ME)),
+                           ("my_style", lambda: T.my_style(missing, _user_id=ME)),
+                           ("borrow_lessons", lambda: T.borrow_lessons(missing, _user_id=ME))):
+            out = call()
+            assert out["error"].startswith("ProjectNotFound: "), (name, out)
+            assert core.PROJECT_NOT_FOUND_NEXT in out["error"], (name, out)
+            assert "(ref " not in out["error"], name
+            _assert_writer_safe(out, name)
+    refused = [r for r in caplog.records if "refused (degraded read)" in r.getMessage()]
+    assert len(refused) == 3 and all(r.levelno == logging.WARNING for r in refused)
+    assert all(r.exc_info is None for r in caplog.records), "正常拒绝不带堆栈"
+
+    # my_style 读调校笔记的 CalibrationReadError: 「请用户找负责人看一下」这类提示同样原样回
+    c.rows["user_calibration_notes"] = [{"project_id": PROJ, "user_id": ME, "notes": "旧笔记", "updated_at": None}]
+    out = T.my_style(PROJ, _user_id=ME)
+    assert out["error"].startswith("CalibrationReadError: 已有的调校笔记缺少版本"), out
+
+
 def test_judge_draft_not_configured_is_writer_safe():
     out = core.judge_draft(_rules_client(), PROJ, BODIES[0][0], BODIES[0][1], user_id=ME)
     assert out["judge_status"] == "not_configured"
