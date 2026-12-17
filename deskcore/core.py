@@ -1115,10 +1115,13 @@ def _read_brief_lanes(client, project: dict, project_id: str, user_id, effective
         return _all()
     try:
         try:
-            f1 = ex.submit(_brief_lane_rules_ctx, client, project, project_id, user_id, effective_team)
-            f2 = ex.submit(_brief_lane_examples, client, project_id, user_id, brief)
-            f3 = ex.submit(_brief_lane_history, client, project, project_id, user_id)
-            f4 = (ex.submit(_brief_lane_edit_digest, client, project_id, user_id, team_id)
+            # 每路各带一份调用方 contextvars 的副本(同 _launch_brief_borrow): calllog 的收数 sink 等在线程里照样拿得到,
+            # 和退回串行时一样。一份 Context 不能被两个线程同时进入, 所以每路各 copy 一份, 不共用
+            f1 = ex.submit(contextvars.copy_context().run,
+                           _brief_lane_rules_ctx, client, project, project_id, user_id, effective_team)
+            f2 = ex.submit(contextvars.copy_context().run, _brief_lane_examples, client, project_id, user_id, brief)
+            f3 = ex.submit(contextvars.copy_context().run, _brief_lane_history, client, project, project_id, user_id)
+            f4 = (ex.submit(contextvars.copy_context().run, _brief_lane_edit_digest, client, project_id, user_id, team_id)
                   if want_edit_digest else None)
         except Exception as exc:                        # noqa: BLE001 — submit 失败也退回串行
             logger.warning("open_project: 并行查库投递失败(%s), 退回串行", type(exc).__name__)

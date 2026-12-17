@@ -260,6 +260,42 @@ def test_the_four_local_read_lanes_run_concurrently_and_digest_is_inline(monkeyp
     assert "_inline_edit_digest_done" not in out
 
 
+def test_each_parallel_read_lane_runs_in_its_own_copy_of_the_callers_context(monkeypatch):
+    """D-234: 4 路并行读和借卡线程(_launch_brief_borrow)一样带调用方 contextvars 的副本 —— calllog 的收数 sink 在每一路里
+    都拿得到(原来直接 submit, 线程里是空上下文, 以后在这几路里记的 calllog.note 会悄悄丢)。每路各一份副本: 一路里改了
+    ContextVar 不串到别的路, 也不回到调用方; 共用一份的话两路同时进入会抛 RuntimeError。"""
+    import contextvars
+
+    from deskcore import calllog
+    probe = contextvars.ContextVar("test_brief_lane_probe", default=None)
+    seen: dict = {}
+
+    def lane(name, ret):
+        def fn(*a, **k):
+            seen[name] = (calllog.active(), probe.get())
+            probe.set(name)
+            calllog.note(**{f"lane_{name}": True})
+            time.sleep(0.05)                            # 让 4 路同时在场
+            return ret
+        return fn
+    monkeypatch.setattr(core, "_brief_lane_rules_ctx", lane("rules", ("规则",)))
+    monkeypatch.setattr(core, "_brief_lane_examples", lane("examples", ("案例",)))
+    monkeypatch.setattr(core, "_brief_lane_history", lane("history", ("历史",)))
+    monkeypatch.setattr(core, "_brief_lane_edit_digest", lane("digest", {"message": "改动摘要"}))
+    sink: dict = {}
+    tok = probe.set("caller")
+    try:
+        out = calllog.collecting(sink, core._read_brief_lanes, None, {"id": PID}, PID, ME, ME, {},
+                                 want_edit_digest=True)
+        assert probe.get() == "caller", "线程里改的 ContextVar 回到了调用方"
+    finally:
+        probe.reset(tok)
+    assert out == (("规则",), ("案例",), ("历史",), {"message": "改动摘要"})
+    names = ("rules", "examples", "history", "digest")
+    assert seen == {n: (True, "caller") for n in names}, seen
+    assert sink == {f"lane_{n}": True for n in names}
+
+
 def test_the_timeout_note_says_call_borrow_lessons_once_before_drafting_with_the_same_arguments(monkeypatch):
     from tests.test_writer_facing_text import FORBIDDEN
     fake = _SlowLibrarian(delay=0.6)
