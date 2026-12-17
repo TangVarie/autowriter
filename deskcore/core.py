@@ -46,13 +46,6 @@ from typing import NamedTuple, Optional
 import config
 import db
 import dedup
-# ⚠️ 新增的耦合(export_drafts 用它): exporter 顶层 import 了 docx / openpyxl。
-#    两个都在 requirements.lock 里, 而 deskcore 的部署方式就是
-#    `pip install -r requirements.lock -r deskcore/requirements.txt`
-#    (见 deskcore/requirements.txt 头两行), 所以这条是成立的。
-#    真要给 deskcore 做瘦镜像的话, 这一行会让**整个服务起不来**而不是只坏一个
-#    工具 —— 那时候把它改成函数内延迟 import。
-import exporter
 import judge_client
 import librarian_client
 import memory
@@ -8590,6 +8583,10 @@ def export_drafts(client, project_id: str, *, batch_id: str | None = None,
     #   · 命中数顶到上限 —— 后面可能还有, 这一次没导全。
     missing = sorted(set(version_ids or []) - {r["version_id"] for r in items})
     truncated = len(items) >= MAX_EXPORT_DRAFTS
+
+    # 用到时再 import(ROC1.0 审查): exporter 顶层 import 了 docx / openpyxl, 只有这里用它, core 不再顶层依赖它。
+    # ⚠️ feishuexport 仍在顶层 import exporter, 服务启动照样要装这两个(requirements.lock 里有)。
+    import exporter
 
     exported_at = datetime.now().isoformat(timespec="seconds")
     blob = exporter.build_combined_excel(items, exported_at=exported_at)
