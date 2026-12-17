@@ -11973,7 +11973,7 @@ def set_rule_state(client, memory_id: str, action: str, *,
                  and (saved.get("applicability") or "").strip() != (row.get("applicability") or "").strip()))):
         compile_project = row.get("project_id")
         if scope == "global":
-            # 全局缓存跨项目共用; 选择当前团队已接 TV 的项目, 避免第一批先漏查。对照表一次读全(D-234: 原来逐个项目
+            # 全局缓存跨项目共用; 选择当前团队已接 TV 的项目, 避免第一批先漏查。对照表一次读全(D-235: 原来逐个项目
             # 查 tv_projects_of, 休眠项目排在前面时这一步在同步路径上串行查几十次), 按项目列表原来的顺序取第一个接了的
             compile_project = None
             try:
@@ -12035,7 +12035,7 @@ def _chat_rule_set_state(client, memory_id: str, row: dict, fields: dict, *, use
         if refused is not None:
             logger.warning("set_rule_state: 库里没让改(%s, memory=%s)", _edit_exc_label(exc), mid8)
             raise refused from None
-        if store.rule_set_state_missing(exc):           # 只认「027 的函数不在」; 缺表 / 缺列等别的错原样上抛(D-234)
+        if store.rule_set_state_missing(exc):           # 只认「027 的函数不在」; 缺表 / 缺列等别的错原样上抛(D-235)
             logger.warning("set_rule_state: 027 的 deskcore_rule_set_state 不在, 对话里这次改动没留痕(memory=%s)", mid8)
             return store.update_memory_fields(client, memory_id, fields)
         logger.warning("set_rule_state: 留痕的改动没成(%s, memory=%s)", _edit_exc_label(exc), mid8)
@@ -12712,7 +12712,7 @@ CHECK_RULES_WORKERS = 4
 # 命中或 Jev 把握 p >= 0.82 的高把握项), 低置信(0.70 <= p < 0.82)与超出 Top 3 的次要软建议不再逐篇刷屏, 只进后台统计
 # summary.folded_low_priority。
 CHECK_RULES_SOFT_CAP_PER_DRAFT = 3
-# 高把握线只在 rulecompile 定一处(同一条软规则挑代表也用它), 调阈值时两边不会悄悄分叉(D-234)
+# 高把握线只在 rulecompile 定一处(同一条软规则挑代表也用它), 调阈值时两边不会悄悄分叉(D-235)
 CHECK_RULES_SOFT_SURE_P = rulecompile.SUGGEST_SURE_P
 CHECK_RULES_BATCH_FOCUS_MAX = 5
 CHECK_RULES_MAX_UNSURE = 5                  # rules.partial_rules 最多列几条
@@ -12852,7 +12852,7 @@ def _check_rules_next_step(summary: dict, uncompiled: int, uncompiled_why: str =
         tips.append("「必须改」的照 what / evidence 改完(参考分查出合规问题的那几篇也在这一轮一起改), 那几篇带 replaces_version_id "
                     "先过 check_drafts、再用 score_drafts 存一次(会重新打分), 交付时一句话说清改了哪里; 改一轮就够, 不用再调 check_rules。")
     # 只看列出来的建议改(summary.listed_suggest, 有折叠才带; 没带就是全列了): 全被折叠(都是低把握)时一条都没列,
-    # 叫模型「告诉用户」它拿不出是哪一条; 但折叠的也不能说成守住了(D-234)
+    # 叫模型「告诉用户」它拿不出是哪一条; 但折叠的也不能说成守住了(D-235)
     listed_suggest = summary.get("listed_suggest", summary.get("suggest"))
     if listed_suggest:
         tips.append("「建议改」的告诉用户, 改不改由用户定。")
@@ -13646,7 +13646,7 @@ def record_edit(client, project_id: str, *, user_id: str,
             _envelope=({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     except store.CalibrationReadError as exc:
         # 精修已经落库, 不把整次报成"没写"让模型重传同一条; 不发空历史的任务。读待吸收的精修失败(StyleEditsReadError,
-        # D-234)也走这里: 原来那边吞成 [], 这里就回「没有可蒸馏的材料」, 刚存的那条进不了本轮、也不提示稍后补
+        # D-235)也走这里: 原来那边吞成 [], 这里就回「没有可蒸馏的材料」, 刚存的那条进不了本轮、也不提示稍后补
         what = "待吸收的精修" if isinstance(exc, store.StyleEditsReadError) else "已有调校笔记"
         logger.warning("record_edit: 精修已保存, %s未读成, 学习仍待处理(project=%s)", what, project_id)
         out["distillation_status"] = "pending"
@@ -13673,7 +13673,7 @@ _MY_STYLE_NEXT_STEP = (
     "提炼出更新后的完整笔记, 调 save_my_style 写回, "
     "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
 
-# 有待吸收的精修、这次却没读成材料时(D-234)。不叫模型重喂精修(那会造重复行), 也不叫它凭空写笔记去覆盖旧的。
+# 有待吸收的精修、这次却没读成材料时(D-235)。不叫模型重喂精修(那会造重复行), 也不叫它凭空写笔记去覆盖旧的。
 _MY_STYLE_RETRY_STEP = (
     "有精修还没被吸收进笔记, 这次没读到蒸馏材料, 没带任务。不要重调 record_edit、不要生成新笔记去覆盖旧的; "
     "稍后再调 my_style 接着学。")
@@ -13909,7 +13909,7 @@ def my_style(client, project_id: str, *, user_id: str,
                 client, project_id, user_id=user_id, team_id=team_id,
                 _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
         except store.CalibrationReadError:
-            # 待吸收的精修 / 旧笔记这次没读到(D-234): 其余风格资产照回, 不带任务, 叫模型稍后再来; 不能当成没东西可学
+            # 待吸收的精修 / 旧笔记这次没读到(D-235): 其余风格资产照回, 不带任务, 叫模型稍后再来; 不能当成没东西可学
             logger.warning("my_style: 有待吸收的精修, 这次没取到蒸馏任务(project=%s)", project_id)
             task = None
             out["next_step"] = _MY_STYLE_RETRY_STEP

@@ -387,7 +387,7 @@ def test_first_round_dedup_rate_uses_check_drafts_log_not_commit_success():
 
 
 def test_flywheel_outcomes_text_denominators_and_caliber_labels():
-    """D-234: 查重那一行的分母是 checked(原来取不存在的 submitted, 永远打印 None), 口径写明含重写后复查;
+    """D-235: 查重那一行的分母是 checked(原来取不存在的 submitted, 永远打印 None), 口径写明含重写后复查;
     评论率写明是平台总评论数、含我方铺评; W-62 那一行不再拿 flywheel_arm 的计数冒充。"""
     out = flywheel_outcomes.flywheel_outcomes(_fw_client(), days=28, lag_days=7, now=NOW)
     text = flywheel_outcomes.format_flywheel_outcomes(out)

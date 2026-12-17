@@ -1130,7 +1130,7 @@ def _governance_block(gov: dict) -> str:
     D-233 U8: 折叠摘要按全量计数 —— duplicate_clusters 的组数、retire_candidates 去重后的候选数、conflicts 的处数, 明细截断到
     前 GOV_LIST_MAX 项也不改总数; 三项全零(且核验成功)才写「生效 N 条 · 暂无明显重复或冲突」, 核验不成写「暂无法核验」不补零;
     低于门槛 core 不带这个键, 这里一个字不出。纯服务端渲染: 没有脚本、没有内联样式、没有归档入口、没有任何写操作。
-    D-234: 冲突那一行不露 type 代号, 写 ruleaudit 给 CLI 定的那句固定中文说明; 明细开头的部位代号换成中文(_gov_detail)。"""
+    D-235: 冲突那一行不露 type 代号, 写 ruleaudit 给 CLI 定的那句固定中文说明; 明细开头的部位代号换成中文(_gov_detail)。"""
     if not isinstance(gov, dict):
         return ""
     if not _gov_verified(gov):

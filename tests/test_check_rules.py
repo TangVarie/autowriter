@@ -1254,7 +1254,7 @@ def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
 
 
 def test_only_folded_low_confidence_suggestions_do_not_ask_to_tell_the_user(wired):
-    """D-234: 软建议全是低把握(0.70 <= p < 0.82)时一条都不列, next_step 不再叫模型「「建议改」的告诉用户」(它拿不出是哪一条);
+    """D-235: 软建议全是低把握(0.70 <= p < 0.82)时一条都不列, next_step 不再叫模型「「建议改」的告诉用户」(它拿不出是哪一条);
     折叠的照计进 summary.folded_low_priority, 也不能说成都守住了。列出来的条数在 summary.listed_suggest(有折叠才带)。"""
     soft = [mem(190 + i, f"示例低把握软规则第 {i} 条") for i in range(2)]
 

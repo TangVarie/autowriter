@@ -1204,7 +1204,7 @@ def test_global_activation_uses_an_owned_mapped_project(monkeypatch):
 
 
 def test_global_activation_reads_the_map_once_and_keeps_the_project_order(monkeypatch):
-    """D-234: 找编译项目时对照表一次读全, 不再逐个项目查 tv_projects_of(休眠项目排在前面时是同步路径上的 N+1);
+    """D-235: 找编译项目时对照表一次读全, 不再逐个项目查 tv_projects_of(休眠项目排在前面时是同步路径上的 N+1);
     仍按项目列表原来的顺序(名称、id)取第一个接了 TV 的, 对照行里 tv_project_id 是空的不算接了。"""
     kicks = []
     monkeypatch.setattr(core, '_kick_rule_compile', lambda client, pid, **kw: kicks.append(pid))

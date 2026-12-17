@@ -261,7 +261,7 @@ class _FailingRow(Exception):
 
 
 def test_write_failures_return_and_log_only_type_and_code_not_the_row(fake, monkeypatch, caplog):
-    """X1a(D-234): 建身份 / 写指纹失败时异常原文里是整行稿子。回给 MCP / REST 调用方的 identity_error / fingerprint_error
+    """X1a(D-235): 建身份 / 写指纹失败时异常原文里是整行稿子。回给 MCP / REST 调用方的 identity_error / fingerprint_error
     和服务端日志都只带类型 + 错误码; 两个字段照旧非空(协议只看有没有值, 处置看 note)。"""
     secret = "SECRET稿子正文"
     real_execute = fake._execute

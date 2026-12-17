@@ -404,7 +404,7 @@ def test_other_errors_are_raised_as_is_without_a_direct_write(err, direct_writes
     RuntimeError('relation "autowriter.rule_edits" does not exist'),
 ], ids=["42P01", "42703", "42883-other-function", "no-code-relation"])
 def test_a_missing_table_or_column_is_not_a_missing_function(err, direct_writes, caplog):
-    """D-234: 只有「027 的函数不在」才退回直写。缺表 / 缺列 / 函数体里别的函数不在, 报错里也有 "does not exist", 原来
+    """D-235: 只有「027 的函数不在」才退回直写。缺表 / 缺列 / 函数体里别的函数不在, 报错里也有 "does not exist", 原来
     rpc_missing 一律当成没跑 027, 静默改成不留痕的直写(规定页撤销找不到这次改动)。现在原样上抛、不直写、不记 rule_edits。"""
     c = _db()
 

@@ -169,7 +169,7 @@ def test_missing_or_failed_data_says_it_cannot_be_verified_and_never_fills_zeros
 
 
 def test_an_audit_that_raises_at_the_threshold_says_it_cannot_be_verified(monkeypatch):
-    """D-234: 规则池 >= 30 条、ruleaudit.audit_rules 抛错时, core 带核验失败的形状, 页面写「暂无法核验」——
+    """D-235: 规则池 >= 30 条、ruleaudit.audit_rules 抛错时, core 带核验失败的形状, 页面写「暂无法核验」——
     原来不带键, 页面一个字不出, 和「规则池健康、不用治理」看起来一样。低于门槛照旧不带键、不调分析。"""
     calls = []
 
@@ -220,7 +220,7 @@ def test_ids_stay_masked_and_every_word_is_escaped():
 
 
 def test_conflict_rows_say_what_clashes_in_chinese_not_internal_codes():
-    """D-234: 冲突那一行写 ruleaudit 给 CLI 定的固定中文说明, 不露 type 代号; 明细开头的部位代号换成中文。"""
+    """D-235: 冲突那一行写 ruleaudit 给 CLI 定的固定中文说明, 不露 type 代号; 明细开头的部位代号换成中文。"""
     conflicts = [{"type": "max_len_conflict", "rule_ids": ["aaaaaaaa-1", "bbbbbbbb-2"],
                   "detail": "body 上限 500 小于另一条的下限 800, 不可能同时满足"},
                  {"type": "required_vs_forbidden", "rule_ids": ["cccccccc-3", "dddddddd-4"],

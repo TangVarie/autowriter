@@ -445,7 +445,7 @@ def _max_len_conflict(spec_a: dict | None, spec_b: dict | None) -> str | None:
     if wa != wb:
         return None
     # 只报不可能同时满足的(一条的上限小于另一条的下限)。上限或下限的数值不同本身不算冲突: 两条一起守就是取更严的那个,
-    # 团队硬上限 1000、个人软上限 800 这种「个人更严」是相容的, 不能当成反向要求报出来(D-234 审查)。
+    # 团队硬上限 1000、个人软上限 800 这种「个人更严」是相容的, 不能当成反向要求报出来(D-235 审查)。
     amax, bmax = spec_a.get("max"), spec_b.get("max")
     amin, bmin = spec_a.get("min"), spec_b.get("min")
     if amax is not None and bmin is not None and amax < bmin:
@@ -457,7 +457,7 @@ def _max_len_conflict(spec_a: dict | None, spec_b: dict | None) -> str | None:
 
 def _hard_soft_pair(a: dict, b: dict) -> bool:
     """一条团队硬约束 + 一条个人软约束(谁在前都算)。这种配对的冲突只在 2.4 记成 hard_soft_masking,
-    2.1 / 2.2 跳过 —— 每对规则只算一次, 不让同一处冲突在 conflict_counts 里记两遍(D-234 审查)。"""
+    2.1 / 2.2 跳过 —— 每对规则只算一次, 不让同一处冲突在 conflict_counts 里记两遍(D-235 审查)。"""
     def _team_hard(r: dict) -> bool:
         return str(r.get("severity") or "soft").lower() == "hard" and _layer(r) == "team"
 

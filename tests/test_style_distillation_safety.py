@@ -248,7 +248,7 @@ def test_a_failed_read_in_my_style_is_reported_not_shown_as_no_notes(monkeypatch
     assert 'CalibrationReadError' in out['error'] and 'my_calibration' not in out
 
 
-# ── D-234: a failed read of the pending edits is not "nothing to distil" ─────────────────────────────────
+# ── D-235: a failed read of the pending edits is not "nothing to distil" ─────────────────────────────────
 
 class EditsReadFailClient(CalibrationClient):
     """Only the read that fetches the pending edit pairs fails (the counts still answer)."""

@@ -1027,7 +1027,7 @@ def rule_set_state(sb, args: dict, *, keep: tuple[str, ...] = RULE_SET_STATE_KEE
 
 
 def rule_set_state_missing(exc: Exception) -> bool:
-    """027 的 ``deskcore_rule_set_state`` 是不是还没建(对话里 set_rule_state 的那条直写退路用, D-234)。判据同
+    """027 的 ``deskcore_rule_set_state`` 是不是还没建(对话里 set_rule_state 的那条直写退路用, D-235)。判据同
     ``style_cas_missing``, 故意比 ``rpc_missing`` 窄: 那边连 "does not exist" 都认, 缺表(42P01)、缺列(42703)这类真故障
     也会被当成「没跑 027」, 静默退回不留痕的直写(规定页的撤销也就找不到这次改动)。
 
@@ -3469,7 +3469,7 @@ class CalibrationReadError(ValueError):
 
 
 class StyleEditsReadError(CalibrationReadError):
-    """读待吸收的精修(style_edits)失败(D-234): 不能冒充「没有可蒸馏的材料」—— record_edit 刚存的那条会被说成没东西可学,
+    """读待吸收的精修(style_edits)失败(D-235): 不能冒充「没有可蒸馏的材料」—— record_edit 刚存的那条会被说成没东西可学,
     也不提示稍后补。继承 CalibrationReadError: record_edit / my_style 已有的「精修已保存、稍后再学」那条路照接。"""
 
 
@@ -3580,7 +3580,7 @@ def recent_style_edits(sb, project_id: str, user_id: str, limit: int = 8) -> lis
     """取最近的未吸收精修。**必须带 id** —— 销账要按这批的确切 id 来:
     save_user_calibration_cas 的事务只销这批 id, 不会吞掉快照外的精修(说明见 mark_edits_distilled)。
 
-    读不到抛 StyleEditsReadError(D-234), 不回 []: 空列表只表示真的没有待吸收的精修。
+    读不到抛 StyleEditsReadError(D-235), 不回 []: 空列表只表示真的没有待吸收的精修。
     """
     try:
         res = (sb.table("style_edits")
