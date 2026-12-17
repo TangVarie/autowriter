@@ -44,7 +44,7 @@ def _code_default() -> float:
        两个方向都错。要钉"代码默认值"就得去源码里读那个字面量。
     """
     src = pathlib.Path(config.__file__).read_text(encoding="utf-8")
-    m = re.search(r'_get_secret\("LIBRARIAN_TIMEOUT_SEC"\)\s*or\s*"([0-9.]+)"', src)
+    m = re.search(r'_bounded_number\("LIBRARIAN_TIMEOUT_SEC",\s*([0-9.]+)', src)
     assert m, "config.py 里那行的写法变了 —— 同步改这条守卫"
     return float(m.group(1))
 

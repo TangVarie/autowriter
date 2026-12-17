@@ -20,6 +20,29 @@ def _get_secret(key: str, default: str = "") -> str:
     return val or default
 
 
+def _bounded_number(key: str, default: float, lo: float, hi: float) -> float:
+    """读一个数值型 env, 写坏或越界时退回默认值 / 夹到界内。
+
+    ⚠️ 不直接 ``float(...)``: config 是模块级求值, 一个手滑写成 ``8s`` 的值会让
+    import 当场抛 ValueError —— deskcore / worker / Streamlit 三个进程一起起不来,
+    而那只是一个增强项的超时。增强项的配置错了, 该退回默认值, 不该拖垮主服务。
+
+    ⚠️ ``nan`` / ``inf`` 也算写坏(codex review P2 on #92)。``float("nan")`` 不抛, 而且
+    **夹不住**: 跟 NaN 比大小一律是 False, ``max(nan, lo)`` 原样回 nan, ``min`` 同理 ——
+    于是 ``JUDGE_MAX_WORKERS=NaN`` 走到下面的 ``int(nan)`` 在 import 时抛 ValueError(上面
+    那条要防的正是这个), ``JUDGE_TIMEOUT_SEC=NaN`` 则一路变成 requests 的超时和线程池的
+    截止。``inf`` 虽然会被夹到上限, 但没人会有意写 inf, 那是手滑, 同样退回默认值。
+    """
+    raw = _get_secret(key)
+    try:
+        val = float(raw) if raw else default
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return min(max(val, lo), hi)
+
+
 # ── Anthropic ──────────────────────────────────────────────────────────────
 ANTHROPIC_API_KEY: str = _get_secret("ANTHROPIC_API_KEY")
 # Optional: set to a proxy base URL (e.g. https://vip.aipro.love) to route
@@ -124,9 +147,15 @@ GEMINI_MODEL: str = _get_secret("GEMINI_MODEL") or "gemini-2.5-pro"
 # ── Supabase ───────────────────────────────────────────────────────────────
 SUPABASE_URL: str = _get_secret("SUPABASE_URL")
 SUPABASE_ANON_KEY: str = _get_secret("SUPABASE_ANON_KEY")
-# R-018: service_role key —— 仅后台 worker (worker.py) 用, 绕 RLS 领取任意
-# 用户的 job。Streamlit app 路径绝不使用。从环境/secrets 注入, 不要硬编码;
-# 泄露立即在 Supabase Dashboard rotate。app 不配也能正常跑(只有 worker 需要)。
+# R-018: service_role key, 绕 RLS。从环境/secrets 注入, 不要硬编码。Streamlit app 路径绝不使用。
+# 写作台(deskcore)必需: 它用这把连库, 而且这把还兼两件事(ROC1.0 审查补记):
+#   · 钥匙指纹 key_fp 的 HMAC 根(deskcore/identity.key_fingerprint: 先用它, 没有才用 DESKCORE_VIEW_SECRET);
+#   · 查看链接签名钥匙的回退(deskcore/viewpage: 先用 DESKCORE_VIEW_SECRET, 没配才从它派生)。两处优先顺序相反,
+#     别为了统一去调换 identity 那边: 那样线上所有 key_fp 当场全变。
+# ⚠️ 轮换(泄露时在 Supabase Dashboard rotate)的后果, 事先要知道: 所有 key_fp 一起变, rule_edits.by_key
+#    这类按指纹记的留痕前后对不上; 规定页能改规则的 v4 链接全部失效; 没配 DESKCORE_VIEW_SECRET 时,
+#    稿子页和规定页发出去的所有链接也一起失效。建议另配 DESKCORE_VIEW_SECRET(可选), 让查看链接不跟着轮换。
+#    详见 docs/deskcore-runbook.md 第 1 步的 env 表。
 SUPABASE_SERVICE_ROLE_KEY: str = _get_secret("SUPABASE_SERVICE_ROLE_KEY")
 
 # ── Feishu (Lark) Webhook ──────────────────────────────────────────────────
@@ -161,30 +190,8 @@ LIBRARIAN_API_KEY: str = _get_secret("LIBRARIAN_API_KEY")
 #    (含 P0 硬约束)会一起丢 —— 那正好违反 core.py 里"借卡失败不能影响简报"那条不变量。
 #    我们只测到过客户端容忍 ~22s, 60s 之上认不认【没有证据】。这是本决定最大的未知数。
 #    出事时改 Railway 上这个 env 变量即时生效, 不用发版。
-LIBRARIAN_TIMEOUT_SEC: float = float(_get_secret("LIBRARIAN_TIMEOUT_SEC") or "60")
-
-
-def _bounded_number(key: str, default: float, lo: float, hi: float) -> float:
-    """读一个数值型 env, 写坏或越界时退回默认值 / 夹到界内。
-
-    ⚠️ 不直接 ``float(...)``: config 是模块级求值, 一个手滑写成 ``8s`` 的值会让
-    import 当场抛 ValueError —— deskcore / worker / Streamlit 三个进程一起起不来,
-    而那只是一个增强项的超时。增强项的配置错了, 该退回默认值, 不该拖垮主服务。
-
-    ⚠️ ``nan`` / ``inf`` 也算写坏(codex review P2 on #92)。``float("nan")`` 不抛, 而且
-    **夹不住**: 跟 NaN 比大小一律是 False, ``max(nan, lo)`` 原样回 nan, ``min`` 同理 ——
-    于是 ``JUDGE_MAX_WORKERS=NaN`` 走到下面的 ``int(nan)`` 在 import 时抛 ValueError(上面
-    那条要防的正是这个), ``JUDGE_TIMEOUT_SEC=NaN`` 则一路变成 requests 的超时和线程池的
-    截止。``inf`` 虽然会被夹到上限, 但没人会有意写 inf, 那是手滑, 同样退回默认值。
-    """
-    raw = _get_secret(key)
-    try:
-        val = float(raw) if raw else default
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return min(max(val, lo), hi)
+# 写坏(``60s``、``nan``、空串)退回 60, 夹在 1–300(ROC1.0 审查: 原来裸 ``float()``, 写坏 import 当场抛, 整个写作台起不来)。
+LIBRARIAN_TIMEOUT_SEC: float = _bounded_number("LIBRARIAN_TIMEOUT_SEC", 60.0, 1.0, 300.0)
 
 
 # google-genai 客户端(clients.get_genai_client)每次请求的超时, 单位秒(ROC1.0 审查)。锁定的 google-genai 0.8.0
@@ -310,18 +317,21 @@ AUTH_COOKIE_SECURE: bool = (
 )
 
 # ── Memory system thresholds ───────────────────────────────────────────────
-MEMORY_AUTO_CONFIRM_THRESHOLD: int = int(
-    os.environ.get("MEMORY_AUTO_CONFIRM_THRESHOLD", "3")
-)
+# 下面这几个数值项(以及 MAX_INJECTED_MEMORIES_PER_SCOPE / DEDUP_* / MAX_IMAGE_DIMENSION / SESSION_SEAL_THRESHOLD)
+# 都走 _bounded_number(ROC1.0 审查): 写坏退回默认、越界夹到界内, 不再在 import 时抛 ValueError 拖垮 deskcore。
+# 读法因此跟 _bounded_number 一样先 env 再 st.secrets(原来只读 env); 生产没有 secrets.toml, 实际一样。
+MEMORY_AUTO_CONFIRM_THRESHOLD: int = int(_bounded_number("MEMORY_AUTO_CONFIRM_THRESHOLD", 3, 1, 50))
 
-# When True (default), user-typed feedback / extra_instructions are routed
+# When True, user-typed feedback / extra_instructions are routed
 # through an AI classifier that decides per input whether it's a merge
 # candidate for an existing rule, a brand-new rule, a taste observation
 # (→ calibration notes), or a one-off session instruction (24h TTL).
 # Turn off to fall back to the legacy "write-straight-to-session-memory"
 # behavior introduced in 2.4.0.
+# ⚠️ 只作用于已停服的 Streamlit/worker 路径(memory.ingest_*), 线上 deskcore 不读它。ROC1.0 起默认关:
+# 开着每条反馈多一次 Claude 分类; 哪天重新拉起 Streamlit/worker 要先经 owner 批准(D-119)再显式设 1。
 ENABLE_MEMORY_MERGE: bool = (
-    os.environ.get("ENABLE_MEMORY_MERGE", "1") not in ("0", "false", "False")
+    os.environ.get("ENABLE_MEMORY_MERGE", "0") not in ("0", "false", "False")
 )
 
 # Maximum number of ``severity='soft'`` rule-memories injected per scope
@@ -345,9 +355,8 @@ ENABLE_MEMORY_MERGE: bool = (
 # 先确认 soft 规则的相关性过滤真的在起作用 —— 今天 110 条规则里只有 2 条有
 # embedding, filter_soft_by_relevance 对无向量的一律放行, 所以这道闸目前几乎
 # 是空的, cap 是唯一在限流的东西。
-MAX_INJECTED_MEMORIES_PER_SCOPE: int = int(
-    os.environ.get("MAX_INJECTED_MEMORIES_PER_SCOPE", "18")
-)
+# 夹在 0–100; 0 照旧视同默认(deskcore core.soft_rule_cap 的 ``or 18``), 不是关掉。
+MAX_INJECTED_MEMORIES_PER_SCOPE: int = int(_bounded_number("MAX_INJECTED_MEMORIES_PER_SCOPE", 18, 0, 100))
 
 # ── 去重自动重生硬闸门（Stage B1+B2）─────────────────────────────────────
 # 当文本或语义去重命中时，是否自动让单条文案重新生成？
@@ -355,17 +364,15 @@ MAX_INJECTED_MEMORIES_PER_SCOPE: int = int(
 #   失败次数超过 DEDUP_REGEN_MAX_RETRIES → 标记 item.status='needs_revision'
 # 默认 OFF：自动重生会增加 token 成本和耗时；先用埋点观察基线，
 # 再决定是否开启。
+# ⚠️ 这一节三项只作用于已停服的 Streamlit/worker 路径(generation_service), 线上 deskcore 不读;
+#    写作台查重的阈值在 deskcore/fingerprint.py(TITLE_SIM_HARD / TITLE_SIM_WARN)。
 ENABLE_DEDUP_REGEN: bool = (
     os.environ.get("ENABLE_DEDUP_REGEN", "0") not in ("0", "false", "False")
 )
-DEDUP_REGEN_MAX_RETRIES: int = int(
-    os.environ.get("DEDUP_REGEN_MAX_RETRIES", "2")
-)
+DEDUP_REGEN_MAX_RETRIES: int = int(_bounded_number("DEDUP_REGEN_MAX_RETRIES", 2, 0, 10))
 # 触发自动重生的语义相似度阈值（cos similarity）；与 dedup.HARD_DUPLICATE_THRESHOLD
 # 同步默认 0.92，但允许通过环境变量收紧到 0.88 等更激进的值。
-DEDUP_SEMANTIC_THRESHOLD: float = float(
-    os.environ.get("DEDUP_SEMANTIC_THRESHOLD", "0.92")
-)
+DEDUP_SEMANTIC_THRESHOLD: float = _bounded_number("DEDUP_SEMANTIC_THRESHOLD", 0.92, 0.5, 0.999)
 
 # ── 失败位补量(undercount top-up, R-033)──────────────────────────────────
 # 多样性硬约束明确允许模型"宁可少出一条也不要硬出重复项"(_make_user_prompt /
@@ -374,8 +381,10 @@ DEDUP_SEMANTIC_THRESHOLD: float = float(
 # 加入避重清单后**恰好按缺口数**再调一次(每次调用最多补 1 刀, 不递归)。
 # 成本: 仅在出现缺口时多一次小调用; 仍补不满时保留原错误如实上报。
 # 整调用级 API 失败不补(retry middleware 已重试过)。
+# ⚠️ 只作用于已停服的 Streamlit/worker 路径(generator.py), 线上 deskcore 不读它。ROC1.0 起默认关:
+# 开着有缺口时多一次 Claude 调用; 哪天重新拉起 Streamlit/worker 要先经 owner 批准(D-119)再显式设 1。
 ENABLE_UNDERCOUNT_TOPUP: bool = (
-    os.environ.get("ENABLE_UNDERCOUNT_TOPUP", "1") not in ("0", "false", "False")
+    os.environ.get("ENABLE_UNDERCOUNT_TOPUP", "0") not in ("0", "false", "False")
 )
 
 # ── Compliance recheck ────────────────────────────────────────────────────
@@ -388,12 +397,14 @@ ENABLE_UNDERCOUNT_TOPUP: bool = (
 # 版本"，但 ``_apply_compliance_recheck`` 内部从未实装重生逻辑，开关存在但
 # 不生效。已删除以免运维误以为打开就能用——硬规则违规的重生路径走
 # ``_run_semantic_dedup_pass`` 的 ``regen_ctx`` 管线（按相似度阈值触发）。
+# ⚠️ 只作用于已停服的 Streamlit/worker 路径(generator.py), 线上 deskcore 不读它。ROC1.0 起默认关:
+# 开着每批多一次 Claude 调用; 哪天重新拉起 Streamlit/worker 要先经 owner 批准(D-119)再显式设 1。
 ENABLE_COMPLIANCE_CHECK: bool = (
-    os.environ.get("ENABLE_COMPLIANCE_CHECK", "1") not in ("0", "false", "False")
+    os.environ.get("ENABLE_COMPLIANCE_CHECK", "0") not in ("0", "false", "False")
 )
 
 # ── Image handling ─────────────────────────────────────────────────────────
-MAX_IMAGE_DIMENSION: int = int(os.environ.get("MAX_IMAGE_DIMENSION", "1568"))
+MAX_IMAGE_DIMENSION: int = int(_bounded_number("MAX_IMAGE_DIMENSION", 1568, 256, 8192))
 SUPPORTED_IMAGE_FORMATS: list[str] = ["jpg", "jpeg", "png", "webp"]
 
 # ── Generation defaults ────────────────────────────────────────────────────
@@ -627,9 +638,7 @@ def get_context_window(model_id: str) -> int:
 # 避重自动接续 + dedup_block 照常注入，所以无需额外"摘要注入"）。
 # 取 0.8 留 20% 余量给输出 / thinking / 每批浮动的 memories·dedup_block——
 # 实际撞窗口的硬边界仍靠 API 返回 context_length_exceeded 兜底。
-SESSION_SEAL_THRESHOLD: float = float(
-    os.environ.get("SESSION_SEAL_THRESHOLD", "0.8")
-)
+SESSION_SEAL_THRESHOLD: float = _bounded_number("SESSION_SEAL_THRESHOLD", 0.8, 0.1, 0.99)
 
 
 def compute_base_prompt_hash(base_prompt: str) -> str:
