@@ -1,0 +1,997 @@
+{
+ "protocol_version": "00ff79b30fcc",
+ "tools": {
+  "ack_edit_digest": {
+   "description_sha256": "be9e5301196c0f8485e853767b5ababf2f993cdc338818c6522597ae9d14ae8b",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "through",
+     "required": true
+    },
+    {
+     "annotation": "int",
+     "default": "0",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "rules_recorded",
+     "required": false
+    }
+   ]
+  },
+  "borrow_lessons": {
+   "description_sha256": "7ee966c44d4eebf680df6c40a88ab0ea56c0e9624407719eb23fe2b552ce9960",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tactic",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "draft_topic",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "key_messages",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target_audience",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tone",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "flywheel_arm",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "extra_instructions",
+     "required": false
+    }
+   ]
+  },
+  "check_drafts": {
+   "description_sha256": "81741668bd32b9109fb757ec161512d396b0733e4d2ab5a6c32356386742ec84",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "list[dict]",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "drafts",
+     "required": true
+    },
+    {
+     "annotation": "str | list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "reference_text",
+     "required": false
+    }
+   ]
+  },
+  "check_rules": {
+   "description_sha256": "feb2070c8578b4700b5e14e296ca62c2b9aa63fbc1c10c256b53ade427a3c238",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "list[str]",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "version_ids",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tactic",
+     "required": false
+    }
+   ]
+  },
+  "comments_for": {
+   "description_sha256": "d8defdad4962478bd7330075d5b557466c95e335cb76912ba275d984464c9409",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "link",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "post_title",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "post_body",
+     "required": false
+    },
+    {
+     "annotation": "str | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "skill_version",
+     "required": false
+    }
+   ]
+  },
+  "commit_drafts": {
+   "description_sha256": "0c7da6ec94ac8c7441d3340ad4204faeb208642b88f70bdce199cbd579f0942f",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "list[dict]",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "drafts",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "flywheel_arm",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tactic",
+     "required": false
+    }
+   ]
+  },
+  "create_project": {
+   "description_sha256": "14efdcaf69fbe00d4384c56176ce47dead6f607ba93078ee5b6da72ff9d1691d",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "name",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "brand",
+     "required": false
+    }
+   ]
+  },
+  "draw_angles": {
+   "description_sha256": "9907aaaf735293b0ad912e22668a53cf074ab78565d99fcd92594b455cdd68fb",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "int",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "n",
+     "required": true
+    },
+    {
+     "annotation": "int",
+     "default": "30",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "avoid_days",
+     "required": false
+    },
+    {
+     "annotation": "bool",
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "perpetual_bias",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "pin",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "repeat_of",
+     "required": false
+    },
+    {
+     "annotation": "str | dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "layer",
+     "required": false
+    }
+   ]
+  },
+  "export_to_feishu": {
+   "description_sha256": "a01beec95512d516833fdd6f9bed84823ce15c8fb1c6f3cd822b346549551891",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "batch_id",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "version_ids",
+     "required": false
+    },
+    {
+     "annotation": "bool",
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "dry_run",
+     "required": false
+    }
+   ]
+  },
+  "get_protocol": {
+   "description_sha256": "2c0c8eb274347c0df06164a7011516b0077799c85a607281baeaa42ba46185ad",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "local_version",
+     "required": false
+    }
+   ]
+  },
+  "ingest_published": {
+   "description_sha256": "309d5f206cc0e37df1a65b7bb78b5a301c33c1ba0a7cda7faeefed970c9a3dc4",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "list[dict]",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "drafts",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "source",
+     "required": false
+    },
+    {
+     "annotation": "bool",
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "dry_run",
+     "required": false
+    }
+   ]
+  },
+  "judge_draft": {
+   "description_sha256": "de682ad16d82405e2dbe547980d317d96628bf2c8f5d1ff3a603db483241c85a",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "title",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "body",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "'on_fail'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "judge_paras",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "banks",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "brief",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "hard_rules",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target",
+     "required": false
+    },
+    {
+     "annotation": "list | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "validated",
+     "required": false
+    }
+   ]
+  },
+  "label_example": {
+   "description_sha256": "ce0dc9013117bac5a1d8d03dc5e6afb71fe489610086b9c9132566bf2f1690de",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "item_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "label",
+     "required": true
+    }
+   ]
+  },
+  "list_banks": {
+   "description_sha256": "271aa5f9c4596de96bbccfe46a9345baf1d588f566d1ef19a05a03dbb55c197b",
+   "needs_user": true,
+   "params": []
+  },
+  "list_projects": {
+   "description_sha256": "48d47150e613e4b597c4e8aad6b6bcf1eb518b16dc165e7c5cd5ef6ce0cf6d80",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "bool",
+     "default": "False",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "include_archived",
+     "required": false
+    }
+   ]
+  },
+  "my_rules": {
+   "description_sha256": "7d34666badf729a37fa1f8721de3eebfab644f568f67c96cc22b99750c711268",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    }
+   ]
+  },
+  "my_style": {
+   "description_sha256": "c7861a59944808356ed29a16968b8e3ef95669afdfa7860cdd0883022ceb75f9",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    }
+   ]
+  },
+  "open_project": {
+   "description_sha256": "f468d0d7cd9b6d599929d2ddb03b751d989fc383916e6024c3908a4a5cc56385",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tactic",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "draft_topic",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "key_messages",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target_audience",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tone",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "extra_instructions",
+     "required": false
+    },
+    {
+     "annotation": "str | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "skill_version",
+     "required": false
+    }
+   ]
+  },
+  "project_context": {
+   "description_sha256": "a17d9551481aa63bb1f21a67a177c642cc456c3188b29f4b6b24bb45b59b536e",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "materials",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "direction",
+     "required": false
+    }
+   ]
+  },
+  "record_edit": {
+   "description_sha256": "ba9d05716f113da2f5272124942ba1d85a3c08e9d81b9734b21f819cd285a52b",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "ai_title",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "ai_body",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "my_title",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "my_body",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "note",
+     "required": false
+    }
+   ]
+  },
+  "record_rule": {
+   "description_sha256": "ee38a6de0d94858e0bd6dd70e5f9dedc4444aeb28d94840bb7756231f60a825f",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "content",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "'soft'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "severity",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "'project'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "scope",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "applicability",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "check",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "user_said",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "'personal'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "layer",
+     "required": false
+    }
+   ]
+  },
+  "reembed_my_rules": {
+   "description_sha256": "8a2e49dc96a7b3655dd075f97312933863a1fdb7cc5393dd91bad529598e3d6c",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "int",
+     "default": "50",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "batch",
+     "required": false
+    }
+   ]
+  },
+  "repair_plan_for": {
+   "description_sha256": "7ffd8d94c3b039d098dbeddfd6ea23960d6f6366c3b9221ec92470675a20dc7b",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "title",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "body",
+     "required": true
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "banks",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "brief",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "hard_rules",
+     "required": false
+    },
+    {
+     "annotation": "dict | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "target",
+     "required": false
+    },
+    {
+     "annotation": "list | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "validated",
+     "required": false
+    }
+   ]
+  },
+  "save_my_style": {
+   "description_sha256": "2e59b7b2e1ae2bb53cc63f785475caeae128c53b2e3869543b33816fb4e6d2f2",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "notes",
+     "required": true
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "edit_ids",
+     "required": false
+    },
+    {
+     "annotation": "str | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "expected_revision",
+     "required": false
+    }
+   ]
+  },
+  "score_comments": {
+   "description_sha256": "6e05dd4d174864c0f383e1f03dcbaca325b98be5cc1b70726655bfbc65b71f9c",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "list[dict]",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "comments",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "link",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "post_title",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "post_body",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "'product'",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "kind",
+     "required": false
+    },
+    {
+     "annotation": "int | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "max_named",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "earlier_comments",
+     "required": false
+    }
+   ]
+  },
+  "score_drafts": {
+   "description_sha256": "c929dac7d8a656bf6ba87c519a9d8e21ba79bacffdaac5edef4185708e5c362b",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "list[dict]",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "drafts",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "flywheel_arm",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "tactic",
+     "required": false
+    }
+   ]
+  },
+  "set_comment_mix": {
+   "description_sha256": "350c9fec6aa69652c3ed64cf5983371f5e05fc7e8f68d111a6f6fb2242753566",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "dict",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "mix",
+     "required": true
+    }
+   ]
+  },
+  "set_delivery_tags": {
+   "description_sha256": "8d33ba16e442ecfa449c512ade76c8ef97f7c5e76901dfc5335282997e2dba49",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "int | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "content",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "fixed",
+     "required": false
+    }
+   ]
+  },
+  "set_rule_state": {
+   "description_sha256": "7d2f9b948f7e1c6d5d147ec2c48e8568d869a54f67d445650b9654948db81648",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "memory_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "action",
+     "required": true
+    },
+    {
+     "annotation": "int",
+     "default": "90",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "days",
+     "required": false
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "direction",
+     "required": false
+    }
+   ]
+  }
+ }
+}
