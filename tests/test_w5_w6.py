@@ -126,6 +126,44 @@ def test_commit_skips_inline_rules_when_no_compiled_rules(monkeypatch):
     assert "然后调一次 check_rules" in out["next_step"]
 
 
+def test_commit_skips_inline_rules_when_more_than_one_wave(monkeypatch):
+    """D-232 W5 修订(ROC1.0 审查): 篇数超过 CHECK_RULES_WORKERS(一波判不完)就不起内联 —— 5 篇起至少两波, 必然越过
+    6.5 秒软截止, 在途的 Jev 照样计费、内联结果却整份丢弃, 随后单独调 check_rules 再付一次。资格查询和 check_rules 都不调,
+    回包不挂 rules_check, next_step 保留单独调用的提示。"""
+    from tests.test_check_rules import _synthetic_drafts
+    _stub_judge(monkeypatch)
+    probed, called = [], []
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: probed.append(1) or True)
+    monkeypatch.setattr(core, "check_rules", lambda *a, **k: called.append(1) or {"status": "checked", "summary": {}})
+    n = core.CHECK_RULES_WORKERS + 1
+    c = _client()
+    out = core.commit_drafts(c, PROJ, _synthetic_drafts(n), user_id=ME)
+    assert out["written"] == n and len(out["check_rules_version_ids"]) == n
+    assert called == [] and probed == [], "超过一波不起内联, 不发任何付费判定"
+    assert "rules_check" not in out
+    assert "然后调一次 check_rules" in out["next_step"]
+
+
+def test_commit_still_inlines_a_full_single_wave(monkeypatch):
+    """恰好一波(= CHECK_RULES_WORKERS 篇)仍内联, 原有 1~4 篇的行为不变。"""
+    from tests.test_check_rules import _synthetic_drafts
+    _stub_judge(monkeypatch)
+    monkeypatch.setattr(core, "_has_compiled_rules_for", lambda *a, **k: True)
+    seen = []
+
+    def fake_check_rules(client, project_id, version_ids, **kw):
+        seen.append(list(version_ids))
+        return {"project_id": project_id, "status": "checked", "summary": {"not_finished": 0, "must_fix": 0},
+                "versions": [], "rules": {}}
+    monkeypatch.setattr(core, "check_rules", fake_check_rules)
+    monkeypatch.setattr(core.calllog, "submit_row", lambda row: True)
+    n = core.CHECK_RULES_WORKERS
+    out = core.commit_drafts(_client(), PROJ, _synthetic_drafts(n), user_id=ME)
+    assert len(seen) == 1 and seen[0] == out["check_rules_version_ids"] and len(seen[0]) == n
+    assert out["rules_check"]["status"] == "checked"
+    assert "无需再单独调用 check_rules" in out["next_step"]
+
+
 # ══════════════════════════════════════════════════════════════════════
 # W6: flywheel-outcomes Cohort 统计
 # ══════════════════════════════════════════════════════════════════════

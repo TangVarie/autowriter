@@ -7412,6 +7412,9 @@ def _feishu_export_hint(project: dict) -> str:
 # ── D-232 W5: score_drafts 存稿后并发「通用评分 + 轻量规则检查」 ─────────────────────────
 INLINE_RULES_SOFT_DEADLINE_SEC = 6.5
 INLINE_RULES_MIN_REMAINING_SEC = 4.0
+# D-232 W5 修订(ROC1.0 审查): 只在一波能判完(篇数 ≤ CHECK_RULES_WORKERS)时内联。Jev 单篇约 4.5 秒、check_rules 4 路并发,
+# 5 篇起至少两波(约 9 秒), 必然越过 6.5 秒软截止; 到点 cancel_futures 只取消排队的, 在途的 Jev 照样判完计费, 内联结果却整份
+# 丢弃, 模型随后单独调 check_rules 再整批付一次。超过一波就不起内联, next_step 照旧让模型单独调(资格条件见 commit_drafts)。
 INLINE_RULES_DONE_STEP = ("项目规则已随本次存档一并查完(见 rules_check), 无需再单独调用 check_rules; "
                           "规则检查只是建议, 不拦交付。")
 
@@ -8184,7 +8187,8 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
     inline_rules_sink: dict = {}
     rules_ids = list(out.get("check_rules_version_ids") or [])
     remaining_budget = config.COMMIT_RESPONSE_BUDGET_SEC - (time.monotonic() - started)
-    if (out.get("written") and rules_ids and len(rules_ids) <= CHECK_RULES_MAX_VERSIONS
+    if (out.get("written") and rules_ids
+            and len(rules_ids) <= min(CHECK_RULES_MAX_VERSIONS, CHECK_RULES_WORKERS)   # 一波判得完才内联(上面 W5 修订)
             and remaining_budget >= INLINE_RULES_MIN_REMAINING_SEC
             and bool(out.get("next_step"))):
         try:
