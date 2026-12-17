@@ -1,14 +1,17 @@
 """deskcore/flywheel_outcomes.py — 飞轮业务结果 Cohort 统计(D-232 W6, 只读, 0 模型调用)。
 
 发布有 ~5 天时间差, 拿当周新存稿直接算「发布回流率 / 客户改稿率」会失真:
-  1. 当期交付质量面板(近 7 天新存稿, 无时间差): 正式存稿批数/篇数、首轮查重直接通过率、Jev 通用评分一次通过率、
-     规则检查零硬伤(0 must_fix)一次通过率、带 replaces_version_id 改稿返工率;
+  1. 当期交付质量面板(近 7 天新存稿, 无时间差): 正式存稿批数/篇数、查重单次调用通过率(含重写后复查, 见
+     _check_drafts_tool_rows)、Jev 通用评分一次通过率、规则检查零硬伤(0 must_fix)一次通过率、带 replaces_version_id
+     改稿返工率;
   2. 成熟窗口回流与客户修改率面板(默认 T-21 ~ T-7 存稿的成熟 Cohort, --lag-days 7): 关联 tv_note_links 与
      tv_edit_diffs, 输出已匹配发布篇数、原稿正文保留率中位数、轻度微调占比(<15%) vs 大幅重写占比(>=40%),
-     并按「写作时是否有 ready 背景卡」与「活跃规则池规模(<=35 vs >35)」分组对照; W-62 实验臂只报样本积累数量,
-     在 2027-02-08 冻结到期前绝不按臂拆解业务效果;
+     并按「写作时是否有 ready 背景卡」与「活跃规则池规模(<=35 vs >35)」分组对照; W-62 两组(北京日单双号, 看
+     params.lesson_exposure.holdout, 同 exposurereport.batch_class)只报各组批次数, 在 2027-02-08 冻结到期前绝不按组拆解
+     业务效果; 更早的飞轮分臂(params.flywheel_arm, patterns / explore, D-116)不是 W-62, 另列批次数;
   3. 发布后 T+7 业务表现面板: 对已匹配且发布满 7 天的笔记, 汇总曝光(impressions)中位数、有效评论率与高表现档位
-     (tier 爆 / 大爆)篇数。
+     (tier 爆 / 大爆)篇数。⚠️ 有效评论率的分子是 truth_vault.notes.comments_count, 即平台总评论数, 含我方铺评,
+     不是读者评论(读者侧数据 1.0 没接)。
 
 输出只有整数、比例、中位数、固定的分组词和短日期, 不含任何姓名、品牌、正文或规则原文。
 """
@@ -22,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 
 import db
 
+from . import exposurereport
 from . import fingerprint as fp
 from . import store, tvlink
 
@@ -112,27 +116,25 @@ _FETCH_PAGE = 500
 def _fetch_table_by_ids(sb, table: str, cols: str, key: str, ids, *, schema: str | None = None,
                         order_col: str = "id"):
     """按 key 分块 in_ 读表; 每块内部再按 order_col 翻页(Codex review P2: 100 个 batch × 20 篇会超过服务端
-    1000 行上限, 单次 execute 会静默截断; 任何一块读挂了回 None, 调用方标读数失败而不是按残缺数据算)。"""
+    1000 行上限, 单次 execute 会静默截断; 任何一块读挂了回 None, 调用方标读数失败而不是按残缺数据算)。
+    翻页走 store._paged: 拿到空页才停、offset 按实收行数前进 —— 服务端 max-rows 比 _FETCH_PAGE 小时每页都是短页,
+    按短页收工会静默少算(见 store._paged 的说明)。"""
     ids = sorted({str(i) for i in (ids or ()) if i})
     if not ids:
         return []
     rows = []
     for i in range(0, len(ids), 100):
         chunk = ids[i:i + 100]
-        off = 0
-        while True:
-            try:
-                q = sb.schema(schema).table(table) if schema else sb.table(table)
-                got = (q.select(cols).in_(key, chunk).order(order_col)
-                        .range(off, off + _FETCH_PAGE - 1).execute()).data or []
-            except Exception as exc:                    # noqa: BLE001
-                logger.warning("flywheel_outcomes: %s.%s unreadable (%s)", schema or "autowriter", table,
-                               type(exc).__name__)
-                return None
-            rows.extend(got)
-            if len(got) < _FETCH_PAGE:
-                break
-            off += _FETCH_PAGE
+
+        def _q(off, lim, chunk=chunk):
+            q = sb.schema(schema).table(table) if schema else sb.table(table)
+            return q.select(cols).in_(key, chunk).order(order_col).range(off, off + lim - 1)
+        try:
+            rows.extend(store._paged(_q, page=_FETCH_PAGE))
+        except Exception as exc:                        # noqa: BLE001
+            logger.warning("flywheel_outcomes: %s.%s unreadable (%s)", schema or "autowriter", table,
+                           type(exc).__name__)
+            return None
     return rows
 
 
@@ -256,8 +258,11 @@ def _check_rules_tool_rows(sb, start: datetime, end: datetime):
 
 def _check_drafts_tool_rows(sb, start: datetime, end: datetime):
     """近窗口内 check_drafts 工具调用留痕(meta.mode='tool_call', meta.tool='check_drafts'), 取 meta.check 的
-    total / pass / warn / reject 计数。首轮查重直接通过率只看这里 —— 被拒后重写再存(甚至 100% 被拒)在 commit
-    计数里看不出来(Codex review P2)。读挂了回 None。"""
+    total / pass / warn / reject 计数。查重通过率只看这里 —— 被拒后重写再存(甚至 100% 被拒)在 commit
+    计数里看不出来(Codex review P2)。读挂了回 None。
+    ⚠️ 口径: calllog 的 check 块不记轮次, 被拒后改写、再调一次 check_drafts 的那次复查也算进分子分母, 所以这是「查重单次
+    调用通过率(含重写后复查)」, 比真正的首轮通过率偏高; 要首轮口径得让 calllog 记轮次(改留痕格式, 1.0 之后再做)。
+    JSON 键 first_round_dedup 沿用旧名不改。"""
     try:
         rows = list(store._paged(lambda off, lim: (
             sb.table("batch_metrics").select("id, project_id, created_at, meta")
@@ -401,6 +406,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         "window_days": current_days, "since": cur_start.isoformat(), "until": now_dt.isoformat(),
         "formal_batches": len(cur_batches) if cur_batches is not None else None,
         "formal_drafts": len(cur_versions) if cur_versions is not None else None,
+        # 键名沿用 first_round_dedup, 实际是「查重单次调用通过率(含重写后复查)」, 见 _check_drafts_tool_rows
         "first_round_dedup": {"checked": dedup_checked, "passed": dedup_passed, "warn": dedup_warn,
                               "rejected": dedup_rejected, "rate": _pct(dedup_passed, dedup_checked)},
         "general_judge": {"scored": judge_scored, "passed": judge_passed,
@@ -419,11 +425,14 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         errors.append("mature_batches")
     if mat_versions is None:
         errors.append("mature_versions")
+    # 读挂了的那几个数报 None(格式化成 n/a), 不报 0: 计算照旧用 [], 但「0 篇」会被读成这段时间没人写稿
+    mat_versions_read = mat_versions is not None
     mat_versions = mat_versions or []
     mat_batch_ids = {b["id"] for b in (mat_batches or [])}
     ver_batch = {v["id"]: v for v in mat_versions}
     links = _fetch_table_by_ids(sb, "tv_note_links", "note_id, version_id, project_id", "version_id",
                                 list(ver_batch), order_col="note_id") if ver_batch else []
+    links_read = links is not None
     if links is None:
         errors.append("tv_note_links")
         links = []
@@ -513,21 +522,30 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
 
     by_card = _group_rows(lambda info: batch_card_group.get(info["batch_id"], "unknown"))
     by_pool = _group_rows(lambda info: project_pool_group.get(info["project_id"], "unknown"))
-    # W-62 冻结期(至 2027-02-08): 只监控实验臂样本积累数量, 不按臂拆业务效果
+    # W-62 冻结期(至 2027-02-08): 只数各组批次数, 不按组拆业务效果。组看 params.lesson_exposure.holdout, 同
+    # exposurereport.batch_class(lesson-exposure / W-62 周报的口径); 批次范围同 store.report_exposure_batches: 只数写作台建的,
+    # 只由 record_edit 转正的(人写的字, 故意不记 lesson_exposure)不算。只读计数, 不碰分组和借卡。
+    w62_counts = {c: 0 for c in exposurereport.W62_CLASSES}
+    # 更早的飞轮分臂(params.flywheel_arm, patterns / explore, D-116)不是 W-62, 另列批次数
     arm_counts = {"patterns": 0, "explore": 0, "unknown": 0}
     for b in mat_batches or []:
-        arm = str((b.get("params") or {}).get("flywheel_arm") or "").lower()
+        params = b.get("params") or {}
+        arm = str(params.get("flywheel_arm") or "").lower()
         arm_counts[arm if arm in ("patterns", "explore") else "unknown"] += 1
+        if params.get("source") == "deskcore" and params.get("via") != "record_edit":
+            w62_counts[exposurereport.batch_class(params.get(store.SNAPSHOT_EXPOSURE_COL, "absent"))] += 1
     mature = {
         "lag_days": lag_days, "window_days": MATURE_WINDOW_DAYS,
         "since": mature_start.isoformat(), "until": mature_end.isoformat(),
         "batches": len(mat_batches) if mat_batches is not None else None,
-        "drafts": len(mat_versions),
-        "matched_notes": len(note_ids),
+        "drafts": len(mat_versions) if mat_versions_read else None,
+        "matched_notes": len(note_ids) if (mat_versions_read and links_read) else None,
         "diff_stats": _diff_stats(all_diff_rows, note_bodies),
         "by_context_card": by_card,
         "by_rules_pool": by_pool,
-        "experiment_sample_health": {"note": "W-62 冻结至 2027-02-08, 只报样本量不按臂拆效果",
+        "experiment_sample_health": {"note": ("W-62 冻结至 2027-02-08, 只报各组批次数不按组拆效果; batches_with_arm 是"
+                                              "更早的飞轮分臂(flywheel_arm, D-116), 不是 W-62"),
+                                     "batches_by_w62_group": w62_counts,
                                      "batches_with_arm": arm_counts},
     }
 
@@ -558,6 +576,7 @@ def flywheel_outcomes(sb, *, days: int = 28, lag_days: int = 7, now: datetime | 
         "notes_with_exposure": len(impressions),
         "median_impressions": _median(impressions),
         "effective_comment_rate": _pct(comments_paired, impressions_total) if impressions_total else None,
+        "comment_rate_note": "分子是 truth_vault.notes.comments_count(平台总评论数, 含我方铺评), 不是读者评论",
         "comments_total": comments_total,
         "high_tier_notes": high_tier,
         "high_tier_share": _pct(high_tier, len(t7_notes)),
@@ -573,12 +592,15 @@ def format_flywheel_outcomes(result: dict) -> str:
     def _r(v):
         return "n/a" if v is None else f"{v * 100:.1f}%"
 
+    def _n(v):
+        return "n/a" if v is None else v
+
     lines = [f"== 飞轮业务结果 Cohort 统计（只读，0 调用；截至 {str(result.get('as_of') or '')[:10]}）==",
              "",
              f"[一、当期交付质量（近 {cur.get('window_days')} 天新存稿，无时间差）]",
-             f"- 正式存稿：{cur.get('formal_batches')} 批 / {cur.get('formal_drafts')} 篇",
-             f"- 首轮查重直接通过率：{_r((cur.get('first_round_dedup') or {}).get('rate'))}"
-             f"（{ (cur.get('first_round_dedup') or {}).get('passed') }/{ (cur.get('first_round_dedup') or {}).get('submitted') }）",
+             f"- 正式存稿：{_n(cur.get('formal_batches'))} 批 / {_n(cur.get('formal_drafts'))} 篇",
+             f"- 查重单次调用通过率（含重写后复查）：{_r((cur.get('first_round_dedup') or {}).get('rate'))}"
+             f"（{ (cur.get('first_round_dedup') or {}).get('passed') }/{ (cur.get('first_round_dedup') or {}).get('checked') }）",
              f"- Jev 通用评分一次通过率：{_r((cur.get('general_judge') or {}).get('rate'))}"
              f"（{ (cur.get('general_judge') or {}).get('passed') }/{ (cur.get('general_judge') or {}).get('scored') }）",
              f"- 规则检查零硬伤（0 must_fix）一次通过率：{_r((cur.get('rules_zero_must_fix') or {}).get('rate'))}"
@@ -588,7 +610,7 @@ def format_flywheel_outcomes(result: dict) -> str:
              f"（{ (cur.get('rework') or {}).get('reworked') }/{ (cur.get('rework') or {}).get('versions') }）",
              "",
              f"[二、成熟窗口 Cohort（距今 {mat.get('lag_days')}~{int(mat.get('lag_days') or 0) + int(mat.get('window_days') or 0)} 天存稿）]",
-             f"- 存稿批数 / 篇数：{mat.get('batches')} / {mat.get('drafts')}；已匹配发布篇数：{mat.get('matched_notes')}",
+             f"- 存稿批数 / 篇数：{_n(mat.get('batches'))} / {_n(mat.get('drafts'))}；已匹配发布篇数：{_n(mat.get('matched_notes'))}",
              f"- 已算差异篇数：{(mat.get('diff_stats') or {}).get('with_diff')}；原稿正文保留率中位数：{(mat.get('diff_stats') or {}).get('median_retention')}",
              f"- 轻度微调占比（改动 <15%）：{_r((mat.get('diff_stats') or {}).get('light_edit_share'))}；"
              f"大幅重写占比（改动 >=40%）：{_r((mat.get('diff_stats') or {}).get('heavy_rewrite_share'))}"]
@@ -600,12 +622,17 @@ def format_flywheel_outcomes(result: dict) -> str:
         for g, st in groups.items():
             lines.append(f"    - {g}: 匹配 {st.get('matched_notes')} 篇，保留率中位 {st.get('median_retention')}，"
                          f"轻度 {_r(st.get('light_edit_share'))}，重写 {_r(st.get('heavy_rewrite_share'))}")
-    arm = (mat.get("experiment_sample_health") or {}).get("batches_with_arm") or {}
-    lines.append(f"  · W-62 样本健康度（冻结至 2027-02-08，不按臂拆效果）：{arm}")
+    health = mat.get("experiment_sample_health") or {}
+    w62 = health.get("batches_by_w62_group") or {}
+    arm = health.get("batches_with_arm") or {}
+    lines.append("  · W-62 各组批次数（冻结至 2027-02-08，只报样本量，不按组拆效果）："
+                 + (" / ".join(f"{g} {n}" for g, n in w62.items()) or "n/a"))
+    lines.append("  · 旧飞轮分臂 flywheel_arm 批次数（D-116 的 patterns / explore，不是 W-62）："
+                 + (" / ".join(f"{a} {n}" for a, n in arm.items()) or "n/a"))
     lines += ["",
               f"[三、发布满 {t7.get('min_age_days')} 天表现]",
               f"- 笔记数：{t7.get('notes')}（有曝光数 {t7.get('notes_with_exposure')}）；曝光中位数：{t7.get('median_impressions')}",
-              f"- 有效评论率（评论/曝光）：{_r(t7.get('effective_comment_rate'))}；"
+              f"- 有效评论率（平台总评论数/曝光，含我方铺评，不是读者评论）：{_r(t7.get('effective_comment_rate'))}；"
               f"高表现档位（{'/'.join(t7.get('high_tier_labels') or [])}）篇数：{t7.get('high_tier_notes')}"]
     if result.get("errors"):
         lines.append("")

@@ -1575,7 +1575,8 @@ def main(argv: list[str] | None = None) -> int:
     # D-232 W6: 飞轮业务结果 Cohort 统计(只读, 0 模型调用): 当期交付质量 / 成熟窗口回流与改稿 / T+7 表现
     p = sub.add_parser("flywheel-outcomes",
                        help="飞轮业务结果 Cohort 统计(只读, 0 模型调用): 当周交付质量 + T-21~T-7 成熟窗口回流/改稿 + T+7 表现")
-    p.add_argument("--days", type=int, default=28, help="总体回看天数(默认 28)")
+    p.add_argument("--days", type=int, default=28,
+                   help="当期窗口天数上限(当期最多看 7 天, 只有小于 7 才起作用; 成熟窗口固定 14 天、由 --lag-days 定; 默认 28)")
     p.add_argument("--lag-days", dest="lag_days", type=int, default=7, help="发布滞后天数(成熟窗口上界, 默认 7)")
     p.add_argument("--json", action="store_true", help="输出机器可读 JSON")
 
