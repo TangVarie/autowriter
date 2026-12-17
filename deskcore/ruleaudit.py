@@ -444,17 +444,27 @@ def _max_len_conflict(spec_a: dict | None, spec_b: dict | None) -> str | None:
     wb = str(spec_b.get("where") or "body")
     if wa != wb:
         return None
+    # 只报不可能同时满足的(一条的上限小于另一条的下限)。上限或下限的数值不同本身不算冲突: 两条一起守就是取更严的那个,
+    # 团队硬上限 1000、个人软上限 800 这种「个人更严」是相容的, 不能当成反向要求报出来(D-234 审查)。
     amax, bmax = spec_a.get("max"), spec_b.get("max")
     amin, bmin = spec_a.get("min"), spec_b.get("min")
-    if amax is not None and bmax is not None and amax != bmax:
-        return f"{wa} 字数上限不一致({amax} vs {bmax})"
-    if amin is not None and bmin is not None and amin != bmin:
-        return f"{wa} 字数下限不一致({amin} vs {bmin})"
     if amax is not None and bmin is not None and amax < bmin:
         return f"{wa} 上限 {amax} 小于另一条的下限 {bmin}, 不可能同时满足"
     if bmax is not None and amin is not None and bmax < amin:
         return f"{wa} 上限 {bmax} 小于另一条的下限 {amin}, 不可能同时满足"
     return None
+
+
+def _hard_soft_pair(a: dict, b: dict) -> bool:
+    """一条团队硬约束 + 一条个人软约束(谁在前都算)。这种配对的冲突只在 2.4 记成 hard_soft_masking,
+    2.1 / 2.2 跳过 —— 每对规则只算一次, 不让同一处冲突在 conflict_counts 里记两遍(D-234 审查)。"""
+    def _team_hard(r: dict) -> bool:
+        return str(r.get("severity") or "soft").lower() == "hard" and _layer(r) == "team"
+
+    def _personal_soft(r: dict) -> bool:
+        return str(r.get("severity") or "soft").lower() != "hard" and _layer(r) == "personal"
+
+    return (_team_hard(a) and _personal_soft(b)) or (_team_hard(b) and _personal_soft(a))
 
 
 def _phrase_hits_forbidden(terms: list[str], spec: dict | None) -> list[str]:
@@ -602,11 +612,13 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
         seen_conflicts.add(key)
         conflicts.append(conflict)
 
-    # 2.1 max_len: 同一 where(以及同一适用方向)下多条规则
+    # 2.1 max_len: 同一 where(以及同一适用方向)下多条规则, 字数范围不可能同时满足
     for i in range(len(active)):
         for j in range(i + 1, len(active)):
             if not _applicability_overlap(active[i], active[j]):
                 continue                                # 产品向 / 流量向各管各的稿, 不是同一场冲突
+            if _hard_soft_pair(active[i], active[j]):
+                continue                                # 团队硬 × 个人软: 只在 2.4 记一次
             detail = _max_len_conflict(specs[i], specs[j])
             if detail:
                 add({"type": "max_len_conflict", "rule_ids": [ids[i], ids[j]], "detail": detail,
@@ -624,6 +636,8 @@ def audit_rules(rules: list[dict], compiled: dict | None = None) -> dict:
                 continue
             if not _applicability_overlap(active[i], active[j]):
                 continue                                # 必含只管产品向、禁用只管流量向: 不冲突
+            if _hard_soft_pair(active[i], active[j]):
+                continue                                # 团队硬 × 个人软: 只在 2.4 记一次
             if not (_spec_where(si) & _spec_where(sj)):
                 continue                                # 必含在标题、只在正文禁: 两规并不打架(Codex review P2)
             hits = _phrase_hits_forbidden(terms, sj)

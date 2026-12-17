@@ -399,3 +399,36 @@ def test_free_text_punctuation_amounts_not_interchangeable_without_compiled():
     cluster = out["duplicate_clusters"][0]
     assert out["retire_candidates"] == [], "1.5万与15万标点不同, 没有编译约束一致证明时不能推荐归档"
     assert set(cluster.get("keep_ids") or [cluster["keep"]]) == {a["id"], b["id"]}
+
+
+def test_compatible_max_len_limits_are_not_conflicts():
+    # 团队硬上限 1000 + 个人软上限 800: 800 本来就满足 ≤1000, 两条相容(「个人更严」不是反向要求)
+    hard = _r(130, "团队: 正文不超过1000字", severity="hard", layer="team",
+              rule_kind="max_len", rule_payload={"max": 1000, "where": "body"})
+    soft = _r(131, "个人: 正文不超过800字", severity="soft", layer="personal", scope="global",
+              rule_kind="max_len", rule_payload={"max": 800, "where": "body"})
+    out = ruleaudit.audit_rules([hard, soft])
+    assert out["conflicts"] == [] and out["conflict_counts"] == {}
+    # 同一层两个不同上限 / 下限也一样: 一起守就是取更严的那个
+    a = _r(132, "正文不超过800字", rule_kind="max_len", rule_payload={"max": 800, "where": "body"})
+    b = _r(133, "正文300到1000字", rule_kind="max_len", rule_payload={"min": 300, "max": 1000, "where": "body"})
+    c = _r(134, "正文至少200字", rule_kind="max_len", rule_payload={"min": 200, "where": "body"})
+    assert ruleaudit.audit_rules([a, b, c])["conflict_counts"].get("max_len_conflict", 0) == 0
+
+
+def test_team_hard_vs_personal_soft_counts_once():
+    hard = _r(140, "团队: 结尾必须写立即购买", severity="hard", layer="team",
+              rule_kind="required_phrase", rule_payload={"any": ["立即购买"], "where": ["body"]})
+    soft = _r(141, "个人: 不写购买", severity="soft", layer="personal", scope="global",
+              rule_kind="forbidden_word", rule_payload={"words": ["购买"], "where": ["body"]})
+    out = ruleaudit.audit_rules([hard, soft])
+    assert out["conflict_counts"] == {"hard_soft_masking": 1}
+    assert len(out["conflicts"]) == 1 and out["conflicts"][0]["rule_ids"] == [hard["id"], soft["id"]]
+    # 字数范围真不可能同时满足的团队硬 × 个人软, 也只记一条 hard_soft_masking
+    hmax = _r(142, "团队: 正文不超过300字", severity="hard", layer="team",
+              rule_kind="max_len", rule_payload={"max": 300, "where": "body"})
+    smin = _r(143, "个人: 正文至少600字", severity="soft", layer="personal", scope="global",
+              rule_kind="max_len", rule_payload={"min": 600, "where": "body"})
+    out2 = ruleaudit.audit_rules([smin, hmax])
+    assert out2["conflict_counts"] == {"hard_soft_masking": 1}
+    assert out2["conflicts"][0]["rule_ids"] == [hmax["id"], smin["id"]]
