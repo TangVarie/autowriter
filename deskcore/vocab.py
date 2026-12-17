@@ -412,19 +412,3 @@ def combination_space() -> int:
     """参与无放回抽样的四个主维度的笛卡尔积大小。"""
     return (len(EMOTIONAL_LEVERS) * len(HUMAN_TRUTH_ARCHETYPES)
             * len(CONTENT_FORMATS) * len(TITLE_STRUCTURES))
-
-
-def vocab_reference() -> str:
-    """人类可读闭集清单, 给工具描述 / system prompt 用。"""
-    return (
-        f"emotional_lever({len(EMOTIONAL_LEVERS)}): " + " / ".join(EMOTIONAL_LEVERS) + "\n"
-        f"human_truth_archetype({len(HUMAN_TRUTH_ARCHETYPES)}): " + " / ".join(HUMAN_TRUTH_ARCHETYPES) + "\n"
-        f"content_format({len(CONTENT_FORMATS)}): " + " / ".join(CONTENT_FORMATS) + "\n"
-        f"target_audience({len(TARGET_AUDIENCES)}): " + " / ".join(TARGET_AUDIENCES) + "\n"
-        f"trend_dependencies({len(TREND_DEPENDENCIES)}, 多选,「{TREND_EXCLUSIVE}」排他): "
-        + " / ".join(TREND_DEPENDENCIES) + "\n"
-        f"emotional_intensity({len(EMOTIONAL_INTENSITIES)}): " + " / ".join(EMOTIONAL_INTENSITIES) + "\n"
-        f"title_structure({len(TITLE_STRUCTURES)}): " + " / ".join(TITLE_STRUCTURES) + "\n"
-        f"hook_type({len(HOOK_TYPES)}): " + " / ".join(HOOK_TYPES) + "\n"
-        "(emotional_valence 由 emotional_lever 唯一决定, 不独立标)"
-    )

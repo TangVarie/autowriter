@@ -168,19 +168,6 @@ def text_similarity(a: dict, b: dict) -> float:
     return _jaccard(str(a.get("content") or ""), str(b.get("content") or ""))
 
 
-def _payload(rule: dict) -> dict:
-    raw = rule.get("rule_payload")
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            got = json.loads(raw)
-        except ValueError:
-            return {}
-        return got if isinstance(got, dict) else {}
-    return {}
-
-
 def _spec(rule: dict) -> dict | None:
     """规范化后的可执行检查(同 rulecheck.spec_of); 坏的不算, 回 None。
 
