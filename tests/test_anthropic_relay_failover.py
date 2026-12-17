@@ -1059,3 +1059,17 @@ def test_log_hygiene_end_to_end_with_exit_summary(monkeypatch, caplog, capsys, f
     assert data["mode"] == "auto" and data["breaker"] == "open"
     assert data["primary_fail"] == 2 and data["backup_ok"] == 1 and data["backup_fail"] == 2
     assert_clean(caplog, capsys)
+
+
+# relay_failover.py 在三个仓是逐字节同一份(D-148): truth-vault/relay_failover.py、本仓 relay_failover.py、
+# JevforCoentent/judge/relay.py。各仓不能跨仓读文件, 所以三处各钉同一个 sha256。
+# 改这个文件: 三仓同改(逐字节一致), 再把三处钉的 RELAY_FAILOVER_SHA256 一起换成新的 sha。
+RELAY_FAILOVER_SHA256 = "24d64272fee20d82a056bfed5a3ac7b6ca3f58c52653b365eb8ad495086a711e"
+
+
+def test_relay_failover_stays_byte_identical_across_three_repos():
+    import hashlib
+    raw = (REPO_ROOT / "relay_failover.py").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == RELAY_FAILOVER_SHA256, (
+        "relay_failover.py 改了: 它在 truth-vault/relay_failover.py、autowriter/relay_failover.py、"
+        "JevforCoentent/judge/relay.py 三仓逐字节一致, 要三仓同步改, 并把三处钉的 RELAY_FAILOVER_SHA256 一起更新")
