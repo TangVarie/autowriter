@@ -172,19 +172,20 @@ def close_client(client) -> None:
 def get_service_client() -> Client:
     """构造一个 service_role Supabase client（绕 RLS）。
 
-    **仅供后台 worker 进程（worker.py）使用** —— service_role 能读写所有用户
-    的数据, 绝不能在 Streamlit app 路径里调用。需要 ``SUPABASE_SERVICE_ROLE_KEY``
-    环境变量（见 config.py）; 未配时抛错而不是静默退化, 避免 worker 拿 anon key
-    走 RLS 永远领不到 job 还查不出原因。
+    线上调用方是写作台 deskcore（deskcore/store.py、deskcore/app.py）; 已停的后台
+    worker（worker.py）原来也用它。service_role 能读写所有用户的数据, 绝不能在
+    Streamlit app 路径里调用。需要 ``SUPABASE_SERVICE_ROLE_KEY`` 环境变量（见
+    config.py）; 未配时抛错而不是静默退化, 避免拿 anon key 走 RLS 读不到数据还
+    查不出原因。
 
     不走 ``_make_client_cached``（那个按 anon_key + access_token 缓存）: service
-    client 是 worker 进程级单例, 由 worker.py 持有一份即可。
+    client 由调用方自己持有一份即可。
     """
     key = getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "")
     if not key:
         raise RuntimeError(
-            "SUPABASE_SERVICE_ROLE_KEY 未配置 —— worker 无法绕 RLS 领取 job。"
-            "请在 worker 主机的环境变量里设置（不要硬编码）。"
+            "SUPABASE_SERVICE_ROLE_KEY 未配置 —— 写作台（deskcore）要靠它绕 RLS 连库。"
+            "请在服务的环境变量里设置（不要硬编码）。"
         )
     return create_client(
         config.SUPABASE_URL, key,

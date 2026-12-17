@@ -173,8 +173,9 @@ def build_layered_system_prompt(
     report_sink: Optional[dict] = None,
 ) -> dict:
     """Same content as ``build_system_prompt`` but returned as 5 separately
-    addressable layers, so callers (currently only ``ClaudeEngine``) can
-    apply ``cache_control`` per layer.
+    addressable layers, so callers can apply ``cache_control`` per layer.
+    Live caller: deskcore ``core.build_writing_brief``; the stopped
+    Streamlit/worker path (``ClaudeEngine`` via generation_service) used it too.
 
     Returns a dict with keys ``stable / tactic / p0 / p1 / p2``; any layer
     can be empty string. Stability ordering (most stable first):

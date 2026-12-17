@@ -110,7 +110,7 @@ def default_angles() -> list[dict]:
     """默认切入角度池 = generator.CREATIVE_ROLES_POOL。
 
     项目自己配了 projects.custom_roles 时【优先用项目的】—— 当年
-    _assign_slot_coordinates(generator.py:1301) 被移除(generator.py:1576-1584)
+    generator._assign_slot_coordinates 被移除(generator.py 里「Removed; the helpers ...」那段注释)
     的理由就是通用角度池跟项目自己的 role 设定打架, LLM 会锁定更具体的平台标签、
     把项目的 role 降级成风格提示。按项目 opt-in 就不打架, 这正是那段注释里
     留的那条路。

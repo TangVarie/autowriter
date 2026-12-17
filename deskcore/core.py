@@ -1688,8 +1688,8 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
                 repeat_of: list[str] | None = None, layer=None) -> dict:
     """发 n 张互不重复、且避开台账的创作坐标, 写入台账(angle cards v2 §2.1)。
 
-    这是 generator._assign_slot_coordinates(:1301) 的复活版。当年移除
-    (generator.py:1576-1584)的理由是通用角度池跟项目自己的 role 设定打架 ——
+    这是 generator._assign_slot_coordinates 的复活版。当年移除(generator.py 里
+    「Removed; the helpers (_assign_slot_coordinates, ...」那段注释)的理由是通用角度池跟项目自己的 role 设定打架 ——
     LLM 会锁定更具体的平台标签、把项目的 role 降级成"风格提示"。修法照注释里
     留的那条路: **切入角度优先用项目自己的 custom_roles**, 没配才用通用池。
 
@@ -13604,8 +13604,8 @@ def record_edit(client, project_id: str, *, user_id: str,
                 note: str | None = None, distill: bool = True) -> dict:
     """喂一条手动精修 diff —— 【信号 A, 最高权重】, "裂变"的入口。
 
-    口径照 memory.generate_calibration_notes(:1154-1210): 只收人真的动手改了的
-    对子。没改就通过的稿子【不算教学材料】—— memory.py:1191-1194 明确拒绝从
+    口径照 memory.generate_calibration_notes: 只收人真的动手改了的
+    对子。没改就通过的稿子【不算教学材料】—— 那个函数里的注释明确拒绝从
     那里学, 理由是模型会从偶然选择里编造风格规则。
     """
     assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015

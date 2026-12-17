@@ -1122,7 +1122,7 @@ def labeled_examples(sb, project_id: str, label: str,
     """取正/负例候选。简报只展示反例的标题和正文节选，传 vectors=False 不取向量。
 
     走 PostgREST embedded inner join(``batches!inner(project_id)``) —— 与
-    db.list_example_items:2176-2180 同一个做法, 绕开「最近 50 batch 窗口」那个坑
+    db.list_example_items 同一个做法, 绕开「最近 50 batch 窗口」那个坑
     (TV 同步进来的 special batch 一滚出窗口就读不到, 飞轮中断)。
 
     user_id 非空时只取本人的: 正负例是个人风格资产, 属私有层。

@@ -1255,7 +1255,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 | env | 必需 | 说明 |
 |---|---|---|
 | `SUPABASE_URL` | ✅ | 与主服务同一套 |
-| `SUPABASE_SERVICE_ROLE_KEY` | ✅ | service_role，绕 RLS |
+| `SUPABASE_SERVICE_ROLE_KEY` | ✅ | service_role，绕 RLS。它还兼两件事：钥匙指纹 `key_fp` 的 HMAC 根（`deskcore/identity.py` 的 `key_fingerprint`，先用它、没有才用 `DESKCORE_VIEW_SECRET`），以及查看链接签名钥匙的回退（`deskcore/viewpage.py`，先用 `DESKCORE_VIEW_SECRET`、没配才从它派生；两处优先顺序相反，别为了统一去调换 identity 那边，那样线上所有 `key_fp` 当场全变）。**轮换的后果**：所有 `key_fp` 一起变，`rule_edits.by_key` 这类按指纹记的留痕前后对不上；规定页能改规则的 v4 链接全部失效；没配 `DESKCORE_VIEW_SECRET` 时，稿子页和规定页发出去的所有链接也一起失效。建议另配 `DESKCORE_VIEW_SECRET`（可选），让查看链接不跟着轮换 |
 | `DESKCORE_KEYS` | ✅ **必需** | 见下方格式。不配 = 所有请求 401（ROB-003 起 fail-closed，不再匿名放行） |
 | `GOOGLE_API_KEY` | 强烈建议 | 没有的话查重降级成纯确定性，同角度换说法的标题会漏 |
 | `LIBRARIAN_URL` | 建议 | `https://truth-vault-production.up.railway.app`（已验活） |
@@ -1738,6 +1738,8 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 ---
 
 ## 4. 待办
+
+> **这一节已冻结，只留作历史记录；待办以 TV 的 `OPEN-ITEMS.md` 为准**（只有那一份）。
 
 ### P0 · 挡着上线的
 
