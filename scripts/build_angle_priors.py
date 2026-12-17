@@ -2,7 +2,7 @@
 
 快照是 TV 读不到时 ``priors.get_profile`` 用的全局表: 每个 TV 项目按 内容形式 × 情绪杠杆 / 内容形式 × 问句与否 的干净
 标签计数, 加上发帖配比、品类和品牌、构建时间。**只有计数** —— 没有标题、正文、笔记 id(仓库是公开的; 写盘前
-``priors.snapshot_problems`` 再查一遍白名单)。每次部署重建一次。
+``priors.snapshot_problems`` 再查一遍白名单)。Railway 构建不跑本脚本: 要更新就手动跑一次、把快照提交进仓库。
 
 用法(仓库根目录下):
   python scripts/build_angle_priors.py
