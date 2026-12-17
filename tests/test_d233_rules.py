@@ -215,7 +215,29 @@ def test_ids_stay_masked_and_every_word_is_escaped():
     assert "<script>alert(1)</script>" not in out and "<img src=x" not in out
     words = "".join(text for tag, text in doc.text if tag not in ("style", "script", "title"))
     assert "<script>alert(1)</script>" in words and "「已经转义过的&amp;」" in words, "原样当字显示, 不二次解码"
+    assert "规则间存在约束冲突（" in words, "认不出的 type 不原样显示, 写固定的回退说明; 明细照样转义后当字显示"
     assert viewpage._gov_id("aaaaaaaa-1111-2222") == "aaaaaaaa" and viewpage._gov_id(evil).startswith("&lt;scri")
+
+
+def test_conflict_rows_say_what_clashes_in_chinese_not_internal_codes():
+    """D-234: 冲突那一行写 ruleaudit 给 CLI 定的固定中文说明, 不露 type 代号; 明细开头的部位代号换成中文。"""
+    conflicts = [{"type": "max_len_conflict", "rule_ids": ["aaaaaaaa-1", "bbbbbbbb-2"],
+                  "detail": "body 上限 500 小于另一条的下限 800, 不可能同时满足"},
+                 {"type": "required_vs_forbidden", "rule_ids": ["cccccccc-3", "dddddddd-4"],
+                  "detail": "「合成词」含禁用词「合成」"},
+                 {"type": "question_reverse", "rule_ids": ["eeeeeeee-5", "ffffffff-6"], "detail": "问法相近"},
+                 {"type": "hard_soft_masking", "rule_ids": ["aaaaaaaa-7", "bbbbbbbb-8"],
+                  "detail": "「合成词」含禁用词「合成」; title 上限 18 小于另一条的下限 20, 不可能同时满足"}]
+    block = _gov_html(_page_with({"total": 35, "duplicate_clusters": [], "retire_candidates": [],
+                                  "conflicts": conflicts}))
+    words = "".join(text for _tag, text in _Doc(block).text)
+    for code, desc in ruleaudit.CONFLICT_DESCRIPTIONS.items():
+        assert code not in block, code
+        assert desc in words, desc
+    assert "正文上限 500 小于另一条的下限 800" in words and "标题上限 18 小于另一条的下限 20" in words
+    assert "body " not in words and "title " not in words
+    assert "「合成词」含禁用词「合成」" in words, "别的明细原样"
+    assert len(_Doc(block).named("code")) == len(conflicts), "只有编号还在 <code> 里"
 
 
 # ── 5. 只读、纯服务端渲染、无越权 ───────────────────────────────────────────────────────────────────

@@ -261,8 +261,10 @@ EDIT_SWITCH_ENV = "DESKCORE_RULES_PAGE_EDIT"
 # 回包里那一句(my_rules 的 page.note)。开头和 NOTE 是同一个词: 这一行万一被连着稿子一起存回来、贴进飞书, 认 NOTE 的那段
 # 正则(tvlink._VIEW_NOTE_RE)同样把它整行拿掉, 链接不进 versions、指纹、底稿(tests/test_rules_page.py 钉着)。
 RULES_NOTE = "排好版的页面(这个项目现在的规定, 只读, 规定改了之后刷新就是最新): {url}"
-# v4 链接那一句: 开头同上, 认页面链接的那段正则同样整行拿掉(tests/test_rules_page_edit.py 钉着)。
-RULES_EDIT_NOTE = "排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复): {url}"
+# v4 链接那一句: 开头同上, 认页面链接的那段正则同样整行拿掉(tests/test_rules_page_edit.py 钉着)。括号里带一句别转发:
+# 链接有效期内谁拿到谁就能按这位写手的权限停用、恢复规则, 也没法单独作废一条; 写手常在对话里第一眼就转, 看不到页面上那句。
+# 括号里的字别超过正则留的 60 个字。
+RULES_EDIT_NOTE = "排好版的页面(这个项目现在的规定; 本项目的规则可以在页面上停用、恢复; 链接能改你的规则, 别转给别人): {url}"
 
 
 def edit_switched_off(env=None) -> bool:
@@ -1084,6 +1086,17 @@ def _gov_id(value) -> str:
     return _e(str(value or "")[:8])
 
 
+# 冲突明细开头的部位代号(ruleaudit._max_len_conflict 的「body 上限 …」, 也会拼在 hard_soft_masking 的明细里)换成中文;
+# 只在这一页换, ruleaudit 和 CLI 的输出不动。
+_GOV_PART_RE = re.compile(r"(^|; )(body|title|comments) ")
+_GOV_PART_CN = {"body": "正文", "title": "标题", "comments": "评论"}
+
+
+def _gov_detail(value) -> str:
+    """冲突明细(未转义): 每一段开头的 body / title / comments 换成 正文 / 标题 / 评论, 别的原样。"""
+    return _GOV_PART_RE.sub(lambda m: m.group(1) + _GOV_PART_CN[m.group(2)], str(value or ""))
+
+
 def _gov_items(value) -> list:
     """明细里的一个列表(``retire`` / ``rule_ids``): 不是列表就当空的, 不去切字符串或字典。"""
     return list(value) if isinstance(value, (list, tuple)) else []
@@ -1116,7 +1129,8 @@ def _governance_block(gov: dict) -> str:
 
     D-233 U8: 折叠摘要按全量计数 —— duplicate_clusters 的组数、retire_candidates 去重后的候选数、conflicts 的处数, 明细截断到
     前 GOV_LIST_MAX 项也不改总数; 三项全零(且核验成功)才写「生效 N 条 · 暂无明显重复或冲突」, 核验不成写「暂无法核验」不补零;
-    低于门槛 core 不带这个键, 这里一个字不出。纯服务端渲染: 没有脚本、没有内联样式、没有归档入口、没有任何写操作。"""
+    低于门槛 core 不带这个键, 这里一个字不出。纯服务端渲染: 没有脚本、没有内联样式、没有归档入口、没有任何写操作。
+    D-234: 冲突那一行不露 type 代号, 写 ruleaudit 给 CLI 定的那句固定中文说明; 明细开头的部位代号换成中文(_gov_detail)。"""
     if not isinstance(gov, dict):
         return ""
     if not _gov_verified(gov):
@@ -1143,11 +1157,13 @@ def _governance_block(gov: dict) -> str:
         if len(clusters) > GOV_LIST_MAX:
             lines.append(f"<p class=\"hint\">{_e(GOV_MORE_CLUSTERS.format(n=len(clusters) - GOV_LIST_MAX))}</p>")
     if conflicts:
+        from . import ruleaudit                     # 冲突类型的中文说明和 CLI 用同一份(只在有冲突时才用得上)
         lines.append(f"<p>{_e(GOV_CONFLICT.format(n=len(conflicts)))}</p><ul>")
         for c in conflicts[:GOV_LIST_MAX]:
             ids = "、".join(_gov_id(x) for x in _gov_items(c.get("rule_ids"))[:4])
-            detail = str(c.get("detail") or "")
-            lines.append(f"<li><code>{_e(str(c.get('type') or '')[:40])}</code>（<code>{ids}</code>）：{_e(detail[:160])}</li>")
+            kind = ruleaudit.public_conflict(c)["description"]     # 写手看不懂 max_len_conflict 这类代号
+            detail = _gov_detail(c.get("detail"))
+            lines.append(f"<li>{_e(kind)}（<code>{ids}</code>）：{_e(detail[:160])}</li>")
         lines.append("</ul>")
         if len(conflicts) > GOV_LIST_MAX:
             lines.append(f"<p class=\"hint\">{_e(GOV_MORE_CONFLICTS.format(n=len(conflicts) - GOV_LIST_MAX))}</p>")
@@ -1254,9 +1270,9 @@ def error_page(nonce: str | None = None) -> str:
 
 
 def busy_page(nonce: str | None = None) -> str:
-    """读库慢了 / 读不出来(``BUSY_STATUS``): 链接本身没问题, 过一会儿再开。"""
+    """读库慢了 / 读不出来(``BUSY_STATUS``): 链接本身没问题, 过一会儿再开。批次页和规定页共用这一页, 字不提「稿子」。"""
     return _doc("页面暂时打不开", "<main class=\"msg\"><h1>页面暂时打不开</h1>"
-                "<p>稿子都还在, 只是这会儿没读出来。过一会儿刷新一下。</p></main>",
+                "<p>内容都还在, 只是这会儿没读出来。过一会儿刷新一下。</p></main>",
                 nonce or secrets.token_urlsafe(16), script=False)
 
 
