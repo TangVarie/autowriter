@@ -1511,7 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
     # 两列。见 deskcore/ingest.py。
     p = sub.add_parser("ingest", help="把已发未入库的稿子从飞书表补进指纹库(不过闸)")
     p.add_argument("--project", required=True)
-    p.add_argument("--user", required=True, help="这批稿子的作者(项目 owner)")
+    p.add_argument("--user", required=True, help="这批稿子的作者(写手个人 id); 团队项目的归属给 --team, 默认同 --user")
     p.add_argument("--team", default=None, help=team_help)
     p.add_argument("--xlsx", required=True)
     p.add_argument("--sheet", default=None)
