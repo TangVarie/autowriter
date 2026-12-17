@@ -13655,6 +13655,29 @@ _CALIB_SYSTEM = """\
 写回 save_my_style 时，除 notes、edit_ids 外，必须把本任务的 expected_revision 原样传回；\
 若保存提示快照已变，调 my_style 重取材料，基于新的 existing_notes 重新合并后再存，不要覆盖别人的更新。"""
 
+# 多写手(effective_team != user_id; D-208 承诺恢复, ROC1.0 审查): 调校笔记按 user_id 读写(save_my_style / store.get_user_calibration),
+# 输入只有这位写手本人的精修 —— 再说「写这个项目的人共用这一份」「改稿的可能不止一个人」, 模型会把一个人的偏好写成项目口径,
+# 或刻意淡化个人风格。同 build_writing_brief 的 multi_writer 分支; 单写手 / 共用一个身份时仍用上面那份, 一字不变。
+_CALIB_SYSTEM_PERSONAL = """\
+你在维护当前这位写手在这个项目上的「写作调校笔记」，只属于他本人，别的写手各有各的一份。输入是他本人对 AI 初稿做的手动精修 —— \
+左边是 AI 写的，右边是他改成的样子。
+
+你的任务：从这些改动里提炼出【这位写手的改稿里看得出的语感偏好】，写成可执行的短句。
+
+铁律：
+1. 只写从改动里【看得出来】的偏好。看不出来就不写，宁可少写。
+2. 不要复述具体内容（"把郁可唯改成了别的明星"没有价值）；要写模式\
+（"倾向去掉明星名，用泛指的场景代替"）。
+3. 每条一行，以动词开头，可以直接当写作指令用。
+4. 合并同类项。新观察和已有笔记说的是一件事，就改写已有那条让它更准，\
+不要并列两条。
+5. 与已有笔记冲突时以新观察为准（越新的改稿越代表他现在要怎么写）。
+6. 总长度控制在 20 行以内。超了就合并最弱的几条。
+
+只输出笔记正文，不要解释，不要 markdown 标题。
+写回 save_my_style 时，除 notes、edit_ids 外，必须把本任务的 expected_revision 原样传回；\
+若保存提示快照已变，调 my_style 重取材料，基于新的 existing_notes 重新合并后再存，不要覆盖其间别的对话存进去的更新。"""
+
 
 def record_edit(client, project_id: str, *, user_id: str,
                 team_id: str | None = None,
@@ -13701,7 +13724,7 @@ def record_edit(client, project_id: str, *, user_id: str,
 
     try:
         task = build_distillation_task(
-            client, project_id, user_id=user_id,
+            client, project_id, user_id=user_id, team_id=team_id,
             _envelope=({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     except store.CalibrationReadError:
         # 精修已经落库, 不把整次报成"没写"让模型重传同一条; 不发空历史的任务。
@@ -13755,9 +13778,9 @@ def _distill_body(text) -> str:
 
 def _distill_task_payload(existing: str, revision: str | None,
                           kept_edits: list[dict], kept_blocks: list[str],
-                          total_pending: int, max_edits: int) -> dict:
+                          total_pending: int, max_edits: int, *, instruction: str = _CALIB_SYSTEM) -> dict:
     out = {
-        "instruction": _CALIB_SYSTEM,
+        "instruction": instruction,
         "existing_notes": existing,
         "expected_revision": revision or "new",
         "edits": "\n\n---\n".join(kept_blocks),
@@ -13776,7 +13799,7 @@ def _distill_task_payload(existing: str, revision: str | None,
 
 
 def build_distillation_task(client, project_id: str, *, user_id: str,
-                            max_edits: int = 8,
+                            max_edits: int = 8, team_id: str | None = None,
                             _envelope: tuple[dict, str] | None = None) -> dict | None:
     """把"该蒸馏什么"打包成一份【交给调用方模型做】的任务。返回 None 表示没料。
 
@@ -13790,6 +13813,7 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
       edits          —— 本次要吸收的手动精修对子
       instruction    —— 提炼口径(原 _CALIB_SYSTEM), 口径留在服务端是刻意的:
                         它是这套东西的一部分, 不该由每个平台各自发挥。
+                        多写手(``team_id`` 与 user_id 不同)时给 _CALIB_SYSTEM_PERSONAL(笔记只属于这位写手)。
     """
     edits = store.recent_style_edits(client, project_id, user_id, max_edits)
     if not edits:
@@ -13809,6 +13833,9 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
         blocks.append(b)
 
     total_pending = store.count_pending_distillation(client, project_id, user_id)
+    effective_team = _effective_team(user_id, team_id)
+    multi_writer = bool(effective_team and user_id and str(effective_team) != str(user_id))
+    instruction = _CALIB_SYSTEM_PERSONAL if multi_writer else _CALIB_SYSTEM
     env_base, env_key = (_envelope if _envelope is not None
                          else ({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     kept_edits: list[dict] = []
@@ -13817,7 +13844,8 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
     for e, b in zip(edits, blocks):
         cand_edits = kept_edits + [e]
         cand_blocks = kept_blocks + [b]
-        cand = _distill_task_payload(existing, revision, cand_edits, cand_blocks, total_pending, max_edits)
+        cand = _distill_task_payload(existing, revision, cand_edits, cand_blocks, total_pending, max_edits,
+                                     instruction=instruction)
         size = len(json.dumps({**env_base, env_key: cand}, ensure_ascii=False, indent=2, default=str))
         if kept_edits and size > DISTILL_RESULT_BUDGET_CHARS:
             break
@@ -13952,7 +13980,7 @@ def my_style(client, project_id: str, *, user_id: str,
     # (codex review #56 P2)
     if pending:
         task = build_distillation_task(
-            client, project_id, user_id=user_id,
+            client, project_id, user_id=user_id, team_id=team_id,
             _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
         if task:
             out["pending_distillation_task"] = task
