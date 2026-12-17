@@ -6,7 +6,7 @@
 这里把它钉成 ``tests/golden/mcp_surface_v1.json``:
 
   · 每个工具: 名字、needs_user、模型看得见的参数(``_`` 开头的是服务端注入的, ``app._wrap`` 从签名里摘掉, 不算)
-    —— 名字 / 种类 / 有没有默认值 / 默认值 / 标注; 说明文字(strip 之后)的 sha256;
+    —— 名字 / 种类 / 有没有默认值 / 默认值 / 标注; 说明文字(``inspect.cleandoc`` 规整之后)的 sha256;
   · 协议号。
 
 **有意改工具面时**(1.0 之后、按 D-114 走): 先想清楚写手要不要重导 skill, 然后重新生成快照、和改动一起提交::
@@ -14,6 +14,10 @@
     python -m tests.test_mcp_surface_v1 > tests/golden/mcp_surface_v1.json
 
 第二条用例(装了 fastapi + mcp 才跑)直接问 FastMCP 的 tools/list, 核对快照记的就是真发给客户端的那一份。
+
+说明文字先过 ``inspect.cleandoc`` 再算哈希: Python 3.13 起编译器会把 docstring 每行的公共缩进去掉, 3.11 / 3.12 不去,
+同一份源码在 CI(3.11)和生产(3.12 / 3.13)上 ``__doc__`` 的空白不一样; 只比去掉缩进之后的字, 换解释器版本不红,
+改了一个字照样红。
 纯测试: 不碰 protocol.md、skills/ 和 tools.py。
 """
 from __future__ import annotations
@@ -31,8 +35,12 @@ GOLDEN = Path(__file__).parent / "golden" / "mcp_surface_v1.json"
 REGEN = "python -m tests.test_mcp_surface_v1 > tests/golden/mcp_surface_v1.json"
 
 
+def _norm(text: str | None) -> str:
+    return inspect.cleandoc(text or "")                 # 去掉各版本 Python 之间只差缩进的那部分(见模块说明)
+
+
 def _description(fn) -> str:
-    return (fn.__doc__ or "").strip()                   # 同 app._register_mcp 交给 mcp.add_tool 的那一份
+    return _norm(fn.__doc__)                            # app._register_mcp 交给 mcp.add_tool 的那一份, 规整缩进后
 
 
 def _visible_params(fn) -> list[inspect.Parameter]:
@@ -94,7 +102,7 @@ def test_snapshot_is_what_fastmcp_actually_serves():
     assert set(served) == set(want)
     for name, w in want.items():
         t = served[name]
-        assert hashlib.sha256((t.description or "").encode("utf-8")).hexdigest() == w["description_sha256"], name
+        assert hashlib.sha256(_norm(t.description).encode("utf-8")).hexdigest() == w["description_sha256"], name
         schema = t.inputSchema or {}
         assert set(schema.get("properties") or {}) == {p["name"] for p in w["params"]}, name
         assert set(schema.get("required") or []) == {p["name"] for p in w["params"] if p["required"]}, name
