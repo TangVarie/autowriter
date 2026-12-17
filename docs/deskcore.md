@@ -113,7 +113,7 @@ deskcore 持 service_role 绕 RLS，**由服务端自己执行口径**——`db.
 | 全部 MCP 工具 | `TOOLS` 里 `needs_user` **全部为 True**；`core.assert_project_access` 是唯一实现，每个项目级入口以它开头。`create_project` 不打开已有项目，所以不过这道闸——它的等价保证是**签名里没有 owner 参数**，归属只能是调用者。`get_protocol` 也不过闸——它不碰项目，只下发一份对所有人一样的流程文本（`needs_user` 仍是 True，不给那条机械保险开例外） |
 | `label_example` | **按 `items.user_id` 校验**，比项目粒度更细——同一项目里 A 的正负例是 A 的个人资产 |
 | REST/MCP 层 | `PermissionError` → **403**（不是 401，也不是 500）。401 = key 那一层没过；403 = key 过了但项目不是你的；500 = 服务端真的坏了。**500 / MCP 的真故障只回 `<异常类型> (ref <8 位>)`**（外部评审 11-04 X1a，2026-11-04）：异常原文（PostgREST 的 `Failing row contains (…)` 就是整行稿子）不回给调用方、也不进日志，服务端那行日志记类型、错误码、堆栈帧和同一个 ref，拿 ref 对日志；400 / 403 / 404 / 409 那几类正常拒绝的消息照旧原样回。core 里给调用方看的参数提示是普通 `ValueError`（`set_rule_state` 的 action / 天数 / direction、`save_my_style` 的空笔记、`record_edit` 两边都空、`label_example` 的 label、`create_project` 的空名字），在 tools 那层收成 `InvalidInput`（400，消息原样回），不然模型只看到 `ValueError (ref …)`、不知道该改哪个参数（复审 11-04）。根 logger 的 handler 启动时装上 `logger_utils.SecretMaskingFormatter`（key / JWT 形状的串打码）。REST 的请求体非空却不是合法 JSON、或参数对不上工具签名（缺必填 / 多了不认识的）回 **400**（ROC1.0 审查；原来前者吞成 `{}` 照常跑，后者掉成 500 `TypeError`），空请求体照旧当 `{}`。不要钥匙的 `/health` 库探测失败时 `config.supabase.note` 只回异常类型 + 错误码，只有没配 `SUPABASE_SERVICE_ROLE_KEY` 那句写死的提示原样回 |
-| CLI 的 `projects` / `open` / `draw` / `check` | 走同一个 `core` 函数，所以 `--user` 从可选变成**必填** |
+| CLI 的 `projects` / `open` / `draw` / `check` | 走同一个 `core` 函数，所以 `--user` 从可选变成**必填**。W-76 之后另有可选 `--team`（`ingest` 也有，默认同 `--user`）：归属按 `--team` 核，`--user` 只管是谁（`draw` 的牌记在他名下），同工具层分开传 `user_id` / `team_id` |
 | CLI 的 `backfill` / `reembed` / `delivery-format`（2026-10-20）/ `project-archive`（2026-10-30） | **刻意不校验**——它们是运维命令，跑它们的人手里握着 service_role key（等价于直连库），加校验挡不住任何人，只会挡住"帮同事补一下指纹"，还会给人"运维路径也隔离了"的错觉 |
 
 **要改成团队共享时改哪儿**：`core.assert_project_access` 的函数体（加一张 `project_members` 表就是把那个 `!=` 换成一次成员查询），调用方一行不动。判据刻意收敛成一处，就是因为归属是会变的产品决策——散在每个工具里意味着改一次口径要改十几处，而漏掉的那处不会报错，只会继续放行。
@@ -3502,8 +3502,8 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 三个命令都只读，不调模型、不花钱。输出脱敏：项目只给 id 短号或映射代号，不带规则原文、稿子正文和人名。
 
-- `python -m deskcore.cli rule-audit [--project <uuid> | --all] [--json]`（`deskcore/ruleaudit.py`）：规则池体检。列出重复聚类（相似度 ≥ 0.88 或词表重合 ≥ 80%）和四类冲突：字数上下限、必含词与禁用词、是非题问法相近但正反相反、团队硬约束与个人软约束反向。另给可归档的 `memory_id`。只给建议，不改规则。规则池 ≥ 30 条的项目，规定页顶上折叠显示同一份治理建议。
-- `python -m deskcore.cli desk-readiness [--days 14] [--json]`（`deskcore/feishuexport.py`）：近 N 天真在写稿的项目齐不齐。活跃项目看真实批次和工具调用留痕，没进 `tv_project_map` 的也算。逐个列背景卡状态、飞书导出配置和规则池条数。另外，近 14 天已存 ≥ 2 批仍没有 ready 背景卡的项目，`open_project` 会在 `counts.context` 标 `nudge_ops: true`，只给后台和规定页看。
+- `python -m deskcore.cli rule-audit [--project <uuid> | --all] [--json]`（`deskcore/ruleaudit.py`）：规则池体检。列出重复聚类（相似度 ≥ 0.88 或词表重合 ≥ 80%）和四类冲突：字数上下限、必含词与禁用词、是非题问法相近但正反相反、团队硬约束与个人软约束反向。另给可归档的 `memory_id`。只给建议，不改规则。规则池 ≥ 30 条的项目，规定页顶上折叠显示同一份治理建议。池子按项目 owner 取（团队层 + owner 本人的个人层），**不含其他写手的个人规则**，输出里带 `scope` / `scope_note` 写明这一点；按写手逐个汇总留到 1.0 之后。
+- `python -m deskcore.cli desk-readiness [--days 14] [--json]`（`deskcore/feishuexport.py`）：近 N 天真在写稿的项目齐不齐。活跃项目看真实批次和工具调用留痕，没进 `tv_project_map` 的也算。逐个列背景卡状态、飞书导出配置和规则池条数（口径同 `rule-audit`：团队层 + owner 个人层；≥ 30 条标「建议瘦身」，和 `rule-audit` 同一条线 `ruleaudit.SLIM_THRESHOLD`）。另外，近 14 天已存 ≥ 2 批仍没有 ready 背景卡的项目，`open_project` 会在 `counts.context` 标 `nudge_ops: true`，只给后台和规定页看。
 - `python -m deskcore.cli flywheel-outcomes [--lag-days 7] [--json]`（`deskcore/flywheel_outcomes.py`）：飞轮结果分三块。
   - 近 7 天交付质量：正式存稿批数 / 篇数、查重单次调用通过率、Jev 通用评分一次通过率、规则检查零硬伤率、改稿返工率。查重通过率含重写后的复查，因为调用留痕不记轮次，所以比真正的首轮通过率偏高。
   - 成熟窗口（距今 7～21 天的存稿）：匹配上发布的篇数、原稿保留率中位数、轻改 / 重写占比，按写作时有没有 ready 背景卡、规则池大小分组。W-62 只报各组批次数（看 `lesson_exposure.holdout`），2027-02-08 之前不按组拆效果。更早的飞轮分臂 `flywheel_arm` 另列，它不是 W-62。
@@ -3672,10 +3672,11 @@ python -m deskcore.cli backfill --project <uuid>    # 每个项目跑一次
 
 ```bash
 python -m deskcore.cli selftest      # 不连库不联网, 只用标准库
-python -m deskcore.cli projects --user <uuid>          # 需要 SUPABASE_* env
-python -m deskcore.cli draw --project <uuid> --user <uuid> -n 20 --block
+python -m deskcore.cli projects --user <uuid> --team <uuid>          # 需要 SUPABASE_* env
+python -m deskcore.cli draw --project <uuid> --user <uuid> --team <uuid> -n 20 --block   # ⚠️ 真写台账
 # ⚠️ --user 是必填(审计 COR-015): 归属校验在 core 层, CLI 与 MCP 同一个函数。
-#    传 projects.owner_id 里【已有的】那个 UUID, 与 DESKCORE_KEYS 里配的同源。
+#    W-76 之后归属按团队核: --team 传 projects.owner_id 里【已有的】那个 UUID(与 DESKCORE_KEYS 里配的 team_id 同源),
+#    --user 传写手本人(draw 抽的牌记在他名下, 算进他的欠账); 不给 --team 时同 --user。
 #    backfill / reembed 是运维命令, 刻意不需要 --user。
 
 curl -sS "$DESKCORE_URL/health" | jq        # 每个依赖的 ok

@@ -310,7 +310,7 @@ def _ingest(core, sb, args) -> int:
     source = args.source or _P(args.xlsx).name
     out = core.ingest_published(
         sb, args.project, [{"title": r.title, "body": r.body} for r in parsed["rows"]],
-        user_id=args.user, source=source, dry_run=args.dry_run)
+        user_id=args.user, team_id=args.team or args.user, source=source, dry_run=args.dry_run)
     skipped = (f"指纹库里已有 {out['skipped_already_fingerprinted']} 条、"
                f"表内重复 {out['skipped_duplicate_in_sheet']} 条(都跳过)")
     if args.dry_run:
@@ -536,6 +536,16 @@ def _tv_repoint_mode(args) -> str | None:
     return None if raw == "off" else raw
 
 
+def _exc_label(exc: BaseException) -> str:
+    """异常的类型名 + 错误码(有才带), **不带异常消息**(同 feishuexport._exc_label / app._exc_label, X1a):
+    PostgREST 的 ``Failing row contains (…)`` 是整行数据, httpx 的消息里有请求 URL —— 每晚的 cron 日志进 Railway, 原文不进。"""
+    label = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if isinstance(code, (str, int)) and not isinstance(code, bool) and str(code).strip():
+        label += f" code={str(code)[:16]}"
+    return label
+
+
 def _tv_sync(core, sb, args) -> int:
     from . import store as S
     if not args.tv_project and not args.all:
@@ -559,7 +569,7 @@ def _tv_sync(core, sb, args) -> int:
             # 一个 TV 项目炸了(锁 / 库 / 映射), 别让 --all 把后面的项目一起跳掉: 这是
             # 每天只跑一次的 cron, 一个项目的错不该让其它项目当天一行对照都没有
             # (TV 2026-10-08 审计 A-02)。记下来、退出码非零, 继续下一个。
-            print(f"\n{tv}: ❌ tv-sync 失败: {type(exc).__name__}: {exc}")
+            print(f"\n{tv}: ❌ tv-sync 失败: {_exc_label(exc)}")
             rc = 1
             continue
         head = "[dry-run] " if args.dry_run else ""
@@ -1427,8 +1437,13 @@ def main(argv: list[str] | None = None) -> int:
     # 手里已经握着 service_role key(等价于直连库), 在这儿加一道校验只会挡住
     # "帮同事补一下指纹"这类正当操作, 换不到任何隔离(能跑 CLI 的人本来就能
     # psql)。安全边界在 MCP/REST 那一面, 不在这儿。
-    p = sub.add_parser("projects", help="列项目(仅 --user 名下)")
+    # W-76: 归属按团队核(core.assert_project_access 用 team_id, 没有才用 user_id), user_id 只管「谁」(抽牌、个人层规则)。
+    # 工具层分开传这两个; CLI 原来只有 --user, 团队项目只能把团队 id 当 --user 传, draw 抽的牌就记到了没有人的身份上。
+    team_help = ("项目归属按哪个团队核(projects.owner_id), 默认同 --user。团队项目: 写手个人 id 给 --user、"
+                 "团队 id 给 --team")
+    p = sub.add_parser("projects", help="列项目(仅 --team 名下, 没给 --team 时看 --user)")
     p.add_argument("--user", required=True)
+    p.add_argument("--team", default=None, help=team_help)
     p.add_argument("--include-archived", action="store_true",
                    help="归档的项目也列出来(带 archived: true); 默认不列, 同 list_projects")
 
@@ -1437,12 +1452,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tactic", default="")
     p.add_argument("--topic", default="")
     p.add_argument("--user", required=True)
+    p.add_argument("--team", default=None, help=team_help)
 
-    p = sub.add_parser("draw", help="发牌")
+    p = sub.add_parser("draw", help="发牌(⚠️ 真写生产台账 angle_ledger, 牌记在 --user 名下, 同 draw_angles 工具)")
     p.add_argument("--project", required=True)
     p.add_argument("-n", type=int, default=10)
     p.add_argument("--avoid-days", type=int, default=30)
-    p.add_argument("--user", required=True)
+    p.add_argument("--user", required=True,
+                   help="抽牌的人(写进台账 drawn_by, 算进他的未存档 / 欠账); 团队项目传写手个人 id、团队 id 给 --team")
+    p.add_argument("--team", default=None, help=team_help)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--block", action="store_true", help="只打印可贴进 prompt 的坐标块")
 
@@ -1482,6 +1500,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check", help="查重")
     p.add_argument("--project", required=True)
     p.add_argument("--user", required=True)
+    p.add_argument("--team", default=None, help=team_help)
     p.add_argument("--file", required=True,
                    help='JSON 文件: [{"title": "...", "body": "..."}, ...]')
 
@@ -1493,6 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("ingest", help="把已发未入库的稿子从飞书表补进指纹库(不过闸)")
     p.add_argument("--project", required=True)
     p.add_argument("--user", required=True, help="这批稿子的作者(项目 owner)")
+    p.add_argument("--team", default=None, help=team_help)
     p.add_argument("--xlsx", required=True)
     p.add_argument("--sheet", default=None)
     p.add_argument("--title-col", default=None)
@@ -1717,10 +1737,15 @@ def _rule_audit(core, sb, args) -> int:
             reports.append(rep)
         except Exception as exc:                        # noqa: BLE001
             reports.append({"project_id8": pid[:8], "error": type(exc).__name__})
+    # 池子只有团队层 + owner 本人的个人层(上面 shared_memories 按 owner 取), 写手各自的个人规则不在里面: 输出里写明口径,
+    # 免得「无冲突」被读成写手那边也没问题(ROC1.0 审查; 按写手逐个汇总留到 1.0 之后)
     out = reports[0] if args.project else {"projects": reports}
+    out["scope"] = ruleaudit.POOL_SCOPE
+    out["scope_note"] = ruleaudit.POOL_SCOPE_NOTE
     if args.json:
         _print(out)
         return 0
+    print(f"口径: {ruleaudit.POOL_SCOPE_NOTE}")
     for rep in reports:
         if rep.get("error"):
             print(f"{rep.get('project_id8')}: 读取失败({rep['error']})")
@@ -1820,15 +1845,16 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.cmd == "context-retire":
         return _context_retire(core, sb, args)
     if args.cmd == "projects":
-        _print(core.list_projects(sb, user_id=args.user, include_archived=args.include_archived))
+        _print(core.list_projects(sb, user_id=args.user, team_id=args.team or args.user,
+                                  include_archived=args.include_archived))
     elif args.cmd == "open":
         _print(core.build_writing_brief(
-            sb, args.project, user_id=args.user,
+            sb, args.project, user_id=args.user, team_id=args.team or args.user,
             brief={"tactic": args.tactic, "draft_topic": args.topic}))
     elif args.cmd == "draw":
         out = core.draw_angles(sb, args.project, args.n,
                                avoid_days=args.avoid_days,
-                               user_id=args.user, seed=args.seed)
+                               user_id=args.user, team_id=args.team or args.user, seed=args.seed)
         print(out["prompt_block"]) if args.block else _print(out)
     elif args.cmd == "backfill":
         def _prog(done, total):
@@ -1900,7 +1926,7 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     elif args.cmd == "check":
         with open(args.file, encoding="utf-8") as fh:
             drafts = json.load(fh)
-        _print(core.check_drafts(sb, args.project, drafts, user_id=args.user))
+        _print(core.check_drafts(sb, args.project, drafts, user_id=args.user, team_id=args.team or args.user))
     return 0
 
 

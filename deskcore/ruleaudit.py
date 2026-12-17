@@ -40,6 +40,12 @@ TERM_OVERLAP = 0.80
 ASK_SIM_THRESHOLD = 0.85
 SLIM_THRESHOLD = 30
 
+# 命令行 rule-audit 和 desk-readiness 的规则池口径: 按项目 owner 取 store.shared_memories(团队层 + owner 本人的个人层),
+# 其他写手各自的个人规则不在里面 —— 「无冲突」不代表写手那边没有冲突(ROC1.0 审查: 1.0 先在输出里标明口径,
+# 按写手逐个汇总留到 1.0 之后)。desk-readiness 的「建议瘦身」也用上面的 SLIM_THRESHOLD, 不另设一个数。
+POOL_SCOPE = "team+owner_personal"
+POOL_SCOPE_NOTE = "只算团队层 + 项目 owner 本人的个人层规则, 不含其他写手的个人规则"
+
 # 对外(CLI 文本 / JSON)只给固定的冲突说明, 不拼规则原文、必含词、禁用词、正则或题问法。
 CONFLICT_DESCRIPTIONS = {
     "max_len_conflict": "同一适用方向下的字数上限/下限约束互相冲突",
