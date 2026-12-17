@@ -660,7 +660,7 @@ def test_long_lists_are_capped_but_counts_stay_whole(wired):
 def test_must_fix_is_never_cut_even_past_the_cap(wired):
     """必须改全列(同 score_drafts 的 rule_checks / rulecheck.top_hits): 截掉的只剩个数, 写手不知道是哪条, 会当没问题交出去。
     D-232 W2: 必须改全列不受软建议 Top 3 影响, 软建议仍按重要度列最关键的 3 条。"""
-    hard = [mem(100 + i, f"示例硬规则第 {i} 条", severity="hard") for i in range(core.CHECK_RULES_MAX_LISTED + 3)]
+    hard = [mem(100 + i, f"示例硬规则第 {i} 条", severity="hard") for i in range(15)]
     soft = [mem(130 + i, f"示例软规则第 {i} 条") for i in range(4)]
 
     def q(r):
@@ -1233,7 +1233,7 @@ def test_an_empty_body_is_not_said_to_have_kept_the_rule_questions(wired):
 def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
     """D-232 W2 起每篇只列高把握建议改 Top 3, 其余折叠进 folded_low_priority(后台统计), 不再在 next_step 里叫模型
     报「还有 N 条没列出来」。"""
-    soft = [mem(140 + i, f"示例软规则第 {i} 条") for i in range(core.CHECK_RULES_MAX_LISTED + 2)]
+    soft = [mem(140 + i, f"示例软规则第 {i} 条") for i in range(14)]
     shaky = [mem(170 + i, f"示例软规则(拿不准)第 {i} 条") for i in range(core.CHECK_RULES_MAX_UNSURE + 1)]
 
     def q(r):

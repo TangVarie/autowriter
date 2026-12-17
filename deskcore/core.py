@@ -12704,10 +12704,10 @@ CHECK_RULES_MAX_VERSIONS = 20
 CHECK_RULES_WORKERS = 4
 # 每篇列几条(D-232 W2 降噪): 必须改全列零截断; 建议改按重要度排 Top CHECK_RULES_SOFT_CAP_PER_DRAFT 条(只收代码确定性
 # 命中或 Jev 把握 p >= 0.82 的高把握项), 低置信(0.70 <= p < 0.82)与超出 Top 3 的次要软建议不再逐篇刷屏, 只进后台统计
-# summary.folded_low_priority。CHECK_RULES_MAX_LISTED 是旧口径(12)只留给文档/兼容引用, 不再用于截断。
-CHECK_RULES_MAX_LISTED = 12
+# summary.folded_low_priority。
 CHECK_RULES_SOFT_CAP_PER_DRAFT = 3
-CHECK_RULES_SOFT_SURE_P = 0.82
+# 高把握线只在 rulecompile 定一处(同一条软规则挑代表也用它), 调阈值时两边不会悄悄分叉(D-234)
+CHECK_RULES_SOFT_SURE_P = rulecompile.SUGGEST_SURE_P
 CHECK_RULES_BATCH_FOCUS_MAX = 5
 CHECK_RULES_MAX_UNSURE = 5                  # rules.partial_rules 最多列几条
 # 拿不准 / 没判出来的不再逐篇列(2026-11-11, 审计 F1 / JP-6): 11-11 线上一篇平均 5.0 条拿不准(四分之三偏向守住)、2.9 道
@@ -12949,13 +12949,15 @@ CHECK_RULES_BATCH_FOCUS_NOTE = (
 
 
 def _soft_violation_rank(entry: dict, rule_rows: dict, now: datetime) -> tuple[tuple, bool]:
-    """D-232 W2: 一条软违规的重要度 ``(is_code_hit, layer == team, confidence_p, recent_30d_weight, use_count)``,
-    以及它算不算高把握可列出的(代码确定性命中, 或 Jev 判定把握 p >= CHECK_RULES_SOFT_SURE_P)。"""
+    """D-232 W2: 一条软违规的重要度 ``(is_code_hit, layer == team, confidence_p, recent_30d_weight, frequency)``,
+    以及它算不算高把握可列出的(代码确定性命中, 或 Jev 判定把握 p >= CHECK_RULES_SOFT_SURE_P)。
+
+    规则行来自 store.shared_memories, 那边只选了 created_at / frequency(没有 updated_at / use_count, 也不为排序加列):
+    「近 30 天」实际按建规则的时间算, 次数按 frequency; 下面先读 updated_at / use_count 只是那两列哪天带上了才用得到。"""
     rid = str(entry.get("rule_id"))
     rule = rule_rows.get(rid) or {}
     is_code = 1 if entry.get("source") == "code" else 0
-    team = 1 if str(rule.get("layer") or rule.get("scope") or "").lower() in ("team",) or (
-        isinstance(rule, dict) and store.row_layer(rule) == "team") else 0
+    team = 1 if store.row_layer(rule) == "team" else 0
     p = entry.get("p")
     if is_code:
         conf = 1.0
