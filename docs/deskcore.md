@@ -10,8 +10,8 @@
 
 > **给谁看**：要把写作能力挂到 WorkBuddy / Claude Code / CodeBuddy 的人；以及以后维护 deskcore 的人。
 >
-> **一句话**：Streamlit 界面【计划】停用，内核做成 MCP 工具继续用。库里几年的积累一条不迁。
-> （停服**尚未执行**，前置取舍见 §3 与 runbook 待办 P1 #5。）
+> **一句话**：Streamlit 界面停用，内核做成 MCP 工具继续用。库里几年的积累一条不迁。
+> （Streamlit 工作台 **2026-10-16 已停服**：在 Railway 上停掉，代码不删仓，Supabase 一行不动；见 runbook 待办 P1 #5。）
 >
 > 决策在 truth-vault：`DECISIONS.md` D-041 · `docs/10-sister-repo-followups.md` R-034
 
@@ -78,7 +78,7 @@ deskcore 是**薄的**。本仓已有的一律直接调：
 | 入库判定（§3.8） | `judge_client.build_draft_request` / `judge_draft`（HTTP 拿事实，deskcore 仍然零 LLM） |
 | pgvector 反序列化 | `db._parse_pgvector` ⚠️ 见 §5 |
 
-deskcore 自己只有六个模块：
+deskcore 最早的几个模块如下表。这只是最初的分工，后来又拆出了很多模块，`core.py` 本身也写得很大，完整清单以 `deskcore/` 目录为准：
 
 | 模块 | 干什么 |
 |---|---|
@@ -89,7 +89,7 @@ deskcore 自己只有六个模块：
 | `identity.py` | API key → user_id |
 | `tools.py` / `app.py` / `cli.py` | MCP / HTTP / CLI 三个 adapter |
 
-为什么新查询不塞进 `db.py`：R-020 已经把 `db.py`（3376 行）/ `memory.py` / `app.py` 标为"改动成本高的巨型文件"，再往里加只会更糟。
+为什么新查询不塞进 `db.py`：R-020 已经把 `db.py` / `memory.py` / `app.py` 标为"改动成本高的巨型文件"，再往里加只会更糟。
 
 ### 2.2 隔离口径
 
@@ -3498,6 +3498,26 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 - **12-09 分层后的新稿（维持个人严格隔离）**：`2026-12-09T15:43:00Z` 及之后新建的 `item`（以及未带时间戳的单测假库新稿）严格核对 `items.user_id == 调用者 user_id`，同团队其他写手不得替换或单查他人新稿。自带 `version_id` 挂靠路径（`_caller_version_problems`）保持严格校验不变。
 - 不改数据库结构、不加环境变量、不动 MCP 工具签名与 `protocol_version`（仍为 `00ff79b30fcc`），写手无需重导 skill。回归见 `tests/test_writer_layers.py`。
 
+### 3.59 D-232：三个只读运维命令；`check_rules` 降噪（2026-12-15）
+
+三个命令都只读，不调模型、不花钱。输出脱敏：项目只给 id 短号或映射代号，不带规则原文、稿子正文和人名。
+
+- `python -m deskcore.cli rule-audit [--project <uuid> | --all] [--json]`（`deskcore/ruleaudit.py`）：规则池体检。列出重复聚类（相似度 ≥ 0.88 或词表重合 ≥ 80%）和四类冲突：字数上下限、必含词与禁用词、是非题问法相近但正反相反、团队硬约束与个人软约束反向。另给可归档的 `memory_id`。只给建议，不改规则。规则池 ≥ 30 条的项目，规定页顶上折叠显示同一份治理建议。
+- `python -m deskcore.cli desk-readiness [--days 14] [--json]`（`deskcore/feishuexport.py`）：近 N 天真在写稿的项目齐不齐。活跃项目看真实批次和工具调用留痕，没进 `tv_project_map` 的也算。逐个列背景卡状态、飞书导出配置和规则池条数。另外，近 14 天已存 ≥ 2 批仍没有 ready 背景卡的项目，`open_project` 会在 `counts.context` 标 `nudge_ops: true`，只给后台和规定页看。
+- `python -m deskcore.cli flywheel-outcomes [--lag-days 7] [--json]`（`deskcore/flywheel_outcomes.py`）：飞轮结果分三块。
+  - 近 7 天交付质量：正式存稿批数 / 篇数、查重单次调用通过率、Jev 通用评分一次通过率、规则检查零硬伤率、改稿返工率。查重通过率含重写后的复查，因为调用留痕不记轮次，所以比真正的首轮通过率偏高。
+  - 成熟窗口（距今 7～21 天的存稿）：匹配上发布的篇数、原稿保留率中位数、轻改 / 重写占比，按写作时有没有 ready 背景卡、规则池大小分组。W-62 只报各组批次数（看 `lesson_exposure.holdout`），2027-02-08 之前不按组拆效果。更早的飞轮分臂 `flywheel_arm` 另列，它不是 W-62。
+  - 发布满 7 天：曝光中位数、有效评论率、高表现档位篇数。有效评论率的分子是平台总评论数，含我方铺评，不是读者评论。
+
+  `--days` 只是当期窗口的上限，当期最多 7 天。哪一块读挂了就报 n/a，不报 0。
+
+`check_rules` 的回包多了两个字段，协议和工具签名都没变：
+
+- `summary.folded_low_priority`：硬约束每篇全列。软建议只列高把握的（代码确定性命中，或 Jev 把握 p ≥ 0.82），按重要度每篇最多 3 条。其余软建议（低置信 0.70 ≤ p < 0.82 的、排在前 3 条之后的）只在这里计数，不逐篇列。
+- `batch_focus_suggestions`：同一批里 ≥ 2 篇都犯的同一条高把握软建议，按命中篇数排，最多 5 条。`next_step` 让模型合并成一次向写手汇报。
+
+同一轮的 `open_project` 首屏提速（借卡等待见 §4 环境变量表的 `OPEN_PROJECT_BORROW_SEC`）和 `commit_drafts` 并发内联的 `rules_check`，见 HANDOFF 12-15 那一节。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3515,7 +3535,7 @@ env：
 | `GOOGLE_API_KEY` | 强烈建议 | embedding。不设则查重降级为纯确定性 |
 | `GOOGLE_HTTP_TIMEOUT_SEC` | 可选 | 默认 `10`，夹在 1–120（写坏了、`nan` / `inf` 都退回默认）。google-genai 客户端每次请求的超时（连接、每次读各算一次，不是总时长）；embedding 端点挂住时到点算调用失败，查重走 `semantic_degraded` 降级，不再把 `open_project`、存档（项目写锁里）和夜里的 `tv-sync` 一起卡死 |
 | `LIBRARIAN_URL` / `LIBRARIAN_API_KEY` | 可选 | 借爆款经验卡；不设则 `open_project` 的 `lessons` 与 `borrow_lessons` 都返回空，`status` 为 `not_configured`，服务日志记 WARN。馆员回 200 但 `status` 是 `degraded` / `error`（TV 侧选卡失败）记 `error` 不记 `empty` |
-| `OPEN_PROJECT_BORROW_SEC` | 可选 | 默认 `15`（2026-10-30 起，原 10；最近冷借 14–18 秒），夹在 1–20。`open_project` 随简报借卡**最多等这么久**，而且不超过整次回包目标 `OPEN_PROJECT_RESPONSE_BUDGET_SEC`（20 秒，不开 env）扣掉借阅之前已用的时间和借阅之后几步的预留（`core.OPEN_PROJECT_TAIL_RESERVE_SEC`，2.5 秒）剩下的那段；到点先交简报（`lessons_status.status=timeout`，`detail` 里叫模型动笔之前用同样的参数调一次 `borrow_lessons`，命中缓存即回；只调一次，还没有就照常写）；借阅线程继续跑完，TV 那边照样写缓存。MCP 客户端只容忍 ~22 秒，超过的是整份简报连 P0 一起丢。`borrow_lessons` 工具有自己的等待上限（下一行；2026-11-11 之前等满 `LIBRARIAN_TIMEOUT_SEC`），2026-10-30 起也收 `extra_instructions`（它在馆员的缓存键里） |
+| `OPEN_PROJECT_BORROW_SEC` | 可选 | 默认 `1.5`（2026-12-15 D-232 起，原 15，更早是 10），夹在 0.5–20。`open_project` 过了权限闸就在后台起选卡，随简报借卡**最多等这么久**，而且不超过整次回包目标 `OPEN_PROJECT_RESPONSE_BUDGET_SEC`（默认 5 秒，可用同名环境变量调，夹在 3–20）扣掉借阅之前已用的时间和借阅之后几步的预留（`core.OPEN_PROJECT_TAIL_RESERVE_SEC`，0.5 秒）剩下的那段；到点先交简报（`lessons_status.status=timeout`，`detail` 里叫模型动笔之前用同样的参数调一次 `borrow_lessons`，命中缓存即回；只调一次，还没有就照常写）；借阅线程继续跑完，TV 那边照样写缓存。MCP 客户端只容忍 ~22 秒，超过的是整份简报连 P0 一起丢。`borrow_lessons` 工具有自己的等待上限（下一行；2026-11-11 之前等满 `LIBRARIAN_TIMEOUT_SEC`），2026-10-30 起也收 `extra_instructions`（它在馆员的缓存键里） |
 | `BORROW_LESSONS_WAIT_SEC` | 可选 | 默认 `18`（2026-11-11），夹在 1–20。`borrow_lessons` **最多等这么久**：同一个（项目、brief、臂）的选卡还在跑（多半是 `open_project` 起的那次）就等它，不向馆员发第二次；到点回 `status=timeout`，`detail` 是「卡还在选，照常写，不用再调」，选卡不取消、选完照样进 TV 的缓存。馆员那次请求自己的超时还是 `LIBRARIAN_TIMEOUT_SEC`（默认 60），不跟着改（§3.26） |
 | `JUDGE_URL` / `JUDGE_API_KEY` | 可选 | 入库判定（§3.8，影子期）。key 发在 `X-Judge-Key` 头里；它是自定义格式，登记在 `logger_utils` 的值级脱敏名单里（judge 的错误体会被抄进 detail / 遥测 / `batch_metrics`）。不设则 `commit_drafts` 照常，返回里每篇 `judge_status=not_configured`，一个请求都不发、一次库都不多查。⚠️ 设了也要项目接上 `tv_project_map` 才会发（出境口径要 TV 项目号） |
 | `JUDGE_TIMEOUT_SEC` | 可选 | 默认 `8`，夹在 1–15（写坏了、`nan` / `inf` 都退回默认）。**整批判定的共同截止**，不是每篇各 8 秒；入库慢时实际截止更短（整次 commit 回包目标 20 秒，见 §3.8，J-08） |
@@ -3811,6 +3831,8 @@ Claude Code：`claude mcp add --transport http deskcore <url>/mcp --header "X-De
 6. **"个人风格私有"与团队协作的张力。** 同一项目两个人各自驯化，风格会分叉。指纹库共享（互相避重），调校笔记不共享。跑一段时间如果分叉太严重，可能需要"把我的调校笔记提升为项目基线"的操作。第一期不做。
 
    ⚠️ **按 `owner_id` 隔离之后这条张力换了形态**（见 §2.2.1）。原来的设想是"两个人打开同一个项目"，而现在一个项目只有一个 owner，跨人协作要么共用一个 `user_id`（那样个人层就退化没了），要么等真正的团队模型。真要做团队共享时，改的是 `core.assert_project_access` 一处——但那是个产品决策，不是顺手改。
+
+   **现状（2026-12-09 起，D-208 / W-76）**：多写手分层已经上线。每个写手一把钥匙、各自的 `user_id`，同团队共享 `team_id`；`assert_project_access` 按 `projects.owner_id == team_id` 校验，同团队的写手都能打开项目。规则分团队层和个人层（迁移 `027_writer_layers.sql`），个人规则只有本人能改，团队规则要团队规则管理员才能改；调校笔记仍按 `user_id` 私有。12-09 分层后的新稿只有本人能替换或单查，分层前的存量老稿同团队都可以（§3.58）。
 7. **native 正例的 essence 不可测。** 运营手标的正例没有 `external_source_id`，join 不到 `truth_vault.notes`，拿不到 `emotional_lever`，所以 TV 的饱和度监控对它们只能报"无法评估"。想让它可测需要给这些正例补 essence 标注。
 
 **10-21 审查补充。** `set_rule_state` 把项目规则升成生效、恢复停用规则或修改生效规则的方向后，立即触发后台补编并绕过冷却。排队的判定任务在开始请求时重算整次剩余时间，截止后不再发送。缓存中形状不对、题号重复或缺少题目列表的规则列入 `rules.questions_unchecked` / `rules.questions_unchecked_rules`；幸存题目即使都通过，也不能声称整条规则守住。`doctor` 对规则缓存表的权限缺失指向迁移 015。CI 在安装全部接口依赖后重跑整个测试目录。
