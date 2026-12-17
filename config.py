@@ -187,6 +187,15 @@ def _bounded_number(key: str, default: float, lo: float, hi: float) -> float:
     return min(max(val, lo), hi)
 
 
+# google-genai 客户端(clients.get_genai_client)每次请求的超时, 单位秒(ROC1.0 审查)。锁定的 google-genai 0.8.0
+# 不传 timeout 时 requests 一直等: embedding 端点(或 GOOGLE_BASE_URL 中转)挂住, open_project 的软规则相关性筛选、
+# check_drafts / commit_drafts 的查重(commit 还在项目写锁里)、夜里 tv-sync 的补向量都会一起卡死、不报错。到点抛超时,
+# dedup.embed_texts 原有的 except 接住、回 None, 查重走已有的 semantic_degraded 降级。连接、每次读各算一次, 不是总时长。
+# 10 秒: 一次 embedding 正常一两秒; open_project 主线程上那次也得留在 MCP 客户端 ~22 秒容忍之内。可选, 不设用默认; 夹在 1–120。
+# ⚠️ 同一个单例也给根目录 generator.py 的 GeminiEngine 用(Streamlit 那条生成链路, 生产没部署); 哪天恢复要把这个调大。
+GOOGLE_HTTP_TIMEOUT_SEC: float = _bounded_number("GOOGLE_HTTP_TIMEOUT_SEC", 10.0, 1.0, 120.0)
+
+
 # ── 入库判定 judge(JevforCoentent 仓的 /judge_draft, docs/00 #4)──────────────
 # commit_drafts 入库之后, 把真的建成了 versions 行的稿子逐篇发给 judge, 答案由 judge
 # 写进 TV 的账本 note_feature_answers(subject_type='aw_version')。和馆员一样是
