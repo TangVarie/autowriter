@@ -428,8 +428,8 @@ def _annotate_direction_rules(rules: list[dict]) -> tuple[list[dict], int]:
 # 相关性再从里面删, 最后注入的会【少于上限】, 而池子里本来还有相关的排在后面没能补上。
 # 规定页(rules_page_data)算「下一批会不会带上」直接调 select_soft_rules: 两处不各写一份, 页面上说的和写稿时真带的不会对不上。
 def soft_rule_cap() -> int:
-    """软规则每类(通用 / 本项目)最多带几条: config.MAX_INJECTED_MEMORIES_PER_SCOPE(默认 18)。"""
-    return int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 12) or 12)
+    """软规则每类(通用 / 本项目)最多带几条: config.MAX_INJECTED_MEMORIES_PER_SCOPE(默认 18)。设成 0 视同默认, 不是关掉。"""
+    return int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 18) or 18)
 
 
 def _cap_soft_rules(rules: list[dict], cap: int) -> list[dict]:
@@ -1711,7 +1711,6 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
 
     custom = project.get("custom_roles") or []
     if isinstance(custom, str):
-        import json
         try:
             custom = json.loads(custom)
         except (ValueError, TypeError):
@@ -3229,7 +3228,6 @@ SCORE_NOTE = ("参考分: 不拦交付, 也不改 written / rejected。score 满
               "check_drafts 再调 score_drafts, 交付改好的那一版, 交付时一句话说清改了哪篇的哪里; 改过一轮还查出来的照实说一句, "
               "不再接着改, 不要为了分数反复重写。只有 unjudged 的那几篇是有几道硬约束这次没判出来, 不能说都过了, 跟用户提一句就行"
               "(不影响交付, 不用重试)。judge_status 不是 ok 就说这篇这次没打成分, 不能说过了, 不用重试。")
-JUDGE_SHADOW_NOTE = SCORE_NOTE          # 旧名, 老测试 / 老调用方还在 import
 
 # score_drafts 的 next_step 开头那句(存档成功才有)。判定在它之后才跑, 跑完由 _with_score_report 在它后面接上
 # 「参考分怎么跟用户说」那句 —— 那句要看这一批判出来的结果, 写 next_step 的时候还不知道。
@@ -10173,99 +10171,6 @@ ACK_THROUGH_UNKNOWN = ("through 不是这个项目的 edit_digest 给出去的�
 def _avg(xs) -> int | None:
     xs = [x for x in xs if isinstance(x, (int, float))]
     return round(sum(xs) / len(xs)) if xs else None
-
-
-# ── 发出去的帖写作台没接住(desk_gap, 2026-10-19 TV O-04) ────────────────────────
-# TUGE 9-16 之后写作台一次调用都没收到, 10-12 那周发出去 22 篇全是补录副本; 同一位写手别的项目照常在写作台里写。
-# owner 10-19 确认 WorkBuddy 的写作台连接是全局的(新开对话就能列项目), 那一波是 skill 没被调起来、没开项目就写了。
-# 漏接的那些对话里写作台没被调用, 在那里提醒不了 —— 所以在调到写作台的对话里(open_project / list_projects)
-# 告诉运营: 你名下哪个项目最近发出去的帖写作台没接住, 下次写它先说「打开它」。口径同 TV 角度台账
-# 那盏灯的判据 C: 近 7 天发出去的帖里补录副本 >= 10 篇、对上 <= 2 篇(对上只认写作台那版早于发布的), 这个项目
-# 在写作台里发过牌(不限时间: 断得越久越该说, codex review on TV#205)。
-#
-# 2026-10-30 发布收尾: list_projects / open_project 不再带它。一个团队共用一个身份, 每个写手每场开头都听到一段「写作台
-# 提醒」, 点名的是别人的项目, 还推断「写的时候没调起写作台」—— 可对不回来的大多是 W-38 之前写的(那时查重不记稿子,
-# 见 ANGLE_DEBT_SINCE), 不是谁没在写作台里写; 正在写作台里写的人还被叫「这次就在写作台里写」。看漏接走 TV 角度台账
-# 那盏灯(判据 C, 同口径)。这里的计算留着(desk_gaps), 只是不再进回包; 现在没有别的调用方。
-DESK_GAP_DAYS = 7
-DESK_GAP_MIN_UNCAUGHT = 10
-DESK_GAP_MAX_CAUGHT = 2
-DESK_GAP_CACHE_SEC = 600          # 一场对话开头 list_projects + open_project 会连着问两次, 数一天才变一次
-# 窗口按 truth_vault.notes.publish_time 切(只取 id), 不按对照表的 matched_at: 新接一张表、或者 tv-sync 停了几天
-# 再补, 一批旧笔记会同时拿到很新的 matched_at, 被说成"最近 7 天发的"(codex review on aw#109)。
-_desk_gap_cache: dict[str, tuple[float, list]] = {}
-DESK_GAP_TASK = "把 message 原样告诉用户, 同一场对话里说过就不再说; 然后照常继续, 不用等用户回答。"
-
-
-def _desk_gap_items(client, user_id: str, *, team_id: str | None = None) -> list[dict]:
-    # 按有效 owner 缓存: store.client() 每次都新建一个 client, 拿它当键永远命中不了(codex review on aw#109)
-    owner = _effective_team(user_id, team_id) or user_id
-    now = time.monotonic()
-    hit = _desk_gap_cache.get(owner)
-    if hit and now - hit[0] < DESK_GAP_CACHE_SEC:
-        return hit[1]
-    mine = {p["id"]: p.get("name") or p["id"] for p in store.list_all_projects(client, owner_id=owner)}
-    groups: dict[str, list[str]] = {}
-    target: dict[str, str] = {}
-    for m in store.tv_project_map(client):
-        if m["project_id"] in mine:
-            groups.setdefault(m["tv_project_id"], []).append(m["project_id"])
-            if m.get("ingest_target"):
-                target[m["tv_project_id"]] = m["project_id"]
-    items: list[dict] = []
-    if groups:
-        wall = _utcnow()
-        # 上界 = 现在: 排期还没发的(publish_time 在未来)不算
-        recent = store.tv_published_note_ids(client, list(groups),
-                                             (wall - timedelta(days=DESK_GAP_DAYS)).isoformat(), wall.isoformat())
-        counts: dict[str, list[int]] = {}
-        for r in store.tv_link_kinds_for_notes(client, recent):
-            # 只数对到【调用者自己】项目上的: 一个 TV 项目可能映射到好几个人的写作台项目(codex review on aw#109)
-            if r.get("project_id") not in mine or r.get("tv_project_id") not in groups:
-                continue
-            c = counts.setdefault(r["tv_project_id"], [0, 0])
-            if r.get("match_kind") == "ingested":
-                c[0] += 1
-            elif r.get("match_kind") in _TV_BACKFILL_KINDS and (r.get("lag_days") is None or r["lag_days"] >= 0):
-                c[1] += 1               # 写作台那版晚于发布 = 发出去之后抄回去的, 不算接住
-        for tv, pids in sorted(groups.items()):
-            ing, caught = counts.get(tv, (0, 0))
-            if ing < DESK_GAP_MIN_UNCAUGHT or caught > DESK_GAP_MAX_CAUGHT:
-                continue
-            if not store.any_draw(client, pids):
-                continue        # 从没在写作台里写过的项目: 本来就不在这写, 不唠叨
-            name = mine.get(target.get(tv, "")) or min(mine[p] for p in pids)
-            items.append({"tv_project_id": tv, "project": name, "project_ids": sorted(pids),
-                          "published": ing + caught, "caught": caught})
-    for k in [k for k, (t, _) in _desk_gap_cache.items() if now - t >= DESK_GAP_CACHE_SEC]:
-        _desk_gap_cache.pop(k, None)                 # 过期的顺手清掉, 进程里不越攒越多
-    _desk_gap_cache[owner] = (now, items)
-    return items
-
-
-def desk_gaps(client, *, user_id: str | None, current_project_id: str | None = None,
-              team_id: str | None = None) -> dict | None:
-    """调用者名下, 最近发出去的帖写作台没接住的项目 + 一段原话。没有就 None。只读, 只看调用者自己的项目。
-    2026-10-30 起不进任何工具的回包(见上面 DESK_GAP_* 那段), 只留给排查时手动调。"""
-    if not user_id:
-        return None
-    items = _desk_gap_items(client, user_id, team_id=team_id)
-    if not items:
-        return None
-    lines = []
-    for it in items:
-        name, n, caught = it["project"], it["published"], it["caught"]
-        # W-38(10-29, owner): 写手没有「存档」这一步, 写作台自己按内容从飞书对回来 —— 这里不叫写手打分 / 存档。
-        # 写手能做的只有一件: 在连着写作台的对话里写(查重那一步写作台会记下稿子, 发出去以后对得回来)。
-        if current_project_id and current_project_id in it["project_ids"]:
-            lines.append(f"「{name}」最近 {DESK_GAP_DAYS} 天发出去 {n} 篇, 写作台只对上 {caught} 篇。这次就在写作台里写, "
-                         f"写完照常贴进飞书, 发出去以后写作台会自己对回来。")
-        else:
-            lines.append(f"「{name}」最近 {DESK_GAP_DAYS} 天发出去 {n} 篇, 写作台只对上 {caught} 篇: 对不上的那些没有查重, "
-                         f"也进不了改稿复盘。下次写{name}请在连着写作台的对话里写, 开头先说「打开{name}」; "
-                         f"写完照常贴进飞书就行, 写作台会自己对回来。")
-    return {"projects": [{k: v for k, v in it.items() if k != "project_ids"} for it in items],
-            "message": "写作台提醒:\n" + "\n".join(lines), "task": DESK_GAP_TASK}
 
 
 def archive_pending(client, project_id: str, *, user_id: str | None) -> dict | None:

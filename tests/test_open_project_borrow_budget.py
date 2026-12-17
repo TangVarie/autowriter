@@ -15,6 +15,10 @@
 2026-10-30 发布收尾: 默认 10 → 15 秒(最近冷借 14~18 秒)。放得下是因为借阅实际等的是
 min(OPEN_PROJECT_BORROW_SEC, 回包目标 20 秒 − 借阅之前已用 − 借阅之后的预留), 前面慢了借阅就少等;
 到点时那句话叫模型动笔之前用同样的参数调一次 borrow_lessons, 不再是"稍后再调"。
+
+2026-12-15 D-232 W1(现状): 默认 15 → 1.5 秒(config.OPEN_PROJECT_BORROW_SEC, 下限 0.5、上限 20), 回包目标 20 → 5 秒
+(config.OPEN_PROJECT_RESPONSE_BUDGET_SEC, 范围 [3, 20])。权限闸一过就在后台起选卡、本地查库并行; 到点先交简报,
+选卡线程照旧不取消, 动笔前 borrow_lessons 接棒。上面 10 → 15 秒那段是当时的数, 留作来历。
 """
 
 from __future__ import annotations

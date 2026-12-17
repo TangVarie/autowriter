@@ -398,7 +398,7 @@ def list_projects(include_archived: bool = False, _user_id: str | None = None,
     先调这个找项目, 再 open_project。** 没说写作台也一样: 写稿就走写作台。
     (写评论带的是笔记链接, 直接 comments_for, 它会按链接认项目。)
     """
-    # 2026-10-30 发布收尾: 不再带 desk_gap(「写作台提醒」, 见 core 里 DESK_GAP_* 那段) —— 一个团队共用一个身份,
+    # 2026-10-30 发布收尾: 不再带 desk_gap(「写作台提醒」; 计算 D-234 已从 core 删掉) —— 一个团队共用一个身份,
     # 每个写手每场开头都听到别人项目的漏接推断, 而对不回来的多半是 W-38 之前写的。
     # 归档的项目默认不列(2026-10-30, 见 core.project_archived 上面那段); 藏了几个照实说, 免得模型找不到就去建重。
     def _list() -> dict:
