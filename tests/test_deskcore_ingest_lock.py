@@ -139,3 +139,42 @@ def test_two_processes_worth_of_overlap_write_one_copy(monkeypatch):
         t.join()
     assert len(c.rows["draft_fingerprints"]) == 3
     assert sorted(r["minted"] for r in results) == [0, 3]
+
+
+def test_process_lock_wait_is_bounded_too(monkeypatch):
+    """同进程里持锁的那次卡住(比如锁内的向量调用): 原来 ``with`` 阻塞拿进程内锁、不设超时, 后来的写操作
+    无限期挂起; 现在等满 INGEST_LOCK_WAIT_SEC 报 IngestBusy(→ 409), 库锁一次都不去拿。放开之后照常能拿。"""
+    monkeypatch.setattr(core, "INGEST_LOCK_WAIT_SEC", 0.2)
+    pid = "aaaaaaaa-0000-0000-0000-0000000000ff"
+    lock_calls = []
+    monkeypatch.setattr(store, "try_ingest_lock", lambda *a, **k: lock_calls.append(a) or True)
+    monkeypatch.setattr(store, "ingest_unlock", lambda *a, **k: True)
+    held = core._ingest_proc_lock(pid)
+    assert held.acquire(timeout=1)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(core.IngestBusy, match="另一个写操作"):
+            with core._project_write_lock(None, pid, "t"):
+                pass
+        assert time.monotonic() - t0 < 2.0
+        assert lock_calls == [], "进程内锁没拿到就不该去碰库锁"
+    finally:
+        held.release()
+    with core._project_write_lock(None, pid, "t") as got:
+        assert got is True
+    assert len(lock_calls) == 1
+    assert held.acquire(timeout=0), "用完要放开进程内锁"
+    held.release()
+
+
+def test_process_lock_is_released_when_the_db_lock_times_out(monkeypatch):
+    """库锁等不到抛 IngestBusy 时, 进程内那把也得放开, 不然同进程后面的写操作都要白等。"""
+    monkeypatch.setattr(core, "INGEST_LOCK_WAIT_SEC", 0.05)
+    pid = "aaaaaaaa-0000-0000-0000-0000000000fe"
+    monkeypatch.setattr(store, "try_ingest_lock", lambda *a, **k: False)
+    with pytest.raises(core.IngestBusy):
+        with core._project_write_lock(None, pid, "t"):
+            pass
+    lk = core._ingest_proc_lock(pid)
+    assert lk.acquire(timeout=0)
+    lk.release()

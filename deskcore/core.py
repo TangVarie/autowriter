@@ -9782,8 +9782,15 @@ def _project_write_lock(client, project_id: str, holder: str):
     写入", 这两步不在一个事务里 —— 中间那一瞬别的 commit 能把与旧稿相同的文字塞进来。
     补录和入库都过这把锁, 那个窗口就关上了。代价是每次 commit 多两次 RPC, 且补录
     正在跑时入库要等(最多 INGEST_LOCK_WAIT_SEC, 之后 IngestBusy → 409, 重试即可)。
+
+    进程内那把也限时(ROC1.0 审查): 原来是 ``with`` 阻塞拿、不设超时 —— 同进程里持锁的那次卡住(比如锁内的向量调用),
+    这个项目之后的写操作全部无限期挂起、每次重试多占一个线程, 不是上面说的等满 INGEST_LOCK_WAIT_SEC 报 409。
     """
-    with _ingest_proc_lock(project_id):
+    proc_lock = _ingest_proc_lock(project_id)
+    if not proc_lock.acquire(timeout=INGEST_LOCK_WAIT_SEC):
+        raise IngestBusy(f"项目 {project_id} 上另一个写操作(补录或入库)正在跑(本进程持有), "
+                         f"等了 {INGEST_LOCK_WAIT_SEC}s 没放 —— 稍后再试")
+    try:
         got = _acquire_ingest_lock(client, project_id, holder)
         try:
             yield got
@@ -9794,6 +9801,8 @@ def _project_write_lock(client, project_id: str, holder: str):
                 except Exception:                    # noqa: BLE001
                     logger.exception("project write lock release failed (project=%s, "
                                      "holder=%s); 锁会在 TTL 后自动过期", project_id, holder)
+    finally:
+        proc_lock.release()
 
 
 def ingest_published(client, project_id: str, entries: list[dict], *,
