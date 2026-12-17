@@ -1253,6 +1253,26 @@ def test_items_past_the_per_version_cap_are_counted_in_next_step(wired):
     assert "more" in tools.check_rules.__doc__ and "Top 3" in tools.check_rules.__doc__
 
 
+def test_only_folded_low_confidence_suggestions_do_not_ask_to_tell_the_user(wired):
+    """D-234: 软建议全是低把握(0.70 <= p < 0.82)时一条都不列, next_step 不再叫模型「「建议改」的告诉用户」(它拿不出是哪一条);
+    折叠的照计进 summary.folded_low_priority, 也不能说成都守住了。列出来的条数在 summary.listed_suggest(有折叠才带)。"""
+    soft = [mem(190 + i, f"示例低把握软规则第 {i} 条") for i in range(2)]
+
+    def q(r):
+        return question_result(r["id"], jev_sha(r["content"]), ask=f"正文有没有违反{r['content']}？", pass_if="否")
+    wired.judge = answers(**{q(r)["questions"][0]["qid"]: {"answer": "是", "p": 0.75, "ambiguous": False} for r in soft})
+    out = core.check_rules(full_client(memories=soft, compiles=[stored(r, q(r)) for r in soft],
+                                       versions=[version(V1)]), PROJ, [V1], user_id=ME)
+    (v1,) = out["versions"]
+    assert v1["violations"] == [] and v1["counts"]["suggest"] == 2 and v1["counts"]["folded_low_priority"] == 2
+    assert out["summary"]["suggest"] == 2 and out["summary"]["folded_low_priority"] == 2
+    assert out["summary"]["listed_suggest"] == 0
+    assert "「建议改」的告诉用户" not in out["next_step"]
+    assert "都守住了" not in out["next_step"] and "另有 2 条把握不高的建议改没逐篇列出来" in out["next_step"]
+    assert "还有" not in out["next_step"] and "没列出来(" not in out["next_step"]
+    assert "batch_focus_suggestions" not in out
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 11 · 只问评论 / 话题的规则题不发; 回包只逐条列要动手的(2026-11-11, 审计 S2 / JP-1 / F1 / JP-6 / S5 / JP-4)
 # ══════════════════════════════════════════════════════════════════════

@@ -11546,6 +11546,9 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
             page["governance"] = ruleaudit.audit_rules(active_rows)
         except Exception:                               # noqa: BLE001 — 治理建议只是附加, 绝不碰规定页
             logger.warning("rules_page_data: 规则池治理建议算不出来(project=%s)", str(project.get("id"))[:8], exc_info=True)
+            # 已达门槛却没核验成: 带一个核验失败的形状, 页面写「暂无法核验」(viewpage._gov_verified 判它不成立),
+            # 不能一个字不出 —— 那和「规则池健康、不用治理」看起来一样
+            page["governance"] = {"status": "unavailable"}
     if editing:
         page["edit"] = {"result": result if result in viewpage.EDIT_RESULTS else None,
                         "mute_until": (datetime.now(timezone.utc)
@@ -12839,8 +12842,14 @@ def _check_rules_next_step(summary: dict, uncompiled: int, uncompiled_why: str =
     if summary.get("must_fix"):
         tips.append("「必须改」的照 what / evidence 改完(参考分查出合规问题的那几篇也在这一轮一起改), 那几篇带 replaces_version_id "
                     "先过 check_drafts、再用 score_drafts 存一次(会重新打分), 交付时一句话说清改了哪里; 改一轮就够, 不用再调 check_rules。")
-    if summary.get("suggest"):
+    # 只看列出来的建议改(summary.listed_suggest, 有折叠才带; 没带就是全列了): 全被折叠(都是低把握)时一条都没列,
+    # 叫模型「告诉用户」它拿不出是哪一条; 但折叠的也不能说成守住了(D-234)
+    listed_suggest = summary.get("listed_suggest", summary.get("suggest"))
+    if listed_suggest:
         tips.append("「建议改」的告诉用户, 改不改由用户定。")
+    elif summary.get("folded_low_priority"):
+        tips.append(f"另有 {summary['folded_low_priority']} 条把握不高的建议改没逐篇列出来: 不用改, 也不用跟用户报这个数, "
+                    "只是不能说规则全守住。")
     if summary.get("unsure"):
         # 一句话带上数(2026-11-11): 拿不准的不逐篇列了, 模型只要知道有多少处。
         # 2026-11-13(owner): 线上模型照「提一句」把「18 处拿不准、20 道没判出来」原样念给写手, 写手拿这个数什么也做不了。
@@ -12852,11 +12861,6 @@ def _check_rules_next_step(summary: dict, uncompiled: int, uncompiled_why: str =
         else:
             tips.append(f"有 {summary['unsure']} 处「拿不准」{across}: 不用改, 也不用跟用户报这个数, 用户问起再说; "
                         "只是不能说规则全守住。")
-    if summary.get("more") and not summary.get("folded_low_priority"):
-        # 旧口径(未折叠的更多条): 保留给兼容调用方; D-232 W2 起没列出的软建议都归入 summary.folded_low_priority,
-        # 不再在 next_step 里刷屏叫模型报「还有 N 条没列出来」。
-        tips.append(f"还有 {summary['more']} 条建议改没列出来(必须改的全列了; 每篇没列的条数在 more 里): "
-                    "如实告诉用户还有这么多条没列。")
     if summary.get("not_finished"):
         tips.append(f"有 {summary['not_finished']} 篇的规则题这次没判完, 不能说它们守住了规则; 不用重试。")
     if summary.get("empty_body"):
@@ -13472,6 +13476,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     if folded_total:
         summary["folded_low_priority"] = folded_total
         summary["more"] = folded_total
+        summary["listed_suggest"] = summary["suggest"] - folded_total     # 各篇逐条列出来的建议改(next_step 看它)
     # 跨篇聚簇(D-232 W2): 同一批 >=2 篇同时触犯同一条高把握软规则 → 合并成 batch_focus_suggestions(最多 5 条)
     focus = [{"rule_id": rid, "what": soft_rule_what.get(rid, ""), "hit_drafts": sorted(ds), "count": len(ds)}
              for rid, ds in soft_rule_drafts.items() if len(ds) >= 2]

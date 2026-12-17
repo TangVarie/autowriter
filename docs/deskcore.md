@@ -1114,7 +1114,7 @@ python -m deskcore.cli compile-rules --project <uuid> --force   # 全部重编�
 外加 `summary`（必须改 / 建议改 / 拿不准 / 没判完各几处、没判出来几道题；有才带：`more` 没列出来几条、`evidence_not_found` 几道题指不出依据句、`empty_body` 几篇正文是空的、`code_unchecked` 几处没查完）、`unsure_rules`（有才带，见下）、`rules`（池子几条、Jev 查几条、代码查几条、查不了几条、
 还没编几条和为什么、话题评论查不了几条、编不了几条、编出来没跑几条、只查了一部分几条、人设过 check 由 `score_drafts` 查的几条、撤掉了代码检查又没有题的几条、正则没查完几条）、`uncompiled_rules`、这次没查到的 `remaining_version_ids`（有才带）
 和一句 `next_step`。`summary.more` 不是 0 时 `next_step` 说还有这么多条建议改没列出来、如实告诉用户（独立复审 on aw E：原来
-只在每篇的 `more` 里，`next_step` 和工具说明一字不提，写手照列出来的说完就算了；同 §3.10 的 `rule_checks_more`）。没有可查的规则时回
+只在每篇的 `more` 里，`next_step` 和工具说明一字不提，写手照列出来的说完就算了；同 §3.10 的 `rule_checks_more`）。D-232 W2 起每篇只列 Top 3 高把握建议改，没列的折叠进 `summary.folded_low_priority`（`summary.more` 同数），`next_step` 不再叫模型报这个数；D-234 起软建议全被折叠时也不再说「「建议改」的告诉用户」，改说不能算全守住；有折叠时 `summary.listed_suggest` 是逐条列出来的条数。没有可查的规则时回
 `status: nothing_to_check` 和一句话，什么都不发。
 
 **只逐条列要动手的**（2026-11-11，审计 F1 / JP-6）。11-11 线上判过规则题的 43 版，一篇平均 5.0 条拿不准（上限就是 5，所以 `more`

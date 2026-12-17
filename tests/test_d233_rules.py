@@ -168,6 +168,25 @@ def test_missing_or_failed_data_says_it_cannot_be_verified_and_never_fills_zeros
         assert zero not in block, zero
 
 
+def test_an_audit_that_raises_at_the_threshold_says_it_cannot_be_verified(monkeypatch):
+    """D-234: 规则池 >= 30 条、ruleaudit.audit_rules 抛错时, core 带核验失败的形状, 页面写「暂无法核验」——
+    原来不带键, 页面一个字不出, 和「规则池健康、不用治理」看起来一样。低于门槛照旧不带键、不调分析。"""
+    calls = []
+
+    def boom(rows):
+        calls.append(len(rows))
+        raise RuntimeError("合成的分析失败")
+    monkeypatch.setattr(ruleaudit, "audit_rules", boom)
+    at = _team_page(client(_pool(30)))
+    assert calls == [30] and at["governance"] == {"status": "unavailable"}
+    block = _gov_html(at)
+    assert _summary(block) == viewpage.GOV_SUMMARY_UNKNOWN and viewpage.GOV_UNKNOWN in block
+    for zero in ("0 组", "0 条", "0 处", "暂无明显重复或冲突", "生效 30 条"):
+        assert zero not in block, zero
+    below = _team_page(client(_pool(29)))
+    assert "governance" not in below and calls == [30]
+
+
 def test_no_governance_key_still_renders_nothing():
     """门槛没到(core 不带这个键)或者给的是 None: 一个字都不出, 和改前一样。"""
     out = viewpage.render_rules(_page_with(None), NONCE)
