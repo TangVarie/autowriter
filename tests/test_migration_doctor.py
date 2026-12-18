@@ -61,6 +61,7 @@ _TABLES = {
     "knowledge_packs": [],          # 029
     "knowledge_entries": [],
     "knowledge_revisions": [],
+    "knowledge_draft_jobs": [],     # 030
     # 027 探 memories 的 layer 列(多写手团队层 / 个人层)
     "memories": [],
     "items": [{"id": PID, "updated_at": "2026-08-26T00:00:00Z",

@@ -1540,7 +1540,9 @@ async def ops_extract(request: Request):
 
 # 运营面板上改行业知识库  GET / POST /ops/knowledge  (2026-12-18, D-238 续, deskcore/knowledge_ops.py, docs/deskcore.md §3.60)
 # 团队在运营面板的「行业知识」页上看、新建、改、核过、退役条目, 给写作台代号订包; 改完写手下一次就用上(当场 forget)。
-# 鉴权、线程额度和上面四个一样(_ops_gate / _OPS_LIMITER); POST 请求体最多 64 KB。回包 400 / 409 / 503 都是
+# 12-18 续: ``action=draft`` 给一个包下一单自动起草(面板采好的小红书摘要一起交来; 写作台只存单, 三省六部的 worker 起草,
+# 起草的都是待核, deskcore/knowledge_drafts.py); 看一个包时另回最近几单。
+# 鉴权、线程额度和上面四个一样(_ops_gate / _OPS_LIMITER); POST 请求体最多 320 KB(小红书摘要)。回包 400 / 409 / 503 都是
 # ``{error, message}``(400 校验不过时另带 ``problems``: 一句一句中文; 409 撞版本时另带现在的 ``revision``)。
 # 日志: knowledge_ops 自己记一行(动作、包代号、条目 key、版本号、状态), 条目内容和名字不进日志。
 _OPS_KNOWLEDGE_LIMIT = "包代号或条目编号不对"
@@ -1568,7 +1570,7 @@ async def ops_knowledge_view(request: Request, pack: str = "", key: str = ""):
 
 @app.post(_OPS_KNOWLEDGE_PATH)
 async def ops_knowledge_act(request: Request):
-    """``{action: save | status | pack | subscribe, …}``(knowledge_ops.act)。回 ``{ok, message, …}``。"""
+    """``{action: save | status | pack | subscribe | draft, …}``(knowledge_ops.act)。回 ``{ok, message, …}``。"""
     denied = _ops_gate(request)
     if denied is not None:
         return denied
@@ -1576,7 +1578,8 @@ async def ops_knowledge_act(request: Request):
         body = await _read_small_body(request, knowledge_ops.BODY_MAX_BYTES)
     except _BodyTooLarge:
         logger.info("ops knowledge: refused 413 body_too_large")
-        return JSONResponse({"error": "too_large", "message": "一次交的字太多了：一条最多几千字"}, status_code=413)
+        return JSONResponse({"error": "too_large", "message": "一次交的字太多了：一条最多几千字，小红书摘要最多几十条笔记"},
+                            status_code=413)
 
     def _run() -> dict:
         try:

@@ -321,6 +321,16 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.26 `030_knowledge_drafts` —— 自动起草知识包的单子（2026-12-18，D-238 续，`docs/deskcore.md` §3.61，**生产库还没跑，等负责人确认**）
+
+建 `autowriter.knowledge_draft_jobs`（一单一行：包代号、状态、要覆盖什么、小红书搜索词、想要几条、面板采的小红书摘要、下单人、认领 / 心跳 / 做完的时刻、worker 写回的计数和失败类别；一个包同时最多一单在排队或起草，随包级联删），只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一段；要先有 `029`。
+
+- **安全降级**：代码先于 030 部署完全安全。表不在时面板「自动起草」说表还没建（`POST /ops/knowledge` 的 `draft` 回 503 `not_ready`），看条目、手动改条目照常（`GET` 回 `drafts_ready: false`）；三省六部的认领线程读不到表就空转、记一行警告。
+- **执行**：负责人确认后在 SQL Editor（或 MCP `apply_migration`）整份跑合进默认分支的那一版 `migrations/030_knowledge_drafts.sql`，跑一次。
+- **只读核**：SQL Editor 跑 `030` 文件头那句核权限（4 行都是 true），再跑 `select has_table_privilege('anon','autowriter.knowledge_draft_jobs','SELECT');` 应是 `f`；`select indexname from pg_indexes where tablename = 'knowledge_draft_jobs';` 有主键和三条索引（`knowledge_draft_jobs_one_open`、`_queue`、`_pack`）。
+- **之后**：三省六部合并、设 `KNOWLEDGE_DRAFT_JOBS=1` 部署；运营面板合并部署；团队在「行业知识」页某个包下面下一单，起草出来的条目是待核（建人「自动起草」），看过、改过、点「核过」才给写手。
+- **回滚**：`DROP TABLE IF EXISTS autowriter.knowledge_draft_jobs;`（先把 worker 的开关设回 0；只丢单子，已经起草进 `knowledge_entries` 的条目不受影响，不想要的在面板上退役）。
+
 ### 1.25 `029_knowledge` —— 行业知识库三张表（2026-12-18，D-238，`docs/deskcore.md` §3.60，**合并（aw#227）后生产库 12-18 已执行，当天只读核过**：工程跑的，负责人 12-18「合并后跑 029」）
 
 建 `autowriter.knowledge_packs`（包）、`autowriter.knowledge_entries`（条目，`(pack, entry_key)` 唯一，随包级联删）和 `autowriter.knowledge_revisions`（每改一次一版，谁改的；只追加，随包级联删），只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一段。

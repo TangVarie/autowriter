@@ -292,6 +292,61 @@ def _check_knowledge() -> int:
     return bad
 
 
+def _check_knowledge_drafts() -> int:
+    """030: 状态 / scope 长度 / want 范围 / 名字必填 / 形状的 CHECK 真的挡; 一个包同时最多一单在排队或起草(做完的不算);
+    包删了单子随包级联删; anon / authenticated 读不到。全在一个回滚掉的事务里做, 不留行。"""
+    bad = 0
+
+    def attempt(stmt: str) -> bool:
+        body = ("BEGIN; "
+                "INSERT INTO autowriter.knowledge_packs (pack, title) VALUES ('demo_pack', '示例包'); "
+                "INSERT INTO autowriter.knowledge_draft_jobs (pack, scope, requested_by) "
+                "VALUES ('demo_pack', '示例范围', '示例人'); " + stmt + " ROLLBACK;")
+        r = subprocess.run(_psql() + ["-q", "-c", body], capture_output=True, text=True)
+        return r.returncode == 0
+
+    ins = "INSERT INTO autowriter.knowledge_draft_jobs (pack, status, scope, seeds, want, material, requested_by) VALUES "
+    done = "UPDATE autowriter.knowledge_draft_jobs SET status = 'done' WHERE pack = 'demo_pack'; "
+    cases = [
+        ("同一个包已经有一单在排队", ins + "('demo_pack', 'pending', '示例', '[]', 20, '{}', '示例人');", False),
+        ("同一个包已经有一单在排队, 再来一单起草中", ins + "('demo_pack', 'running', '示例', '[]', 20, '{}', '示例人');", False),
+        ("上一单做完了再下一单", done + ins + "('demo_pack', 'pending', '示例', '[]', 20, '{}', '示例人');", True),
+        ("做完的单子可以有好几行", done + ins + "('demo_pack', 'done', '示例', '[]', 20, '{}', '示例人'); "
+         + ins + "('demo_pack', 'failed', '示例', '[]', 20, '{}', '示例人');", True),
+        ("状态不在四种里", done + ins + "('demo_pack', 'queued', '示例', '[]', 20, '{}', '示例人');", False),
+        ("scope 是空的", done + ins + "('demo_pack', 'pending', '', '[]', 20, '{}', '示例人');", False),
+        ("scope 超过 200 字", done + ins + "('demo_pack', 'pending', repeat('字', 201), '[]', 20, '{}', '示例人');", False),
+        ("want 是 0", done + ins + "('demo_pack', 'pending', '示例', '[]', 0, '{}', '示例人');", False),
+        ("want 超过 40", done + ins + "('demo_pack', 'pending', '示例', '[]', 41, '{}', '示例人');", False),
+        ("搜索词是对象", done + ins + "('demo_pack', 'pending', '示例', '{}', 20, '{}', '示例人');", False),
+        ("摘要是数组", done + ins + "('demo_pack', 'pending', '示例', '[]', 20, '[]', '示例人');", False),
+        ("没填下单人", done + ins + "('demo_pack', 'pending', '示例', '[]', 20, '{}', '');", False),
+        ("下单人名字超过 20 字", done + ins + "('demo_pack', 'pending', '示例', '[]', 20, '{}', repeat('字', 21));", False),
+        ("没有这个包", ins + "('nope_pack', 'pending', '示例', '[]', 20, '{}', '示例人');", False),
+        ("失败类别超过 40 字", "UPDATE autowriter.knowledge_draft_jobs SET error_class = repeat('x', 41);", False),
+        ("结果是数组", "UPDATE autowriter.knowledge_draft_jobs SET result = '[]'::jsonb;", False),
+        ("包删了单子随包级联删",
+         "DELETE FROM autowriter.knowledge_packs WHERE pack = 'demo_pack'; "
+         "DO $$ BEGIN IF EXISTS (SELECT 1 FROM autowriter.knowledge_draft_jobs WHERE pack = 'demo_pack') "
+         "THEN RAISE EXCEPTION 'left behind'; END IF; END $$;", True),
+    ]
+    for why, stmt, want in cases:
+        if attempt(stmt) is not want:
+            print(f"  [FAIL] 030 knowledge_drafts: {why} —— 期望{'能' if want else '不能'}写进去")
+            bad += 1
+    if sql("SELECT count(*) FROM autowriter.knowledge_packs WHERE pack = 'demo_pack';") != "0":
+        print("  [FAIL] 030 的检查留下了行(该全回滚)")
+        bad += 1
+    for role in ("anon", "authenticated"):
+        if sql(f"SELECT has_table_privilege('{role}', 'autowriter.knowledge_draft_jobs', 'SELECT');") != "f":
+            print(f"  [FAIL] {role} 能读 autowriter.knowledge_draft_jobs")
+            bad += 1
+    if not bad:
+        print(f"  ✓ 030 knowledge_drafts: {len(cases)} 种写法该挡的挡、该过的过(一个包同时一单在排队或起草; 状态 / 长度 / "
+              "范围 / 名字 / 形状都钉住; 随包级联删; anon / authenticated 读不到)")
+    return bad
+
+
 def main() -> int:
     bad = 0
 
@@ -313,7 +368,8 @@ def main() -> int:
                 "rule_compiles",                                      # 015
                 "draft_snapshots",                                    # 018
                 "project_context",                                    # 024
-                "knowledge_packs", "knowledge_entries", "knowledge_revisions"):   # 029
+                "knowledge_packs", "knowledge_entries", "knowledge_revisions",   # 029
+                "knowledge_draft_jobs"):                                  # 030
         n = sql("SELECT count(*) FROM information_schema.tables "
                 f"WHERE table_schema='autowriter' AND table_name='{tbl}';")
         if n != "1":
@@ -546,6 +602,7 @@ def main() -> int:
                 bad += 1
     bad += _check_project_context()
     bad += _check_knowledge()
+    bad += _check_knowledge_drafts()
 
     # ── ②' 每张表都要开 RLS ───────────────────────────────────────
     # 009 建了三张表, 发了 GRANT, 忘了 ENABLE ROW LEVEL SECURITY —— 本 schema 其他

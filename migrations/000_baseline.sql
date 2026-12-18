@@ -1827,6 +1827,36 @@ ALTER TABLE autowriter.knowledge_packs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE autowriter.knowledge_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE autowriter.knowledge_revisions ENABLE ROW LEVEL SECURITY;
 
+-- 自动起草知识包的单子 (migrations/030_knowledge_drafts.sql, 2026-12-18, D-238 续): 面板下单(带小红书摘要)、写作台存单、
+-- 三省六部的 worker 上网查出处起草, 只新增待核条目; 一个包同时最多一单在排队或起草。照样授 service_role 四个权限, 开 RLS、不建 policy
+CREATE TABLE IF NOT EXISTS autowriter.knowledge_draft_jobs (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    pack            TEXT NOT NULL REFERENCES autowriter.knowledge_packs(pack) ON DELETE CASCADE,
+    status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done', 'failed')),
+    scope           TEXT NOT NULL CHECK (char_length(scope) BETWEEN 1 AND 200),
+    seeds           JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(seeds) = 'array'),
+    want            INTEGER NOT NULL DEFAULT 20 CHECK (want BETWEEN 1 AND 40),
+    material        JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(material) = 'object'),
+    material_notes  INTEGER NOT NULL DEFAULT 0 CHECK (material_notes >= 0),
+    requested_by    TEXT NOT NULL CHECK (char_length(requested_by) BETWEEN 1 AND 20),
+    attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    claimed_at      TIMESTAMPTZ,
+    heartbeat_at    TIMESTAMPTZ,
+    finished_at     TIMESTAMPTZ,
+    result          JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(result) = 'object'),
+    error_class     TEXT NOT NULL DEFAULT '' CHECK (char_length(error_class) <= 40),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS knowledge_draft_jobs_one_open
+    ON autowriter.knowledge_draft_jobs (pack) WHERE status IN ('pending', 'running');
+CREATE INDEX IF NOT EXISTS knowledge_draft_jobs_queue
+    ON autowriter.knowledge_draft_jobs (created_at) WHERE status IN ('pending', 'running');
+CREATE INDEX IF NOT EXISTS knowledge_draft_jobs_pack
+    ON autowriter.knowledge_draft_jobs (pack, created_at DESC);
+GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.knowledge_draft_jobs TO service_role;
+REVOKE ALL ON autowriter.knowledge_draft_jobs FROM anon, authenticated;
+ALTER TABLE autowriter.knowledge_draft_jobs ENABLE ROW LEVEL SECURITY;
+
 -- ══════════════════════════════════════════════════════════════════════
 -- 发牌台账接上结果: autowriter.v_angle_outcomes (migrations/011_angle_outcomes_view.sql)
 -- 为什么、权限为什么非得「属主建 + 显式 GRANT」见 011 的文件头。下面的 DO 块与 011

@@ -7,7 +7,8 @@
   · **看**(``view``): 全部知识包(各状态几条)、每个写作台代号订了哪几个包; 带 ``pack`` 时再给这个包的全部条目(三种状态都给,
     带版本号、谁建的、谁最后改的、谁核的、什么时候, 有毛病的带一句一句中文); 带 ``key`` 时只给这一条和它最近几版。
   · **改**(``act``): ``save`` 新建 / 改一条, ``status`` 核过 / 退役 / 撤回待核, ``pack`` 新建 / 改一个包, ``subscribe``
-    一个写作台代号订 / 退一个包。
+    一个写作台代号订 / 退一个包, ``draft`` 给一个包下一单自动起草(12-18 续, 见 ``knowledge_drafts.py``: 面板采好小红书摘要
+    一起交来, 写作台只存单, 三省六部的 worker 上网查出处起草, 起草的都是待核)。看一个包时另回这个包最近几单(``drafts``)。
 
 规矩:
   · **谁都能改, 但要留名**: 面板只有一道共用口令、不分人, 所以改条目、改包都要填名字(≤ 20 字), 记进 created_by / updated_by
@@ -32,14 +33,15 @@ import re
 import secrets
 import unicodedata
 
-from . import context as _ctx, core, delivery, knowledge as K, opsdoc, store
+from . import context as _ctx, core, delivery, knowledge as K, knowledge_drafts as KD, opsdoc, store
 
 logger = logging.getLogger("deskcore")
 
-BODY_MAX_BYTES = 64 * 1024
+# 64 KB 够改一条; 下单自动起草时一起交来的小红书摘要顶满约 110 KB(UTF-8), 面板按 \uXXXX 转义(一个汉字 6 字节)发过来约 230 KB
+BODY_MAX_BYTES = 320 * 1024
 EDITOR_MAX = K.REVIEWER_MAX
 HISTORY_SHOWN = 10
-ACTIONS = ("save", "status", "pack", "subscribe")
+ACTIONS = ("save", "status", "pack", "subscribe", "draft")
 STATUS_TO = ("reviewed", "retired", "draft")
 
 _ENTRY_COLS = ("entry_key, status, kind, title, body, sha, revision, created_by, updated_by, "
@@ -79,6 +81,19 @@ SUBSCRIBE_NONE = "{code} 的项目一个都没改"
 SUBSCRIBE_FULL_TAIL = "；{k} 个项目已经订满 {max} 个包，没订上"
 SUBSCRIBE_UNREADABLE_TAIL = "；{k} 个项目的设置读不出来，没改（截图发 owner）"
 UNKNOWN_ACTION = "不认识的操作"
+DRAFTS_NOT_READY_MSG = "写作台的自动起草表还没建（migrations/030），截图发 owner；手动加条目照常能用"
+DRAFT_BAD_SCOPE = f"「要覆盖什么」要写 1～{KD.SCOPE_MAX} 个字（比如：IB 数学 AA/AI 怎么选、各科内部评估怎么算分），不能有换行或看不见的字符"
+DRAFT_BAD_SEEDS = (f"小红书搜索词最多 {KD.SEEDS_MAX} 个，每个最多 {KD.SEED_MAX} 个字，用顿号或逗号分开"
+                   "（不填就不搜小红书，只按「要覆盖什么」起草）")
+DRAFT_BAD_WANT = f"想要几条：{KD.WANT_MIN}～{KD.WANT_MAX}"
+DRAFT_BAD_MATERIAL = "面板交来的小红书摘要读不懂或太大：截图发 owner"
+DRAFT_BUSY_PACK = "这个包已经有一单在{state}（{who}下的）：等它跑完再下"
+DRAFT_BUSY_ALL = f"现在已经有 {KD.OPEN_MAX} 单在排队或起草：等前面的跑完再下"
+DRAFT_QUEUED = ("排上了：三省六部先看小红书上大家在问什么、怎么说（采了 {notes} 条笔记），再上网逐题查出处起草，"
+                "一般 10～30 分钟。起草出来的都是待核，在这一页核过才给写手用")
+DRAFT_QUEUED_NO_XHS = ("排上了：这次没搜小红书，三省六部按「要覆盖什么」上网逐题查出处起草，一般 10～30 分钟。"
+                       "起草出来的都是待核，在这一页核过才给写手用")
+_DRAFT_STATE_WORDS = {"pending": "排队", "running": "起草"}
 
 _FIELD_WORDS = {"title": "标题", "kind": "类型", "tags": "标签", "aliases": "别名", "points": "要点", "caution": "注意",
                 "sources": "出处", "sayable": "说法", "as_of": "版本", "status": "状态", "reviewed_by": "核对人",
@@ -343,12 +358,24 @@ def view(sb, *, pack: str = "", key: str = "") -> dict:
                 hist = (sb.table(K.REVISIONS_TABLE).select(_HISTORY_COLS).eq("pack", pack).eq("entry_key", key)
                         .order("revision", desc=True).limit(HISTORY_SHOWN).execute()).data or []
                 detail["history"] = [_history_view(h) for h in hist]
+            detail["drafts"], detail["drafts_ready"] = _drafts_of(sb, pack)
             out["pack_detail"] = detail
         return out
     except Exception as exc:
         if K.table_missing(exc):
             raise opsdoc.OpsError(503, {"error": "not_ready", "message": NOT_READY_MSG}) from None
         raise
+
+
+def _drafts_of(sb, pack: str) -> tuple[list[dict], bool]:
+    """这个包最近几单自动起草。030 没跑回 ``([], False)``, 不挡看条目; 别的读错误也只当没有(记一行警告), 不挡看条目。"""
+    try:
+        return KD.recent_jobs(sb, pack), True
+    except Exception as exc:                            # noqa: BLE001
+        if KD.table_missing(exc):
+            return [], False
+        logger.warning("knowledge drafts read failed pack=%s (%s)", pack, type(exc).__name__)
+        return [], True
 
 
 def _history_view(row: dict) -> dict:
@@ -377,20 +404,25 @@ def act(sb, payload) -> dict:
             return set_status(sb, payload)
         if action == "pack":
             return save_pack(sb, payload)
+        if action == "draft":
+            return request_draft(sb, payload)
         return subscribe(sb, payload)
     except opsdoc.OpsError:
         raise
     except Exception as exc:
         if K.table_missing(exc):
             raise opsdoc.OpsError(503, {"error": "not_ready", "message": NOT_READY_MSG}) from None
+        if KD.table_missing(exc):
+            raise opsdoc.OpsError(503, {"error": "not_ready", "message": DRAFTS_NOT_READY_MSG}) from None
+        if action == "draft" and _unique_violation(exc):
+            raise _conflict(DRAFT_BUSY_PACK.format(state="排队或起草", who="别人")) from None
         if _unique_violation(exc):
             raise _conflict(CONFLICT_NEW) from None
         raise
 
 
 def _unique_violation(exc: Exception) -> bool:
-    msg = str(exc)
-    return "23505" in msg or "duplicate key" in msg.lower()
+    return K.duplicate_key(exc)
 
 
 def _head(sb, pack) -> dict:
@@ -594,3 +626,39 @@ def subscribe(sb, form: dict) -> dict:
     if unreadable:
         message += SUBSCRIBE_UNREADABLE_TAIL.format(k=unreadable)
     return {"ok": True, "message": message, "changed": changed}
+
+
+def request_draft(sb, form: dict) -> dict:
+    """``{pack, scope, seeds?, want?, material?, editor}``: 给这个包下一单自动起草(只存单; 三省六部的 worker 认领去起草)。
+    搜索词和摘要由面板采好一起交来(``knowledge_drafts`` 文件头的形状); 写作台只校验、收拾、存。一个包同时一单、全部包最多
+    ``KD.OPEN_MAX`` 单在排队或起草(409); 包满了不收(400)。"""
+    editor = clean_editor(form.get("editor"))
+    head = _head(sb, form.get("pack"))
+    pack = head["pack"]
+    scope = KD.clean_scope(form.get("scope"))
+    if not scope:
+        raise _bad(DRAFT_BAD_SCOPE)
+    seeds = KD.clean_seeds(form.get("seeds"))
+    if seeds is None:
+        raise _bad(DRAFT_BAD_SEEDS)
+    want = KD.clean_want(form.get("want"))
+    if want is None:
+        raise _bad(DRAFT_BAD_WANT)
+    material = KD.clean_material(form.get("material"))
+    if material is None:
+        raise _bad(DRAFT_BAD_MATERIAL)
+    if len(K.read_import_state(sb, pack)) >= K.PACK_ENTRIES_MAX:
+        raise _bad(PACK_FULL)
+    open_now = KD.open_jobs(sb)
+    mine = next((j for j in open_now if j.get("pack") == pack), None)
+    if mine is not None:
+        who = f"「{mine.get('requested_by')}」" if mine.get("requested_by") else "别人"
+        raise _conflict(DRAFT_BUSY_PACK.format(state=_DRAFT_STATE_WORDS.get(mine.get("status"), "排队"), who=who))
+    if len(open_now) >= KD.OPEN_MAX:
+        raise _conflict(DRAFT_BUSY_ALL)
+    row = KD.create_job(sb, pack=pack, scope=scope, seeds=seeds, want=want, material=material, by=editor)
+    notes = len(material.get("notes") or [])
+    logger.info("knowledge draft queued pack=%s job=%s seeds=%d notes=%d want=%d", pack, str(row.get("id") or "")[:8],
+                len(seeds), notes, want)
+    message = DRAFT_QUEUED.format(notes=notes) if notes else DRAFT_QUEUED_NO_XHS
+    return {"ok": True, "message": message, "job": KD.job_view(row)}

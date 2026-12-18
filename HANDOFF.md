@@ -9,7 +9,16 @@
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
 - **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
-## 12-18 行业知识库（D-238，最新；暗上线，开关默认关）
+## 12-18 自动起草知识包（D-238 续，最新）
+
+负责人 12-18：「直接总开关打开呀，没核实过的就直接不通过不进入」——开关 `DESKCORE_KNOWLEDGE=1` 当天已设、部署成功（待核的照样给不到写手）；「一个知识包基础知识从哪里来？……总不能直接让运营一条条手填，运营是核实以及补充」「网页搜索用模型自带搜索，然后小红书用我们的 linkcheck 的实时端口」。于是**机器起草、人核**，机制在 `docs/deskcore.md` §3.61：
+
+- **写作台这一头**（本仓）：`knowledge.add_drafts`（只新增待核：只插库里没有的 key，不碰包头、不碰已有条目，一律待核、名字「自动起草」，每条一版）；`deskcore/knowledge_drafts.py`（单子和小红书摘要的形状、收拾、读写）；`POST /ops/knowledge` 多一个 `action=draft`（下单：要填名字，一个包同时一单、全部最多 3 单），`GET ?pack=` 多回 `drafts`（最近 5 单、计数、失败的中文）；请求体上限 64 KB → 320 KB（带摘要）。写作台照旧一次模型都不调。
+- **新迁移** `030_knowledge_drafts.sql`（单子表；只授 `service_role`，开 RLS，幂等；基线带同一段；本地 PG16 `sql_parity_check` 全过，17 种写法）。**生产库还没跑，等负责人确认**（runbook §1.26）。
+- **另两头**：运营面板（linkcheck）「行业知识」页每个包下面一栏「自动起草」，用它的小红书实时端口采摘要后下单；三省六部 worker（sanshengliubu，开关 `KNOWLEDGE_DRAFT_JOBS`）认领、用模型自带的网页搜索查出处起草，出处必须是真搜到的链接。各自一个 PR。
+- **测试**：`tests/test_knowledge_drafts.py`；`tests/sql_parity_check.py` 的 `_check_knowledge_drafts`。
+
+## 12-18 行业知识库（D-238；开关 12-18 已打开）
 
 团队反馈写作台「只知道名词、不懂方法论，评论浮于表面只有情绪」。负责人定做**通用解法**：一个行业 / 领域一个知识包，所有项目、所有输出环节共用；教育（国际课程）只是第一个试点包。同一天负责人又定：条目要**实时更新和编辑**、**接进现有的运营面板**、**每一条不由总控决定**——团队在面板上改、核、退，改完写手下一次就用上。机制全在 `docs/deskcore.md` §3.60，写法在 `docs/knowledge-pack-template.md`。
 
@@ -18,7 +27,7 @@
 - **三个出口**：`comments_for` 回包多 `domain_knowledge`（帖子对得上核过的条目才有，≤ 1800 字 / 4 条）；`open_project` 回包多 `knowledge`（一句：写到专业知识前先查）；新工具 `domain_knowledge(project_id, query, keys)`。开关 `DESKCORE_KNOWLEDGE` **默认关**：关着、或项目没订包时一个字不变、不读库。**协议 `00ff79b30fcc` 不变**（新工具算协议外，说明部署即生效，写手不用重导 skill）；Jev、判分、馆员 brief、W-62 都没动（知识块单双号都给，算项目配置）。
 - **新迁移** `029_knowledge.sql`（三张表：包、条目、版本；条目和包带 `created_by` / `updated_by`；只授 `service_role`，开 RLS，幂等；基线带同一段）。本地 PostgreSQL 16 `sql_parity_check` 全过（20 种写法、重放两遍、只跑基线的库）。**生产库 12-18 已跑**（`aw_029_knowledge`，读数在 `docs/deskcore-runbook.md` §1.25）。
 - **CLI**（批量用）：`knowledge-check / import [--dry-run] [--by] / export / list / subscribe [--off] / retire [--by]`；条目文件不许在 git 工作树里（同背景卡资料）。
-- **负责人要做的只剩一件**（也记在 TV `OPEN-ITEMS`）：团队在面板上把试点包核过、订好以后，设 `DESKCORE_KNOWLEDGE=1` 部署一次（跑 `029` 12-18 已办完）。试点包（国际课程，47 条）12-18 已导成「待核」（记「工程导入」），草稿文件在仓外，团队在面板上核。
+- **负责人要做的两件都已办完**：跑 `029`（12-18）；设 `DESKCORE_KNOWLEDGE=1`（12-18 负责人「直接总开关打开呀」，07:59Z 部署成功；没核过的照样给不到写手）。试点包（国际课程，47 条）12-18 已导成「待核」（记「工程导入」），草稿文件在仓外，团队在面板上核。
 - **测试**：`tests/test_knowledge.py`（91 项）、`tests/test_knowledge_ops.py`（面板改的规矩和两个路由）；`tests/sql_parity_check.py` 的 `_check_knowledge`；`tests/golden/mcp_surface_v1.json` 多一个工具、两个说明换了。
 
 ## 12-17 扶摇ROC 1.0 审查修复（D-235）
