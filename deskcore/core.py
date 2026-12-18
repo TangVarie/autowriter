@@ -9145,7 +9145,7 @@ MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
 MIGRATION_LESSON_EXPOSURE = "022_lesson_exposure.sql"
 # 024 建 project_context(项目背景卡: 团队贴的资料一版一行, 三省六部整理成卡)。表探得到。
 MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
-# 029 建行业知识库的两张表(knowledge_packs / knowledge_entries, §3.60, D-238)。表探得到。
+# 029 建行业知识库的三张表(knowledge_packs / knowledge_entries / knowledge_revisions, §3.60, D-238)。表探得到。
 MIGRATION_KNOWLEDGE = "029_knowledge.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
@@ -9705,9 +9705,12 @@ def migration_state(client) -> dict:
     # ── 029: 行业知识库(§3.60)。只读一行的几列(不碰条目内容那一列 body) ──
     knowledge_impact = (
         "可降级(先后都行): 表不在时开关 DESKCORE_KNOWLEDGE 开着也只是 comments_for / open_project 不带知识、"
-        "domain_knowledge 工具回 status=unavailable, 评论和简报照常; CLI 的 knowledge-* 命令说先跑 029、退出码 1。"
+        "domain_knowledge 工具回 status=unavailable, 评论和简报照常; 运营面板的「行业知识」页说表还没建(503); "
+        "CLI 的 knowledge-* 命令说先跑 029、退出码 1。"
         "跑了之后不用重新部署; 生产库执行前需负责人单独确认")
-    for table, cols in (("knowledge_packs", "pack, title"), ("knowledge_entries", "id, pack, entry_key, status")):
+    for table, cols in (("knowledge_packs", "pack, title, updated_by"),
+                        ("knowledge_entries", "id, pack, entry_key, status, revision, updated_by"),
+                        ("knowledge_revisions", "id, pack, entry_key, revision, by_name")):
         state, note = _probe_ok(lambda t=table, c=cols: client.table(t).select(c).limit(1).execute(),
                                 predicate=store.schema_object_missing)
         if state == "denied":

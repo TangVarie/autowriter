@@ -12,15 +12,17 @@
   · **条目**: 一条一个知识点。通用字段: 类型(``KINDS``, 九种, 各行业通用)、标签(包自己声明的维度, 比如「体系 / 科目」
     「成分 / 肤质」)、别名(帖子和提问里真会出现的写法, 匹配就靠它)、要点(≤ 6 条, 能直接拿去写的具体信息)、注意(最容易
     说错的地方)、出处、能不能直接说(``yes`` / ``careful``)、版本、状态(待核 / 已核 / 退役)和核对人。
-  · **只有「已核」的条目会给写手模型**(fail closed): 起草的条目先是「待核」, 专家核过改成「已核」、填上核对人再导入。
+  · **只有「已核」的条目会给写手模型**(fail closed): 起草的、导入的条目先是「待核」, 团队里懂行的人在运营面板上看过、
+    填上名字点「核过」才变「已核」(没有总控那一道, 12-18 owner)。
   · **写作台一次模型都不调**: 匹配是按别名和标签找字(NFKC、小写; 纯 ASCII 的别名要整词), 不花钱。
   · **出口**(都在 core / tools 里接, 这里只给数据): ``comments_for`` 按帖子标题和正文自动带几条(``comment_block``);
     ``open_project`` 给一句提示(``brief_hint``); 新工具 ``domain_knowledge`` 按需查(``lookup``)。写笔记、标题、评论、
     答疑都能用, 不绑定哪一个环节。
 
-**导入格式**是 Markdown 模板(``parse_markdown`` / ``dump_markdown``), 给运营和专家在任何编辑器里写和改; 模板说明在
-``docs/knowledge-pack-template.md``。仓里只放格式和合成的例子, 真条目只在库里(``autowriter.knowledge_entries``,
-migrations/029)和工作树外的文件里。
+**日常在运营面板上改**(linkcheck 的 /ops/knowledge 页, 打 ``GET`` / ``POST /ops/knowledge``, 见 ``knowledge_ops.py``):
+新建、改、核过、退役, 改完写作台下一次就用上, 每一版谁改的都记下(``knowledge_revisions``)。**批量导入**用 Markdown
+模板(``parse_markdown`` / ``dump_markdown``, CLI knowledge-import), 模板说明在 ``docs/knowledge-pack-template.md``。
+仓里只放格式和合成的例子, 真条目只在库里(``autowriter.knowledge_entries``, migrations/029)和工作树外的文件里。
 
 **开关** ``DESKCORE_KNOWLEDGE``(默认关): 关着时三个出口一个字都不变、不读库; 开着而项目没订包时也一个字不变。
 """
@@ -44,6 +46,7 @@ logger = logging.getLogger("deskcore")
 KNOWLEDGE_ENV = "DESKCORE_KNOWLEDGE"
 ENTRIES_TABLE = "knowledge_entries"
 PACKS_TABLE = "knowledge_packs"
+REVISIONS_TABLE = "knowledge_revisions"
 
 # 类型: 各行业通用的九种(docs/knowledge-pack-template.md 有每种怎么写)
 KINDS = ("概念", "规则", "数据", "对比", "方法", "决策", "误区", "分寸", "场景")
@@ -82,7 +85,8 @@ LOOKUP_MAX_ENTRIES = 8
 INDEX_BUDGET = 2400            # domain_knowledge 工具的目录
 QUERY_MAX = 2000
 KEYS_MAX = 8
-MEMO_TTL_SEC = 600             # 同背景卡: 新导入 / 新核过的条目最多 10 分钟后用上
+MEMO_TTL_SEC = 60              # 面板上改的当场 forget(同一个进程); 别的进程(CLI)改的最多 1 分钟后用上
+IMPORT_BY = "导入"              # CLI 导入、退役不填名字时记成这个(面板上改一律要填名字)
 
 COMMENT_NOTE = (
     "这几条是这个项目订的行业知识库里和这条帖子对得上的知识, 核过的。答疑、比较、给建议的评论可以拿这里的要点当素材写具体"
@@ -583,9 +587,27 @@ _PAGE = 500
 
 
 def table_missing(exc: Exception) -> bool:
-    """029 没跑(点名这两张表的缺表报错)。别的缺表 / 权限 / 连接错误照旧当故障。"""
+    """029 没跑(点名这三张表的缺表报错)。别的缺表 / 权限 / 连接错误照旧当故障。"""
     msg = str(exc).lower()
-    return (ENTRIES_TABLE in msg or PACKS_TABLE in msg) and ("pgrst205" in msg or "does not exist" in msg)
+    return (any(t in msg for t in (ENTRIES_TABLE, PACKS_TABLE, REVISIONS_TABLE))
+            and ("pgrst205" in msg or "does not exist" in msg))
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def record_revisions(sb, rows: list[dict], action: str, by: str) -> None:
+    """每改一次存一版进 ``knowledge_revisions``(只追加): ``rows`` 是刚写进条目表的那几行(要有 pack / entry_key / revision /
+    status / kind / title / body)。**不抛**: 存版本没成不挡这次改动(条目已经写好了), 只记一行警告(异常类型)。"""
+    hist = [{"pack": r["pack"], "entry_key": r["entry_key"], "revision": int(r["revision"]), "action": action,
+             "status": r["status"], "kind": r["kind"], "title": r["title"], "body": r.get("body") or {},
+             "by_name": (by or "")[:REVIEWER_MAX]} for r in rows]
+    try:
+        for i in range(0, len(hist), 100):
+            sb.table(REVISIONS_TABLE).insert(hist[i:i + 100]).execute()
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("knowledge revisions not recorded n=%d (%s)", len(hist), type(exc).__name__)
 
 
 def _row_to_entry(row: dict) -> dict:
@@ -639,12 +661,13 @@ def read_import_state(sb, pack: str) -> dict[str, dict]:
         off += len(rows)
 
 
-def import_pack(sb, pack: dict, entries: list[dict], *, dry_run: bool = False) -> dict:
+def import_pack(sb, pack: dict, entries: list[dict], *, dry_run: bool = False, by: str = IMPORT_BY) -> dict:
     """把一份校验过的包写进库: 包头 upsert; 每条按 (pack, key) 新建或更新(内容指纹没变就不写、不升 revision)。
     文件里没有、库里有的条目**不动**(要退用 ``retire_entry``)。回计数 ``{"new", "changed", "same", "absent",
-    "by_status": {...}}``。调用方先 ``validate_all`` 过了才调。"""
+    "by_status": {...}}``。调用方先 ``validate_all`` 过了才调。``by`` 记进 created_by(新建的) / updated_by 和版本表。"""
     state = read_import_state(sb, pack["pack"])
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    now = utc_now()
+    by = (by or IMPORT_BY)[:REVIEWER_MAX]
     tally = {"new": 0, "changed": 0, "same": 0, "absent": 0, "by_status": {s: 0 for s in STATUSES}}
     writes = []
     for e in entries:
@@ -658,7 +681,7 @@ def import_pack(sb, pack: dict, entries: list[dict], *, dry_run: bool = False) -
         # 一批里每一行的键要一样(PostgREST 的批量写按同一组列): 两个时刻都带上, 没换状态就照旧
         writes.append({"pack": pack["pack"], "entry_key": e["key"], "status": e["status"], "kind": e["kind"],
                        "title": e["title"], "body": _entry_to_body(e), "sha": sha,
-                       "revision": int(old.get("revision") or 0) + 1, "updated_at": now,
+                       "revision": int(old.get("revision") or 0) + 1, "updated_at": now, "updated_by": by,
                        "reviewed_at": (now if e["status"] == "reviewed" and old.get("status") != "reviewed"
                                        else old.get("reviewed_at")),
                        "retired_at": (now if e["status"] == "retired" and old.get("status") != "retired"
@@ -668,20 +691,38 @@ def import_pack(sb, pack: dict, entries: list[dict], *, dry_run: bool = False) -
     if dry_run:
         return tally
     sb.table(PACKS_TABLE).upsert({"pack": pack["pack"], "title": pack["title"], "facets": list(pack["facets"]),
-                                  "updated_at": now}, on_conflict="pack").execute()
-    for i in range(0, len(writes), 100):
-        sb.table(ENTRIES_TABLE).upsert(writes[i:i + 100], on_conflict="pack,entry_key").execute()
+                                  "updated_at": now, "updated_by": by}, on_conflict="pack").execute()
+    # 新建的另带 created_by, 改的不带(带了就把原来谁建的盖掉); 两种分开写, 一批里每一行的键一样
+    fresh = [dict(w, created_by=by) for w in writes if w["entry_key"] not in state]
+    changed = [w for w in writes if w["entry_key"] in state]
+    for batch in (fresh, changed):
+        for i in range(0, len(batch), 100):
+            sb.table(ENTRIES_TABLE).upsert(batch[i:i + 100], on_conflict="pack,entry_key").execute()
+    record_revisions(sb, writes, "import", by)
     forget(pack["pack"])
     return tally
 
 
-def retire_entry(sb, pack: str, key: str) -> bool:
-    """退掉一条(不删; 写手模型以后看不到)。回改没改到。"""
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    rows = (sb.table(ENTRIES_TABLE).update({"status": "retired", "retired_at": now, "updated_at": now})
-            .eq("pack", pack).eq("entry_key", key).neq("status", "retired").execute()).data or []
+def retire_entry(sb, pack: str, key: str, *, by: str = IMPORT_BY) -> bool:
+    """退掉一条(不删; 写手模型以后看不到), 升一版、记一版。回改没改到。面板上退役走 knowledge_ops.set_status(带版本号)。"""
+    now = utc_now()
+    rows = (sb.table(ENTRIES_TABLE).select("entry_key, status, kind, title, body, revision")
+            .eq("pack", pack).eq("entry_key", key).limit(1).execute()).data or []
+    if not rows or rows[0].get("status") == "retired":
+        return False
+    old = rows[0]
+    rev = int(old.get("revision") or 0)
+    entry = dict(_row_to_entry(old), status="retired")
+    by = (by or IMPORT_BY)[:REVIEWER_MAX]
+    done = (sb.table(ENTRIES_TABLE).update({"status": "retired", "retired_at": now, "updated_at": now, "updated_by": by,
+                                            "revision": rev + 1, "sha": entry_sha(entry)})
+            .eq("pack", pack).eq("entry_key", key).eq("revision", rev).execute()).data or []
     forget(pack)
-    return bool(rows)
+    if done:
+        record_revisions(sb, [{"pack": pack, "entry_key": key, "revision": rev + 1, "status": "retired",
+                               "kind": old.get("kind"), "title": old.get("title"), "body": old.get("body") or {}}],
+                         "status", by)
+    return bool(done)
 
 
 def counts(sb, pack: str | None = None) -> list[dict]:

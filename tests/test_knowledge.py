@@ -359,7 +359,11 @@ def test_import_is_idempotent_and_bumps_revision_only_on_change():
     assert all(r["revision"] == 1 for r in rows.values())
     assert rows["resume.first-line"]["reviewed_at"] and rows["gpa.threshold"]["reviewed_at"] is None
     assert c.rows[knowledge.PACKS_TABLE] == [{**PACK, "updated_at": c.rows[knowledge.PACKS_TABLE][0]["updated_at"],
-                                             "id": c.rows[knowledge.PACKS_TABLE][0]["id"]}]
+                                             "updated_by": "导入", "id": c.rows[knowledge.PACKS_TABLE][0]["id"]}]
+    assert all(r["created_by"] == r["updated_by"] == "导入" for r in rows.values())
+    hist = c.rows[knowledge.REVISIONS_TABLE]
+    assert sorted((h["entry_key"], h["revision"], h["action"]) for h in hist) == sorted(
+        (e["key"], 1, "import") for e in ENTRIES), "每写一条存一版"
     first_reviewed_at = rows["resume.first-line"]["reviewed_at"]
 
     c.calls.clear()
@@ -368,20 +372,27 @@ def test_import_is_idempotent_and_bumps_revision_only_on_change():
     assert not [x for x in c.calls if x["table"] == knowledge.ENTRIES_TABLE and x["op"] == "upsert"], "没变就不写"
 
     changed = [dict(ENTRIES[0], points=["改过的要点"])] + ENTRIES[1:3]
-    tally = knowledge.import_pack(c, PACK, changed)
+    tally = knowledge.import_pack(c, PACK, changed, by="示例导入人")
     assert tally["changed"] == 1 and tally["same"] == 2 and tally["absent"] == 1, "文件里没有的只数, 不动"
     rows = {r["entry_key"]: r for r in c.rows[knowledge.ENTRIES_TABLE]}
     assert rows["resume.first-line"]["revision"] == 2
     assert rows["resume.first-line"]["body"]["points"] == ["改过的要点"]
     assert rows["resume.first-line"]["reviewed_at"] == first_reviewed_at, "一直是已核, 核过的时刻不变"
     assert rows["offer.compare"]["status"] == "reviewed", "文件里没有的不动"
+    assert rows["resume.first-line"]["created_by"] == "导入" and rows["resume.first-line"]["updated_by"] == "示例导入人", \
+        "改的不盖掉谁建的"
+    assert len(c.rows[knowledge.REVISIONS_TABLE]) == 5
 
 
 def test_every_row_in_one_batch_has_the_same_columns():
     c = FakeClient()
-    knowledge.import_pack(c, PACK, ENTRIES)
-    batch = next(x["payload"] for x in c.calls if x["table"] == knowledge.ENTRIES_TABLE and x["op"] == "upsert")
-    assert len({tuple(sorted(r)) for r in batch}) == 1
+    knowledge.import_pack(c, PACK, ENTRIES[:2])
+    knowledge.import_pack(c, PACK, [dict(ENTRIES[0], points=["改过的要点"])] + ENTRIES[2:])
+    batches = [x["payload"] for x in c.calls if x["table"] == knowledge.ENTRIES_TABLE and x["op"] == "upsert"]
+    assert len(batches) == 3, "第二次: 新建的一批、改的一批"
+    for batch in batches:
+        assert len({tuple(sorted(r)) for r in batch}) == 1
+    assert all("created_by" not in r for r in batches[2]), "改的那一批不带 created_by"
 
 
 def test_retiring_through_import_sets_retired_at():
@@ -405,7 +416,10 @@ def test_read_entries_gives_only_reviewed_and_pages(monkeypatch):
 
 def test_retire_entry_hides_it_from_writers():
     c = _db()
-    assert knowledge.retire_entry(c, "demo_career", "resume.first-line") is True
+    assert knowledge.retire_entry(c, "demo_career", "resume.first-line", by="示例人") is True
+    row = next(r for r in c.rows[knowledge.ENTRIES_TABLE] if r["entry_key"] == "resume.first-line")
+    assert row["revision"] == 2 and row["updated_by"] == "示例人" and row["retired_at"]
+    assert c.rows[knowledge.REVISIONS_TABLE][-1]["action"] == "status"
     assert knowledge.retire_entry(c, "demo_career", "resume.first-line") is False, "退过的再退算没改到"
     assert knowledge.retire_entry(c, "demo_career", "nope") is False
     out = knowledge.lookup(c, _project(c), query="简历第一行")
@@ -777,8 +791,10 @@ def test_check_import_export_round_trip(cli_db, capsys, tmp_path_factory):
     assert "没变 4" in capsys.readouterr().out
     assert cli.main(["knowledge-list"]) == 0
     assert "已核 3、待核 1、退役 0" in capsys.readouterr().out
-    assert cli.main(["knowledge-retire", "--pack", "demo_career", "--key", "offer.compare"]) == 0
+    assert cli.main(["knowledge-retire", "--pack", "demo_career", "--key", "offer.compare", "--by", " 示例  运营 "]) == 0
     assert cli.main(["knowledge-retire", "--pack", "demo_career", "--key", "offer.compare"]) == 1
+    rows = {r["entry_key"]: r for r in cli_db.rows[knowledge.ENTRIES_TABLE]}
+    assert rows["offer.compare"]["updated_by"] == "示例 运营" and rows["resume.first-line"]["created_by"] == "导入"
 
 
 def test_subscribe_changes_only_its_key(cli_db, capsys, tmp_path_factory):

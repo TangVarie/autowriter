@@ -78,7 +78,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from logger_utils import SecretMaskingFormatter
 
-from . import (calllog, clientmark, core, dshindex, feishuexport, identity, knowledge, opsdoc,
+from . import (calllog, clientmark, core, dshindex, feishuexport, identity, knowledge, knowledge_ops, opsdoc,
                skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
@@ -494,13 +494,16 @@ def _is_view_request(request: Request) -> bool:
 # 运营面板接写作台(2026-12-11, docs/deskcore.md §3.55): 监控服务服务对服务打下面这几个路由, 带的是 ``DESKCORE_OPS_TOKEN``
 # 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放 _OPS_ROUTES 里写明的(动词, 路径),
 # 整个相等才算: ``GET`` / ``POST /ops/context``(交文件、看卡)、``GET /ops/codes``(写作台认得的代号, 面板给项目定「写作台
-# 代号」用)、``POST /ops/extract``(只抽字不存, 面板的 AI 读方向文件用)。不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、
+# 代号」用)、``POST /ops/extract``(只抽字不存, 面板的 AI 读方向文件用)、``GET`` / ``POST /ops/knowledge``(面板上看、改
+# 行业知识库, 12-18, deskcore/knowledge_ops.py)。不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、
 # 这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
 _OPS_PATH = "/ops/context"
 _OPS_CODES_PATH = "/ops/codes"
 _OPS_EXTRACT_PATH = "/ops/extract"
+_OPS_KNOWLEDGE_PATH = "/ops/knowledge"
 _OPS_ROUTES = frozenset({("GET", _OPS_PATH), ("POST", _OPS_PATH),
-                         ("GET", _OPS_CODES_PATH), ("POST", _OPS_EXTRACT_PATH)})
+                         ("GET", _OPS_CODES_PATH), ("POST", _OPS_EXTRACT_PATH),
+                         ("GET", _OPS_KNOWLEDGE_PATH), ("POST", _OPS_KNOWLEDGE_PATH)})
 
 
 def _is_ops_request(request: Request) -> bool:
@@ -1532,6 +1535,63 @@ async def ops_extract(request: Request):
     except Exception as exc:  # noqa: BLE001 — 异常原文不进日志、不回给对方(抽字本身不抛, 这里是兜底)
         logger.warning("ops extract: failed (%s)", _exc_label(exc))
         return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
+
+
+# 运营面板上改行业知识库  GET / POST /ops/knowledge  (2026-12-18, D-238 续, deskcore/knowledge_ops.py, docs/deskcore.md §3.60)
+# 团队在运营面板的「行业知识」页上看、新建、改、核过、退役条目, 给写作台代号订包; 改完写手下一次就用上(当场 forget)。
+# 鉴权、线程额度和上面四个一样(_ops_gate / _OPS_LIMITER); POST 请求体最多 64 KB。回包 400 / 409 / 503 都是
+# ``{error, message}``(400 校验不过时另带 ``problems``: 一句一句中文; 409 撞版本时另带现在的 ``revision``)。
+# 日志: knowledge_ops 自己记一行(动作、包代号、条目 key、版本号、状态), 条目内容和名字不进日志。
+_OPS_KNOWLEDGE_LIMIT = "包代号或条目编号不对"
+
+
+@app.get(_OPS_KNOWLEDGE_PATH)
+async def ops_knowledge_view(request: Request, pack: str = "", key: str = ""):
+    """全部知识包、各代号的订阅; 带 ``pack`` 另给这个包的全部条目, 再带 ``key`` 只给这一条和最近几版(knowledge_ops.view)。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    if (pack and not knowledge.PACK_RE.match(pack)) or (key and (not pack or not knowledge.KEY_RE.match(key))):
+        return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request", "message": _OPS_KNOWLEDGE_LIMIT}),
+                            "ops knowledge")
+    try:
+        result = await anyio.to_thread.run_sync(lambda: knowledge_ops.view(_view_client(), pack=pack, key=key),
+                                                limiter=_OPS_LIMITER)
+    except opsdoc.OpsError as exc:
+        return _ops_refused(exc, "ops knowledge")
+    except Exception as exc:  # noqa: BLE001 — 异常原文不进日志、不回给对方
+        logger.warning("ops knowledge: read failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": knowledge_ops.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
+
+
+@app.post(_OPS_KNOWLEDGE_PATH)
+async def ops_knowledge_act(request: Request):
+    """``{action: save | status | pack | subscribe, …}``(knowledge_ops.act)。回 ``{ok, message, …}``。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    try:
+        body = await _read_small_body(request, knowledge_ops.BODY_MAX_BYTES)
+    except _BodyTooLarge:
+        logger.info("ops knowledge: refused 413 body_too_large")
+        return JSONResponse({"error": "too_large", "message": "一次交的字太多了：一条最多几千字"}, status_code=413)
+
+    def _run() -> dict:
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            raise opsdoc.OpsError(400, {"error": "bad_request", "message": "请求体不是 JSON"}) from None
+        return knowledge_ops.act(_view_client(), payload)
+
+    try:
+        result = await anyio.to_thread.run_sync(_run, limiter=_OPS_LIMITER)
+    except opsdoc.OpsError as exc:
+        return _ops_refused(exc, "ops knowledge")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ops knowledge: write failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": knowledge_ops.UNAVAILABLE_MSG}, status_code=503)
     return JSONResponse(result)
 
 

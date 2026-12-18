@@ -13,12 +13,17 @@
 -- autowriter.knowledge_packs: 一个包一行(代号、名字、标签维度)。
 -- autowriter.knowledge_entries: 一条知识一行, (pack, entry_key) 唯一。
 --   · status: draft(待核) / reviewed(已核) / retired(退役)。**只有 reviewed 会给写手模型**; 起草的先是 draft,
---     专家核过改成 reviewed、填核对人再导入(cli knowledge-import)。不要的改成 retired, 不删。
+--     团队里懂行的人在面板上核过(填名字)才变 reviewed。不要的改成 retired, 不删。
 --   · kind: 九种, 各行业通用(概念 / 规则 / 数据 / 对比 / 方法 / 决策 / 误区 / 分寸 / 场景)。
 --   · body: 条目的其余字段(标签、别名、要点、注意、出处、能不能直接说、版本、核对人), 形状由写作台
 --     (deskcore/knowledge.py 的 validate_entry)把关, 这里只要求是 JSON 对象。
 --   · sha: 内容指纹, 导入时没变就不写; revision: 内容每变一次加 1。
--- 写作台只读(三个出口)和导入(CLI), 一次模型都不调。
+-- autowriter.knowledge_revisions: 每改一次存一版(谁、什么时候、改成了什么), 只追加。
+--   · 条目由团队在运营面板(/ops/knowledge, 12-18 owner: 「实时更新和编辑」「每一条不应该由总控决定」)上直接改、
+--     核过、退役; 面板只有一道共用口令、不分人, 所以每次改都要填名字(created_by / updated_by / 版本表的 by),
+--     改坏了能看出是谁、能照上一版改回去。
+--   · 写作台面板那一头的接口: GET / POST /ops/knowledge(docs/deskcore.md §3.60); 批量导入照旧走 CLI。
+-- 写作台读(三个出口)、面板改、CLI 导入, 一次模型都不调。
 --
 -- 存的是专业知识, 不是客户资料原文; 但条目里可能有客户专家给的方法论, 所以照样只授 service_role(四个权限, 守
 -- tests/sql_parity_check.py 的不变量), 开 RLS、不建 policy, 显式收回 anon / authenticated。
@@ -27,11 +32,13 @@
 -- CLI 的 knowledge-* 命令说表还没建、退出码 1。跑了之后不用重新部署。
 --
 -- 幂等: 表 / 索引 IF NOT EXISTS; GRANT / REVOKE / RLS 重复执行是 no-op。⚠️ 同样的两张表也进了 000_baseline.sql。
--- 跑完核(应当 8 行 true):
+-- 跑完核(应当 12 行 true):
 --   select t, p, has_table_privilege('service_role', 'autowriter.' || t, p)
---     from unnest(array['knowledge_packs','knowledge_entries']) t, unnest(array['SELECT','INSERT','UPDATE','DELETE']) p;
+--     from unnest(array['knowledge_packs','knowledge_entries','knowledge_revisions']) t,
+--          unnest(array['SELECT','INSERT','UPDATE','DELETE']) p;
 -- 回滚(表里有条目的话先 knowledge-export 存一份):
---   drop table if exists autowriter.knowledge_entries; drop table if exists autowriter.knowledge_packs;
+--   drop table if exists autowriter.knowledge_revisions; drop table if exists autowriter.knowledge_entries;
+--   drop table if exists autowriter.knowledge_packs;
 -- ══════════════════════════════════════════════════════════════════════
 
 BEGIN;
@@ -40,6 +47,8 @@ CREATE TABLE IF NOT EXISTS autowriter.knowledge_packs (
     pack        TEXT PRIMARY KEY CHECK (pack ~ '^[a-z][a-z0-9_]{0,31}$'),
     title       TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 20),
     facets      JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(facets) = 'array'),
+    created_by  TEXT NOT NULL DEFAULT '' CHECK (char_length(created_by) <= 20),
+    updated_by  TEXT NOT NULL DEFAULT '' CHECK (char_length(updated_by) <= 20),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -54,6 +63,8 @@ CREATE TABLE IF NOT EXISTS autowriter.knowledge_entries (
     body         JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(body) = 'object'),
     sha          TEXT NOT NULL DEFAULT '',
     revision     INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_by   TEXT NOT NULL DEFAULT '' CHECK (char_length(created_by) <= 20),
+    updated_by   TEXT NOT NULL DEFAULT '' CHECK (char_length(updated_by) <= 20),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     reviewed_at  TIMESTAMPTZ,
@@ -63,12 +74,31 @@ CREATE TABLE IF NOT EXISTS autowriter.knowledge_entries (
 -- 三个出口读一个包里核过的条目
 CREATE INDEX IF NOT EXISTS knowledge_entries_reviewed
     ON autowriter.knowledge_entries (pack, entry_key) WHERE status = 'reviewed';
+-- 每改一次一行(面板改、核过、退役、CLI 导入), 只追加; 条目随包删时一起删
+CREATE TABLE IF NOT EXISTS autowriter.knowledge_revisions (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    pack        TEXT NOT NULL REFERENCES autowriter.knowledge_packs(pack) ON DELETE CASCADE,
+    entry_key   TEXT NOT NULL CHECK (entry_key ~ '^[a-z0-9][a-z0-9._-]{0,63}$'),
+    revision    INTEGER NOT NULL CHECK (revision >= 1),
+    action      TEXT NOT NULL CHECK (action IN ('save', 'status', 'import')),
+    status      TEXT NOT NULL CHECK (status IN ('draft', 'reviewed', 'retired')),
+    kind        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    body        JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(body) = 'object'),
+    by_name     TEXT NOT NULL DEFAULT '' CHECK (char_length(by_name) <= 20),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS knowledge_revisions_entry
+    ON autowriter.knowledge_revisions (pack, entry_key, revision DESC);
 -- 建出来 ≠ 能访问(migrations/README): service_role 不绕表级 GRANT。
 GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.knowledge_packs TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.knowledge_entries TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.knowledge_revisions TO service_role;
 REVOKE ALL ON autowriter.knowledge_packs FROM anon, authenticated;
 REVOKE ALL ON autowriter.knowledge_entries FROM anon, authenticated;
+REVOKE ALL ON autowriter.knowledge_revisions FROM anon, authenticated;
 ALTER TABLE autowriter.knowledge_packs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE autowriter.knowledge_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE autowriter.knowledge_revisions ENABLE ROW LEVEL SECURITY;
 
 COMMIT;

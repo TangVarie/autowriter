@@ -231,8 +231,8 @@ def _check_project_context() -> int:
 
 
 def _check_knowledge() -> int:
-    """029: 包代号 / 条目 key / 状态 / 类型 / 标题长度的 CHECK 真的挡; 同一个包里 key 不重复; body 只能是对象;
-    包删了条目随包级联删。全在一个回滚掉的事务里做, 不留行。"""
+    """029: 包代号 / 条目 key / 状态 / 类型 / 标题长度 / 名字长度的 CHECK 真的挡; 同一个包里 key 不重复; body 只能是对象;
+    版本表的动作只有三种; 包删了条目和版本随包级联删。全在一个回滚掉的事务里做, 不留行。"""
     bad = 0
 
     def attempt(stmt: str) -> bool:
@@ -244,6 +244,7 @@ def _check_knowledge() -> int:
         return r.returncode == 0
 
     ins = "INSERT INTO autowriter.knowledge_entries (pack, entry_key, status, kind, title, body) VALUES "
+    rev = "INSERT INTO autowriter.knowledge_revisions (pack, entry_key, revision, action, status, kind, title, by_name) VALUES "
     cases = [
         ("合格的一条", ins + "('demo_pack', 'a.two', 'draft', '误区', '示例', '{}'::jsonb);", True),
         ("同一个包同一个 key", ins + "('demo_pack', 'a.one', 'draft', '误区', '示例', '{}'::jsonb);", False),
@@ -257,9 +258,20 @@ def _check_knowledge() -> int:
         ("包代号带大写", "INSERT INTO autowriter.knowledge_packs (pack, title) VALUES ('Demo', '示例');", False),
         ("包名超过 20 字", "INSERT INTO autowriter.knowledge_packs (pack, title) VALUES ('demo_two', repeat('字', 21));", False),
         ("标签维度是对象", "INSERT INTO autowriter.knowledge_packs (pack, title, facets) VALUES ('demo_two', '示例', '{}'::jsonb);", False),
+        ("改的人名字超过 20 字", "UPDATE autowriter.knowledge_entries SET updated_by = repeat('字', 21) WHERE entry_key = 'a.one';", False),
+        ("建包的人名字超过 20 字", "UPDATE autowriter.knowledge_packs SET created_by = repeat('字', 21) WHERE pack = 'demo_pack';", False),
+        ("合格的一版", rev + "('demo_pack', 'a.one', 1, 'save', 'reviewed', '方法', '示例', '示例人');", True),
+        ("版本的动作不在三种里", rev + "('demo_pack', 'a.one', 1, 'delete', 'reviewed', '方法', '示例', '示例人');", False),
+        ("版本号是 0", rev + "('demo_pack', 'a.one', 0, 'save', 'reviewed', '方法', '示例', '示例人');", False),
+        ("版本的名字超过 20 字", rev + "('demo_pack', 'a.one', 1, 'save', 'reviewed', '方法', '示例', repeat('字', 21));", False),
         ("包删了条目随包级联删",
          "DELETE FROM autowriter.knowledge_packs WHERE pack = 'demo_pack'; "
          "DO $$ BEGIN IF EXISTS (SELECT 1 FROM autowriter.knowledge_entries WHERE pack = 'demo_pack') "
+         "THEN RAISE EXCEPTION 'left behind'; END IF; END $$;", True),
+        ("包删了版本随包级联删",
+         rev + "('demo_pack', 'a.one', 1, 'save', 'reviewed', '方法', '示例', '示例人'); "
+         "DELETE FROM autowriter.knowledge_packs WHERE pack = 'demo_pack'; "
+         "DO $$ BEGIN IF EXISTS (SELECT 1 FROM autowriter.knowledge_revisions WHERE pack = 'demo_pack') "
          "THEN RAISE EXCEPTION 'left behind'; END IF; END $$;", True),
     ]
     for why, stmt, want in cases:
@@ -269,14 +281,14 @@ def _check_knowledge() -> int:
     if sql("SELECT count(*) FROM autowriter.knowledge_packs WHERE pack = 'demo_pack';") != "0":
         print("  [FAIL] 029 的检查留下了行(该全回滚)")
         bad += 1
-    for tbl in ("knowledge_packs", "knowledge_entries"):
+    for tbl in ("knowledge_packs", "knowledge_entries", "knowledge_revisions"):
         for role in ("anon", "authenticated"):
             if sql(f"SELECT has_table_privilege('{role}', 'autowriter.{tbl}', 'SELECT');") != "f":
                 print(f"  [FAIL] {role} 能读 autowriter.{tbl}")
                 bad += 1
     if not bad:
-        print(f"  ✓ 029 knowledge: {len(cases)} 种写法该挡的挡、该过的过(包内 key 唯一; 状态 / 类型 / 长度 / 形状都钉住; "
-              "随包级联删; anon / authenticated 读不到)")
+        print(f"  ✓ 029 knowledge: {len(cases)} 种写法该挡的挡、该过的过(包内 key 唯一; 状态 / 类型 / 长度 / 名字 / 形状 / "
+              "版本动作都钉住; 条目和版本随包级联删; anon / authenticated 读不到)")
     return bad
 
 
@@ -301,7 +313,7 @@ def main() -> int:
                 "rule_compiles",                                      # 015
                 "draft_snapshots",                                    # 018
                 "project_context",                                    # 024
-                "knowledge_packs", "knowledge_entries"):              # 029
+                "knowledge_packs", "knowledge_entries", "knowledge_revisions"):   # 029
         n = sql("SELECT count(*) FROM information_schema.tables "
                 f"WHERE table_schema='autowriter' AND table_name='{tbl}';")
         if n != "1":

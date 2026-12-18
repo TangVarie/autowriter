@@ -56,7 +56,7 @@
   python -m deskcore.cli context-retire --project <uuid> --version N
                                                     ← 退掉一版(简报回到上一版整理好的; 不删)
   python -m deskcore.cli knowledge-check --file 知识包.md      ← 行业知识库: 只检查文件写得对不对(不连库)
-  python -m deskcore.cli knowledge-import --file 知识包.md [--dry-run]
+  python -m deskcore.cli knowledge-import --file 知识包.md [--dry-run] [--by 名字]   ← 批量导入; 日常在运营面板「行业知识」页上改
                                                     ← 导入(全部合格才写; 文件不许在 git 工作树里; 只有「已核」的给写手)
   python -m deskcore.cli knowledge-export --pack <代号> > ~/知识包.md   ← 导出成模板文本, 改完再导入
   python -m deskcore.cli knowledge-list [--pack <代号>]                ← 各包按状态、类型的条数
@@ -1458,7 +1458,7 @@ def _knowledge_import(core, sb, args) -> int:
         _print_knowledge_problems(problems)
         return 1
     try:
-        r = knowledge.import_pack(sb, pack, entries, dry_run=args.dry_run)
+        r = knowledge.import_pack(sb, pack, entries, dry_run=args.dry_run, by=_knowledge_by(args.by))
     except Exception as exc:                            # noqa: BLE001
         if knowledge.table_missing(exc):
             print("表还没建: 先在 SQL Editor 跑 migrations/029_knowledge.sql")
@@ -1471,8 +1471,16 @@ def _knowledge_import(core, sb, args) -> int:
     if r["absent"]:
         print(f"   库里有、文件里没有的 {r['absent']} 条没动(要退用 knowledge-retire)。")
     if not args.dry_run:
-        print("写作台最多十分钟后用上新核过的条目(开关 DESKCORE_KNOWLEDGE=1、项目订了这个包才给写手模型)。")
+        print("写作台最多一分钟后用上新核过的条目(开关 DESKCORE_KNOWLEDGE=1、项目订了这个包才给写手模型)。"
+              "待核的在运营面板「行业知识」页上有人核过才给。")
     return 0
+
+
+def _knowledge_by(raw) -> str:
+    """--by 的名字(记进 updated_by 和版本表): 空白并成一个、最多 20 字; 没给就是「导入」。"""
+    from . import knowledge
+    name = " ".join(str(raw or "").split())[:knowledge.REVIEWER_MAX]
+    return name or knowledge.IMPORT_BY
 
 
 def _knowledge_export(core, sb, args) -> int:
@@ -1557,14 +1565,14 @@ def _knowledge_subscribe(core, sb, args) -> int:
     store.set_project_default_params(sb, args.project,
                                      _json.dumps(knowledge.with_packs(params, packs), ensure_ascii=False))
     print(f"{project.get('name') or args.project[:8]}: 现在订的知识包 {'、'.join(packs) or '无'}"
-          "(写手那边最多十分钟后生效)。")
+          "(写手那边下一次写就生效)。")
     return 0
 
 
 def _knowledge_retire(core, sb, args) -> int:
     from . import knowledge
     try:
-        ok = knowledge.retire_entry(sb, args.pack, args.key)
+        ok = knowledge.retire_entry(sb, args.pack, args.key, by=_knowledge_by(args.by))
     except Exception as exc:                            # noqa: BLE001
         if knowledge.table_missing(exc):
             print("表还没建: 先在 SQL Editor 跑 migrations/029_knowledge.sql")
@@ -1573,7 +1581,7 @@ def _knowledge_retire(core, sb, args) -> int:
     if not ok:
         print(f"没退: {args.pack} 里没有 {args.key}, 或者已经退掉了。")
         return 1
-    print(f"{args.pack} / {args.key} 退掉了(不删), 写手模型最多十分钟后看不到它。")
+    print(f"{args.pack} / {args.key} 退掉了(不删), 写手模型最多一分钟后看不到它。")
     return 0
 
 
@@ -1854,6 +1862,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("knowledge-import", help="导入一份知识包文件(全部合格才写; 只有「已核」的给写手模型)")
     p.add_argument("--file", required=True, help="知识包文件, 放在任何 git 工作树外面")
     p.add_argument("--dry-run", action="store_true", help="只数会新增、改动几条, 不写库")
+    p.add_argument("--by", default="", help="记成谁导入的(最多 20 字; 不给就是「导入」)")
     p = sub.add_parser("knowledge-export", help="把一个包(全部状态)导出成模板文本, 打到屏幕上")
     p.add_argument("--pack", required=True)
     p = sub.add_parser("knowledge-list", help="各知识包的条数(按状态、类型; 没有条目的字)")
@@ -1865,6 +1874,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("knowledge-retire", help="退掉一条知识(不删)")
     p.add_argument("--pack", required=True)
     p.add_argument("--key", required=True)
+    p.add_argument("--by", default="", help="记成谁退的(最多 20 字; 不给就是「导入」)")
 
     args = ap.parse_args(argv)
     # 命令行起的都没有 HTTP 调用方: 这期间建的 batch(ingest、每晚 tv-sync 的补录)记成 server_job(clientmark, docs/deskcore.md
