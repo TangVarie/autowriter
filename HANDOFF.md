@@ -16,9 +16,9 @@
 - **新模块** `deskcore/knowledge.py`：条目校验（九种类型、包自己声明的标签维度、别名、要点、注意、出处、说法、版本、状态、核对人；只有「已核」的给写手模型）、Markdown 模板读写（读回来一字不差）、不调模型的别名匹配、按出口量预算的渲染、导入 / 导出 / 退役（都留名、每写一条存一版）。
 - **面板改** `deskcore/knowledge_ops.py` + 两个服务对服务路由 `GET` / `POST /ops/knowledge`（同 `/ops/context` 那把 `DESKCORE_OPS_TOKEN`）：看包、看条目（三种状态，谁建 / 谁改 / 谁核、有毛病的中文）、看一条的最近 10 版；新建 / 改一条、核过 / 退役 / 改回待核、建包 / 改包、按写作台代号订 / 退包。**每次改要填名字**（面板一道共用口令、不分人）；核对人就是点「核过」的人，没有总控那一道；带版本号，两个人同时改不互相盖掉（409 说是谁改的）；写完当场清备忘，写手下一次就读新的。面板那一头的页在 linkcheck（运营面板「行业知识」页，另一个 PR）。
 - **三个出口**：`comments_for` 回包多 `domain_knowledge`（帖子对得上核过的条目才有，≤ 1800 字 / 4 条）；`open_project` 回包多 `knowledge`（一句：写到专业知识前先查）；新工具 `domain_knowledge(project_id, query, keys)`。开关 `DESKCORE_KNOWLEDGE` **默认关**：关着、或项目没订包时一个字不变、不读库。**协议 `00ff79b30fcc` 不变**（新工具算协议外，说明部署即生效，写手不用重导 skill）；Jev、判分、馆员 brief、W-62 都没动（知识块单双号都给，算项目配置）。
-- **新迁移** `029_knowledge.sql`（三张表：包、条目、版本；条目和包带 `created_by` / `updated_by`；只授 `service_role`，开 RLS，幂等；基线带同一段）。本地 PostgreSQL 16 `sql_parity_check` 全过（20 种写法、重放两遍、只跑基线的库）。**生产库没跑，等负责人点头。**
+- **新迁移** `029_knowledge.sql`（三张表：包、条目、版本；条目和包带 `created_by` / `updated_by`；只授 `service_role`，开 RLS，幂等；基线带同一段）。本地 PostgreSQL 16 `sql_parity_check` 全过（20 种写法、重放两遍、只跑基线的库）。**生产库 12-18 已跑**（`aw_029_knowledge`，读数在 `docs/deskcore-runbook.md` §1.25）。
 - **CLI**（批量用）：`knowledge-check / import [--dry-run] [--by] / export / list / subscribe [--off] / retire [--by]`；条目文件不许在 git 工作树里（同背景卡资料）。
-- **负责人要做的只有两件**（也记在 TV `OPEN-ITEMS`）：① 跑 `029`；② 团队在面板上把试点包核过、订好以后，设 `DESKCORE_KNOWLEDGE=1` 部署一次。试点包（国际课程，47 条，全是待核）的草稿在仓外，`029` 跑了以后导进去，团队在面板上核。
+- **负责人要做的只剩一件**（也记在 TV `OPEN-ITEMS`）：团队在面板上把试点包核过、订好以后，设 `DESKCORE_KNOWLEDGE=1` 部署一次（跑 `029` 12-18 已办完）。试点包（国际课程，47 条）12-18 已导成「待核」（记「工程导入」），草稿文件在仓外，团队在面板上核。
 - **测试**：`tests/test_knowledge.py`（91 项）、`tests/test_knowledge_ops.py`（面板改的规矩和两个路由）；`tests/sql_parity_check.py` 的 `_check_knowledge`；`tests/golden/mcp_surface_v1.json` 多一个工具、两个说明换了。
 
 ## 12-17 扶摇ROC 1.0 审查修复（D-235）
