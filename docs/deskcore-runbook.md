@@ -321,7 +321,7 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
-### 1.25 `029_knowledge` —— 行业知识库三张表（2026-12-18，D-238，`docs/deskcore.md` §3.60，**生产库未执行，等负责人确认**）
+### 1.25 `029_knowledge` —— 行业知识库三张表（2026-12-18，D-238，`docs/deskcore.md` §3.60，**合并（aw#227）后生产库 12-18 已执行，当天只读核过**：工程跑的，负责人 12-18「合并后跑 029」）
 
 建 `autowriter.knowledge_packs`（包）、`autowriter.knowledge_entries`（条目，`(pack, entry_key)` 唯一，随包级联删）和 `autowriter.knowledge_revisions`（每改一次一版，谁改的；只追加，随包级联删），只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一段。
 
@@ -330,6 +330,10 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 - **只读核**：`python -m deskcore.cli doctor` 里「表 knowledge_packs」「表 knowledge_entries」「表 knowledge_revisions」都是 `applied`；SQL Editor 跑 `029` 文件头那句核权限（12 行都是 true），再跑 `select has_table_privilege('anon','autowriter.knowledge_entries','SELECT');` 应是 `f`。
 - **之后（团队做，不用负责人一条条定）**：运营面板合并部署后，团队在「行业知识」页上建包、写条目（或把起草好的一批 `knowledge-import --by 名字` 导进来，都是待核）、有人看过点「核过」、给试点代号订包；负责人设 `DESKCORE_KNOWLEDGE=1` 部署一次，`/health` 的 `config.knowledge.on` 为 true。
 - **回滚**：`DROP TABLE IF EXISTS autowriter.knowledge_revisions; DROP TABLE IF EXISTS autowriter.knowledge_entries; DROP TABLE IF EXISTS autowriter.knowledge_packs;`（先把开关设回 0；条目和版本会一起删掉，删前先 `knowledge-export` 留一份在仓外）。
+
+**生产上跑的那一次（2026-12-18）。** 合并（aw#227，`c6677ca`，07:20 UTC；Railway 07:22 部署成功）后，工程用 MCP `apply_migration` 在生产库跑了合进默认分支的那份文件，迁移名记为 `aw_029_knowledge`（跑的文件和默认分支上的 md5 一样，`7e9a22bb…`），整份一次跑完，用 `postgres`。当天只读核过：三张表都在，属主 `postgres`，都开了 RLS、没有 policy；`service_role` 的 SELECT / INSERT / UPDATE / DELETE 三张表 12 项都是 true，`anon`、`authenticated` 24 项全是 false；索引 6 个（三个主键、`knowledge_entries_pack_entry_key_key`、`knowledge_entries_reviewed`、`knowledge_revisions_entry`）。PostgREST 的 `pgrst_ddl_watch` 事件触发器开着，建表后它自己刷新，不用手动重载。
+
+**试点包导入（同一天）。** 包 `intl_curriculum`（国际课程，标签维度「体系」「科目」），47 条全是「待核」、第 1 版，建人和改人都记「工程导入」，`knowledge_revisions` 每条一版（动作 `import`）。行由 `deskcore.knowledge` 的 `parse_markdown` + `import_pack(by="工程导入")` 算出来（和 `knowledge-import --by 工程导入` 同一段代码，只是把写库换成生成 SQL），经 `execute_sql` 分 6 个事务写入：先包，再 4 批条目，最后整包的版本；每个事务开头先查有没有导过，导过就整段报错、什么都不写。导完逐条比 `md5(status|kind|title|sha|revision|created_by|updated_by|body)`，和本地 PostgreSQL 16 上同一份导入 47 条全一致，整包校验和也一致。条目文件在仓外，不进仓。开关 `DESKCORE_KNOWLEDGE` 没动（关着），写手的输出不变；团队在运营面板「行业知识」页核。
 
 ### 1.24 `028_batch_commit_helpers` —— 存稿小批写入辅助 RPC（2026-12-14，Card I，**生产库 12-15 已执行（TV DECISIONS D-224 第 1 条）**）
 
