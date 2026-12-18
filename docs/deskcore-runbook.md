@@ -321,6 +321,16 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.25 `029_knowledge` —— 行业知识库两张表（2026-12-18，D-238，`docs/deskcore.md` §3.60，**生产库未执行，等负责人确认**）
+
+建 `autowriter.knowledge_packs`（包）和 `autowriter.knowledge_entries`（条目，`(pack, entry_key)` 唯一，随包级联删），只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一段。
+
+- **安全降级**：代码先于 029 部署完全安全。开关 `DESKCORE_KNOWLEDGE` 默认关；就算开着而表不在，`comments_for` / `open_project` 只是不带知识，`domain_knowledge` 工具回 `status=unavailable`，`knowledge-*` 命令说「先跑 029」、退出码 1。
+- **执行**：负责人确认后在 SQL Editor（或 MCP `apply_migration`）整份跑合进默认分支的那一版 `migrations/029_knowledge.sql`，跑一次。
+- **只读核**：`python -m deskcore.cli doctor` 里「表 knowledge_packs」「表 knowledge_entries」都是 `applied`；SQL Editor 跑 `select has_table_privilege('service_role','autowriter.knowledge_entries','INSERT'), has_table_privilege('anon','autowriter.knowledge_entries','SELECT');` 应是 `t, f`。
+- **之后**：导入核过的条目（`knowledge-check` → `knowledge-import --dry-run` → `knowledge-import`）→ `knowledge-subscribe` 给试点项目 → 设 `DESKCORE_KNOWLEDGE=1` 部署一次；`/health` 的 `config.knowledge.on` 为 true。
+- **回滚**：`DROP TABLE IF EXISTS autowriter.knowledge_entries; DROP TABLE IF EXISTS autowriter.knowledge_packs;`（先把开关设回 0；条目会一起删掉，删前先 `knowledge-export` 留一份在仓外）。
+
 ### 1.24 `028_batch_commit_helpers` —— 存稿小批写入辅助 RPC（2026-12-14，Card I，**生产库 12-15 已执行（TV DECISIONS D-224 第 1 条）**）
 
 建 `deskcore_consume_angles(UUID, UUID, JSONB)` 与 `deskcore_supersede_snapshots(UUID, JSONB)` 两个函数（`SECURITY INVOKER`，只授 `service_role`，不改表结构与锁内查重函数），配合应用层批量插入 `items`（直接携带 `best_version_id`）与 `versions`，将 10 篇新稿三段 DB 往返从 `61` 趟降至 `5` 趟。

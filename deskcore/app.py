@@ -78,7 +78,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from logger_utils import SecretMaskingFormatter
 
-from . import (calllog, clientmark, core, dshindex, feishuexport, identity, opsdoc,
+from . import (calllog, clientmark, core, dshindex, feishuexport, identity, knowledge, opsdoc,
                skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
@@ -979,6 +979,8 @@ async def _collect_health() -> dict:
             "pipeline": pipeline,
             # 项目背景卡(§3.47): 各状态几版、几个项目有整理好的卡。只有数; 不进顶层 ok
             "project_context": context_counts,
+            # 行业知识库(§3.60, D-238): 三个出口的开关(DESKCORE_KNOWLEDGE, 默认关)。只回一个布尔, 不读库
+            "knowledge": {"on": knowledge.knowledge_on()},
             "anonymous_allowed": identity.anonymous_allowed(),
             # 这两条口径配错时的表现都是【客户端侧的传输层错误】, 服务端不留
             # 任何痕迹: origin 不在名单 → 浏览器报 fetch failed; host 不在名单

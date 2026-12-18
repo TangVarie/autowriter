@@ -1767,6 +1767,43 @@ REVOKE DELETE ON autowriter.project_context FROM service_role;
 REVOKE ALL ON autowriter.project_context FROM anon, authenticated;
 ALTER TABLE autowriter.project_context ENABLE ROW LEVEL SECURITY;
 
+-- 行业知识库 (migrations/029_knowledge.sql, 2026-12-18, D-238): 按行业 / 领域攒的、核过的专业知识, 所有项目、所有出口共用;
+-- 只有 status = reviewed 的给写手模型。照样授 service_role 四个权限, 开 RLS、不建 policy
+CREATE TABLE IF NOT EXISTS autowriter.knowledge_packs (
+    pack        TEXT PRIMARY KEY CHECK (pack ~ '^[a-z][a-z0-9_]{0,31}$'),
+    title       TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 20),
+    facets      JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(facets) = 'array'),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS autowriter.knowledge_entries (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    pack         TEXT NOT NULL REFERENCES autowriter.knowledge_packs(pack) ON DELETE CASCADE,
+    entry_key    TEXT NOT NULL CHECK (entry_key ~ '^[a-z0-9][a-z0-9._-]{0,63}$'),
+    status       TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reviewed', 'retired')),
+    kind         TEXT NOT NULL CHECK (kind IN ('概念', '规则', '数据', '对比', '方法', '决策', '误区', '分寸', '场景')),
+    title        TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 40),
+    body         JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(body) = 'object'),
+    sha          TEXT NOT NULL DEFAULT '',
+    revision     INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at  TIMESTAMPTZ,
+    retired_at   TIMESTAMPTZ,
+    UNIQUE (pack, entry_key)
+);
+-- 三个出口读一个包里核过的条目
+CREATE INDEX IF NOT EXISTS knowledge_entries_reviewed
+    ON autowriter.knowledge_entries (pack, entry_key) WHERE status = 'reviewed';
+-- 建出来 ≠ 能访问(migrations/README): service_role 不绕表级 GRANT。
+GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.knowledge_packs TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON autowriter.knowledge_entries TO service_role;
+REVOKE ALL ON autowriter.knowledge_packs FROM anon, authenticated;
+REVOKE ALL ON autowriter.knowledge_entries FROM anon, authenticated;
+ALTER TABLE autowriter.knowledge_packs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE autowriter.knowledge_entries ENABLE ROW LEVEL SECURITY;
+
 -- ══════════════════════════════════════════════════════════════════════
 -- 发牌台账接上结果: autowriter.v_angle_outcomes (migrations/011_angle_outcomes_view.sql)
 -- 为什么、权限为什么非得「属主建 + 显式 GRANT」见 011 的文件头。下面的 DO 块与 011

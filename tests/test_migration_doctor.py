@@ -58,6 +58,8 @@ _TABLES = {
     "draft_snapshots": [],
     # 024 的项目背景卡
     "project_context": [],
+    "knowledge_packs": [],          # 029
+    "knowledge_entries": [],
     # 027 探 memories 的 layer 列(多写手团队层 / 个人层)
     "memories": [],
     "items": [{"id": PID, "updated_at": "2026-08-26T00:00:00Z",

@@ -64,7 +64,7 @@ def test_empty_protocol_raises_instead_of_returning_success(tmp_path, monkeypatc
 #   export_to_feishu(2026-12-02): 稿子存完档那一刻模型手里的 score_drafts 的说明点它的名(用户明说要导出才调)。
 #   project_context(2026-12-01, §3.47): 新项目建好时 create_project 回包里的 context_next(和 create_project 自己的说明)、简报里
 #     stable 那一条(open_project 的说明: 用户问写作台知道什么时调它)、用户贴来一整份 brief 时模型先想到的 record_rule 的说明。
-OUTSIDE_PROTOCOL = {"set_comment_mix", "set_delivery_tags", "export_to_feishu", "project_context"}
+OUTSIDE_PROTOCOL = {"set_comment_mix", "set_delivery_tags", "export_to_feishu", "project_context", "domain_knowledge"}
 
 
 def test_protocol_mentions_every_tool():
@@ -80,13 +80,16 @@ def test_tools_outside_the_protocol_have_a_landing_point():
     模型看得到的话里点了它的名 —— 改配比: 每次写评论都会拿到的那几句(comments_for 的 comment_set 第一句和 next_step、
     score_comments 的 set_next_step); 改话题: 用户说「以后…」时协议叫它调的 record_rule, 和列规则的 my_rules;
     导出到飞书: 稿子存完档那一刻模型手里的 score_drafts 的说明。"""
-    from deskcore import core
+    from deskcore import core, knowledge
     handed_out = {"set_comment_mix": (core.COMMENT_SET_HEAD, core.COMMENT_SET_NEXT_STEP, core.USER_MIX_NOTE,
                                       T.comments_for.__doc__, T.score_comments.__doc__),
                   "set_delivery_tags": (T.record_rule.__doc__, T.my_rules.__doc__),
                   "export_to_feishu": (T.score_drafts.__doc__,),
                   "project_context": (T.CONTEXT_NEXT, T.create_project.__doc__, T.open_project.__doc__,
-                                      T.record_rule.__doc__)}
+                                      T.record_rule.__doc__),
+                  # 行业知识库(§3.60): 订了包的项目 open_project 回包里的 knowledge.note、comments_for 的 domain_knowledge.note
+                  "domain_knowledge": (T.open_project.__doc__, T.comments_for.__doc__, knowledge.BRIEF_NOTE,
+                                       knowledge.COMMENT_NOTE)}
     assert set(handed_out) == OUTSIDE_PROTOCOL
     for name, texts in handed_out.items():
         doc = T.TOOLS[name][0].__doc__

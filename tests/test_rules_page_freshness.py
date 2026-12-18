@@ -411,11 +411,10 @@ _MCP_SCHEMAS_SHA256 = "b7de830aa020421a5f93e910e74361700d371885e6c7bf38f3fc732ba
 _PROTOCOL_VERSION = "00ff79b30fcc"
 
 
-def _without_project_card(doc: str) -> str:
-    """去掉 comments_for「返回」里的 project_card 那一条(连同它缩进更深的续行)。2026-12-12 docs/deskcore.md §3.55 有意加的,
-    是这一步之后说明串里唯一改动的地方; 去掉它再比 b3f3f78 那一版, 别处一个字没动照样钉得住。"""
+def _without_bullet(doc: str, marker: str) -> str:
+    """去掉说明串「返回」里以 ``· <marker> ——`` 开头的那一条(连同它缩进更深的续行)。"""
     lines = doc.split("\n")
-    i = next(k for k, x in enumerate(lines) if "· project_card ——" in x)
+    i = next(k for k, x in enumerate(lines) if f"· {marker} ——" in x)
     indent = len(lines[i]) - len(lines[i].lstrip())
     j = i + 1
     while j < len(lines) and len(lines[j]) - len(lines[j].lstrip()) > indent:
@@ -423,12 +422,22 @@ def _without_project_card(doc: str) -> str:
     return "\n".join(lines[:i] + lines[j:])
 
 
+# 之后有意改的说明(每一处都在 docs/deskcore.md 写明), 去掉再比 b3f3f78 那一版, 别处一个字没动照样钉得住:
+#   · 2026-12-12 §3.55: comments_for 的 project_card;
+#   · 2026-12-18 §3.60(D-238): comments_for 的 domain_knowledge、open_project 的 knowledge, 新工具 domain_knowledge 整个不比。
+_LATER_BULLETS = {"comments_for": ("project_card", "domain_knowledge"), "open_project": ("knowledge",)}
+_LATER_TOOLS = ("domain_knowledge",)
+
+
 def test_tool_descriptions_and_protocol_version_did_not_change():
     def doc(name, fn):
         text = inspect.cleandoc(fn.__doc__ or "")
-        return _without_project_card(text) if name == "comments_for" else text
+        for marker in _LATER_BULLETS.get(name, ()):
+            text = _without_bullet(text, marker)
+        return text
 
-    docs = "\n\x00\n".join(f"{name}\n{doc(name, fn)}" for name, (fn, _who) in sorted(tools.TOOLS.items()))
+    docs = "\n\x00\n".join(f"{name}\n{doc(name, fn)}" for name, (fn, _who) in sorted(tools.TOOLS.items())
+                           if name not in _LATER_TOOLS)
     assert hashlib.sha256(docs.encode("utf-8")).hexdigest() == _TOOL_DOCS_SHA256
     assert tools.protocol_text()[1] == _PROTOCOL_VERSION
 
@@ -440,7 +449,8 @@ def test_the_mcp_input_schemas_did_not_change():
     import deskcore.app as A
     assert A._mcp is not None
     listed = anyio.run(A._mcp.list_tools)
-    blob = json.dumps({t.name: t.inputSchema for t in listed}, sort_keys=True, ensure_ascii=False)
+    blob = json.dumps({t.name: t.inputSchema for t in listed if t.name not in _LATER_TOOLS}, sort_keys=True,
+                      ensure_ascii=False)
     assert hashlib.sha256(blob.encode("utf-8")).hexdigest() == _MCP_SCHEMAS_SHA256
     assert all(t.description == tools.TOOLS[t.name][0].__doc__.strip() for t in listed)
 
