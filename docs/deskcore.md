@@ -3520,6 +3520,52 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **W5 内联的修订（D-235，ROC1.0 审查）**：HANDOFF 12-15 那一节写的资格条件（剩余预算 ≥ 4 秒、项目有已编译规则）之外，再加一条：这次要查的篇数 ≤ `min(CHECK_RULES_MAX_VERSIONS, CHECK_RULES_WORKERS)`，也就是 ≤ 4 篇、一波判得完才内联；超过 4 篇不起内联（资格探测和 `check_rules` 都不调），`next_step` 照旧让模型单独调 `check_rules`。理由：Jev 单篇约 4.5 秒、`check_rules` 4 路并发，5 篇起至少两波（约 9 秒），必然越过 6.5 秒软截止；到点 `cancel_futures` 只取消排队的，在途的 Jev 照样判完计费，内联结果却整份丢弃，模型随后单独调 `check_rules` 再整批付一次。所以常见的一批 10 篇不再内联，W5 只对 ≤ 4 篇的小批起作用；付费调用只减不增，工具签名、说明和 skill 文本都没变（`core.commit_drafts`，`tests/test_w5_w6.py`）。
 
+### 3.60 行业知识库（D-238，2026-12-18）
+
+**为什么。** 团队 12-18 反馈：写作台「只知道名词」，对具体内容、尤其是方法论几乎一窍不通，评论「浮于表面只有情绪」，要人工大量改。原因有两层：写手模型手上只有规则和项目背景卡（≤ 12 条事实、进简报 ≤ 1200 字），行业本身的专业知识没地方放；评论位的说明写着「具体经历、效果和数字依提供素材, 没有素材时写一般讨论」，没有素材只能写感受。负责人定：**做通用的解法**，不是给某一个行业、某一个环节打补丁——教育是众多项目之一，评论是众多输出环节之一。
+
+**是什么。** 一个行业 / 领域一个**知识包**（`autowriter.knowledge_packs`），包里一条一个知识点（`autowriter.knowledge_entries`），每改一次存一版（`autowriter.knowledge_revisions`，只追加；三张表都在 `migrations/029`）。项目在 `default_params.knowledge_packs` 里订一个或几个包（最多 5 个），订了同一个包的项目共用。条目字段和行业无关：类型（九种：概念、规则、数据、对比、方法、决策、误区、分寸、场景）、标签（包自己声明的维度，最多 4 个）、别名（匹配靠它）、要点（≤ 6 条 × 160 字）、注意、出处、说法（`直接说` 要有出处 / `小心说` 写手只说成「一般」「多数」）、版本、状态（待核 / 已核 / 退役）、核对人。**只有「已核」的条目给写手模型**（fail closed）。写法和完整的合成例子：`docs/knowledge-pack-template.md`。
+
+**谁来改、谁来核（12-18 负责人：「应该是实时更新和编辑的」「无缝衔接进目前的工作台」「每一条不应该由我这边的总控来决定」）。** 团队在**运营面板**（linkcheck）的「行业知识」页上直接新建、改、核过、退役，给写作台代号订包，改完写手下一次就用上。面板只有一道共用口令、不分人，所以**每次改都要填名字**：记进 `created_by` / `updated_by` 和版本表；「核过」= 团队里一个人填了名字说「我看过、对的」，核对人就是他，**没有总控那一道**。存的时候勾「存完就给写手用」= 存成已核、核对人是自己；不勾 = 待核。AI 起草的、批量导入的都是待核，等人在面板上点「核过」。核过之前内容要先合格（和导入同一套校验）；改坏了能在「改动记录」里看到上一版和是谁改的。
+
+面板那一头打的是两个服务对服务的路由（`deskcore/knowledge_ops.py`，鉴权、线程额度同 §3.55 的 `/ops/context`：`DESKCORE_OPS_TOKEN` 没设 404、不对 401）：
+
+| 路由 | 做什么 |
+|---|---|
+| `GET /ops/knowledge` | 全部包（各状态几条）、每个写作台代号订了哪几个包（对上的没归档项目里几个订了）；`?pack=` 另给这个包的全部条目（三种状态，带版本号、谁建 / 谁改 / 谁核、有毛病的一句一句中文——有毛病的写手看不到）；`?pack=&key=` 只给这一条和最近 10 版 |
+| `POST /ops/knowledge` | `{action: save \| status \| pack \| subscribe, …}`：新建 / 改一条（带打开时的 `base_revision`、名字、`publish`）；核过 / 退役 / 改回待核；新建（代号写作台起）/ 改包（删掉的标签维度还有条目在用不收）；一个代号订 / 退一个包（对上的每个没归档的项目都改 `default_params.knowledge_packs`，不看近 30 天写没写，别的键原样） |
+
+两个人同时改不互相盖掉：打开时的版本号不是现在这一版就 409，说是谁刚改过、现在第几版；写的时候再按版本号做条件更新，前后脚到的也只有一个成；内容和状态都没变不写、不升版本。校验不过 400，回包带 `problems`（「要点第 3 条太长（181 字，最多 160 字）」这种），一个字都不写。请求体 ≤ 64 KB；缺表 503 `not_ready`；读写挂了 503 `unavailable`（异常原文不回、不进日志）。日志只有动作、包代号、条目 key、版本号、状态、个数，名字、条目内容、项目名、项目号都不进日志。
+
+**三个出口**（`deskcore/knowledge.py` 只给数据，接在 core / tools 里；都不调模型，按别名和标签找字：NFKC、小写，纯 ASCII 的别名要整词，中文按字找、中间多个空格也算；只对上标签的不算）：
+
+| 出口 | 什么时候有 | 给什么 | 量 |
+|---|---|---|---|
+| `comments_for` 回包的 `domain_knowledge` | 开关开、项目订了包、帖子标题 + 正文对得上核过的条目 | `{packs, entries, note}`，每条 `{key, title, kind, tags, points, caution?, careful?, as_of}` | 整块 ≤ 1800 字（indent=2 量）、≤ 4 条 |
+| `open_project` 回包的 `knowledge` | 开关开、项目订了包、包里有核过的条目 | `{packs: ["包名(N条)"], note}`：写到专业知识之前先查 | 一句 |
+| 新工具 `domain_knowledge(project_id, query, keys)` | 写手模型按需调 | `status`：ok / index / no_match / not_subscribed / off / unavailable；`entries` ≤ 8 条、≤ 5200 字；`index` 目录 ≤ 2400 字 | — |
+
+几个包同时对上时轮流取（一个包不会把别的挤没）；同分按类型排（分寸、误区在前）再按 key，结果是确定的。放不下时先少放后面的要点、再去掉 `caution`。出处和核对人不给写手模型。
+
+**不碰的。** 开关关着时三个出口一个字都不变、**不读库**（`open_project` 连项目行都不多读）；开着而项目没订包时也一个字不变、不读知识库。读挂了只少这一块（日志只有异常类型），评论、简报照常。`comments_for` 的 `domain_knowledge` 加在 `project_card` 之后、读者数那一句之前，`next_step` 一个字不碰；单号双号都给（算项目的配置，同背景卡的先例，不是 W-62 要比的那一臂）。Jev、判分、馆员 brief 都没动。**协议冻结不动**（`00ff79b30fcc`）：新工具算协议外（`tests/test_protocol_tool.py` 的 `OUTSIDE_PROTOCOL`），落点在 `open_project` 的 `knowledge`、`comments_for` 的 `domain_knowledge` 和两句 note；工具说明部署即生效，写手不用重导 skill。MCP 工具面快照多一个工具、两个说明换了（`tests/golden/mcp_surface_v1.json`）。
+
+**备忘。** 每个包核过的条目和索引记 60 秒（`MEMO_TTL_SEC`）；面板上改的每一下都在写作台进程里**当场**清掉（写作台是一个进程，写手下一次评论 / 查询就读新的）；订阅改的是项目行，评论和查询每次现读项目行，也是下一次就生效。CLI 在另一个进程里改的最多 60 秒后用上。读回来的条目再校验一遍，库里被改坏的（比如夹带元指令）不给。
+
+**运维命令**（批量用；日常在面板上改。`deskcore/cli.py`，条目文件同背景卡资料的纪律：**不许在任何 git 工作树里**）：
+
+- `knowledge-check --file 知识包.md`：只检查格式（不连库）；问题清单只有「key.字段:问题」和「第几行:问题」，不抄条目原文。
+- `knowledge-import --file 知识包.md [--dry-run] [--by 名字]`：全部合格才写；内容指纹没变的不写、不升 `revision`；文件里没有、库里有的不动；新建的和改的分两批写（改的不盖掉 `created_by`），每批各行键一样；每写一条存一版（`by` 不给记成「导入」）。
+- `knowledge-export --pack <代号>`：导出成模板文本（全部状态），改完再导入（导出 → 导入没有变化）。
+- `knowledge-list [--pack <代号>]`：按状态、类型的条数。
+- `knowledge-subscribe --project <uuid> --pack <代号> [--off]`：只改 `default_params.knowledge_packs` 这一个键；包还没导入的不让订；`default_params` 读不出来就不写。
+- `knowledge-retire --pack <代号> --key <key> [--by 名字]`：退掉一条（不删），升一版、存一版。
+
+**上线顺序**：本合并（暗：开关默认关）→ 生产库跑 `029`（负责人确认；本地已重放两遍）→ 运营面板合并部署（linkcheck，「行业知识」页）→ 团队在面板上建包、写条目 / 核过导入的待核条目、给试点代号订包（不用负责人一条条定）→ 负责人设 `DESKCORE_KNOWLEDGE=1` 部署一次。负责人要做的只有跑 `029` 和开开关两件。`/health` 的 `config.knowledge.on` 只报开关；开关关着时面板照样能改，只是写手那边还拿不到。
+
+**怎么撤。** `DESKCORE_KNOWLEDGE` 设回 0 部署一次；或 revert 合并提交（表和条目留着不碍事，`029` 不用回滚；回滚 SQL 在 `029` 文件头）。
+
+**回归。** `tests/test_knowledge.py`（校验、模板读写一字不差、说明文档里的例子本身合格、匹配、预算、导入幂等和留名、三个出口的开关 / 没订 / 读挂了、`comments_for` 两天都给且别的键一个字不变、`open_project`、工具的归属校验、CLI、新文件里没有 UUID 样子的串）；`tests/test_knowledge_ops.py`（面板改：要留名、核对人是填名字的人、存成已核 / 待核 / 退役当场生效、版本号撞了 409 且说是谁、条件更新前后脚只成一个、没改不写、问题说中文且一个字不写、核过前要合格、包满了、删标签维度、按代号订阅只改那一个键、看的回包、缺表 503、版本表写挂了不挡、日志里没有名字和内容、两个路由的鉴权 / 64 KB / 拒法）；`tests/sql_parity_check.py` 抽查三张表并钉住 CHECK / 唯一 / 级联 / 授权（`_check_knowledge`，20 种写法）。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3557,6 +3603,7 @@ env：
 | `DESKCORE_VIEW_SECRET` | 可选 | 页面链接签名用的秘密，16 个字符以上。不设就从 `SUPABASE_SERVICE_ROLE_KEY` 派生（够用；只是轮换 service_role 时没到期的链接一起失效）。设了但太短 = 功能关着，`/health` 的 `view_page.reason` 是 `secret_too_short` |
 | `DESKCORE_RULES_PAGE_EDIT` | 可选 | 默认开。规定页上的停用 / 恢复（§3.50）和「最近改过的」、撤销（§3.51）。`0` / `false` / `no` / `off`（不分大小写）关：之后只发只读的链接，已经发出去的能改的链接照样打得开、但没有按钮，点了说「这个链接现在不能改规则」 |
 | `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET /ops/context`、`POST /ops/context`、`GET /ops/codes`、`POST /ops/extract` 用的钥匙（§3.55）：随机 ≥ 32 个字符，和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。没设、或去掉首尾空白后不到 32 个字符 = 这四个路由 404，和没有这个功能一样；`/health` 的 `config.ops_context.configured` 只报配好了没有 |
+| `DESKCORE_KNOWLEDGE` | 可选 | 默认关。行业知识库的三个出口（§3.60）：`comments_for` 的 `domain_knowledge`、`open_project` 的 `knowledge`、`domain_knowledge` 工具。`1` / `true` / `on` / `yes` 开；关着时三个出口一个字不变、不读库，工具回 `status=off`。开之前先跑 `029`；条目、核过、订阅都由团队在运营面板「行业知识」页上做（关着时面板照样能改）；`/health` 的 `config.knowledge.on` 只报开关 |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 飞书群机器人的 webhook 地址。写手新建项目时往这里发一条，提醒负责人接判定服务（§3.35）。不设就不发，建项目的返回里改成请写手转告。机器人的关键词填「写作台」，不要开签名校验 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，`export_to_feishu` 往飞书表里建行用（§3.45）。两个都配了才算接上；不配时这个工具回「找负责人配置」，别的功能不受影响。应用要开多维表格的权限，并在每张目标表里加成可编辑的协作者 |
 | `DESKCORE_PUBLIC_URL` | 可选 | 页面链接的前半截，`https://主机`（本机才许 http）。不设就用 Railway 给的 `RAILWAY_PUBLIC_DOMAIN`，再没有就用写手那次请求自己的地址。换了自定义域名、或者前面另有一层转发时才需要配 |
@@ -3578,8 +3625,8 @@ env：
 `015_rule_compiles.sql` / `016_tv_notes_skip_vanished.sql` / `017_tv_link_text_fp.sql` /
 `018_draft_snapshots.sql` / `019_dedup_gin_first.sql` / `020_tv_link_gate.sql` /
 `021_style_distillation_cas.sql` / `022_lesson_exposure.sql` /
-`023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql` / `028_batch_commit_helpers.sql`
-**二十八个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
+`023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql` / `028_batch_commit_helpers.sql` / `029_knowledge.sql`
+**二十九个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
 Supabase branch 库跑 + `get_advisors` 核验再进 prod）。每个各自不跑会怎样，看
 `migrations/README.md` 的清单表，那份是唯一真源。
 
@@ -3614,6 +3661,7 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
 - `028_batch_commit_helpers.sql`（2026-12-14，Card I）：存稿小批写入辅助 RPC `deskcore_consume_angles` 与 `deskcore_supersede_snapshots`（只授 `service_role`）。配合应用层批量插入 `items` / `versions`，把 10 篇三段 DB 请求从 `61` 趟降至 `5` 趟，保留本人角度优先、并发锁与超时重试幂等。**完全可降级，先后都行；生产库需负责人单独确认后再执行**（未执行时应用层自动回退纯 PostgREST / 逐篇路径，不重放已成功条目）。`doctor` 用空数组只读探测两个 RPC。
+- `029_knowledge.sql`（2026-12-18，D-238，§3.60）：行业知识库三张新表 `knowledge_packs`（包代号、名字、标签维度、谁建 / 谁改）、`knowledge_entries`（一条一个知识点：状态、类型、标题、`body` jsonb、内容指纹、版本号、谁建 / 谁改、核过 / 退役的时刻；`(pack, entry_key)` 唯一，随包级联删；核过的条目一条部分索引）和 `knowledge_revisions`（每改一次一行：版本号、动作 save / status / import、改成了什么、谁改的；只追加，随包级联删）。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等。**完全可降级，先后都行**：没跑时开关开着也只是三个出口都没有（工具回 `unavailable`），运营面板「行业知识」页说表还没建（503），CLI 说「先跑 029」。**生产库需负责人单独确认后再执行**。
 - `027_writer_layers.sql`（2026-12-09，D-208 / W-76）：多写手团队层 / 个人层隔离。`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'`（存量自动归入团队层，两条部分索引），`deskcore_save_style_cas` 升级为 6 参（加可选 `_team_id`），`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加可选 `_team_id` / `_team_rule_admin`，个人层只允许本人改、团队层需 `team_rule_admin`）。单人/共号模式向后兼容；**切换 `DESKCORE_KEYS` 为独立 `user_id` + `team_id` 之前必须先跑 `027`**（另按 `scripts/migrate_calibration_notes_w76.sql` 先清理并迁入历史共享 `user_calibration_notes`）。`doctor` 探 `memories.layer` 与 6 参 `deskcore_save_style_cas`，另探规定页调的 10 参 `deskcore_rule_set_state`（12-10，§3.50；12-11 起对话里的 `set_rule_state` 也调它，§3.52）和 8 参 `deskcore_rule_undo`（12-11，§3.51）。
 - `026_strategy_current.sql`（2026-12-08，owner：策略版本存在我们自己的库里，写作台只拿摘要；**12-08 合并（aw#200）后生产库已执行，当天只读核过**，读数见 runbook §1.22）：新函数 `deskcore_strategy_current(_project_id)`，经 `tv_project_map` 读 TV 的 `strategy.v_current`（每个项目当前那一版，「当前版」怎么算只在 TV 那边写一处），每个对上的 TV 代号一行：版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点。**不回原文和文档链接**，也不回谁改的、几号起。只授 `service_role`。**先跑 TV 的 `schemas/strategy_v1.sql`**（生产库上 12-08 已跑过、核过），顺序反了也不坏（读不到就返回空）；两份都用 `postgres` 跑，`strategy`、`v_current` 和这个函数的属主不是同一个角色时它一直返回空（runbook §1.22 有核对的 SQL）。今天没有调用方，规定页和简报读它是后面的 PR；`doctor` 探这个 RPC。
 - `025_rule_edits.sql`（2026-12-08，负责人定，**生产库已执行，当天只读核过**）：新表 `rule_edits`，规则的每次改动一行（谁改的、从页面还是对话、改前改后、撤销的是哪一次）；只追加，改、删、清空由两个触发器挡，只随项目一起删。另建两个函数 `deskcore_rule_set_state` / `deskcore_rule_undo`：在一个事务里改规则的档位并记一行（值没变就不记）、撤销一次档位改动。都只授 `service_role`，表开 RLS、不建 policy。2026-12-10 起规定页的停用 / 恢复用它（调 027 升级后的 10 参 `deskcore_rule_set_state`，§3.50），12-11 起规定页的「最近改过的」读这张表、撤销调 027 升级后的 8 参 `deskcore_rule_undo`（§3.51），对话里的 `set_rule_state` 也调 10 参 `deskcore_rule_set_state` 留痕（`via='chat'`，§3.52），`record_rule` 新记 / 合并由应用直接插一行（§3.53）；没跑时页面上的按钮点了说「这个链接现在不能改规则」，「最近改过的」那一块写「这次没读到」，写手照旧在对话里改（不留痕）。12-08 合并后用 MCP `apply_migration` 在生产库跑了合进默认分支的那一版文件，跑完只读核过（runbook §1.21）。不依赖 024，先于 024 跑也行。`doctor` 探这张表和两个函数；两个触发器探不到，报 `unprobeable` 并给出查的 SQL。

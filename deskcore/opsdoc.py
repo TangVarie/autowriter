@@ -329,6 +329,19 @@ def _mapped_ids(map_rows: list[dict], code: str) -> set[str]:
     return ids
 
 
+def code_project_ids(map_rows: list[dict]) -> dict[str, set[str]]:
+    """对照表的行 → ``{代号: 对上的写作台项目 id}``: 代号和 ops_codes 同一个取法(TV 项目 id 第一个「_」前面那段, 合
+    ``[A-Z0-9]{1,32}``), 每个代号的项目和 ``_mapped_ids`` 同一个筛法; 不管近 30 天写没写过稿(行业知识库的订阅用:
+    这会儿没在写的项目订上了, 以后写的时候就有)。"""
+    prefixes = {_tv_id(row).split("_", 1)[0] for row in map_rows}
+    out = {}
+    for code in sorted(c for c in prefixes if _CODE.fullmatch(c)):
+        ids = _mapped_ids(map_rows, code)
+        if ids:
+            out[code] = ids
+    return out
+
+
 def _recent_projects(sb, now: datetime | None) -> list[dict]:
     """近 RECENT_DAYS 天存过稿的项目(``store.projects_written_since``), 一次读。"""
     since = ((now or datetime.now(timezone.utc)) - timedelta(days=RECENT_DAYS)).isoformat()

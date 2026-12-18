@@ -54,7 +54,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, ruleaudit, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import cardprefs, context, identity, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
+from . import cardprefs, context, identity, knowledge, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -6143,6 +6143,10 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
     card_block = _ctx_comment_block(client, project["id"], user_id=user_id)     # §3.55: 卡上的策略方向和红线(开关开着、有整理好的卡才有)
     if card_block:
         out["project_card"] = card_block
+    # §3.60 行业知识库(D-238): 开关开着、项目订了包、帖子对得上核过的条目才有; 不抛, 不碰别的键
+    know_block = knowledge.comment_block(client, project, f"{title or ''}\n{body or ''}")
+    if know_block:
+        out["domain_knowledge"] = know_block
     _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
     if comment_rules or hard_rules:
         out["rules_note"] = RULE_SELF_SERVICE
@@ -9141,6 +9145,8 @@ MIGRATION_STYLE_CAS = "021_style_distillation_cas.sql"
 MIGRATION_LESSON_EXPOSURE = "022_lesson_exposure.sql"
 # 024 建 project_context(项目背景卡: 团队贴的资料一版一行, 三省六部整理成卡)。表探得到。
 MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
+# 029 建行业知识库的三张表(knowledge_packs / knowledge_entries / knowledge_revisions, §3.60, D-238)。表探得到。
+MIGRATION_KNOWLEDGE = "029_knowledge.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -9695,6 +9701,21 @@ def migration_state(client) -> dict:
         "_pairs": [],
     }).execute())
     _add(MIGRATION_BATCH_COMMIT_HELPERS, "deskcore_supersede_snapshots", state, note, batch_commit_impact)
+
+    # ── 029: 行业知识库(§3.60)。只读一行的几列(不碰条目内容那一列 body) ──
+    knowledge_impact = (
+        "可降级(先后都行): 表不在时开关 DESKCORE_KNOWLEDGE 开着也只是 comments_for / open_project 不带知识、"
+        "domain_knowledge 工具回 status=unavailable, 评论和简报照常; 运营面板的「行业知识」页说表还没建(503); "
+        "CLI 的 knowledge-* 命令说先跑 029、退出码 1。"
+        "跑了之后不用重新部署; 生产库执行前需负责人单独确认")
+    for table, cols in (("knowledge_packs", "pack, title, updated_by"),
+                        ("knowledge_entries", "id, pack, entry_key, status, revision, updated_by"),
+                        ("knowledge_revisions", "id, pack, entry_key, revision, by_name")):
+        state, note = _probe_ok(lambda t=table, c=cols: client.table(t).select(c).limit(1).execute(),
+                                predicate=store.schema_object_missing)
+        if state == "denied":
+            state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 029(它自己带 GRANT, 不是 007)。" + note
+        _add(MIGRATION_KNOWLEDGE, f"表 {table}", state, note, knowledge_impact)
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑

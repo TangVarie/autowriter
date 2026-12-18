@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import calllog, core, covernote, feishuexport, skillcheck, tvlink, vocab, writernotice
+from . import calllog, core, covernote, feishuexport, knowledge, skillcheck, tvlink, vocab, writernotice
 from . import fingerprint as fp
 
 logger = logging.getLogger("deskcore.tools")
@@ -410,6 +410,54 @@ def project_context(project_id: str, materials: str = "", direction: str = "",
         raise InvalidInput(str(exc)) from exc
 
 
+def _with_knowledge_hint(out: Any, client, project_id: str) -> Any:
+    """open_project 回包加 ``knowledge``(§3.60, D-238): 开关开着、项目订了包、包里有核过的条目才加; 别的情况一个字不变、
+    开关关着时连项目行都不读。加在封面那两栏挪到最后之前、背景卡量长度之前(量的时候算上它)。不抛。"""
+    if not knowledge.knowledge_on() or not isinstance(out, dict):
+        return out
+    try:
+        project = core.store.project_row(client, project_id)
+    except Exception as exc:  # noqa: BLE001 — 只是少一句提示
+        logger.warning("open_project knowledge hint: project row unreadable (%s)", type(exc).__name__)
+        return out
+    hint = knowledge.brief_hint(client, project)
+    if hint:
+        out["knowledge"] = hint
+    return out
+
+
+def domain_knowledge(project_id: str, query: str = "", keys: list[str] | None = None,
+                     _user_id: str | None = None, _team_id: str | None = None) -> dict:
+    """查这个项目订的行业知识库: 按行业攒的、核过的专业知识(规定、数字、区别、怎么选、常见误区、不能说的话)。
+
+    什么时候调:
+      · 写笔记(正文、标题、封面文案)、评论或答疑, 要写到具体的专业知识(比如某门课怎么考、两种成分差在哪、某类人该怎么选),
+        而 open_project 回包里有 knowledge、或 comments_for 回包里的 domain_knowledge 没有你要的那一条时, 带 query 调一次;
+      · 用户问「写作台对这个行业知道什么」时不带 query 调, 把 index 里的目录告诉用户。
+    什么时候不调:
+      · 项目没订知识库(open_project 回包里没有 knowledge、comments_for 回包里没有 domain_knowledge)时不调;
+      · 写感受、经历、产品卖点这类不靠专业知识的内容时不调;
+      · 同一个知识点这场对话里查过了就不再查。
+
+    参数:
+      query —— 要写的知识点, 用帖子或用户的原话就行(比如「IB 选课 4 门 HL 砍哪门」「烟酰胺和 VC 能不能一起用」), 最多 2000 字。
+      keys —— 只要某几条时传条目的 key(从上一次回包里抄), 最多 8 个。
+
+    返回:
+      · status —— ok(查到了) / index(没带 query, 给目录) / no_match(没对上, 给目录) / not_subscribed(项目没订) /
+        off(还没对写手打开) / unavailable(这次读不到)
+      · entries —— 对得上的几条(最多 8 条), 每条 {key, title, kind, tags, points, caution?, careful?, as_of}: points 是可以
+        拿来写的要点; careful 为 true 的只说成「一般」「多数」, 别说成规定; caution 是最容易说错的地方
+      · index —— 目录: 每个知识包 {pack, title, count, entries: ["key：标题", …]}, 太多时只列一部分
+      · note —— 给你的一句(不用念给用户), 照它用: 只用这里写到的规定和数字, 查不到的别编; 和 p0、p1、hard_rules、
+        comment_rules、用户这次说的不一样时以它们为准
+    """
+    # 不包 _safe: 读挂了 knowledge.lookup 自己回 status=unavailable(不装成功); 归属拒绝照常上抛
+    client = core.sb()
+    project = core.assert_project_access(client, project_id, user_id=_user_id, team_id=_team_id)
+    return knowledge.lookup(client, project, query=query, keys=keys)
+
+
 def list_projects(include_archived: bool = False, _user_id: str | None = None,
                   _team_id: str | None = None, _caller_key_fp: str | None = None) -> dict:
     """列出当前团队名下的项目, 以及每个项目手上有多少积累(规则条数按团队规则 + 个人规则计)。
@@ -585,6 +633,9 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
         别改、别跟用户提。
       · archived —— 【有才出现】这个项目标成了暂时不用。简报照常给全。用户点名要写这个项目或这个品牌的就照常写,
         不用跟用户提它暂时不用; 是你自己挑的这个项目(用户没点名), 照 archived_note 先跟用户确认一句这次要写的就是它。
+      · knowledge —— 【有才出现】这个项目订了行业知识库(``packs``: 哪几个包、各有几条核过的)。稿子(正文、标题、封面文案都算)
+        要写到具体的专业知识(规定、数字、区别、怎么选、常见误区)之前, 先调 domain_knowledge 查; 这类说法只用查到的,
+        查不到的别编。照 ``knowledge.note`` 做, 不用跟用户提。
 
     传入本次的 tactic / draft_topic / key_messages 会让正案例按【相关性】挑选
     (排不出相关性时按天轮换, 不会每次都是最近那几条 —— 那会让文风越写越窄)。所以知道要写什么就传。
@@ -637,6 +688,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     # 服务端版本探针 (skillcheck): 只看这次传的 skill_version —— 一个团队共用一个身份, 别人的旧版、重启后没核到都不算到这一场头上。
     out = _attach_skill_update(out, "open_project", _user_id, skill_version)
     out = _attach_writer_notice(out, "open_project", _caller_key_fp, _user_id)
+    out = _with_knowledge_hint(out, client, project_id)
     # 封面那一栏(有才有)排在整个回包的最后: 上面几步还会往后加键(edit_digest / skill_update / writer_notice), 所以在这里再挪一次
     # edit_digest / skill_update 是这一层才加的, 尾巴上那两栏要在这里再挪一次(见 core.build_writing_brief 的末尾)
     out = covernote.move_last(_with_desk_first(out, DESK_FIRST_POSTS), "lessons_external_note")
@@ -1116,6 +1168,9 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
       · project_card —— 【有才出现】项目背景卡开着、这个项目有整理好的卡时才有: 卡上的策略方向(``direction``)和红线
         (``red_lines``, 「不能说的 → 换成」), 评论一样要守; 和 hard_rules、comment_rules、style、comment_set、用户这次说的
         不一样时以它们为准; 卡上没写的别编
+      · domain_knowledge —— 【有才出现】项目订了行业知识库、帖子对得上核过的条目时才有: 几条专业知识(``entries``, 每条的
+        ``points`` 是可以拿来写的要点)。答疑、比较、给建议的评论拿它当素材写具体, 不只写感受; 只用写到的规定和数字,
+        ``careful`` 的只说成一般情况; 照 ``note`` 用。要查别的知识点调 domain_knowledge
       · next_step —— 接下来怎么写、怎么交(给你的指示, 不是念给用户的原话)。最后可能多一句这个项目读者平时怎么写评论的
         参考: 只有几个数, 只是参考、不是要求, 也不是要写到的目标; 和 hard_rules、comment_rules、style、comment_set、
         用户这次的要求不一样时以它们为准, 判过的评论不用为它重写。没有这一句就照常写
@@ -2074,6 +2129,7 @@ TOOLS = {
     "set_delivery_tags": (set_delivery_tags, True),  # 用户明说要改项目以后的话题个数或固定话题时才调(2026-11-28); 协议冻结, 说明全在 docstring
     "export_to_feishu": (export_to_feishu, True),  # 用户明说要把存过档的稿子导进飞书时才调(2026-12-02); 协议冻结, 说明全在 docstring
     "project_context": (project_context, True),  # 存项目背景资料 / 看背景卡(2026-12-01, §3.47); 协议冻结, 落点在 create_project 的 context_next 和几个说明里
+    "domain_knowledge": (domain_knowledge, True),  # 查行业知识库(2026-12-18, §3.60, D-238); 协议冻结, 落点在 open_project 的 knowledge 和 comments_for 的 domain_knowledge
     "ingest_published": (ingest_published, True),
     "record_rule":    (record_rule,    True),
     "record_edit":    (record_edit,    True),

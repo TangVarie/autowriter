@@ -145,7 +145,7 @@
    ]
   },
   "comments_for": {
-   "description_sha256": "d8defdad4962478bd7330075d5b557466c95e335cb76912ba275d984464c9409",
+   "description_sha256": "14e6d90493c848048105156750f9a9446671b0817b3120a52dfee775389cc2db",
    "needs_user": true,
    "params": [
     {
@@ -235,6 +235,33 @@
      "default": "''",
      "kind": "POSITIONAL_OR_KEYWORD",
      "name": "brand",
+     "required": false
+    }
+   ]
+  },
+  "domain_knowledge": {
+   "description_sha256": "ebe202f32c2bfe64326fd086ad4418fe401038b90f70d3545834fa118a5467a4",
+   "needs_user": true,
+   "params": [
+    {
+     "annotation": "str",
+     "default": null,
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "project_id",
+     "required": true
+    },
+    {
+     "annotation": "str",
+     "default": "''",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "query",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "keys",
      "required": false
     }
    ]
@@ -509,7 +536,7 @@
    ]
   },
   "open_project": {
-   "description_sha256": "f468d0d7cd9b6d599929d2ddb03b751d989fc383916e6024c3908a4a5cc56385",
+   "description_sha256": "6a7bf4593d92c5f286bd5323fc3ea4b25e167272d1764c2bf90b501ad23139d4",
    "needs_user": true,
    "params": [
     {
