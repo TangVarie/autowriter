@@ -82,7 +82,7 @@ SUBSCRIBE_FULL_TAIL = "；{k} 个项目已经订满 {max} 个包，没订上"
 SUBSCRIBE_UNREADABLE_TAIL = "；{k} 个项目的设置读不出来，没改（截图发 owner）"
 UNKNOWN_ACTION = "不认识的操作"
 DRAFTS_NOT_READY_MSG = "写作台的自动起草表还没建（migrations/030），截图发 owner；手动加条目照常能用"
-DRAFT_BAD_SCOPE = f"「要覆盖什么」要写 1～{KD.SCOPE_MAX} 个字（比如：IB 数学 AA/AI 怎么选、各科内部评估怎么算分），不能有换行或看不见的字符"
+DRAFT_BAD_SCOPE = f"「要覆盖什么」要写 1～{KD.SCOPE_MAX} 个字（一句话说清这个包要覆盖哪些问题），不能有换行或看不见的字符"
 DRAFT_BAD_SEEDS = (f"小红书搜索词最多 {KD.SEEDS_MAX} 个，每个最多 {KD.SEED_MAX} 个字，用顿号或逗号分开"
                    "（不填就不搜小红书，只按「要覆盖什么」起草）")
 DRAFT_BAD_WANT = f"想要几条：{KD.WANT_MIN}～{KD.WANT_MAX}"
