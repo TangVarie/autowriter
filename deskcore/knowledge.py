@@ -20,7 +20,9 @@
     答疑都能用, 不绑定哪一个环节。
 
 **日常在运营面板上改**(linkcheck 的 /ops/knowledge 页, 打 ``GET`` / ``POST /ops/knowledge``, 见 ``knowledge_ops.py``):
-新建、改、核过、退役, 改完写作台下一次就用上, 每一版谁改的都记下(``knowledge_revisions``)。**批量导入**用 Markdown
+新建、改、核过、退役, 改完写作台下一次就用上, 每一版谁改的都记下(``knowledge_revisions``)。**自动起草**(12-18 续):
+面板用小红书实时端口采「大家在问什么」, 三省六部的 worker 用模型自带的网页搜索查出处起草, 经 ``add_drafts`` 只新增待核条目
+(不碰包头和已有条目), 单子存在 ``knowledge_draft_jobs``(migrations/030, 见 ``knowledge_drafts.py``)。**批量导入**用 Markdown
 模板(``parse_markdown`` / ``dump_markdown``, CLI knowledge-import), 模板说明在 ``docs/knowledge-pack-template.md``。
 仓里只放格式和合成的例子, 真条目只在库里(``autowriter.knowledge_entries``, migrations/029)和工作树外的文件里。
 
@@ -87,6 +89,7 @@ QUERY_MAX = 2000
 KEYS_MAX = 8
 MEMO_TTL_SEC = 60              # 面板上改的当场 forget(同一个进程); 别的进程(CLI)改的最多 1 分钟后用上
 IMPORT_BY = "导入"              # CLI 导入、退役不填名字时记成这个(面板上改一律要填名字)
+DRAFT_BY = "自动起草"            # 三省六部 worker 自动起草的条目记成这个(add_drafts; 一律是待核)
 
 COMMENT_NOTE = (
     "这几条是这个项目订的行业知识库里和这条帖子对得上的知识, 核过的。答疑、比较、给建议的评论可以拿这里的要点当素材写具体"
@@ -700,6 +703,78 @@ def import_pack(sb, pack: dict, entries: list[dict], *, dry_run: bool = False, b
             sb.table(ENTRIES_TABLE).upsert(batch[i:i + 100], on_conflict="pack,entry_key").execute()
     record_revisions(sb, writes, "import", by)
     forget(pack["pack"])
+    return tally
+
+
+def duplicate_key(exc: Exception) -> bool:
+    """唯一约束撞了(23505)。"""
+    msg = str(exc)
+    return "23505" in msg or "duplicate key" in msg.lower()
+
+
+ADD_DRAFTS_PROBLEMS_SHOWN = 20
+
+
+def add_drafts(sb, pack: str, entries: list, *, by: str = DRAFT_BY) -> dict:
+    """往一个**已有的**包里添**新的待核**条目(自动起草用, D-238 续 12-18: 「运营是核实以及补充」)。和 ``import_pack`` 不同:
+
+      · 只插库里**没有**的 key; 包里已有的 key(哪怕内容不同、哪怕已退役)一律跳过, **从不改已有的条目**;
+      · **不碰包头**(名字、标签维度), 标签只能用包里已有的维度;
+      · 一律存成**待核**、不带核对人(不管交来的写的是什么): 写手看不到, 有人在面板上核过才给;
+      · 不合格的(``validate_entry``)跳过, 超过包上限(``PACK_ENTRIES_MAX``)的跳过;
+      · 每插一条记一版(动作 ``import``, 名字 ``by``)。
+
+    回 ``{"added", "existing", "invalid", "over_cap", "keys": [插进去的 key], "problems": [前几条问题]}``; problems 只有
+    字段路径和固定的词, 没有条目原文。包不在抛 ``LookupError``; 别的读写错误原样上抛(缺表用 ``table_missing`` 认)。"""
+    head = read_pack(sb, pack)
+    if head is None:
+        raise LookupError(pack)
+    facets = head.get("facets") or []
+    state = read_import_state(sb, pack)
+    room = max(0, PACK_ENTRIES_MAX - len(state))
+    by = (by or DRAFT_BY)[:REVIEWER_MAX]
+    now = utc_now()
+    tally: dict = {"added": 0, "existing": 0, "invalid": 0, "over_cap": 0, "keys": [], "problems": []}
+    rows: list[dict] = []
+    for raw in entries if isinstance(entries, list) else []:
+        e = dict(raw, status="draft", reviewed_by="") if isinstance(raw, dict) else raw
+        problems = validate_entry(e, facets)
+        if problems:
+            tally["invalid"] += 1
+            tally["problems"] += problems[:3]
+            continue
+        if e["key"] in state or any(r["entry_key"] == e["key"] for r in rows):
+            tally["existing"] += 1
+            continue
+        if len(rows) >= room:
+            tally["over_cap"] += 1
+            continue
+        rows.append({"pack": pack, "entry_key": e["key"], "status": "draft", "kind": e["kind"], "title": e["title"],
+                     "body": _entry_to_body(e), "sha": entry_sha(e), "revision": 1, "created_by": by,
+                     "updated_by": by, "updated_at": now, "reviewed_at": None, "retired_at": None})
+    tally["problems"] = tally["problems"][:ADD_DRAFTS_PROBLEMS_SHOWN]
+    written: list[dict] = []
+    for i in range(0, len(rows), 100):
+        batch = rows[i:i + 100]
+        try:
+            sb.table(ENTRIES_TABLE).insert(batch).execute()
+            written += batch
+        except Exception as exc:
+            if not duplicate_key(exc):
+                raise
+            for row in batch:                           # 前后脚有人建了同一个 key: 一条一条插, 撞上的算已有
+                try:
+                    sb.table(ENTRIES_TABLE).insert(row).execute()
+                    written.append(row)
+                except Exception as one:
+                    if not duplicate_key(one):
+                        raise
+                    tally["existing"] += 1
+    if written:
+        record_revisions(sb, written, "import", by)
+        forget(pack)
+    tally["added"] = len(written)
+    tally["keys"] = [r["entry_key"] for r in written]
     return tally
 
 

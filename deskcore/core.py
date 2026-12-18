@@ -9147,6 +9147,8 @@ MIGRATION_LESSON_EXPOSURE = "022_lesson_exposure.sql"
 MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
 # 029 建行业知识库的三张表(knowledge_packs / knowledge_entries / knowledge_revisions, §3.60, D-238)。表探得到。
 MIGRATION_KNOWLEDGE = "029_knowledge.sql"
+# 030 建自动起草知识包的单子(knowledge_draft_jobs, §3.61, D-238 续)。表探得到。
+MIGRATION_KNOWLEDGE_DRAFTS = "030_knowledge_drafts.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -9716,6 +9718,16 @@ def migration_state(client) -> dict:
         if state == "denied":
             state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 029(它自己带 GRANT, 不是 007)。" + note
         _add(MIGRATION_KNOWLEDGE, f"表 {table}", state, note, knowledge_impact)
+
+    # ── 030: 自动起草知识包的单子(§3.61)。只读一行的几列(不碰摘要那一列 material) ──
+    drafts_impact = (
+        "可降级(先后都行): 表不在时运营面板「行业知识」页的「自动起草」说表还没建(503), 看条目、手动改条目照常; "
+        "三省六部的起草线程读不到表就空转。跑了之后不用重新部署; 生产库执行前需负责人单独确认")
+    state, note = _probe_ok(lambda: client.table("knowledge_draft_jobs").select("id, pack, status, requested_by")
+                            .limit(1).execute(), predicate=store.schema_object_missing)
+    if state == "denied":
+        state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 030(它自己带 GRANT, 不是 007)。" + note
+    _add(MIGRATION_KNOWLEDGE_DRAFTS, "表 knowledge_draft_jobs", state, note, drafts_impact)
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
