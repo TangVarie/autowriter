@@ -6,6 +6,7 @@
 ## 线上跑着什么
 
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
+- **根目录 Streamlit 时代的文件线上不跑**（12-21 标了退役，见 `AGENTS.md`）：`app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`。Railway 只跑 `uvicorn deskcore.app:app` 和每日 cron（抄本 `docs/railway-service-settings.json`），`Procfile` 里的 web / worker 两行是老的。新功能、界面、提示文案一律做在 `deskcore/`（D-228 在 `app.py` 上做的一轮 toast / 撤销条线上没生效）。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
 - **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
@@ -18,8 +19,8 @@
 负责人 12-18：「直接总开关打开呀，没核实过的就直接不通过不进入」——开关 `DESKCORE_KNOWLEDGE=1` 当天已设、部署成功（待核的照样给不到写手）；「一个知识包基础知识从哪里来？……总不能直接让运营一条条手填，运营是核实以及补充」「网页搜索用模型自带搜索，然后小红书用我们的 linkcheck 的实时端口」。于是**机器起草、人核**，机制在 `docs/deskcore.md` §3.61：
 
 - **写作台这一头**（本仓）：`knowledge.add_drafts`（只新增待核：只插库里没有的 key，不碰包头、不碰已有条目，一律待核、名字「自动起草」，每条一版）；`deskcore/knowledge_drafts.py`（单子和小红书摘要的形状、收拾、读写）；`POST /ops/knowledge` 多一个 `action=draft`（下单：要填名字，一个包同时一单、全部最多 3 单），`GET ?pack=` 多回 `drafts`（最近 5 单、计数、失败的中文）；请求体上限 64 KB → 320 KB（带摘要）。写作台照旧一次模型都不调。
-- **新迁移** `030_knowledge_drafts.sql`（单子表；只授 `service_role`，开 RLS，幂等；基线带同一段；本地 PG16 `sql_parity_check` 全过，17 种写法）。**生产库还没跑，等负责人确认**（runbook §1.26）。
-- **另两头**：运营面板（linkcheck）「行业知识」页每个包下面一栏「自动起草」，用它的小红书实时端口采摘要后下单；三省六部 worker（sanshengliubu，开关 `KNOWLEDGE_DRAFT_JOBS`）认领、用模型自带的网页搜索查出处起草，出处必须是真搜到的链接。各自一个 PR。
+- **新迁移** `030_knowledge_drafts.sql`（单子表；只授 `service_role`，开 RLS，幂等；基线带同一段；本地 PG16 `sql_parity_check` 全过，17 种写法）。**12-18 已在生产库执行**（Supabase 迁移记录名 `aw_030_knowledge_drafts`，见 TV `DECISIONS.md` D-239「执行」；runbook §1.26）。
+- **另两头**：运营面板（linkcheck）「行业知识」页每个包下面一栏「自动起草」，用它的小红书实时端口采摘要后下单；三省六部 worker（sanshengliubu，开关 `KNOWLEDGE_DRAFT_JOBS`，12-18 10:33 UTC 起开着）认领、用模型自带的网页搜索查出处起草，出处必须是真搜到的链接（D-240 起「用户视角」条目例外：可以引面板采的小红书摘要，出处写「小红书用户说法」、不带链接，一律小心说，见 `docs/deskcore.md` §3.61）。各自一个 PR。
 - **测试**：`tests/test_knowledge_drafts.py`；`tests/sql_parity_check.py` 的 `_check_knowledge_drafts`。
 
 ## 12-18 行业知识库（D-238；开关 12-18 已打开）

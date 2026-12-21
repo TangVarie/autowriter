@@ -1,0 +1,26 @@
+# 给 AI 代理和新会话的说明（autowriter）
+
+动手之前先读 `HANDOFF.md`，再读 TV 的 [docs/roc-1.0-release.md](https://github.com/TangVarie/truth-vault/blob/main/docs/roc-1.0-release.md)（扶摇ROC 系统的版本说明）。待办只有一份，在 TV 的 `OPEN-ITEMS.md`；决定记在 TV 的 `DECISIONS.md`。
+
+## 线上跑的是什么
+
+- Railway 上只有两个服务（抄本 `docs/railway-service-settings.json`）：写作台 `uvicorn deskcore.app:app`，每日 cron `python -m deskcore.cli tv-sync --all --write-tv`。
+- 写手用的「写作台」就是 `deskcore/`（FastAPI + MCP），写手端是 WorkBuddy / DSH 桌面插件，不是网页界面。
+
+## 别在退役的文件上加功能
+
+- 根目录 Streamlit 时代的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py` 线上不跑。`Procfile` 里的 `web` / `worker` 两行也是老的，Railway 用自己的启动命令。
+- 新功能、界面、提示文案、报错处理一律做在 `deskcore/`。12-15 D-228 在 `app.py` 上做了一轮 toast / 撤销条，线上一行没生效。
+- `ui_feedback.py` 会被 `memory.py` 顶层 import，所以写作台进程会加载它，但写作台的代码路径不调用它的函数。
+- 根目录其余模块（`db`、`memory`、`generator`、`validator`、`config`、`projects`……）写作台还在 import，不是死代码，改了会影响线上。
+- 要删退役文件，先在 TV `DECISIONS.md` 记一条 D 号（版本说明 §7 第 4 条），一次删一块。
+
+## 冻结期
+
+- W-62（借卡效果的对照实验）到 2027-02-08 结束。这段时间里给卡规则、判稿口径、闸三打分模型都不能动，动了实验读不出来。拿不准的先查 TV 的版本说明和 `OPEN-ITEMS.md`。
+
+## 合并会不会重启线上写作台
+
+- 写手白天一直开着写作台，每次部署都会重启服务、打断正在写的人。
+- 只动 `docs/`、`tests/`、`.github/`、`scripts/`、`migrations/` 和根目录的 `README.md`、`HANDOFF.md`，合并不会重新部署。
+- 动根目录任何 `.py`、`deskcore/`、`skills/`、`clients/`、依赖文件，或者在根目录新加文件（包括本文件和 `CLAUDE.md`），合并就会重新部署。规则和守卫见 `tests/test_railway_watch_patterns.py`。

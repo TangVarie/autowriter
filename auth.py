@@ -1,4 +1,7 @@
 """
+⚠️ 已退役（12-21 标记）：线上不跑这个文件。Railway 只跑写作台 deskcore（uvicorn deskcore.app:app）和每日 cron，
+新功能、界面、提示文案一律做在 deskcore/。见仓根 AGENTS.md；要删先在 TV DECISIONS.md 记 D 号（版本说明 §7 第 4 条）。
+
 User authentication module using Supabase Auth.
 Provides sign-up, sign-in, sign-out, and session management helpers.
 """
