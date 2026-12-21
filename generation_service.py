@@ -1,4 +1,7 @@
-"""generation_service.py — 生成编排, **不依赖 Streamlit**。
+"""⚠️ 已退役（12-21 标记）：线上不跑这个文件。Railway 只跑写作台 deskcore（uvicorn deskcore.app:app）和每日 cron，
+新功能、界面、提示文案一律做在 deskcore/。见仓根 AGENTS.md；要删先在 TV DECISIONS.md 记 D 号（版本说明 §7 第 4 条）。
+
+generation_service.py — 生成编排, **不依赖 Streamlit**。
 
 审计 ROB-001 / ROB-002 / SUP-011 / SUP-012 是同一件事的四个症状: 队列与快速
 生成的编排逻辑长在 ``app.py`` 里, 只能跟着 Streamlit 进程活。于是——

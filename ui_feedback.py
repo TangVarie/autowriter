@@ -1,4 +1,8 @@
-"""写作台 UI 反馈分流（D-228）。
+"""⚠️ 只给已退役的根目录 Streamlit 界面（app.py）和 memory.py 里的 Streamlit 渲染函数用（12-21 标记）。
+memory.py 顶层 import 本文件，所以写作台进程会加载它，但 deskcore 的代码路径不调用这里的函数；
+写作台的提示和反馈做在 deskcore/。见仓根 AGENTS.md。
+
+写作台 UI 反馈分流（D-228）。
 
 把「一次性的成功提示」「跨 rerun 仍要保留的告警」「可撤销的上一步操作」
 拆成三个纯状态机，全部只改传入的 mapping（通常是 ``st.session_state``）：
