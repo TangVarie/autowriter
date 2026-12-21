@@ -250,7 +250,8 @@ def test_comments_for_says_the_cell_comments_follow_the_old_mix():
 
 def test_comments_for_without_a_comment_set_still_says_rules_are_as_of_now():
     out = core.comments_for(_client(cfg=None), user_id=ME, link=LINK)
-    assert "comment_set" not in out and out["next_step"].endswith(core.COMMENTS_FOR_RULES_NOW)
+    # 12-21 起后面多接一句默认交付的样子(COMMENTS_FOR_DELIVERY), 规则那一句照旧在
+    assert "comment_set" not in out and out["next_step"].endswith(core.COMMENTS_FOR_RULES_NOW + core.COMMENTS_FOR_DELIVERY)
     assert core.COMMENTS_FOR_RULES_NOW == "规则以这次回的为准, 前面对话里见过的规则原文和这次不一样的不算(可能已经停掉了)。"
 
 

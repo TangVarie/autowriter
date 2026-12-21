@@ -4920,11 +4920,27 @@ _CELL_NUMBERING = re.compile(r"^\s*(?:[0-9０-９]{1,3}\s*[.、．:：)）](?![0
 EXISTING_UNREAD_HINT = "这次没读到帖子下已有评论, 只查了组内重复"
 MAX_NAMED_SKIPPED_NOTE = ("这个项目配了一组里提品牌的上限(comment_set), 由代码按品牌叫法数、按顺序留前面的; 这次传的 max_named "
                           "没有转给判定服务(那边按模型判的点名数、从前往后删, 两份修改单会打架)。")
-DELIVERY_COLUMN_NEXT_STEP = ("delivery_column.text 是这组评论按「{column}」那一格的样子拼好的(一行一条, 不编号、不加标签): 交给用户时"
-                             "原样整段给, 并说清贴进这条帖子那一行的「{column}」那一格; 那一格里已经有内容的, 接在最后另起一行贴, 不要"
+DELIVERY_COLUMN_NEXT_STEP = ("delivery_column.text 是这组读者评论按「{column}」那一格的样子拼好的(一行一条, 不编号、不加标签; 和 "
+                             "delivery_copy.comments 是同一份, 贴主回复不在里面): 交给用户时照 delivery_copy_next_step 原样整段放进"
+                             "第一个代码块, 并说清贴进这条帖子那一行的「{column}」那一格; 那一格里已经有内容的, 接在最后另起一行贴, 不要"
                              "覆盖; 列名不要贴进格子里。贴几行就算发了几条: 只交真要发的那几条, 不加空行、标题或说明行。改过再判时用"
                              "最后一次回的那一份; 一批分几次判的(带 earlier_comments), 每一段用它最后一次判回的 text, 按判的顺序一段"
                              "接一段交(段和段之间也不加空行), 合起来贴进同一格。")
+# 评论默认怎么交(2026-12-21, 评论组的需求): 以前没配飞书那一列的项目, score_comments 不给交付的样子, 写手那边的模型按自己的
+# 习惯交成带序号的清单(「15. 讲真, …」), 复制进表单得一条条删序号; 写手只好每开一个新对话都补一句「整理成能直接复制到表单里的
+# 版本, 帖主回复单独列出来, 不要序号」。现在所有项目都回 delivery_copy: 读者评论(comments)和贴主回复(replies, 评论位 role 是
+# 贴主的)各拼成一段, 一行一条、条内换行换成空格、不编号不加标签; delivery_copy_next_step 叫模型各放进一个代码块交。只在回包
+# 和工具说明里, 协议没改, 写手不用重导 skill。
+COMMENT_OWNER_ROLE = "贴主"
+DELIVERY_COPY_NEXT_STEP = ("交给用户时默认这样给(项目的评论规则或用户这次对交付格式另有要求的, 照那个): delivery_copy.comments "
+                           "原样整段放进一个代码块(用 ``` 包起来), 一行一条; 有 delivery_copy.replies(贴主回复)的, 原样整段另放"
+                           "第二个代码块; 只有贴主回复、没有 comments 的就只给这一个。代码块里只放评论原文: 不编号, 不加「读者：」"
+                           "「贴主回复：」这类标签, 不加空行、标题或说明行; 共几条、贴主回复接在哪条评论下面, 写在代码块外面, 一句"
+                           "就够。整组就给这一次, 不要再按条编号列一遍。改过再判时用最后一次回的那一份; 一批分几次判的(带 "
+                           "earlier_comments), 每一段用它最后一次判回的, 按判的顺序接进同一个代码块(段和段之间不加空行)。"
+                           "review_list 里要人核实的几条照旧在代码块外面逐条说疑点。")
+COMMENTS_FOR_DELIVERY = ("交给用户时评论放进代码块, 一行一条, 不编号、不加标签; 有贴主回复的另放第二个代码块"
+                         "(score_comments 回的 delivery_copy 是拼好的, 照它给)。")
 # 整组那一句和它的下一步(2026-11-11): 11-10 晚上一位写手的模型把提品牌的上限读成「代码检查的看法」, 和它记得的一条要每条都带
 # 品牌的旧规则(已经不生效)对着放, 按「硬约束优先」留了品牌; 短评一条没加(说会改变整批的口气), 还问用户要不要报给负责人。
 # owner: 为什么每次都要回来找她才能改。所以那一句要自己说清: 条数是负责人给这个项目定的, 项目规则(和之前见过的旧规则原文)
@@ -5709,13 +5725,38 @@ def _style_block(cands: list[dict], style: list[list[str]], checks: dict | None 
     return out
 
 
+def _is_owner_reply(cand: dict) -> bool:
+    """贴主回复: 评论位(默认的 reply, 或自定义的)role 是贴主。和送给判定服务的 role 同一个口径(_comment_payload)。"""
+    return (cand.get("slot") or {}).get("role") == COMMENT_OWNER_ROLE
+
+
+def _delivery_lines(cands: list[dict]) -> tuple[list[str], list[str]]:
+    """``(读者评论, 贴主回复)``, 各按给的顺序, 一条一行(条内换行换成空格)。"""
+    one_line = lambda c: " ".join(c["text"].split())
+    return ([one_line(c) for c in cands if not _is_owner_reply(c)],
+            [one_line(c) for c in cands if _is_owner_reply(c)])
+
+
+def _delivery_copy(cands: list[dict]) -> dict:
+    """所有项目: 这组评论拼成能直接复制的一两段(2026-12-21): ``comments`` 读者评论、``replies`` 贴主回复, 各一行一条、
+    不编号不加标签; 哪一样一条都没有就不带那一样的键。"""
+    readers, owners = _delivery_lines(cands)
+    copy: dict = {}
+    if readers:
+        copy.update(comments="\n".join(readers), comments_lines=len(readers))
+    if owners:
+        copy.update(replies="\n".join(owners), replies_lines=len(owners))
+    return {"delivery_copy": copy, "delivery_copy_next_step": DELIVERY_COPY_NEXT_STEP}
+
+
 def _delivery_column(cfg: dict | None, cands: list[dict]) -> dict:
-    """配了 column 的项目: 这组评论按飞书那一格的样子拼好(一行一条, 条内换行换成空格, 不编号不加标签)。没配回 {}。"""
+    """配了 column 的项目: 这组读者评论按飞书那一格的样子拼好(一行一条, 条内换行换成空格, 不编号不加标签; 2026-12-21 起
+    贴主回复不拼进来, 在 delivery_copy.replies)。没配、或一条读者评论都没有, 回 {}。"""
     col = (cfg or {}).get("column")
-    if not col:
+    readers, _owners = _delivery_lines(cands)
+    if not col or not readers:
         return {}
-    lines = [" ".join(c["text"].split()) for c in cands]
-    return {"delivery_column": {"column": col, "text": "\n".join(lines), "lines": len(lines)},
+    return {"delivery_column": {"column": col, "text": "\n".join(readers), "lines": len(readers)},
             "delivery_column_next_step": DELIVERY_COLUMN_NEXT_STEP.format(column=col)}
 
 
@@ -6147,6 +6188,7 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
     know_block = knowledge.comment_block(client, project, f"{title or ''}\n{body or ''}")
     if know_block:
         out["domain_knowledge"] = know_block
+    out["next_step"] += COMMENTS_FOR_DELIVERY           # 默认交付的样子(2026-12-21); 读者数那一句仍在最后
     _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
     if comment_rules or hard_rules:
         out["rules_note"] = RULE_SELF_SERVICE
@@ -6380,6 +6422,8 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
 
     2026-11-10: 判之前代码数整组(``_set_checks``: 项目定的提品牌上限、重复的说法和开头、品牌收尾、短评条数), 判完数中性
     (``_neutral_check``); 「太少」的那几样整组没过。配了列名的项目回 ``delivery_column``(那一格要贴的样子)。
+    2026-12-21: 所有项目都回 ``delivery_copy``(读者评论、贴主回复各一段, 一行一条、不编号), 叫模型各放进一个代码块交;
+    还没拿到项目就没判成的三种(线程占满、查帖子超时、查库出错)也带, 帖子没对上的那一种不带(要先问用户补帖子)。
     要人核实的那几条带全文和疑点, 并列进 ``review_list``。
     """
     if not isinstance(comments, list) or not comments:
@@ -6426,7 +6470,7 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
                 "local_check": _local_check_summary(cands, style, project_mix_checked=False),
                 "note": COMMENT_SCORE_NOTE,
                 "detail": "评论判定线程占满, 当前仅检查单条评论基础写法底线, 这次没判远端评论, 不能算判定通过。",
-                **_style_block(cands, style)}
+                **_style_block(cands, style), **_delivery_copy(cands)}
     try:
         ctx = fut.result(timeout=budget)
     except cf.TimeoutError:
@@ -6438,7 +6482,7 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
                 "local_check": _local_check_summary(cands, style, project_mix_checked=False),
                 "note": COMMENT_SCORE_NOTE,
                 "detail": f"查帖子(链接 / 项目 / 归属)在 {budget:g}s 内没查完, 这次没判",
-                **_style_block(cands, style)}
+                **_style_block(cands, style), **_delivery_copy(cands)}
     except (PermissionError, ProjectNotFound, CommentInputError):
         raise
     except Exception as exc:                            # noqa: BLE001 — 查库故障降级为明确 error 状态 + 本地单条检查
@@ -6450,7 +6494,7 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
                 "local_check": _local_check_summary(cands, style, project_mix_checked=False),
                 "note": COMMENT_SCORE_NOTE,
                 "detail": "查询帖子或项目信息时出错, 当前仅检查单条评论基础写法底线, 这次没判远端评论, 不能算判定通过。",
-                **_style_block(cands, style)}
+                **_style_block(cands, style), **_delivery_copy(cands)}
     if ctx["missing"] is not None:
         calllog.note(check_scope=COMMENT_SCOPE_LOCAL_STYLE_ONLY)
         return {**ctx["missing"],
@@ -6473,6 +6517,7 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
         # 配了提品牌上限时由代码数: Jev 的 names_brand 是模型判的(雇主、平台名也算), 修改单从前往后删, 和代码按顺序留前面的反着
         send_max = None
         extra["max_named_note"] = MAX_NAMED_SKIPPED_NOTE
+    extra.update(_delivery_copy(cands))                # 所有项目: 默认交付的样子(2026-12-21)
     extra.update(_delivery_column(cfg, cands))
     hints_extra = [EXISTING_UNREAD_HINT] if ctx["existing_unread"] else []
     payload_comments = _comment_payload(cands)

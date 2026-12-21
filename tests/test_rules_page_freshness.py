@@ -412,9 +412,10 @@ _PROTOCOL_VERSION = "00ff79b30fcc"
 
 
 def _without_bullet(doc: str, marker: str) -> str:
-    """去掉说明串「返回」里以 ``· <marker> ——`` 开头的那一条(连同它缩进更深的续行)。"""
+    """去掉说明串「返回」里以 ``· <marker> ——`` 开头的那一条(连同它缩进更深的续行)。score_comments 那几条的写法是
+    「· ``<marker>``(…)」, 也认。"""
     lines = doc.split("\n")
-    i = next(k for k, x in enumerate(lines) if f"· {marker} ——" in x)
+    i = next(k for k, x in enumerate(lines) if f"· {marker} ——" in x or f"· ``{marker}``" in x)
     indent = len(lines[i]) - len(lines[i].lstrip())
     j = i + 1
     while j < len(lines) and len(lines[j]) - len(lines[j].lstrip()) > indent:
@@ -424,8 +425,10 @@ def _without_bullet(doc: str, marker: str) -> str:
 
 # 之后有意改的说明(每一处都在 docs/deskcore.md 写明), 去掉再比 b3f3f78 那一版, 别处一个字没动照样钉得住:
 #   · 2026-12-12 §3.55: comments_for 的 project_card;
-#   · 2026-12-18 §3.60(D-238): comments_for 的 domain_knowledge、open_project 的 knowledge, 新工具 domain_knowledge 整个不比。
-_LATER_BULLETS = {"comments_for": ("project_card", "domain_knowledge"), "open_project": ("knowledge",)}
+#   · 2026-12-18 §3.60(D-238): comments_for 的 domain_knowledge、open_project 的 knowledge, 新工具 domain_knowledge 整个不比;
+#   · 2026-12-21 §3.62: score_comments 的 delivery_copy(评论默认放进代码块交)。
+_LATER_BULLETS = {"comments_for": ("project_card", "domain_knowledge"), "open_project": ("knowledge",),
+                  "score_comments": ("delivery_copy",)}
 _LATER_TOOLS = ("domain_knowledge",)
 
 
