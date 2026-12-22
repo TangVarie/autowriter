@@ -87,6 +87,12 @@ FINAL_SOURCE = {
         "028_batch_commit_helpers.sql",
         "028 建: 存稿时按批将同项目同 text_fp 的未转正查重底稿标记为已转正并返回逐条计数",
     ),
+    "flow_snapshot": (
+        "032_flow_signals.sql", "032 建: 选题页那份快照哪天、几点、花了多久(service_role 读不到 workbench, 走这个小函数)",
+    ),
+    "flow_signals": (
+        "032_flow_signals.sql", "032 建: 首页工作流图要的个数和时刻, 一段一个 EXCEPTION, 坏了只回五位码",
+    ),
 }
 
 

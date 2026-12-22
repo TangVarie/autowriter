@@ -385,7 +385,8 @@ def main() -> int:
                "deskcore_strategy_current",                          # 026
                "deskcore_consume_angles",                            # 028
                "deskcore_supersede_snapshots",                       # 028
-               "deskcore_check_drafts_excluding"):                   # 031
+               "deskcore_check_drafts_excluding",                    # 031
+               "flow_signals", "flow_snapshot"):                     # 032
         n = sql("SELECT count(*) FROM pg_proc p JOIN pg_namespace ns "
                 "ON ns.oid = p.pronamespace "
                 f"WHERE ns.nspname='autowriter' AND p.proname='{fn}';")
@@ -848,6 +849,7 @@ def main() -> int:
     bad += _check_dedup_excluding(None, "完整链条(含第二遍)")
     bad += _check_dedup_no_seqscan(None, "完整链条(含第二遍)")
     bad += _check_no_stale_overloads(files[0])
+    bad += _check_flow_signals(files[0])
 
     print(f"\nschema + SQL/Python 一致性: {'全部通过' if not bad else f'{bad} 项不通过'}")
     return 1 if bad else 0
@@ -2436,6 +2438,377 @@ def _check_no_stale_overloads(baseline) -> int:
     bad += _same_rule_edits_catalog(db, "只跑基线的库")
     bad += _check_card_i_batch_and_dedup_counterexamples(db, "只跑基线的库")
     bad += _check_dedup_excluding(db, "只跑基线的库")
+    return bad
+
+
+
+
+# ── 032: 首页工作流图要的数 ────────────────────────────────────────────────────────────────────────────────
+# truth_vault / workbench 的替身: 只建 flow_signals 读到的那几张表和列(类型照 TV 的建表 SQL; 带不带时区一样要紧:
+# TV 的老列是不带时区的 UTC)。first_image_candidates 和两个视图用最小的一份顶, 里面怎么挑归 TV 自己测。
+_FLOW_TV_STUB = """
+CREATE SCHEMA truth_vault;
+CREATE TABLE truth_vault.note_sync_runs (run_id TEXT, project_id TEXT, started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ, seen_count INT);
+CREATE TABLE truth_vault.notes (note_id TEXT PRIMARY KEY, project_id TEXT, platform TEXT, ingested_at TIMESTAMP, publish_time TIMESTAMP,
+    essence_annotated_at TIMESTAMP, last_seen_at TIMESTAMPTZ, last_seen_run_id TEXT, impressions INT, reads INT, interactions INT,
+    raw_extra JSONB, data_quality_flags JSONB);
+CREATE TABLE truth_vault.comments (project_id TEXT, created_at TIMESTAMP);
+CREATE TABLE truth_vault.content_scores (project_id TEXT, scored_at TIMESTAMPTZ);
+CREATE TABLE truth_vault.note_feature_answers (subject_type TEXT, subject_id TEXT, question_id TEXT, bank_version TEXT, extractor TEXT,
+    run_tag TEXT, answer TEXT, extracted_at TIMESTAMPTZ);
+CREATE TABLE truth_vault.first_image_bank_state (bank_version TEXT, excluded_projects TEXT[]);
+CREATE TABLE truth_vault.note_first_image (note_id TEXT, bank_version TEXT, updated_at TIMESTAMPTZ);
+CREATE FUNCTION truth_vault.first_image_candidates(b TEXT, since TIMESTAMP, ex TEXT[], cards_only BOOLEAN, lim INT)
+    RETURNS TABLE (note_id TEXT) LANGUAGE sql STABLE AS $f$
+    SELECT n.note_id FROM truth_vault.notes n WHERE n.ingested_at >= since AND n.project_id = 'fi_a' LIMIT lim $f$;
+CREATE TABLE truth_vault.v_flywheel_lesson_cards (is_curated BOOLEAN, curated_at TIMESTAMP);
+CREATE TABLE truth_vault.flywheel_librarian_cache (consumer TEXT, created_at TIMESTAMP, last_hit_at TIMESTAMP, select_ms INT);
+CREATE TABLE truth_vault.external_notes (note_id TEXT, run_id TEXT, category TEXT, fetched_at TIMESTAMPTZ);
+CREATE TABLE truth_vault.external_note_masks (note_id TEXT, masked_at TIMESTAMPTZ);
+CREATE TABLE truth_vault.v_paid_boost_quarantine (class TEXT, first_seen_cn_day DATE);
+CREATE TABLE truth_vault.audit_log (table_name TEXT, operation TEXT, row_id TEXT, changed_cols JSONB, occurred_at TIMESTAMP);
+CREATE SCHEMA workbench;
+CREATE TABLE workbench.snapshot_runs (day DATE, taken_at TIMESTAMPTZ, took_ms INT);
+GRANT USAGE ON SCHEMA autowriter, truth_vault TO service_role;
+GRANT SELECT ON ALL TABLES IN SCHEMA truth_vault TO service_role;
+"""
+
+# 写作台这边的假数据。项目 a / d 接上了 TV, b / c 没接。时刻都从 now() 往回数; 按天算的几处钉在北京昨天、前天的白天。
+_FLOW_DESK_DATA = """
+CREATE FUNCTION pg_temp.p(c TEXT) RETURNS UUID LANGUAGE sql AS $f$ SELECT (repeat(c, 8) || '-0000-4000-8000-000000000000')::uuid $f$;
+CREATE FUNCTION pg_temp.cn(d INT, h TEXT) RETURNS TIMESTAMPTZ LANGUAGE sql AS $f$
+    SELECT ((now() AT TIME ZONE 'Asia/Shanghai')::date - d + h::time) AT TIME ZONE 'Asia/Shanghai' $f$;
+INSERT INTO autowriter.projects (id, name, owner_id) SELECT pg_temp.p(c), '示例项目' || c, pg_temp.p('9') FROM unnest(array['a','b','c','d']) c;
+INSERT INTO autowriter.tv_project_map (tv_project_id, project_id, created_at)
+    VALUES ('demo_a', pg_temp.p('a'), now() - interval '20 days'), ('demo_d', pg_temp.p('d'), now() - interval '20 days');
+
+-- 调用留痕: 哪个工具、几分钟前、结局、花了多久、别的
+CREATE FUNCTION pg_temp.call(tool TEXT, mins INT, outcome TEXT, ms INT, extra JSONB DEFAULT '{}', c TEXT DEFAULT 'a') RETURNS void LANGUAGE sql AS $f$
+    INSERT INTO autowriter.batch_metrics (project_id, user_id, meta, created_at) VALUES (pg_temp.p(c), pg_temp.p('9'),
+        jsonb_build_object('mode', 'tool_call', 'tool', tool, 'outcome', outcome, 'elapsed_ms', ms) || extra, now() - make_interval(mins => mins)) $f$;
+SELECT pg_temp.call('draw_angles', 300, 'ok', 10), pg_temp.call('draw_angles', 120, 'failed', 30), pg_temp.call('draw_angles', 60, 'error_result', 20),
+       pg_temp.call('draw_angles', 44640, 'failed', 9999);                              -- 31 天前的不算
+SELECT pg_temp.call('check_drafts', i * 10, CASE WHEN i = 1 THEN 'refused' ELSE 'ok' END, i * 100) FROM generate_series(1, 25) i;   -- 最近 20 次里慢的是 1900
+SELECT pg_temp.call('score_drafts', 60, 'ok', 5, '{"not_done": "nothing_written"}'), pg_temp.call('score_drafts', 2100, 'ok', 5, '{"not_done": "nothing_written"}'),
+       pg_temp.call('score_drafts', 2220, 'ok', 5, '{"not_done": "nothing_written"}'),  -- 37 小时前的不算
+       pg_temp.call('score_drafts', 30, 'ok', 5, '{"part_done": "some_rejected"}');
+SELECT pg_temp.call('record_rule', i, 'failed', 5) FROM generate_series(1, 3) i;        -- 名单外的只回一个最多连着几次
+SELECT pg_temp.call('save_my_style', 5, 'failed', 5), pg_temp.call('save_my_style', 4, 'ok', 5);
+-- 借卡: 该借的、按规定不给的、别的工具带着借卡结局的
+SELECT pg_temp.call(t, m, 'ok', 5, jsonb_build_object('lessons', jsonb_build_object('st', st)), c) FROM (VALUES
+    ('open_project', 300, 'borrowed', 'a'), ('open_project', 240, 'empty', 'a'), ('open_project', 180, 'timeout', 'a'),   -- 后来借到了, 前面的都翻篇
+    ('open_project', 95, 'timeout', 'a'), ('borrow_lessons', 90, 'borrowed', 'a'),   -- 10 分钟内补借到: 算借到
+    ('open_project', 60, 'timeout', 'b'), ('borrow_lessons', 45, 'followup_timeout', 'b'), ('open_project', 40, 'empty', 'a'),
+    ('open_project', 35, 'withheld', 'a'), ('open_project', 34, 'withheld', 'b'), ('borrow_lessons', 33, 'withheld', 'b'),
+    ('score_drafts', 20, 'timeout', 'a'), ('open_project', 5, 'timeout', 'b')) v(t, m, st, c);   -- 最后这次还没满 10 分钟, 先不判
+SELECT pg_temp.call('open_project', 3, 'ok', 7);                                    -- 没有借卡结局的不算
+-- 查违规: 判全了 / 判了一部分 / 两次 0 条 / 一版都没有 / 那时项目没接上
+SELECT pg_temp.call('check_rules', m, 'ok', 5, jsonb_build_object('rules', r::jsonb), c) FROM (VALUES
+    (300, '{"versions": 2, "judged": 4, "not_finished": 0}', 'a'), (240, '{"versions": 2, "judged": 1, "not_finished": 1}', 'a'),
+    (180, '{"versions": 1, "judged": 0}', 'a'), (120, '{"versions": 1}', 'a'), (60, '{"versions": 0, "judged": 0}', 'a'),
+    (30, '{"versions": 1, "judged": 0}', 'b')) v(m, r, c);
+SELECT pg_temp.call('score_comments', m, 'ok', 5, coalesce(jsonb_build_object('comments', jsonb_build_object('judge_status', s)), '{}')) FROM (VALUES
+    (180, 'ok'), (120, 'timeout'), (60, 'not_configured'), (30, NULL)) v(m, s);
+
+-- 存稿: 前天 3 篇全判; 昨天 2 篇判 1(1 篇没记上账)、4 篇里 1 篇没接判稿判了 2、2 篇全没接判稿; 一篇没存进去的不算
+INSERT INTO autowriter.batch_metrics (project_id, user_id, counters, meta, created_at)
+SELECT pg_temp.p('a'), pg_temp.p('9'), c::jsonb, m::jsonb || '{"mode": "deskcore_commit"}', pg_temp.cn(d, h) FROM (VALUES
+    (2, '10:00', '{"written": 3, "judge_ok": 3}', '{"judge": [{"status": "ok"}, {"status": "ok"}, {"status": "ok"}], "view": {"issued": true}}'),
+    (1, '10:00', '{"written": 2, "judge_ok": 1}', '{"judge": [{"status": "ok"}, {"status": "timeout", "ledger_error": "x"}], "view": {"issued": false}}'),
+    (1, '11:00', '{"written": 4, "judge_ok": 2}', '{"judge": [{"status": "ok"}, {"status": "ok"}, {"status": "timeout"}, {"status": "not_configured"}], "view": {"issued": true}}'),
+    (1, '12:00', '{"written": 2, "judge_ok": 0}', '{"judge": [{"status": "not_configured"}, {"status": "not_configured"}], "view": {"issued": true}}'),
+    (1, '13:00', '{"written": 0, "judge_ok": 0}', '{}')) v(d, h, c, m);
+INSERT INTO autowriter.draft_snapshots (project_id, check_id, text_fp, body, promoted_at) VALUES
+    (pg_temp.p('a'), pg_temp.p('1'), 'f1', '  ', now() - interval '1 day'), (pg_temp.p('a'), pg_temp.p('1'), 'f2', repeat('字', 30), now() - interval '1 day'),
+    (pg_temp.p('a'), pg_temp.p('1'), 'f3', '', now() - interval '8 days'), (pg_temp.p('a'), pg_temp.p('1'), 'f4', '', NULL);
+
+-- 每晚对稿的留痕: 线上那趟跑砸了; 之后有人在自己电脑上跑, 一趟没成、一趟是试跑, 都不算
+CREATE FUNCTION pg_temp.nightly(mins INT, m JSONB) RETURNS void LANGUAGE sql AS $f$
+    INSERT INTO autowriter.batch_metrics (user_id, meta, created_at)
+        VALUES (pg_temp.p('0'), m || '{"mode": "tv_sync_run"}', date_trunc('hour', now()) - make_interval(mins => mins)) $f$;
+SELECT pg_temp.nightly(1440, '{"status": "ok", "railway": true, "write_tv": true, "elapsed_s": 60}'),
+       pg_temp.nightly(600, '{"status": "failed", "railway": true, "write_tv": true, "elapsed_s": 90}'),
+       pg_temp.nightly(300, '{"status": "failed", "railway": false, "write_tv": true, "elapsed_s": 5}'),
+       pg_temp.nightly(240, '{"status": "ok", "railway": false, "write_tv": false, "elapsed_s": 5}');
+
+-- 规则: 等了 1 小时、7 小时的各一条, 10 分钟的一条, 编过的一条, 15 天前的一条, 还没定的一条
+INSERT INTO autowriter.memories (id, scope, content, status, memory_type, user_id, created_at)
+SELECT pg_temp.p(c), 'project', '示例规则', st, 'rule', pg_temp.p('9'), now() - a::interval FROM (VALUES ('1', 'confirmed', '1 hour'), ('2', 'confirmed', '7 hours'),
+    ('3', 'confirmed', '10 minutes'), ('4', 'confirmed', '8 hours'), ('5', 'confirmed', '15 days'), ('6', 'candidate', '9 hours')) v(c, st, a);
+INSERT INTO autowriter.rule_compiles (memory_id, sha, result) VALUES (pg_temp.p('4'), 'x', '{}');
+INSERT INTO autowriter.angle_ledger (project_id, angle_key, dims, drawn_at) SELECT pg_temp.p('a'), 'k' || i, d::jsonb, now() - make_interval(hours => i)
+    FROM (VALUES (1, '{"_draw": {"ps": "live"}}'), (2, '{"_draw": {"ps": "live"}}'), (3, '{"_draw": {"ps": "snap"}}'), (4, '{"_draw": {"ps": "uniform"}}'), (5, '{}'), (400, '{}')) v(i, d);
+INSERT INTO autowriter.draft_fingerprints (project_id, title_embedding, created_at) SELECT pg_temp.p('a'), CASE WHEN i IN (2, 4, 6) THEN NULL ELSE '[1]' END,
+    now() - make_interval(hours => i) FROM generate_series(1, 6) i;
+INSERT INTO autowriter.batches (project_id, user_id, params, created_at) SELECT pg_temp.p(c), pg_temp.p('9'), p::jsonb, now() - make_interval(days => d)
+    FROM (VALUES ('a', '{}', 1), ('b', '{}', 2), ('c', '{}', 10), ('d', '{"source": "ingest"}', 1), ('d', '{}', 20)) v(c, p, d);
+
+-- 背景卡: a 第 1 版有事实、第 2 版在排队; b 最新那张没有事实, 是备用那家审的; c 最新一版没做成(旧的那张没有事实); d 资料太少的薄卡
+INSERT INTO autowriter.project_context (project_id, version, status, card, run, claimable_at, claimed_at, heartbeat_at, ready_at, created_at)
+SELECT pg_temp.p(c), v, st, card::jsonb, run::jsonb, now() - interval '20 minutes', now() - interval '9 minutes', now() - interval '3 minutes',
+       now() - r::interval, now() - interval '1 hour' FROM (VALUES
+    ('a', 1, 'ready', '{"facts": [{"id": "F1"}]}', '{"stages": [{"stage": "menxia", "model": "m1", "ok": true}]}', '1 day'),
+    ('a', 2, 'pending', NULL, NULL, NULL),
+    ('b', 1, 'retired', '{"facts": [{"id": "F1"}]}', '{"stages": [{"stage": "menxia", "model": "m1", "ok": true}]}', '9 days'),
+    ('b', 2, 'ready', '{"facts": []}', '{"stages": [{"stage": "menxia", "model": "m1", "ok": false}, {"stage": "menxia", "model": "m2", "ok": true}]}', '2 hours'),
+    ('c', 1, 'ready', '{}', '{"stages": [{"stage": "menxia", "model": "m1", "ok": false}, {"stage": "menxia", "model": "m1", "ok": true}]}', '10 days'),
+    ('c', 2, 'failed', NULL, '{"stages": [{"stage": "zhongshu", "model": "m2", "ok": false}]}', NULL),
+    ('d', 1, 'ready', '{"facts": []}', '{"stages": [], "mode": "thin"}', '3 hours'),
+    ('d', 2, 'building', NULL, NULL, NULL)) v(c, v, st, card, run, r);
+INSERT INTO autowriter.knowledge_packs (pack, title) VALUES ('demo_a', '示例'), ('demo_b', '示例');
+INSERT INTO autowriter.knowledge_entries (pack, entry_key, kind, title, sha, status, reviewed_at) VALUES
+    ('demo_a', 'e1', '概念', '示例', 'x', 'draft', NULL), ('demo_a', 'e2', '概念', '示例', 'x', 'draft', NULL), ('demo_a', 'e3', '概念', '示例', 'x', 'reviewed', now());
+INSERT INTO autowriter.knowledge_draft_jobs (pack, scope, requested_by, status, claimed_at, finished_at, error_class) VALUES
+    ('demo_a', '示例', '示例', 'pending', NULL, NULL, ''), ('demo_b', '示例', '示例', 'failed', now(), now(), 'budget');
+
+-- 对稿: 近 14 天对上 1、没对上 1、补录 1、一篇漏了对稿满 36 小时、一篇刚进来
+INSERT INTO truth_vault.notes (note_id, project_id, ingested_at) SELECT 'ln' || i, 'lk', (now() AT TIME ZONE 'UTC') - a::interval
+    FROM (VALUES (1, '2 days'), (2, '2 days'), (3, '2 days'), (4, '37 hours'), (5, '1 hour'), (6, '20 days')) v(i, a);
+INSERT INTO autowriter.tv_note_links (note_id, tv_project_id, match_kind, synced_to_tv_at, gate_at, updated_at) VALUES
+    ('ln1', 'lk', 'body_exact', now(), now(), now() - interval '2 days'), ('ln2', 'lk', 'unmatched', NULL, now(), now() - interval '2 days'),
+    ('ln3', 'lk', 'ingested', NULL, NULL, now() - interval '2 days'), ('ln6', 'lk', 'fuzzy', NULL, NULL, now() - interval '27 hours');
+"""
+
+_FLOW_TV_DATA = """
+CREATE FUNCTION pg_temp.u(a TEXT) RETURNS TIMESTAMP LANGUAGE sql AS $f$ SELECT (now() AT TIME ZONE 'UTC') - a::interval $f$;
+DELETE FROM truth_vault.notes;
+-- 飞书表: s1 每天读完、今天也读完了; s2 天天开跑、一次都没读完(坏了 6 天也还在名单里); s3 上上周天天读、这周没开跑过
+INSERT INTO truth_vault.note_sync_runs SELECT 'r' || i, 's1', d.t - make_interval(days => i) + interval '3 hours', d.t - make_interval(days => i) + interval '3 hours 5 minutes', 7
+    FROM generate_series(0, 6) i, (SELECT date_trunc('day', now()) t) d;
+INSERT INTO truth_vault.note_sync_runs SELECT 'q' || i, 's2', date_trunc('day', now()) - make_interval(days => i) + interval '3 hours', NULL, NULL FROM generate_series(0, 6) i;
+INSERT INTO truth_vault.note_sync_runs SELECT 'o' || i, 's3', date_trunc('day', now()) - make_interval(days => i) + interval '3 hours',
+    date_trunc('day', now()) - make_interval(days => i) + interval '4 hours', 1 FROM generate_series(8, 12) i;
+-- 帖子: 标了的 / 满 30 小时没标的 / 满 54 小时没标的 / 刚进来还没标的; 前三篇是 s1 最近那趟读到的
+INSERT INTO truth_vault.notes (note_id, project_id, ingested_at, essence_annotated_at, last_seen_run_id, last_seen_at, raw_extra, data_quality_flags) VALUES
+    ('n1', 's1', pg_temp.u('5 days'), pg_temp.u('4 days'), 'r0', now(), '{"_undeclared": {"示例列一": "x", "示例列二": "y"}}', '{"tier_unmapped": "x"}'),
+    ('n2', 's1', pg_temp.u('31 hours'), NULL, 'r0', now(), '{"_undeclared": {"示例列一": "z"}}', NULL),
+    ('n3', 's1', pg_temp.u('55 hours'), NULL, 'r0', now() - interval '4 days', '{"_undeclared": {"示例列三": "z"}}', '{"tier_unmapped": "x"}'),
+    ('n4', 's1', pg_temp.u('1 hour'), NULL, NULL, NULL, '{"_undeclared": "坏的"}', NULL);
+INSERT INTO truth_vault.comments SELECT 'c1', pg_temp.u('6 days') - make_interval(days => i) FROM generate_series(0, 7) i;   -- 原来天天有、断了 6 天
+INSERT INTO truth_vault.comments VALUES ('c2', pg_temp.u('2 hours'));
+INSERT INTO truth_vault.content_scores VALUES ('s1', now() - interval '3 days');
+INSERT INTO truth_vault.note_feature_answers VALUES ('note', 'n1', 'has_specific_time', 'v', 'llm:x', 'primary', 'yes', now() - interval '3 days'),
+    ('note', 'n2', 'has_specific_time', 'v', 'code:v1', 'primary', 'yes', now());        -- 代码抽的不算
+INSERT INTO truth_vault.note_feature_answers SELECT 'note', 'x' || i, q, 'fi-1', 'llm:x', 'primary', CASE WHEN q = 'img_b' AND i = 1 THEN 'yes' END, now()
+    FROM generate_series(1, 30) i, unnest(array['img_a', 'img_b']) q;                    -- img_a 30 次一次没答成
+-- 首图: 12 张在等, 其中 11 张满 54 小时
+INSERT INTO truth_vault.first_image_bank_state VALUES ('fi-2', '{}');
+INSERT INTO truth_vault.note_first_image VALUES ('y1', 'fi-1', now() - interval '2 hours'), ('y2', 'fi-1', now() - interval '3 days');
+INSERT INTO truth_vault.notes (note_id, project_id, ingested_at, essence_annotated_at) SELECT 'f' || i, 'fi_a',
+    date_trunc('hour', now() AT TIME ZONE 'UTC') - make_interval(hours => CASE WHEN i = 12 THEN 3 ELSE 100 - i END), now() AT TIME ZONE 'UTC' FROM generate_series(1, 12) i;
+INSERT INTO truth_vault.v_flywheel_lesson_cards VALUES (true, pg_temp.u('1 day')), (true, pg_temp.u('2 days')), (false, NULL);
+INSERT INTO truth_vault.flywheel_librarian_cache SELECT CASE WHEN i = 70 THEN 'other' ELSE 'autowriter' END, pg_temp.u('1 hour') - make_interval(hours => i),
+    pg_temp.u('1 hour') - make_interval(hours => i * 12), CASE WHEN i <= 5 THEN 900 ELSE 100 END FROM generate_series(1, 70) i;
+INSERT INTO truth_vault.external_notes SELECT 'e' || i, 'x1', CASE WHEN i <= 200 THEN '品类甲' ELSE '品类乙' END, now() - interval '9 days' FROM generate_series(1, 210) i;
+INSERT INTO truth_vault.external_notes SELECT 'g' || i, 'x2', '品类甲', now() - interval '1 day' FROM generate_series(1, 5) i;
+INSERT INTO truth_vault.external_note_masks SELECT 'e' || i, now() - interval '8 days' FROM generate_series(1, 210) i;
+INSERT INTO truth_vault.v_paid_boost_quarantine VALUES ('marker_like_unrecognized', '2026-12-01'), ('marker_like_unrecognized', '2026-12-05'), ('note', '2026-01-01');
+-- 数据列: 一张表 11 篇老帖一个数都没有; 小红书两篇满 7 天, 一篇空着
+INSERT INTO truth_vault.notes (note_id, project_id, ingested_at, essence_annotated_at) SELECT 'm' || i, 'mt', pg_temp.u('10 days'), pg_temp.u('9 days') FROM generate_series(1, 11) i;
+INSERT INTO truth_vault.notes (note_id, project_id, platform, ingested_at, essence_annotated_at, publish_time, reads) VALUES
+    ('p1', 'px', 'xiaohongshu', pg_temp.u('10 days'), pg_temp.u('9 days'), pg_temp.u('10 days'), 5),
+    ('p2', 'px', 'xiaohongshu', pg_temp.u('10 days'), pg_temp.u('9 days'), pg_temp.u('10 days'), NULL),
+    ('p3', 'px', 'douyin', pg_temp.u('10 days'), pg_temp.u('9 days'), pg_temp.u('10 days'), NULL);
+-- 一晚上 16 篇一起改档(另一张表只改了 1 篇); 两篇标好的被冲空、一篇只是改了标
+INSERT INTO truth_vault.notes (note_id, project_id, ingested_at, essence_annotated_at) SELECT 't' || i, 'tj', pg_temp.u('90 days'), pg_temp.u('89 days') FROM generate_series(1, 16) i;
+INSERT INTO truth_vault.audit_log SELECT 'notes', 'UPDATE', 't' || i, '{"tier": ["趴", "爆"]}', pg_temp.u('5 hours') FROM generate_series(1, 16) i;
+INSERT INTO truth_vault.audit_log VALUES ('notes', 'UPDATE', 'p1', '{"tier": [null, "趴"]}', pg_temp.u('5 hours')),
+    ('notes', 'UPDATE', 'p1', '{"intent": ["种草", null]}', pg_temp.u('5 hours')), ('notes', 'UPDATE', 'p2', '{"product_focus": ["甲", null], "intent": ["甲", null]}', pg_temp.u('5 hours')),
+    ('notes', 'UPDATE', 'p3', '{"intent": ["甲", "乙"]}', pg_temp.u('5 hours')), ('notes', 'UPDATE', 'n1', '{"intent": ["甲", null]}', pg_temp.u('40 hours'));
+INSERT INTO workbench.snapshot_runs VALUES ('2026-12-20', '2026-12-20 00:10+00', 900), ('2026-12-21', '2026-12-21 00:10+00', 1200);
+"""
+
+# 每一段该回什么。时刻不写死的写成「几小时前」("h:5" = 5 小时前, 差 2 分钟以内都算); 别的一个字不差。
+_FLOW_DESK_WANT = {
+    "tools": {
+        "open_project": {"last_at": "h:0.05", "last_ok": "h:0.05", "last_bad": None, "bad_streak": 0, "p95_ms": 7},
+        "draw_angles": {"last_at": "h:1", "last_ok": "h:5", "last_bad": "h:1", "bad_streak": 2, "p95_ms": 30},
+        "check_drafts": {"last_at": "h:0.1667", "last_ok": "h:0.1667", "last_bad": None, "bad_streak": 0, "p95_ms": 1900},
+        "score_drafts": {"last_at": "h:0.3333", "last_ok": "h:0.3333", "last_bad": None, "bad_streak": 0, "p95_ms": 5, "nothing_36h": 2},
+        "check_rules": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": None, "bad_streak": 0, "p95_ms": 5},
+        "score_comments": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": None, "bad_streak": 0, "p95_ms": 5}},
+    "tools_other": {"bad_streak": 3},
+    "borrow": {"recent_ok": True, "bad_streak": 2, "none_streak": 1},
+    "commits": {"last_at": "cn:1 12:00", "last3_written": 8, "last3_judged": 6, "day": "cn:1", "day_written": 5, "day_judged": 3, "ledger_lost_7d": 1,
+                "last5": 4, "last5_page": 3, "days_4d": 2, "written_4d": 11, "empty_7d": 1},
+    "judge_calls": {"rules": {"last_at": "h:2", "last_ok": "h:5", "dead_streak": 2, "partial_24h": 1},
+                    "comments": {"last_at": "h:2", "last_ok": "h:3", "dead_streak": 1, "partial_24h": 0}},
+    "compile": {"waiting_30m": 2, "waiting_6h": 1, "last_at": "h:0"},
+    "draw": {"last_at": "h:1", "n": 5, "live": 2, "snap": 1, "none": 2},
+    "embed": {"last_at": "h:1", "n": 5, "missing": 2},
+    "wiring": {"active_7d": 2, "active_14d": 3, "unwired_7d": 1, "unwired_14d": 2},
+    "links": {"last_gate": "h:0", "last_synced": "h:0", "unsynced_26h": 1, "last_diff": None, "unlinked_36h": 1, "new_14d": 2, "matched_14d": 1,
+              "nightly_run": {"at": "H:10", "state": "failed", "ended_at": "H:9.975"}},
+    "context": {"waiting": 1, "oldest_wait": "h:0.3333", "building": 1, "oldest_beat": "h:0.05", "last_created": "h:1", "last_ready": "h:2", "latest_failed": 1,
+                "fresh_n": 2, "fresh_ok": 1, "fresh_backup": 1, "last_review_ok": "h:24", "no_facts": 3},
+    "knowledge": {"jobs": 2, "waiting": 1, "oldest_wait": "h:0", "last_done": None, "last_failed": "h:0", "drafts": 2, "reviewed": 1, "oldest_draft": "h:0"},
+}
+_FLOW_TV_WANT = {
+    "sync": {"expected": 2, "today": 1, "prev": 1, "dropped": 1, "oldest_last": "d:0 03:05", "last_at": "d:0 03:05", "rows_seen": 7, "rows_saved": 3},
+    "label": {"unlabeled_30h": 2, "unlabeled_54h": 1, "last_label": "h:0", "last_note": "h:1", "last_note_30h": "h:31", "last_comment": "h:2", "comments_quiet": 1,
+              "last_score": "h:72", "score_behind": 1},
+    "features": {"notes_30d": 30, "pending_30h": 27, "pending_54h": 26, "last_at": "h:72"},
+    "first_image": {"pending": 12, "old_54h": 11, "over_since": "H:35", "last_at": "h:2", "done_36h": 1, "bank_new": True},
+    "shelf": {"cards": 2, "uncurated": 1, "last_card": "h:24", "last_hit": "h:13", "hits_4d": 7, "last_select": "h:2"},
+    "external": {"last_at": "h:24", "last_n": 5, "last_cats": 1, "last_full": "h:216", "cats": 2, "cats_8d": 1, "cats_14d": 2, "last_mask": "h:192", "unmasked": 5},
+    "intake": {"undeclared_cols": 2, "undeclared_projects": 1, "tier_unmapped": 1, "boost_unread": 2, "boost_since": "2026-12-01"},
+    "metrics": {"due": 2, "empty": 1, "oldest_empty": "u:240"},
+    "quality": {"tier_jump": 1, "blanked": 2, "no_metrics": 1, "fi_dead": 1, "select_ms": 900, "select_ms_usual": 100},
+    "snapshot": {"day": "2026-12-21", "taken_at": "2026-12-21T00:10:00+00:00", "took_ms": 1200},
+}
+
+
+def _flow_diff(want, got, now: datetime.datetime, path: str = "") -> list[str]:
+    """该回的和真回的差在哪。键一个不许多、一个不许少。"""
+    if isinstance(want, dict):
+        if not isinstance(got, dict):
+            return [f"{path}: 该是一组数, 得到 {got!r}"]
+        out = [f"{path}.{k}: {'没有这个键' if k in want else '多出来的键'}" for k in sorted(want.keys() ^ got.keys())]
+        return out + [line for k in want.keys() & got.keys() for line in _flow_diff(want[k], got[k], now, f"{path}.{k}")]
+    if not (isinstance(want, str) and re.match(r"(h|H|u|d|cn):", want)):
+        return [] if want == got and type(want) is type(got) else [f"{path}: 该是 {want!r}, 得到 {got!r}"]
+    kind, rest = want.split(":", 1)
+    if kind in ("d", "cn"):                                 # 几天前的几点: d 是 UTC, cn 是北京
+        days, _, clock = rest.partition(" ")
+        tz = datetime.timezone(datetime.timedelta(hours=8 if kind == "cn" else 0))
+        day = (now.astimezone(tz) - datetime.timedelta(days=int(days))).date()
+        if not clock:
+            return [] if got == day.isoformat() else [f"{path}: 该是 {day}, 得到 {got!r}"]
+        at = datetime.datetime.combine(day, datetime.time.fromisoformat(clock), tz)
+    else:                                                   # 几小时前: H 从整点往回数
+        base = now.replace(minute=0, second=0, microsecond=0) if kind == "H" else now
+        at = base - datetime.timedelta(hours=float(rest))
+    try:
+        seen = datetime.datetime.fromisoformat(got)
+    except (TypeError, ValueError):
+        return [f"{path}: 该是个时刻, 得到 {got!r}"]
+    if (seen.tzinfo is None) != (kind == "u"):              # 带不带时区也要对: 面板按带时区的读
+        return [f"{path}: 时区不对, 得到 {got!r}"]
+    seen = seen if seen.tzinfo else seen.replace(tzinfo=datetime.timezone.utc)
+    return [] if abs((seen - at).total_seconds()) < 120 else [f"{path}: 该在 {at.isoformat()} 左右, 得到 {got!r}"]
+
+
+def _flow_call(db: str, part: str, before: str = "") -> dict:
+    """以 service_role 调一次。线上那个角色有 BYPASSRLS、这里平时没有: 在自己的事务里临时打开, 跟着回滚。"""
+    out = sql("BEGIN; " + before + " ALTER ROLE service_role BYPASSRLS; SET LOCAL ROLE service_role; "
+              f"SELECT autowriter.flow_signals('{part}'); ROLLBACK;", db)
+    return json.loads(next(ln for ln in out.splitlines() if ln.startswith("{")))
+
+
+def _check_flow_signals(baseline: Path) -> int:
+    """032: 首页工作流图要的数。在一个只跑过 000 的新库上再跑 032, 造几行假数据, 每一段的数逐个核。
+
+      1. 库里没有 truth_vault / workbench: 照样建得起来, 只有用到它们的那几段回五位码;
+      2. 每一段的键和数都对(键多一个、少一个都红); 借卡那段恰好三个键, 写手工具那段没有借卡的工具;
+      3. 缺一张表、缺一列、少一条授权: 只有那一段坏, 回的是五位码, 没有原文;
+      4. 按规定不给卡的那些次, 有多少、在哪天, 借卡那段的回包一个字节都不变;
+      5. 只有 service_role 能调, 两个函数的 search_path 都是空的, 读 workbench 的那个是 SECURITY DEFINER;
+      6. 不认得的词回空 {}。
+    """
+    bad, db = 0, "parity_flow"
+    mig = (REPO / "migrations" / "032_flow_signals.sql").read_text(encoding="utf-8")
+    sql(f"DROP DATABASE IF EXISTS {db};", db="postgres")
+    sql(f"CREATE DATABASE {db};", db="postgres")
+    run_sql_text(SHIMS, "Supabase shim(032)", db=db)
+    # 默认授权最坏的情形: autowriter 里新建的函数默认给 anon / authenticated。REVOKE 少写一行这里就看得出来
+    sql("ALTER DEFAULT PRIVILEGES IN SCHEMA autowriter GRANT EXECUTE ON FUNCTIONS TO anon, authenticated;", db=db)
+    run_sql_text(_shim(baseline.read_text(encoding="utf-8")), "000_baseline.sql(032)", db=db)
+    sql("GRANT USAGE ON SCHEMA autowriter TO service_role, anon, authenticated;", db=db)
+
+    def fail(msg: str) -> None:
+        nonlocal bad
+        bad += 1
+        print(f"  [FAIL] 032 flow_signals: {msg}")
+
+    def rights(where: str) -> None:
+        for fn in ("flow_signals(text)", "flow_snapshot()"):
+            for role, want in (("service_role", "t"), ("anon", "f"), ("authenticated", "f")):
+                if sql(f"SELECT has_function_privilege('{role}', 'autowriter.{fn}', 'EXECUTE');", db) != want:
+                    fail(f"{where}: {role} {'调不了' if want == 't' else '能调'} {fn}")
+
+    rights("只跑基线")                                      # 逐字节比对只管到函数体, 基线里那几行 REVOKE 在这里核
+    run_sql_text(mig, "032_flow_signals.sql", db=db)
+
+    def errs(part: dict) -> dict:
+        return {k: v["err"] for k, v in part.items() if isinstance(v, dict) and "err" in v}
+
+    # 1. TV 那边还没有
+    if (got := errs(_flow_call(db, "desk"))) != {"links": "42P01"}:
+        fail(f"库里没有 truth_vault 时 desk 只该坏 links 一段, 得到 {got}")
+    if (got := errs(_flow_call(db, "tv"))) != dict.fromkeys(_FLOW_TV_WANT, "42P01"):
+        fail(f"库里没有 truth_vault / workbench 时 tv 每一段都该回 42P01, 得到 {got}")
+
+    # 2. 逐段核数
+    run_sql_text(_FLOW_TV_STUB + _FLOW_DESK_DATA, "032 假数据(写作台)", db=db)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    desk = _flow_call(db, "desk")
+    for line in _flow_diff(_FLOW_DESK_WANT, desk, now, "desk"):
+        fail(line)
+    run_sql_text(_FLOW_TV_DATA, "032 假数据(TV)", db=db)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for line in _flow_diff(_FLOW_TV_WANT, _flow_call(db, "tv"), now, "tv"):
+        fail(line)
+    if sorted(desk["borrow"]) != ["bad_streak", "none_streak", "recent_ok"]:
+        fail(f"借卡那段该恰好三个键, 得到 {sorted(desk['borrow'])}")
+    if "borrow_lessons" in json.dumps(desk):
+        fail("写手工具那段出现了借卡的工具")
+    for text in ("示例", "demo", "品类", "0000-4000"):        # 名字、代号、编号、格子里写的字都不许出来
+        if text in json.dumps([desk, _flow_call(db, "tv")], ensure_ascii=False):
+            fail(f"回包里有不该出来的字: {text}")
+
+    # 每晚对稿: 线上那趟还在跑(没有结束时刻); 之后有人手动补跑成了, 就算补上; 一行都没有是 null
+    run = "INSERT INTO autowriter.batch_metrics (user_id, meta, created_at) VALUES (gen_random_uuid(), '{\"mode\": \"tv_sync_run\", %s}', now()); "
+    for before, want in ((run % '"railway": true, "status": "running"', {"at": "h:0", "state": "running", "ended_at": None}),
+                         (run % '"railway": false, "write_tv": true, "status": "ok", "elapsed_s": 30', {"at": "h:0", "state": "ok", "ended_at": "h:0"}),
+                         ("DELETE FROM autowriter.batch_metrics; ", None)):
+        for line in _flow_diff(want, _flow_call(db, "desk", before)["links"]["nightly_run"], now, "desk.links.nightly_run"):
+            fail(line)
+
+    # 3. 缺表、缺列、少授权: 只坏那一段
+    whole = {"desk": desk, "tv": _flow_call(db, "tv")}
+    for part, before, want in (
+            ("desk", "ALTER TABLE autowriter.knowledge_entries RENAME TO gone; ", {"knowledge": "42P01"}),
+            ("desk", "ALTER TABLE autowriter.angle_ledger RENAME COLUMN dims TO gone; ", {"draw": "42703"}),
+            ("desk", "REVOKE SELECT ON autowriter.rule_compiles FROM service_role; ", {"compile": "42501"}),
+            ("desk", "UPDATE autowriter.batch_metrics SET meta = jsonb_set(meta, '{elapsed_ms}', '\"坏的数\"') WHERE meta->>'tool' = 'draw_angles'; ",
+             {"tools": "22P02", "tools_other": "22P02"}),
+            ("tv", "DROP TABLE truth_vault.external_note_masks; ", {"external": "42P01"}),
+            ("tv", "DROP FUNCTION truth_vault.first_image_candidates; ", {"first_image": "42883"}),
+            ("tv", "ALTER TABLE truth_vault.note_sync_runs DROP COLUMN seen_count; ", {"sync": "42703"}),
+            ("tv", "ALTER TABLE workbench.snapshot_runs RENAME COLUMN took_ms TO gone; ", {"snapshot": "42703"})):
+        got = _flow_call(db, part, before)
+        if errs(got) != want:
+            fail(f"{before.strip()} 之后该只坏 {want}, 得到 {errs(got)}")
+        if any(got[k] != {"err": v} for k, v in want.items() if k in got):
+            fail(f"坏掉的那一段除了五位码还回了别的: {[got.get(k) for k in want]}")
+        if {k for k in whole[part] if k not in want} - got.keys():
+            fail(f"{before.strip()} 之后别的段也没了: {sorted(whole[part].keys() - got.keys())}")
+
+    # 4. 按规定不给卡的那些次
+    more = ("INSERT INTO autowriter.batch_metrics (project_id, user_id, meta, created_at) SELECT project_id, user_id, "
+            "jsonb_set(meta, '{lessons,st}', '\"withheld\"'), now() - make_interval(hours => i * 7) FROM autowriter.batch_metrics, generate_series(1, 20) i "
+            "WHERE meta->'lessons'->>'st' = 'borrowed'; ")
+    if (got := _flow_call(db, "desk", more)["borrow"]) != desk["borrow"]:
+        fail(f"多了几十次按规定不给卡的, 借卡那段就变了: {desk['borrow']} → {got}")
+
+    # 5. 权限
+    rights("跑完 032")
+    for name, definer in (("flow_signals", "false"), ("flow_snapshot", "true")):
+        got = sql("SELECT p.prosecdef::text || '|' || array_to_string(p.proconfig, ',') || '|' || p.provolatile::text FROM pg_proc p JOIN pg_namespace n "
+                  f"ON n.oid = p.pronamespace WHERE n.nspname = 'autowriter' AND p.proname = '{name}';", db)
+        if got != f"{definer}|search_path=\"\"|s":
+            fail(f"{name} 的 SECURITY / search_path / STABLE 不对: {got}")
+    if sql("SELECT has_schema_privilege('service_role', 'workbench', 'USAGE');", db) != "f":
+        fail("替身给了 service_role 读 workbench 的权限, 快照那一段等于没验")
+
+    # 6. 不认得的词
+    if sql("SELECT autowriter.flow_signals('x')::text || autowriter.flow_signals(NULL)::text || autowriter.flow_signals('DESK')::text;", db) != "{}{}{}":
+        fail("不认得的 _part 该回空 {}")
+
+    if not bad:
+        sql(f"DROP DATABASE {db};", db="postgres")
+        print(f"  ✓ 032 flow_signals: {len(_FLOW_DESK_WANT) + len(_FLOW_TV_WANT)} 段的键和数逐个对得上; 缺表 / 缺列 / 少授权 8 种各坏各的、只回五位码; "
+              "借卡那段恰好三个键, 按规定不给卡的那些次加多少都不变; 只有 service_role 能调, search_path 是空的")
     return bad
 
 

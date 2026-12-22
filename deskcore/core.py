@@ -9402,6 +9402,9 @@ MIGRATION_KNOWLEDGE = "029_knowledge.sql"
 MIGRATION_KNOWLEDGE_DRAFTS = "030_knowledge_drafts.sql"
 # 031 建 deskcore_check_drafts_excluding(改稿查重时排除旧版, 在库里比)。RPC 探得到: 空数组一篇都不比, 回空。
 MIGRATION_DEDUP_EXCLUDE = "031_dedup_exclude_versions.sql"
+# 032 建 flow_signals / flow_snapshot(首页工作流图要的数, GET /ops/flow 用)。前一个探得到: 不认得的词直接回 {}, 一张表都不读;
+# 后一个和它在同一个文件、同一个事务里建, 不另探。
+MIGRATION_FLOW_SIGNALS = "032_flow_signals.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -9988,6 +9991,12 @@ def migration_state(client) -> dict:
     _add(MIGRATION_DEDUP_EXCLUDE, "deskcore_check_drafts_excluding", state, note,
          "可降级(先后都行): 函数不在时改稿查重把整个项目的历史指纹拉回来比(结果一样, 历史多的项目慢几秒, 超过 4000 条"
          "只比最近的); 新稿查重和存档不受影响。跑了之后不用重新部署; 生产库执行前需负责人单独确认")
+
+    # ── 032: 首页工作流图要的数(§3.65)。不认得的 _part 直接回空, 一张表都不读 ──
+    state, note = _probe_ok(lambda: client.rpc("flow_signals", {"_part": ""}).execute())
+    _add(MIGRATION_FLOW_SIGNALS, "flow_signals", state, note,
+         "可降级(先后都行): 函数不在时 GET /ops/flow 回 503 not_ready, 面板首页的工作流图写「看不到」; 写手用的功能一样不少。"
+         "跑了之后不用重新部署; 生产库执行前需负责人单独确认")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑

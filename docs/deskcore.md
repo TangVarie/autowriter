@@ -3706,6 +3706,60 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **回归。** `tests/test_check_early_and_draft_id.py`、`tests/test_protocol_tool.py`、`tests/test_protocol_release_cleanup.py`、`tests/test_archive_pending.py`；快照 `tests/golden/mcp_surface_v1.json`。别的用例要钉「没动协议」时从 `tests/test_mcp_surface_v1.py` 的 `PINNED_PROTOCOL_VERSION` 拿，不再各抄一份版本号。
 
+### 3.65 首页工作流图要的数：`GET /ops/flow`（2026-12-22，TV D-274）
+
+**为什么。** 运营面板首页要画一张工作流图：从开项目、查重、存稿到每晚对稿、进库、打标签，每一格现在是通的还是断的。要的数都在写作台连的这个库里。让面板自己来读，就得把整个库的钥匙给它；一张张表经写作台转，一次要发二十几个请求。所以数在库里一次算好（`migrations/032_flow_signals.sql`），写作台只管转，判红判黄在面板那边。写手用的工具、协议都没动。
+
+**路由。** `GET /ops/flow`，鉴权同 §3.55（`DESKCORE_OPS_TOKEN`：没设 404、不对 401，写手钥匙不行）。没有参数，不进调用留痕。代码在 `deskcore/flowinfo.py`。
+
+```json
+{"v": 1,
+ "desk": {"at": "2026-12-22T09:50:00Z", "tools": {}, "borrow": {}, "…": {}},
+ "tv":   {"at": "2026-12-22T09:41:00Z", "sync": {}, "…": {}},
+ "errors": {},
+ "proc": {"started_at": "…Z", "commit": "0123456789ab", "last_plugin_at": "…Z",
+          "log": {"written": 0, "dropped": 0, "failed": 0, "pending": 0, "queue_max": 0}}}
+```
+
+| 情形 | 回什么 |
+|---|---|
+| 一部分读不到 | 200；那一部分是 `null`，`errors` 里写一个词：`timeout` / `unavailable` / `not_ready` |
+| 两部分都读不到 | 503 `{"error":"unavailable","message":"现在读不到，等一会儿再看"}` |
+| `032` 还没跑 | 503 `{"error":"not_ready","message":"这部分数还没接上"}` |
+| 库里某一段坏了（缺表、缺列、没权限） | 那一段是 `{"err": 五位码}`，别的段照常 |
+
+**什么时候读库。** 分两部分，各存各的：`desk`（写作台自己的表）180 秒换一次，`tv`（truth_vault 那边，夜里才变）900 秒，读挂了 30 秒后再试。手上有旧的马上回旧的，后台换新，`at` 是那一份从库里读的时刻；手上没有（刚重启）时两部分一起读，一个请求最多等 10 秒，没等到的那部分回 `timeout`，读完存下，下一次来就有。同一部分同一时刻只读一趟，读在自己的后台线程里，不占工具、`/health` 和 §3.55 那几个路由的线程额度。
+
+**哪些能出门。** `flowinfo.SHAPE` 写明每一段有哪些键，值只许是数、真假、时刻（`nightly_run.state` 另许四个词）；别的一律不带。项目名、代号、帖子编号、表格里写的字、异常原文因此都走不出去。加一个数要改两处：新的迁移、`SHAPE`。
+
+- **借卡那一段（`borrow`）恰好三个键**：`recent_ok`（近 4 天借到过没有）、`bad_streak`（连着几次没借到）、`none_streak`（连着几次说没合适的）。W-62 到 2027-02-08 才看结果：按规定不给卡的那些次在 SQL 最前面就去掉，时刻、总次数、按天、按项目都不回，回了就能倒推出哪些天不给卡。
+- 写手工具那一段只有七个工具，借卡的不在里面。名单外的工具合成一个数 `tools_other.bad_streak`（连着失败最多的几次），不说是哪个。
+
+**每一段给图上哪一格用。**
+
+| 段 | 图上的格子 |
+|---|---|
+| `desk.tools` / `tools_other` | 开项目发角度、查重、存稿、写评论、写手电脑上的插件；名单外的算在「写作台」上 |
+| `desk.borrow` | 写稿时借到卡 |
+| `desk.commits` / `judge_calls` / `compile` | 存稿、交稿页、稿子打分、查违规、评论打分、Jev 打分接口 |
+| `desk.draw` / `embed` / `wiring` | 开项目发角度、查重、新项目接好没有 |
+| `desk.links` | 帖子对回原稿。`nightly_run` 是最近一趟每晚对稿：`at`、`state`（`running` / `ok` / `partial` / `failed`）、`ended_at`；近 30 天一行都没有是 `null` |
+| `desk.context` / `knowledge` | 资料交到写作台、项目背景卡、知识自动起草、知识等人核、做背景卡的后台 |
+| `tv.sync` / `label` / `features` / `first_image` / `intake` / `metrics` / `quality` | 读飞书项目表、每天上午入库、给新帖打标签、评论入库、拆写法、认首图、读不懂的格子、发帖填链接、填曝光阅读 |
+| `tv.shelf` / `external` / `snapshot` | 好帖写成经验卡、挑卡的服务、Jev 抓外部内容、外部内容新不新、数据看板 |
+
+- `tools.score_drafts.nothing_36h`：近 36 小时里存稿一篇都没存进去的次数（调用留痕的 `not_done=nothing_written`）。面板只写进详情，不拿它变色。
+- `nightly_run` 只认 Railway 上跑的、和补跑成功的（带 `--write-tv`）。有人在自己电脑上跑失败的不算。`ended_at` 是开跑时刻加上留痕里的用时，没跑完是 `null`。
+- `context.fresh_n` / `fresh_ok` 只数送过审的卡：资料太少的卡本来就不送审，数进去会显得「没审成」。
+
+**`proc.last_plugin_at`。** 写手插件最近一次来取协议（`get_protocol`）的时刻，只记在内存里，重启就忘，所以同时回 `started_at`。REST 和 MCP 两条路都记：MCP 上除了 Claude Code 都算；REST 上只认 Node 自带的请求（UA 整个是 `node`、不带 `Origin`，§3.37），curl 和脚本不算。取协议照旧不进库。
+
+**多快。** 本地 PostgreSQL 16，按生产的表结构造了几万行（近 30 天三万行留痕、两万篇笔记、八万条评论、五十万个特征答案）：`desk` 约 2.4 秒，`tv` 约 0.8 秒。`desk` 里借卡那段占 1.6 秒，会随 30 天内的调用次数的平方涨。生产库有多少行、真要多久没量过；写作台连库 6 秒就断，断了是 `timeout`。
+
+**怎么撤。** 面板那边关掉工作流图就没人来问了。库里：`drop function if exists autowriter.flow_signals(text); drop function if exists autowriter.flow_snapshot();`，之后这个路由回 503。代码：revert 合并提交。
+
+**回归。** `tests/test_ops_flow.py`（鉴权、键名白名单、借卡三个键、名字和原文不外漏、两份缓存、等 10 秒、503、插件时刻）；`tests/sql_parity_check.py` 的 `_check_flow_signals`（在真 PostgreSQL 上逐段核对，缺表缺列没权限各坏各的）；`tests/test_baseline_parity.py`、`tests/test_migration_doctor.py`。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3742,7 +3796,7 @@ env：
 | `DESKCORE_PLAIN_LAYOUT` | 可选 | 默认开。`0` 不给没有交付模板的项目那句默认的排法（§3.29）；页面链接不受它管 |
 | `DESKCORE_VIEW_SECRET` | 可选 | 页面链接签名用的秘密，16 个字符以上。不设就从 `SUPABASE_SERVICE_ROLE_KEY` 派生（够用；只是轮换 service_role 时没到期的链接一起失效）。设了但太短 = 功能关着，`/health` 的 `view_page.reason` 是 `secret_too_short` |
 | `DESKCORE_RULES_PAGE_EDIT` | 可选 | 默认开。规定页上的停用 / 恢复（§3.50）和「最近改过的」、撤销（§3.51）。`0` / `false` / `no` / `off`（不分大小写）关：之后只发只读的链接，已经发出去的能改的链接照样打得开、但没有按钮，点了说「这个链接现在不能改规则」 |
-| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET /ops/context`、`POST /ops/context`、`GET /ops/codes`、`POST /ops/extract` 用的钥匙（§3.55）：随机 ≥ 32 个字符，和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。没设、或去掉首尾空白后不到 32 个字符 = 这四个路由 404，和没有这个功能一样；`/health` 的 `config.ops_context.configured` 只报配好了没有 |
+| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET /ops/context`、`POST /ops/context`、`GET /ops/codes`、`POST /ops/extract`、`GET` / `POST /ops/knowledge`（§3.60）、`GET /ops/flow`（§3.65）用的钥匙（§3.55）：随机 ≥ 32 个字符，和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。没设、或去掉首尾空白后不到 32 个字符 = 这几个路由 404，和没有这个功能一样；`/health` 的 `config.ops_context.configured` 只报配好了没有 |
 | `DESKCORE_CHECK_EARLY_HINTS` | 可选 | 默认开。`0` / `false` / `no` / `off` 关掉「查重时先报」（§3.64）：`check_drafts` 不再带 `rule_checks` / `draft_checks`，这些问题照旧存档时才报 |
 | `DESKCORE_KNOWLEDGE` | 可选 | 默认关。行业知识库的三个出口（§3.60）：`comments_for` 的 `domain_knowledge`、`open_project` 的 `knowledge`、`domain_knowledge` 工具。`1` / `true` / `on` / `yes` 开；关着时三个出口一个字不变、不读库，工具回 `status=off`。开之前先跑 `029`；条目、核过、订阅都由团队在运营面板「行业知识」页上做（关着时面板照样能改）；`/health` 的 `config.knowledge.on` 只报开关 |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 飞书群机器人的 webhook 地址。写手新建项目时往这里发一条，提醒负责人接判定服务（§3.35）。不设就不发，建项目的返回里改成请写手转告。机器人的关键词填「写作台」，不要开签名校验 |
@@ -3767,8 +3821,8 @@ env：
 `018_draft_snapshots.sql` / `019_dedup_gin_first.sql` / `020_tv_link_gate.sql` /
 `021_style_distillation_cas.sql` / `022_lesson_exposure.sql` /
 `023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql` / `028_batch_commit_helpers.sql` / `029_knowledge.sql` /
-`030_knowledge_drafts.sql` / `031_dedup_exclude_versions.sql`
-**三十一个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
+`030_knowledge_drafts.sql` / `031_dedup_exclude_versions.sql` / `032_flow_signals.sql`
+**三十二个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
 Supabase branch 库跑 + `get_advisors` 核验再进 prod）。每个各自不跑会怎样，看
 `migrations/README.md` 的清单表，那份是唯一真源。
 
@@ -3804,6 +3858,7 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
 - `028_batch_commit_helpers.sql`（2026-12-14，Card I）：存稿小批写入辅助 RPC `deskcore_consume_angles` 与 `deskcore_supersede_snapshots`（只授 `service_role`）。配合应用层批量插入 `items` / `versions`，把 10 篇三段 DB 请求从 `61` 趟降至 `5` 趟，保留本人角度优先、并发锁与超时重试幂等。**完全可降级，先后都行；生产库需负责人单独确认后再执行**（未执行时应用层自动回退纯 PostgREST / 逐篇路径，不重放已成功条目）。`doctor` 用空数组只读探测两个 RPC。
 - `029_knowledge.sql`（2026-12-18，D-238，§3.60）：行业知识库三张新表 `knowledge_packs`（包代号、名字、标签维度、谁建 / 谁改）、`knowledge_entries`（一条一个知识点：状态、类型、标题、`body` jsonb、内容指纹、版本号、谁建 / 谁改、核过 / 退役的时刻；`(pack, entry_key)` 唯一，随包级联删；核过的条目一条部分索引）和 `knowledge_revisions`（每改一次一行：版本号、动作 save / status / import、改成了什么、谁改的；只追加，随包级联删）。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等。**完全可降级，先后都行**：没跑时开关开着也只是三个出口都没有（工具回 `unavailable`），运营面板「行业知识」页说表还没建（503），CLI 说「先跑 029」。**生产库 12-18 已执行**（负责人「合并后跑 029」，工程跑、当天只读核过，读数在 runbook §1.25）。
+- `032_flow_signals.sql`（2026-12-22，TV D-274，§3.65）：两个只读函数 `flow_signals(_part)`、`flow_snapshot()`，给 `GET /ops/flow` 用。不建表、不碰数据，只授 `service_role`，幂等。**完全可降级**：没跑时那个路由回 503 `not_ready`，首页的工作流图写「看不到」，写手用的功能一样不少。要用 `postgres` 跑（`flow_snapshot` 以属主身份读 `workbench`）。**生产库还没跑**，等负责人确认（runbook §1.28）
 - `031_dedup_exclude_versions.sql`（2026-12-22，§3.63）：新函数 `deskcore_check_drafts_excluding`，改稿查重时点名排除旧版那几行、在库里比，不再把整个项目的历史指纹拉回来。算法照 `019`，原来的两个查重函数一个字没动；只读，只授 `service_role`，幂等。**完全可降级，先后都行**：没跑时自动走原来那条路，结果一样、只是慢。**生产库还没跑**，等负责人确认。`doctor` 用空数组只读探测。
 - `030_knowledge_drafts.sql`（2026-12-18，D-238 续，§3.61）：自动起草知识包的单子 `knowledge_draft_jobs`（包代号、状态 pending / running / done / failed、要覆盖什么 ≤ 200 字、小红书搜索词数组、想要几条 1～40、面板采的小红书摘要 jsonb 和里面几条笔记、下单人、认领 / 心跳 / 做完的时刻、认领次数、worker 写回的计数 jsonb、失败类别 ≤ 40 字）；一个包同时最多一单在排队或起草（部分唯一索引），随包级联删。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等；要先有 `029`。**完全可降级，先后都行**：没跑时面板「自动起草」说表还没建（503），看条目、手动改条目照常。**生产库 12-18 已执行**（负责人「合并并跑 030」，迁移记录名 `aw_030_knowledge_drafts`，读数在 TV D-239「执行」）。
 - `027_writer_layers.sql`（2026-12-09，D-208 / W-76）：多写手团队层 / 个人层隔离。`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'`（存量自动归入团队层，两条部分索引），`deskcore_save_style_cas` 升级为 6 参（加可选 `_team_id`），`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加可选 `_team_id` / `_team_rule_admin`，个人层只允许本人改、团队层需 `team_rule_admin`）。单人/共号模式向后兼容；**切换 `DESKCORE_KEYS` 为独立 `user_id` + `team_id` 之前必须先跑 `027`**（另按 `scripts/migrate_calibration_notes_w76.sql` 先清理并迁入历史共享 `user_calibration_notes`）。`doctor` 探 `memories.layer` 与 6 参 `deskcore_save_style_cas`，另探规定页调的 10 参 `deskcore_rule_set_state`（12-10，§3.50；12-11 起对话里的 `set_rule_state` 也调它，§3.52）和 8 参 `deskcore_rule_undo`（12-11，§3.51）。

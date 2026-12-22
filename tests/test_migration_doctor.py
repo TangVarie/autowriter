@@ -96,7 +96,14 @@ _ALL_RPCS = {
     "deskcore_supersede_snapshots": lambda a: [],
     # 031: 改稿查重时排除旧版, 在库里比(空数组 → 0 行)
     "deskcore_check_drafts_excluding": lambda a: [],
+    # 032: 首页工作流图要的数。探的是一个不认得的词 → 回空; 拿 desk / tv 去探等于把二十几张表扫一遍
+    "flow_signals": lambda a: _flow_guard(a),
 }
+
+
+def _flow_guard(args):
+    assert args.get("_part") not in ("desk", "tv"), f"doctor 真去算了一遍工作流图的数: {args}"
+    return {}
 
 
 class _PgError(RuntimeError):
@@ -186,6 +193,7 @@ def test_bare_001_db_reports_every_later_migration_missing():
         "027_writer_layers.sql",      # memories.layer 列 + 6 参 style_cas 都不在 → 027 没跑
         "028_batch_commit_helpers.sql",   # 存稿批量辅助 RPC 不在 → 028 没跑
         "031_dedup_exclude_versions.sql",   # 排除旧版的查重函数不在 → 031 没跑
+        "032_flow_signals.sql",             # 工作流图的数的函数不在 → 032 没跑
     ]
     st = _states(report)
     assert st["表 draft_fingerprints"] == "applied"      # 001 在
