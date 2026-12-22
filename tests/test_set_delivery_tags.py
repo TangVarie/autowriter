@@ -745,16 +745,16 @@ def test_the_other_way_round_too(monkeypatch):
 def test_both_tools_take_the_same_lock_object_and_only_for_real_projects(monkeypatch):
     c = _client()
     taken = []
-    real = core._mix_lock
-    monkeypatch.setattr(core, "_mix_lock", lambda pid: taken.append(pid) or real(pid))
+    real = core.params_write_lock
+    monkeypatch.setattr(core, "params_write_lock", lambda client, pid: taken.append(pid) or real(client, pid))
     core.set_comment_mix(c, PROJ, user_id=ME, mix={"brand_max": 0.6}, by=BY, at=AT)
     _set(c, content=9)
-    assert taken == [PROJ, PROJ] and real(PROJ) is real(PROJ)
-    before = len(core._MIX_LOCKS)
+    assert taken == [PROJ, PROJ]
+    before = len(core._ingest_proc_locks)
     with pytest.raises(core.ProjectNotFound):
         core.set_delivery_tags(c, "no-such-project-dt", user_id=ME, content=9, by=BY, at=AT)
-    assert len(core._MIX_LOCKS) == before, "没过归属校验的 id 不占一把锁"
-    with real("另一个项目"):                             # 别的项目占着锁, 不挡这个项目
+    assert len(core._ingest_proc_locks) == before, "没过归属校验的 id 不占一把锁"
+    with real(c, "另一个项目"):                             # 别的项目占着锁, 不挡这个项目
         assert _set(c, content=8)["changed"] is True
 
 

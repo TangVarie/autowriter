@@ -131,8 +131,10 @@ def project_row(sb, project_id: str) -> dict | None:
 
 
 def set_project_default_params(sb, project_id: str, params_json: str) -> dict | None:
-    """整列写回 ``projects.default_params``(调用方先读、合并、校验; 2026-10-20 起 cli delivery-format / project-archive 用,
-    2026-11-11 起写手的 set_comment_mix 也用, 2026-11-28 起还有 set_delivery_tags)。
+    """整列写回 ``projects.default_params``(调用方先读、合并、校验)。
+
+    ⚠️ 只能在 ``core.params_write_lock`` 里调, 而且合并的必须是**拿到锁之后**读的那一份: 整列写回, 拿旧的一份合并会把别人刚改的
+    键盖掉(2026-12-22 起七个写入方都这样, 那里写了还有哪几种情况挡不住; tests/test_params_write_lock.py 扫着新加的调用)。
 
     传进来的是 **JSON 字符串**: 生产库这一列 80 行全是字符串形状(db.create_project 用 json.dumps 写), 同一列混两种
     形状的话, 读它的地方(isolation.markers、delivery.parse_params)都得一直两头兼容下去。

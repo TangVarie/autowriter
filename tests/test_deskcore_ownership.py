@@ -186,6 +186,8 @@ UNGATED_WITH_REASON = {
                              "版本归属由 store.items_for_versions 的 inner join 钉死",
     "_project_write_lock":   "项目级写锁(进程内 + 009 的库锁), 只碰 ingest_locks 那一行; "
                              "调用它的 ingest_published / commit_drafts 已过闸",
+    "params_write_lock":     "同 _project_write_lock(2026-12-22): 只碰 ingest_locks 那一行; 调用它的 set_comment_mix / "
+                             "set_delivery_tags 已过闸, 其余是运维命令和运营面板那一路(DESKCORE_OPS_TOKEN)",
     "_gate":                 "私有辅助函数(check_drafts 的判定主体), 只被已过闸的 "
                              "check_drafts / commit_drafts 调用 —— 抽出来正是为了让"
                              "入库也跑同一套闸(2026-09-17)",

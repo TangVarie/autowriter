@@ -31,6 +31,7 @@ import json
 import logging
 import re
 import secrets
+import time
 import unicodedata
 
 from . import context as _ctx, core, delivery, knowledge as K, knowledge_drafts as KD, opsdoc, store
@@ -80,6 +81,8 @@ SUBSCRIBE_SAME = "没有改动：{code} 的项目本来就{state}"
 SUBSCRIBE_NONE = "{code} 的项目一个都没改"
 SUBSCRIBE_FULL_TAIL = "；{k} 个项目已经订满 {max} 个包，没订上"
 SUBSCRIBE_UNREADABLE_TAIL = "；{k} 个项目的设置读不出来，没改（截图发 owner）"
+SUBSCRIBE_BUSY_TAIL = "；{k} 个项目正在存稿或同步，这次没改上：过一会儿再点一次"
+SUBSCRIBE_LOCK_BUDGET_SEC = 6      # 一次订 / 退里等锁一共最多这么久(core.params_write_lock): 面板那头 10 秒就不等了
 UNKNOWN_ACTION = "不认识的操作"
 DRAFTS_NOT_READY_MSG = "写作台的自动起草表还没建（migrations/030），截图发 owner；手动加条目照常能用"
 DRAFT_BAD_SCOPE = f"「要覆盖什么」要写 1～{KD.SCOPE_MAX} 个字（一句话说清这个包要覆盖哪些问题），不能有换行或看不见的字符"
@@ -579,9 +582,28 @@ def save_pack(sb, form: dict) -> dict:
     return {"ok": True, "message": PACK_SAVED, "pack": pid}
 
 
+def _subscription(row: dict, pack: str, on: bool) -> tuple[str, str]:
+    """这个项目订上 / 退掉这个包要不要写: ``("changed", 写回去的 default_params)``; 不用写的是 ``same`` / ``full`` /
+    ``unreadable``, 第二项是空串。"""
+    try:
+        params = delivery.parse_params(row.get("default_params"))
+    except Exception:                                   # noqa: BLE001 — 读不出来的不碰
+        return "unreadable", ""
+    packs = K.project_packs(row)
+    if on == (pack in packs):
+        return "same", ""
+    if on and len(packs) >= K.PROJECT_PACKS_MAX:
+        return "full", ""
+    packs = packs + [pack] if on else [p for p in packs if p != pack]
+    return "changed", json.dumps(K.with_packs(params, packs), ensure_ascii=False)
+
+
 def subscribe(sb, form: dict) -> dict:
     """``{code, pack, on}``: 代号对上的每个写作台项目(没归档的, 不看近 30 天写没写)订上 / 退掉这个包; 改的是
-    ``projects.default_params.knowledge_packs``, 别的键原样。设置读不出来的项目不碰、说一句。"""
+    ``projects.default_params.knowledge_packs``, 别的键原样。设置读不出来的项目不碰、说一句。
+
+    要写的项目先拿 ``core.params_write_lock``、重新读一次那一行再改(同一列别的键写手和负责人也在改); 正在存稿 / 同步、
+    等不到锁的那几个这次不改, 在 ``message`` 里说有几个, 别的照改。"""
     code = opsdoc.normalize_code(form.get("code"))
     if code is None:
         raise _bad("代号不对：只有大写字母和数字")
@@ -591,33 +613,26 @@ def subscribe(sb, form: dict) -> dict:
     rows = [r for r in store.projects_by_ids(sb, sorted(pids)) if not core.project_archived(r)] if pids else []
     if not rows:
         raise _bad(NO_PROJECTS_FOR_CODE.format(code=code))
-    changed = full = unreadable = 0
+    outcomes = []
+    deadline = time.monotonic() + SUBSCRIBE_LOCK_BUDGET_SEC
     for row in rows:
-        try:
-            params = delivery.parse_params(row.get("default_params"))
-        except Exception:                               # noqa: BLE001 — 读不出来的不碰
-            unreadable += 1
-            continue
-        packs = K.project_packs(row)
-        if on:
-            if head["pack"] in packs:
-                continue
-            if len(packs) >= K.PROJECT_PACKS_MAX:
-                full += 1
-                continue
-            packs = packs + [head["pack"]]
-        else:
-            if head["pack"] not in packs:
-                continue
-            packs = [p for p in packs if p != head["pack"]]
-        store.set_project_default_params(sb, str(row.get("id")),
-                                         json.dumps(K.with_packs(params, packs), ensure_ascii=False))
-        changed += 1
-    logger.info("knowledge subscribe code=%s pack=%s on=%s projects=%d changed=%d full=%d unreadable=%d",
-                code, head["pack"], on, len(rows), changed, full, unreadable)
+        outcome, _ = _subscription(row, head["pack"], on)
+        if outcome == "changed":
+            pid = str(row.get("id"))
+            try:
+                with core.params_write_lock(sb, pid, wait_sec=deadline - time.monotonic()):
+                    outcome, params_json = _subscription(store.project_row(sb, pid) or row, head["pack"], on)
+                    if outcome == "changed":
+                        store.set_project_default_params(sb, pid, params_json)
+            except core.IngestBusy:
+                outcome = "busy"
+        outcomes.append(outcome)
+    changed, full, unreadable, busy = (outcomes.count(x) for x in ("changed", "full", "unreadable", "busy"))
+    logger.info("knowledge subscribe code=%s pack=%s on=%s projects=%d changed=%d full=%d unreadable=%d busy=%d",
+                code, head["pack"], on, len(rows), changed, full, unreadable, busy)
     if changed:
         message = (SUBSCRIBED if on else UNSUBSCRIBED).format(code=code, n=changed, title=head["title"])
-    elif full or unreadable:
+    elif full or unreadable or busy:
         message = SUBSCRIBE_NONE.format(code=code)
     else:
         message = SUBSCRIBE_SAME.format(code=code, state=f"订了「{head['title']}」" if on else f"没订「{head['title']}」")
@@ -625,6 +640,8 @@ def subscribe(sb, form: dict) -> dict:
         message += SUBSCRIBE_FULL_TAIL.format(k=full, max=K.PROJECT_PACKS_MAX)
     if unreadable:
         message += SUBSCRIBE_UNREADABLE_TAIL.format(k=unreadable)
+    if busy:
+        message += SUBSCRIBE_BUSY_TAIL.format(k=busy)
     return {"ok": True, "message": message, "changed": changed}
 
 

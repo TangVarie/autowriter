@@ -985,7 +985,7 @@ def _delivery_format(core, sb, args) -> int:
             return 1
     try:
         out = core.delivery_format(sb, args.project, template=template, clear=args.clear)
-    except delivery.TemplateError as exc:
+    except (delivery.TemplateError, core.IngestBusy) as exc:
         print(f"模板没写进去: {exc}")
         return 1
     preview = out.pop("preview", None)
@@ -1006,7 +1006,7 @@ def _project_archive(core, sb, args) -> int:
     except core.ProjectNotFound as exc:
         print(f"项目不存在: {exc}")
         return 1
-    except delivery.TemplateError as exc:
+    except (delivery.TemplateError, core.IngestBusy) as exc:
         print(f"没写进去: {exc}")
         return 1
     _print(out)
@@ -1524,9 +1524,8 @@ def _knowledge_list(core, sb, args) -> int:
 
 
 def _knowledge_subscribe(core, sb, args) -> int:
-    """项目订 / 退一个包: 改 projects.default_params.knowledge_packs(别的键原样)。"""
-    import json as _json
-    from . import delivery, knowledge, store
+    """项目订 / 退一个包: 改 projects.default_params.knowledge_packs(别的键原样)。锁没等到: 说一句, 退出码 1, 一个字不写。"""
+    from . import knowledge, store
     if not knowledge.PACK_RE.match(args.pack or ""):
         print(f"包代号不对: {args.pack}(小写字母开头, 只有小写字母、数字和下划线)")
         return 1
@@ -1534,6 +1533,18 @@ def _knowledge_subscribe(core, sb, args) -> int:
     if project is None:
         print(f"项目不存在: {args.project}")
         return 1
+    try:
+        with core.params_write_lock(sb, args.project):   # 拿到了再读一次, 在最新的那份上换自己这个键
+            return _knowledge_subscribe_locked(sb, args, store.project_row(sb, args.project) or project)
+    except core.IngestBusy as exc:
+        print(f"没改: {exc}")
+        return 1
+
+
+def _knowledge_subscribe_locked(sb, args, project: dict) -> int:
+    """``knowledge-subscribe`` 拿到锁之后的那一段: ``project`` 是锁里刚读的项目行。"""
+    import json as _json
+    from . import delivery, knowledge, store
     try:
         params = delivery.parse_params(project.get("default_params"))
     except delivery.TemplateError as exc:

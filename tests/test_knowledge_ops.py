@@ -444,6 +444,8 @@ def test_a_failed_revision_write_does_not_undo_the_save(monkeypatch, caplog):
 def test_logs_carry_no_names_or_entry_text(caplog):
     caplog.set_level(logging.DEBUG)
     c = _db()
+    # 生产库有 009 的锁。没有它时内核会记一行 warning 带项目号(「只剩进程内锁」), 那是给工程看的, 不是这一路自己的日志
+    c.rpc_impl.update(deskcore_ingest_lock=lambda a: True, deskcore_ingest_unlock=lambda a: True)
     key = _save(c, title="示例" + TEXTMARK[:10], points=TEXTMARK)["entry"]["key"]
     _status(c, key, "retired")
     KO.act(c, {"action": "pack", "pack": "", "title": "示例行业", "facets": [], "editor": WHO})

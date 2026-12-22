@@ -5065,12 +5065,9 @@ def _comment_set_lines(cfg: dict) -> list[str]:
 #     (同 delivery_format: 拿 {} 去合并会把别的键抹掉)。
 #   · 留痕在同一个 JSON 里: ``comment_set_log``, 新的在前, 最多 20 条, 每条 {at(UTC), by(钥匙的备注名, 不是钥匙), before,
 #     after}。时间和是谁由工具那一层传进来, 这里不看钟、不认人。
-#   · 读、改、写不在一个事务里(同 delivery_format / project_archive)。复审 11-11: 这一列现在是写手的模型在对话里写, 不只是
-#     负责人手敲的命令, 所以这里多做三件事: ① 同一个项目的 set_comment_mix 在进程里排队(``_mix_lock``; 线上是单进程,
-#     Railway 启动命令的 uvicorn 没开 --workers), ② 排到了再读一次项目行, 在最新的那份上合并(不拿排队之前读的那份),
-#     ③ 写完再读一次, 配比或这次的留痕有一样对不上就照实说没改成。
-#     还剩的一个口子: 这次读和写之间(一次库往返)另一个进程写了这一列(负责人正好在跑 delivery-format / project-archive),
-#     那一次会被这次盖掉, 两边都看不出来 —— 要关上得让库按「读到的值没变才写」来写, 这一版没做。
+#   · 读、改、写不在一个事务里, 所以这里多做三件事(复审 11-11): ① 排队 —— 改这一列的七处都拿同一把项目锁
+#     (``params_write_lock``, 2026-12-22 起跨进程: 那边写清了还有哪几种情况挡不住), ② 排到了再读一次项目行, 在最新的那份上
+#     合并(不拿排队之前读的那份), ③ 写完再读一次, 配比或这次的留痕有一样对不上就照实说没改成。
 COMMENT_SET_LOG_KEY = "comment_set_log"
 COMMENT_SET_LOG_MAX = 20
 MIX_KEYS = ("brand_max", "neutral_min", "short_min", "short_chars")
@@ -5106,17 +5103,6 @@ MIX_UNCHANGED_NEXT_STEP = "跟用户说一句配比和现在的一样、没有�
 
 class CommentMixError(ValueError):
     """set_comment_mix 的入参不对, 或这个项目的设置现在改不了。消息是念给调用方的一句; 工具层收成 InvalidInput(400)。"""
-
-
-_MIX_LOCKS: dict[str, threading.Lock] = {}
-_MIX_LOCKS_GUARD = threading.Lock()
-
-
-def _mix_lock(pid: str) -> threading.Lock:
-    """一个项目一把锁(进程内)。只在过了归属校验之后按真的项目 id 取, 所以锁的个数不超过项目数。
-    2026-11-28 起 set_delivery_tags 也用这一把: 两个都是读、改、写整列 default_params, 得排在同一个队里。"""
-    with _MIX_LOCKS_GUARD:
-        return _MIX_LOCKS.setdefault(pid, threading.Lock())
 
 
 def _mix_share(key: str, v) -> float:
@@ -5212,6 +5198,7 @@ def set_comment_mix(client, project_id: str, *, user_id: str | None, mix, by: st
 
     ``mix``: 只放要改的键; 值是 None 的去掉那一项(不再数)。``by`` / ``at``: 留痕用的是谁、什么时候(UTC ISO), 工具层传进来。
     入参不对、项目的设置读不出来或有这里改不了的毛病 → ``CommentMixError``, 一个字不写。和现在一样 → 不写, ``changed`` false。
+    这个项目正在存稿 / 补录、等了 PARAMS_LOCK_WAIT_SEC 还没放 → ``IngestBusy``(稍后再试), 一个字不写。
     """
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
@@ -5224,7 +5211,7 @@ def set_comment_mix(client, project_id: str, *, user_id: str | None, mix, by: st
         raise CommentMixError(f"mix 里不认识 {'、'.join(unknown)}, 什么都没改。{MIX_KEYS_HELP}")
     wanted = {key: None if value is None else _mix_chars(value) if key == "short_chars" else _mix_share(key, value)
               for key, value in mix.items()}
-    with _mix_lock(pid):                                # 同一个项目排队: 排到了再读, 在最新的那份上改(见上面那段)
+    with params_write_lock(client, pid):                # 同一个项目排队: 排到了再读, 在最新的那份上改(见上面那段)
         project = store.project_row(client, pid) or project
         return _set_comment_mix_locked(client, project, pid, user_id=user_id, wanted=wanted, by=by, at=at)
 
@@ -5338,8 +5325,8 @@ def _canonical(obj) -> str:
 #     写了的(不分大小写)用模板里那个写法 —— 客户点名的话题怎么写不由这里改。最多 10 个只数写手自己的, 锁住的另算: 模型照说明
 #     把锁住的也写进完整列表、和没写它们, 要的是同一个结果, 不能一个收一个拒。
 #   · 合并完拿整份过 delivery.template_of(读的时候同一道闸), 不过就不写: 收下的设置不会事后被当成「模板坏了」。
-#   · 和 set_comment_mix 同一把锁(_mix_lock): 两个都是读、改、写整列 default_params, 各用各的锁的话, 进程里一个照样会拿
-#     旧的一份把另一个盖掉。锁里再读一次项目行、写完再读一次核对; 读、改、写不是一个库事务, 跨进程的那个口子同 set_comment_mix。
+#   · 和 set_comment_mix 同一把锁(params_write_lock): 两个都是读、改、写整列 default_params, 各用各的锁的话, 一个照样会拿
+#     旧的一份把另一个盖掉。锁里再读一次项目行、写完再读一次核对。
 #   · 留痕 delivery_tags_log 在 default_params 顶层(delivery 里的键校验是严的, 多一个不认识的键整个模板就坏了), 新的在前,
 #     最多 20 条, 每条 {at, by, before: {content, fixed}, after: {content, fixed}}; at / by 由工具那一层传进来。
 DELIVERY_TAGS_LOG_KEY = "delivery_tags_log"
@@ -5430,7 +5417,7 @@ def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=N
 
     ``content`` / ``fixed`` 是 None 的不动(至少给一个); ``fixed=[]`` 是不要固定话题(锁住的照留)。``by`` / ``at``: 留痕用的
     是谁、什么时候(UTC ISO), 工具层传进来。入参不对、项目没有交付模板、模板或设置读不了 → ``DeliveryTagsError``, 一个字不写。
-    和现在一样 → 不写、不留痕, ``changed`` false。
+    和现在一样 → 不写、不留痕, ``changed`` false。锁没等到 → ``IngestBusy``(同 set_comment_mix)。
     """
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
@@ -5438,7 +5425,7 @@ def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=N
         raise DeliveryTagsError(DTAGS_EMPTY.format(hi=delivery.MAX_CONTENT_TAGS))
     want_content = None if content is None else _dtags_content(content)
     want_fixed = None if fixed is None else _dtags_fixed(fixed)
-    with _mix_lock(pid):                                # 和 set_comment_mix 同一把: 同一列 default_params(见上面那段)
+    with params_write_lock(client, pid):                # 和 set_comment_mix 同一把: 同一列 default_params(见上面那段)
         project = store.project_row(client, pid) or project
         return _set_delivery_tags_locked(client, project, pid, user_id=user_id, content=want_content, fixed=want_fixed,
                                          by=by, at=at)
@@ -9837,9 +9824,12 @@ def _ingest_proc_lock(project_id: str) -> threading.Lock:
         return _ingest_proc_locks.setdefault(str(project_id), threading.Lock())
 
 
-def _acquire_ingest_lock(client, project_id: str, holder: str) -> bool | None:
-    """轮询拿库锁。True 拿到; None 锁 RPC 没部署(降级); 等超时抛 IngestBusy。"""
-    deadline = time.monotonic() + INGEST_LOCK_WAIT_SEC
+def _acquire_ingest_lock(client, project_id: str, holder: str, wait_sec: float, *,
+                         deadline: float | None = None) -> bool | None:
+    """轮询拿库锁, 最多等 wait_sec 秒(给了 ``deadline`` 就等到那一刻, wait_sec 只用在报错里)。至少试一次。
+    True 拿到; None 锁 RPC 没部署(降级); 等超时抛 IngestBusy。"""
+    capped = deadline is not None
+    deadline = deadline if capped else time.monotonic() + wait_sec
     while True:
         got = store.try_ingest_lock(client, project_id, holder, INGEST_LOCK_TTL_SEC)
         if got is None:
@@ -9850,13 +9840,14 @@ def _acquire_ingest_lock(client, project_id: str, holder: str) -> bool | None:
             return True
         if time.monotonic() >= deadline:
             raise IngestBusy(f"项目 {project_id} 上另一个写操作(补录或入库)正在跑(锁被别的"
-                             f"进程持有), 等了 {INGEST_LOCK_WAIT_SEC}s 没放 —— 稍后再试")
-        time.sleep(INGEST_LOCK_POLL_SEC)
+                             f"进程持有), 等了 {wait_sec:.0f}s 没放 —— 稍后再试")
+        # 有总时限的(改设置那几处): 最后一觉只睡到点, 不多睡; 存稿 / 补录那条路的节奏不变
+        time.sleep(min(INGEST_LOCK_POLL_SEC, max(0.0, deadline - time.monotonic())) if capped else INGEST_LOCK_POLL_SEC)
 
 
 @contextlib.contextmanager
-def _project_write_lock(client, project_id: str, holder: str):
-    """项目级写锁: 进程内锁 + 009 的库锁(RPC 没部署就只有进程内那把)。
+def _project_write_lock(client, project_id: str, holder: str, *, wait_sec: float | None = None):
+    """项目级写锁: 进程内锁 + 009 的库锁(RPC 没部署就只有进程内那把)。``wait_sec`` 不给就等 INGEST_LOCK_WAIT_SEC。
 
     2026-09-18 起 commit_drafts 也拿它(codex #84 P1): 改稿替换要"先摘旧指纹、再查重
     写入", 这两步不在一个事务里 —— 中间那一瞬别的 commit 能把与旧稿相同的文字塞进来。
@@ -9865,13 +9856,18 @@ def _project_write_lock(client, project_id: str, holder: str):
 
     进程内那把也限时(ROC1.0 审查): 原来是 ``with`` 阻塞拿、不设超时 —— 同进程里持锁的那次卡住(比如锁内的向量调用),
     这个项目之后的写操作全部无限期挂起、每次重试多占一个线程, 不是上面说的等满 INGEST_LOCK_WAIT_SEC 报 409。
+
+    给了 ``wait_sec`` 的(改设置那几处), 两把锁**一共**等这么久: 进程内那把等掉多少, 库锁就少等多少(2026-12-22 复审:
+    原来各等一遍, 面板说好的 6 秒能等到 11 秒多, 那头早就报超时了)。不给的照旧各等 INGEST_LOCK_WAIT_SEC。
     """
+    deadline = None if wait_sec is None else time.monotonic() + max(0.0, wait_sec)
+    wait_sec = INGEST_LOCK_WAIT_SEC if wait_sec is None else max(0.0, wait_sec)
     proc_lock = _ingest_proc_lock(project_id)
-    if not proc_lock.acquire(timeout=INGEST_LOCK_WAIT_SEC):
+    if not proc_lock.acquire(timeout=wait_sec):
         raise IngestBusy(f"项目 {project_id} 上另一个写操作(补录或入库)正在跑(本进程持有), "
-                         f"等了 {INGEST_LOCK_WAIT_SEC}s 没放 —— 稍后再试")
+                         f"等了 {wait_sec:.0f}s 没放 —— 稍后再试")
     try:
-        got = _acquire_ingest_lock(client, project_id, holder)
+        got = _acquire_ingest_lock(client, project_id, holder, wait_sec, deadline=deadline)
         try:
             yield got
         finally:
@@ -9883,6 +9879,33 @@ def _project_write_lock(client, project_id: str, holder: str):
                                      "holder=%s); 锁会在 TTL 后自动过期", project_id, holder)
     finally:
         proc_lock.release()
+
+
+# ── 改 projects.default_params 的排队(2026-12-22) ─────────────────────────────────────────────
+# 这一列是一整个 JSON: 归档标记、交付模板、导出目标、配比、订的知识包、两份留痕都在里面, 谁改都是「读出来、换掉自己那个键、
+# 整列写回去」。七处会写(set_comment_mix / set_delivery_tags / delivery_format / project_archive / feishuexport.export_target /
+# cli knowledge-subscribe / knowledge_ops.subscribe), 原来只有前两处在进程里排队: 面板上订包和写手改话题撞在一起, 或者负责人在
+# 自己机器上跑命令的那一刻写手正好改配比, 后写的拿旧的一份盖回去, 先写的那一处就没了, 两边都报改成了。现在七处都拿这一把,
+# 拿到之后**重新读一次项目行**再合并、写回(tests/test_params_write_lock.py 逐处钉着, 新加的写入方不拿锁会红)。
+#
+# 为什么用 009 那把锁, 不做「写回前核对旧值再重试」: 核对要么把整列旧值放进更新的条件里(PostgREST 的条件在网址上, 带 20 条
+# 留痕的中文一转义就是几 KB 到十几 KB, 随时顶到网关上限), 要么再加一个库函数(要跑迁移)。009 生产库 2026-09 就跑了, 跨进程。
+# 和存稿、补录同一把: 它们都很快放(补录大项目除外), 单开一把要再加一张表。
+#
+# 还挡不住的(都是绕开这把锁的):
+#   · 不走这里的写: 在 Supabase 后台手改这一列、手敲 SQL;
+#   · 还没更新的旧版本进程: 发版那一两分钟新旧两个写作台并存, 或者谁的机器上还是老代码跑命令;
+#   · 库里没有 009 的 RPC(doctor 会报): 只剩进程内那把, 日志有一行 warning;
+#   · 拿着锁读完、写之前卡住超过 INGEST_LOCK_TTL_SEC(10 分钟): 锁会被别人接管, 它醒过来照样写。
+# 这个项目正在补录 / 存稿、等满了还没放: 这次不写, 抛 IngestBusy(「稍后再试」)—— 是没改成, 不是悄悄丢。
+PARAMS_LOCK_WAIT_SEC = 20          # 比补录那边短: 改设置的是对话里的写手、面板上的人, 等不到就照实说, 过一会儿再来
+
+
+def params_write_lock(client, project_id: str, *, wait_sec: float | None = None):
+    """改 ``projects.default_params`` 要拿的锁(``with`` 用): 就是 _project_write_lock 那一把。**先确认项目真的在再拿**(锁表
+    的外键指着 projects; 传错的 id 也不该占一把锁), 拿到之后**重新读一次项目行**再合并。等不到抛 IngestBusy, 什么都没写。"""
+    return _project_write_lock(client, project_id, f"params:{uuid.uuid4().hex[:8]}",
+                               wait_sec=PARAMS_LOCK_WAIT_SEC if wait_sec is None else wait_sec)
 
 
 def ingest_published(client, project_id: str, entries: list[dict], *,
@@ -10177,14 +10200,14 @@ def delivery_format(client, project_id: str, *, template=SHOW_ONLY, clear: bool 
     project = store.project_row(client, project_id)
     if project is None:
         raise ProjectNotFound(f"project not found: {project_id}")
-    params = delivery.parse_params(project.get("default_params"))
+    delivery.parse_params(project.get("default_params"))        # 解析不了: 只看也照实报, 不去等锁
     out = {"project_id": project_id, "project_name": project.get("name") or ""}
     if template is not SHOW_ONLY or clear:
-        if clear:
-            params = {k: v for k, v in params.items() if k != "delivery"}
-        else:
-            params = {**params, "delivery": delivery.validate(template)}
-        store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
+        new = None if clear else delivery.validate(template)
+        with params_write_lock(client, project_id):     # 拿到了再读一次, 在最新的那份上换自己这个键
+            params = delivery.parse_params((store.project_row(client, project_id) or project).get("default_params"))
+            params = {k: v for k, v in params.items() if k != "delivery"} if clear else {**params, "delivery": new}
+            store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
         out["written"] = True
         project = store.project_row(client, project_id) or {}
     try:
@@ -15420,16 +15443,17 @@ def project_archive(client, project_id: str, *, archived: bool = True) -> dict:
     project = store.project_row(client, project_id)
     if project is None:
         raise ProjectNotFound(f"project not found: {project_id}")
-    params = delivery.parse_params(project.get("default_params"))
-    was = params.get(ARCHIVED_KEY) is True
+    was = delivery.parse_params(project.get("default_params")).get(ARCHIVED_KEY) is True
     out = {"project_id": project_id, "project_name": project.get("name") or "",
            "archived": was, "changed": False}
     if was == bool(archived):
         return out
-    params = {k: v for k, v in params.items() if k != ARCHIVED_KEY}
-    if archived:
-        params[ARCHIVED_KEY] = True
-    store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
+    with params_write_lock(client, project_id):         # 拿到了再读一次, 在最新的那份上换自己这个键
+        params = delivery.parse_params((store.project_row(client, project_id) or project).get("default_params"))
+        params = {k: v for k, v in params.items() if k != ARCHIVED_KEY}
+        if archived:
+            params[ARCHIVED_KEY] = True
+        store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
     out["changed"] = True
     # 以库里实际的值回报(同 record_rule / set_rule_state 的纪律), 不回报入参
     out["archived"] = project_archived(store.project_row(client, project_id))
