@@ -14,6 +14,9 @@
 - insert:
     - id: preset-writing-desk
       name: '@deepseek-ai/dsh-agent-preset'
+      # 等 tools 起来再装这个预设：最后两行 Office 工具要看 ctx.get('tools') 才知道该开哪一行，装早了
+      # 判成「旧版」，之后复查答案又变，整个预设报 never started，要重启桌面端才好。
+      inject: [tools]
       config:
         id: writing-desk
         name: 写作台
