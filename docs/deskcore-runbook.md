@@ -226,7 +226,23 @@ Variable Reference 引 deskcore 主服务的三个：`SUPABASE_URL` / `SUPABASE_
 **没有补录目标的 TV 项目**（RIO ×5 这类只判不入库，D-119）：对不上的留 `unmatched`；上次就是同样的
 `unmatched`（没版本、没备注）的不再每晚重写一遍（W-10，2026-10-23；RIO 782 行原来每晚只刷一次
 `updated_at`），报表里记成「其中 N 条上次就是 unmatched，没重写」。每晚照样重新对一次，写作台后来存了
-对得上的版本照样会写。所以 `tv_note_links` 的 `max(updated_at)` 不能当 tv-sync 跑没跑的证据，看 cron 日志。
+对得上的版本照样会写。所以 `tv_note_links` 的 `max(updated_at)` 不能当 tv-sync 跑没跑的证据，看下面这一行。
+
+**每晚跑没跑、成没成（2026-12-22 起库里有一行，不用跑迁移）。** 原来只在 cron 日志里，Railway 只留 7 天。现在 `tv-sync --all`
+（不带 `--dry-run`）开跑先往 `autowriter.batch_metrics` 记一行 `running`，跑完把同一行改成结局：
+
+```sql
+select (created_at at time zone 'Asia/Shanghai')::timestamp(0) as started, meta->>'status' as status, meta->>'elapsed_s' as secs,
+       meta->'crashed' as crashed, meta->'warned' as warned, meta->>'error' as error
+  from autowriter.batch_metrics where meta->>'mode' = 'tv_sync_run' and meta->>'railway' = 'true'
+ order by created_at desc limit 14;
+```
+
+- 那晚没有行 = 没跑起来（或者连不上库）；一直是 `running` = 跑到一半被杀了。
+- `ok` 全成；`partial` 有项目炸了（`crashed`，带异常类型）或有一步没做成（`warned` 是哪几个项目；两样都空就是最后删过期底稿
+  或补标题向量那一步）；`failed` 一个项目都没对成，或者没跑完就抛了（`error`）。细节还在当晚的 cron 日志里。
+- `railway = false` 是人在别处手动跑的。只跑一个项目、预演、`--rescore-misses` 不记。
+
 **对不上的帖也有分数（2026-11-11，`docs/deskcore.md` §3.28）**：`unmatched` / `ingested` 行的 `score` 记这篇帖的
 四字串有多少在写作台最像的那一稿里（存过档的版本和只查过重的底稿都算），只是读数，判定和补录不变，不用跑迁移。
 不到 0.15 是在别处写的，0.30 以上是拿写作台的稿子改的，NULL 是没算过（这次上线之前补录的行不回头补）或没得比
