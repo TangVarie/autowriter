@@ -234,9 +234,12 @@ def _bind_tool_args(fn, kwargs: dict) -> None:
     """REST 那条路调工具之前先按签名绑一次参数: 缺必填 / 多了不认识的参数 → ``tools.InvalidInput``(400, 说清是哪个名字),
     不再掉进 ``fn(**kwargs)`` 的 TypeError 变成 500。只绑签名、不调用, 所以工具内部真出 bug 的 TypeError 照旧是 500。
     (MCP 那条路 FastMCP 先按 schema 校验过参数, 不走这里。) 名字是调用方给的: 去掉控制字符、截短, 免得一行日志被拆开。"""
+    params = inspect.signature(fn).parameters
     try:
         inspect.signature(fn).bind(**kwargs)
     except TypeError as exc:
+        calllog.note(bad_args={**{k: "missing" for k, p in params.items() if p.default is p.empty and k not in kwargs},
+                               **({"other": "unexpected"} if set(kwargs) - set(params) else {})})
         why = "".join(ch for ch in str(exc) if ch.isprintable())[:160]
         raise tools.InvalidInput(f"参数不对: {why}") from None
 
@@ -336,6 +339,26 @@ def _log_bad_arguments(name: str, arguments, cause) -> None:
                        name, fields, more, pid, uid)
     except Exception:  # noqa: BLE001
         logger.warning("mcp tool %s rejected bad arguments (details could not be logged)", name)
+
+
+def _bad_args(name: str, cause) -> dict:
+    """参数校验没过的那几个参数: ``{参数名: pydantic 的错误类型}``, 进留痕的 ``meta.bad_args``。同一个参数里错了几处只记头一处;
+    只记到参数名这一层, 参数里面的键(可能是调用方自己起的)和内容都不记; 不是这个工具的参数一律记成 other。"""
+    known = inspect.signature(tools.TOOLS[name][0]).parameters
+    out: dict = {}
+    for e in cause.errors(include_input=False, include_url=False, include_context=False):
+        param = (e.get("loc") or ("",))[0]
+        out.setdefault(param if param in known else "other", e.get("type"))
+    return out
+
+
+def _record_bad_arguments(name: str, arguments, cause, t0: float) -> None:
+    """MCP 参数校验没过的调用到不了 _wrap, 原来只有一行日志、Railway 只留 7 天。在这里照「正常拒绝」补一行留痕(2026-12-22):
+    和 REST 那条路缺参数时的那一行长一样(refused + InvalidInput), 多一个 ``bad_args``。不抛。"""
+    try:
+        _record_call(name, "mcp", arguments, t0, {"bad_args": _bad_args(name, cause)}, exc=tools.InvalidInput(name))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _reference_text_refusal(name: str, cause) -> str | None:
@@ -1768,13 +1791,15 @@ def _register_mcp():
 
     class _LoggedFastMCP(FastMCP):
         # 参数校验不过的那条路不经过 _wrap(见 _log_bad_arguments)。FastMCP 的 _setup_handlers 绑的是
-        # self.call_tool, 在这里覆盖就能接住; 只记一行再原样抛, isError 的文本不变 —— 只有一种例外(_reference_text_refusal)。
+        # self.call_tool, 在这里覆盖就能接住; 只记一行日志、一行留痕再原样抛, isError 的文本不变 —— 只有一种例外(_reference_text_refusal)。
         async def call_tool(self, name, arguments):
+            t0 = time.monotonic()
             try:
                 return await super().call_tool(name, arguments)
             except ToolError as exc:
                 if isinstance(exc.__cause__, pydantic.ValidationError):
                     _log_bad_arguments(name, arguments, exc.__cause__)
+                    _record_bad_arguments(name, arguments, exc.__cause__, t0)
                     plain = _reference_text_refusal(name, exc.__cause__)
                     if plain:
                         raise ToolError(plain) from exc.__cause__

@@ -657,7 +657,7 @@ select dims->>'emotional_lever' as lever, count(*) as published,
   的位置取条数、布尔和固定的词，最后 `_clean` 再筛一遍，不是整数 / 布尔 / 认得的词的一律丢掉；
   `tests/test_tool_call_log.py` 拿现编的标记串逐行查）。评论照旧不存库，存的只是这一行计数。
 - **不记的**：`get_protocol`、`/health` 这类不是工具的端点、认不出调用者的调用（`user_id` 是非空列，不编一个填进去）、
-  参数没过 MCP 校验的调用（到不了计时的那一处，服务日志里有一行）、开关关着时的全部调用。存档之后在后台跑的那两样
+  开关关着时的全部调用。存档之后在后台跑的那两样
   `check_rules`（改稿复查、规则补查，都在 §3.19）不是工具调用，也不留这一行：`tool = 'check_rules'` 的行数就是模型自己
   调了几次。
 - **开关**：`DESKCORE_TOOL_CALL_LOG=0` 关掉，默认开。
@@ -674,6 +674,8 @@ project_id 同样没过归属校验：那一列只认回包里的 `project_id`�
 |---|---|---|
 | `v` / `tool` / `channel` / `elapsed_ms` | 全部 | 这一行的形状版本（现在是 1，形状改了就加一）、工具名、`rest` / `mcp`、服务端这一次用了多久 |
 | `outcome` / `error_class` | 全部 / 没成的 | `ok`；`error_result`（没抛、但回的是带 `error` 的降级结果）；`refused`（400 / 403 / 404 / 409 那几类正常拒绝）；`failed`（真故障）；`interrupted`（客户端断了）。后三种带异常类型（同服务日志那一行） |
+| `not_done` / `part_done` | 没做成 / 只做成一部分的（2026-12-22 起） | 差在哪，一个固定的词。`outcome = ok` 只说没抛、回包不是出错的形状：一篇都没存进去、判定服务没判成、资料没存上也是 `ok`，要靠这两个键认。`not_done` 是要做的那件事一点没做成：`nothing_written`（存档）、判定状态（`timeout` / `not_configured` 这些）、`unresolved_post`（帖子没对上）、`not_stored`、`none_delivered`（发牌一张没给）、`already_exists`（重名，回的是已有的项目）等；`error_result` 的回包里 `error` 是个固定的词的，也记在这里（导出飞书、发牌的参数不对）。`part_done`：`some_rejected`、`judge_timeout` 这类（存了、参考分一篇都没判回来）、`no_identity`、`fewer_delivered`、`thread_not_judged`（评论单条都判了、整组那几道参考题没判成）等，全的见 `calllog._shortfall`。都做成了的没有这两个键；`outcome` 的意思没变，照旧按它数的地方不用改 |
+| `bad_args` | 参数写错被挡下的（2026-12-22 起） | `{参数名: 错在哪}`，如 `{drafts: missing}`；`outcome` 是 `refused`。以前 MCP 那条路上这种调用只在服务日志里有一行，留 7 天。参数的内容、调用方自己起的名字都不进 |
 | `items` / `reply_chars` | 有才带 | 这次带了几篇稿 / 几条评论 / 几个版本（发牌是要几张）；回包的字符数（紧凑 JSON，中文一个字算一个） |
 | `client_mark` | 全部 | 这一次是哪个客户端（2026-11-17，§3.37）：`app` 是固定的 7 个词之一（`dsh_plugin` / `workbuddy_skill` / `claude_code` / `other_mcp` / `rest` / `server_job` / `unknown`），`basis` 是凭什么这么定（`user_agent` / `hello` / `transport` / `process` / `none`）；另带洗过的证据：`ua`（UA 里第一个像样的产品名 + 版本，只含 `[a-z0-9_.]`，至多 52 个字符）、`origin`（有没有 Origin 头）、`hello`（这个指纹最近一次 MCP initialize 报的 clientInfo，洗法同 `ua`，没撞车才有；指纹管不到的那一种见 §3.37）。原始请求头不进来。证据只在 `batch_metrics.meta`（这一行和存档那一行），batch 的 `params.client_mark` 只有 `app` / `basis` |
 | `skill` | `open_project` / `comments_for` | 这次报上来的 skill 版本：`up_to_date` / `outdated` / `unknown`（没报） |
