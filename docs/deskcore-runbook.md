@@ -462,7 +462,7 @@ python -m deskcore.cli context-retire --project <uuid> --version N   # 这一版
 
 #### 运营面板接写作台（2026-12-11，`docs/deskcore.md` §3.55）
 
-运营在监控服务的运营面板上传方向 / 知识文件（原文件存在那边的飞书附件），监控服务服务对服务打写作台的 `POST /ops/context`：写作台抽字，存进代号对上的每个在写的写作台项目的背景卡资料，三省六部整理成卡；面板打开时打 `GET /ops/context?code=…` 看每个项目现在的卡和最近几版。面板给项目定「写作台代号」时打 `GET /ops/codes` 看写作台认得哪些代号；面板的 AI 要读方向文件时打 `POST /ops/extract` 只抽字（不碰库、不存）。三个面板（监控、运营、策略）各管各的，写作台只认这四个路由。
+运营在监控服务的运营面板上传方向 / 知识文件（原文件存在那边的飞书附件），监控服务服务对服务打写作台的 `POST /ops/context`：写作台抽字，存进代号对上的每个在写的写作台项目的背景卡资料，三省六部整理成卡；面板打开时打 `GET /ops/context?code=…`（12-22 起 `?codes=A,B` 一次问几个） 看每个项目现在的卡和最近几版。面板给项目定「写作台代号」时打 `GET /ops/codes` 看写作台认得哪些代号；面板的 AI 要读方向文件时打 `POST /ops/extract` 只抽字（不碰库、不存）。三个面板（监控、运营、策略）各管各的，写作台只认这四个路由。
 
 - **设钥匙。** `DESKCORE_OPS_TOKEN` 设在写作台 web 服务（autowriter）上：随机 ≥ 32 个字符（例如 `python -c "import secrets; print(secrets.token_urlsafe(32))"`，出来 43 个字符），和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。只配在这两个服务的变量里，不贴进聊天、文档、仓库。设好重新部署，`/health` 的 `config.ops_context.configured` 变成 `true`（只报配没配，不报值和长度）。不需要别的变量，也不用跑 SQL（用的是 §1.20 那张表）。
 - **换钥匙。** 生成一串新的：先改写作台的 `DESKCORE_OPS_TOKEN` 部署，再改监控服务的 `OPS_DESK_TOKEN` 部署。两边换完之前那几分钟，运营面板上传、看卡会被 401（面板上会说钥匙不对），换完就好。钥匙漏了就立刻换。

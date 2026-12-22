@@ -1414,6 +1414,8 @@ logging.getLogger("uvicorn.access").addFilter(_HideViewToken())
 # 文件名、一句话说明、正文、项目名、project_id 都不进日志。GET 不记正文(访问日志里路径带代号, 那是代号, 没关系)。
 # ``/ops/codes`` 一行 INFO 只有代号个数; ``/ops/extract`` 一行 INFO 只有字数和截没截。
 _OPS_LIMITER = anyio.CapacityLimiter(2)
+# 一次问几个代号(``GET /ops/context?codes=``)从进来到回去最多这么久: 面板那头 5 秒就不等了, 再读下去没人收, 只是占着额度和库
+_OPS_BATCH_BUDGET_SEC = 5.0
 
 
 def _ops_token() -> str | None:
@@ -1474,22 +1476,45 @@ async def ops_context_upload(request: Request):
     return JSONResponse(result)
 
 
+async def _ops_card(code: str, reads: "opsdoc.CommonReads | None" = None) -> tuple[int, dict]:
+    """问一个代号(已经校验过的): ``(状态码, 回包)``。单个问和一次问几个里的每一项都走这里, 两边逐字一样。"""
+    try:
+        return 200, await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), code, reads=reads),
+                                                   limiter=_OPS_LIMITER)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ops context: card read failed (%s)", _exc_label(exc))
+        return 503, {"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}
+
+
 @app.get(_OPS_PATH)
-async def ops_context_cards(request: Request, code: str = ""):
-    """代号对上的每个写作台项目现在的背景卡(现读, 不走备忘)和最近几版: ``{in_brief, projects: [{name, card, history}]}``。"""
+async def ops_context_cards(request: Request, code: str = "", codes: str | None = None):
+    """代号对上的每个写作台项目现在的背景卡(现读, 不走备忘)和最近几版: ``{in_brief, projects: [{name, card, history}]}``。
+
+    ``?codes=A,B,C`` 一次问几个(2026-12-22, 面板打开时原来一个一个问): 回 ``{"ok": true, "items": {代号: {"http": 单个问它时的
+    状态码, "body": 单个问它时的回包}}}``, 问了几个就有几项, 一个读挂了只影响它自己那一项。一个读完再读下一个, 每读一个才
+    占一个额度: 一次整批任何时候只占 _OPS_LIMITER 两个里的一个, 中间传文件、看知识库的插得进来。到了 _OPS_BATCH_BUDGET_SEC
+    还没读完, 整个回 503(面板改成一个一个问)。"""
     denied = _ops_gate(request)
     if denied is not None:
         return denied
+    if codes is not None:
+        asked = None if "code" in request.query_params else opsdoc.parse_codes(codes)
+        if asked is None:
+            return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request", "message": opsdoc.BAD_CODES_MSG}))
+        deadline, reads, items = time.monotonic() + _OPS_BATCH_BUDGET_SEC, opsdoc.CommonReads(), {}
+        for one in asked:
+            if time.monotonic() >= deadline:
+                logger.warning("ops context: batch ran out of time (%d of %d codes read)", len(items), len(asked))
+                return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+            status, body = await _ops_card(one, reads)
+            items[one] = {"http": status, "body": body}
+        return JSONResponse({"ok": True, "items": items})
     norm = opsdoc.normalize_code(code)
     if norm is None:
         return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request",
                                                   "message": "code 不对：要是项目代号，只有字母和数字，最多 32 个"}))
-    try:
-        result = await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), norm), limiter=_OPS_LIMITER)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ops context: card read failed (%s)", _exc_label(exc))
-        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
-    return JSONResponse(result)
+    status, body = await _ops_card(norm)
+    return JSONResponse(body, status_code=status)
 
 
 @app.get(_OPS_CODES_PATH)
