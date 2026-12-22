@@ -9,13 +9,15 @@
   · 导入: 内容没变不写、不升 revision; 文件里没有的不动; 一批里每行的键一样; 只有「已核」的给写手模型;
   · 三个出口: 开关关着 / 项目没订包时一个字不变、**不读库**; 读挂了只少这一块(日志只有异常类型);
     comments_for 单号双号都给(算项目的配置); 工具的 status 六种;
-  · CLI: 文件在 git 工作树里就拒; 有问题一条都不导; 导出再导入没有变化; 订阅只动 knowledge_packs 这一个键。
+  · CLI: 文件在 git 工作树里就拒; 有问题一条都不导; 导出再导入没有变化; 订阅只动 knowledge_packs 这一个键;
+  · 三省六部那份逐字节副本: 这边改了 knowledge.py 就红, 提醒把那边一起换掉。
 
 全部是合成数据: 一个虚构的「求职」知识包(和行业无关的那套机制用别的行业也一样), 写作台项目和身份的 id 从别的用例文件里拿,
 本文件里没有 UUID 样子的串。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -840,3 +842,20 @@ UUIDISH = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
                                  "docs/knowledge-pack-template.md"])
 def test_new_files_have_no_uuid_looking_strings(rel):
     assert not UUIDISH.search((REPO / rel).read_text(encoding="utf-8")), rel
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 11 · 三省六部那份副本
+# ══════════════════════════════════════════════════════════════════════
+
+# 三省六部仓 context_card/desk_contract/knowledge.py 是本文件的逐字节副本(知识起草的 worker 用它校验、写库; 那边也钉着同一个
+# sha)。只钉那边的话, 这边改了没人知道: worker 照旧用老的校验往同一张表里写。改了 deskcore/knowledge.py: 把新文件原样拷过去、
+# 改那边的 KNOWLEDGE_AW_COMMIT 和 KNOWLEDGE_SHA256, 再把这里的值换成新的 sha(同 test_project_context_card.py 钉 context.py)。
+SSLL_COPY_SHA256 = "8cdb292e14afe24e05473f6d3f2eee863b76b2ddc9a27cd7de9abde7ef7ed219"
+
+
+def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():
+    raw = (REPO / "deskcore" / "knowledge.py").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == SSLL_COPY_SHA256, (
+        "deskcore/knowledge.py 改了: 三省六部仓 context_card/desk_contract/knowledge.py 要原样重新拷(改那边的 "
+        "KNOWLEDGE_AW_COMMIT / KNOWLEDGE_SHA256), 拷完把 SSLL_COPY_SHA256 换成新的 sha")

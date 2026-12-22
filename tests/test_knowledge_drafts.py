@@ -379,12 +379,31 @@ def test_viewing_a_pack_lists_recent_jobs_newest_first_without_material():
 @pytest.mark.parametrize("code, words", [
     ("no_web_search", "没有真的上网搜"),
     ("monthly_cap", "额度用完了"),
+    ("internal", "过一会儿再下一单"),
     ("something_new", "起草没成（something_new）"),
     ("", "原因没记下"),
 ])
 def test_failed_jobs_explain_themselves(code, words):
     view = KD.job_view({"id": "1234567890", "status": "failed", "error_class": code})
     assert words in view["error"]
+
+
+# 三省六部的 worker(knowledge_draft/drafting.py、runner.py)现在会写进 error_class 的全部类别。它加了新的一种, 这里和
+# KD.ERROR_WORDS 一起补 —— 漏了的话面板上露出来的是英文类别名。
+WORKER_CLASSES = ("no_web_search", "model_error", "budget", "monthly_cap", "bad_output", "pack_gone", "pack_full", "stale",
+                  "internal", "nothing_new")
+
+
+@pytest.mark.parametrize("code", WORKER_CLASSES)
+@pytest.mark.parametrize("status", ["failed", "done"])
+def test_every_class_the_worker_writes_has_its_own_words(code, status):
+    """每一种都有一句中文, 不落到「起草没成(英文类别)」; 起草进去几条之后才停的单子(done + 类别)照样说清楚。"""
+    words = KD.job_view({"id": "1234567890", "status": status, "error_class": code})["error"]
+    assert words == KD.ERROR_WORDS[code] and code not in words
+
+
+def test_the_words_table_has_no_class_nobody_writes():
+    assert set(KD.ERROR_WORDS) == set(WORKER_CLASSES)
 
 
 def test_quiet_jobs_are_flagged_stale():
