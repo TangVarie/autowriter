@@ -2344,6 +2344,23 @@ def check_drafts_sql(sb, project_id: str, rows: list[dict],
     return None
 
 
+def check_drafts_excluding_sql(sb, project_id: str, rows: list[dict], contain_min_sample: int) -> list[dict] | None:
+    """四字串、标题语义两路在库里比, 每篇点名不比哪几行(migrations/031, 2026-12-22)。check_drafts 改稿排除旧版时用。
+
+    ``rows`` = [{ngram_hashes, title_embedding, embedding_model, exclude_ids}, ...]; 哪一路不用比就传空。每篇一行
+    ``{idx, best_sim, sim_title, best_j, j_title, best_c, c_title, c_sample}``。分数打平取最近存的那条(同 ``fingerprints``
+    的排序), 不是标题序 —— 和调用方在 Python 里逐行比出来的是同一条。
+    函数不存在(031 没跑)回 None, 由调用方把历史拉回来比; 别的错误一律上抛(查重是硬闸)。"""
+    try:
+        return sb.rpc("deskcore_check_drafts_excluding",
+                      {"_project_id": project_id, "_rows": rows,
+                       "_contain_min_sample": contain_min_sample}).execute().data or []
+    except Exception as exc:
+        if not rpc_missing(exc):
+            raise
+        return None
+
+
 def ingest_copy_counts(sb, project_ids: list[str], since: str | None = None,
                        strict: bool = False) -> dict[str, int]:
     """每个项目里有多少 item 是从 TV 补录进来的副本(``batches.params.source == 'ingest'``)。

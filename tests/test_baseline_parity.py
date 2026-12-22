@@ -48,6 +48,10 @@ FINAL_SOURCE = {
         "019_dedup_gin_first.sql",
         "005 换 3 参 + 包含度, 008 再加 embedding_model 过滤, 019 取候选先走 GIN(签名不变)",
     ),
+    "deskcore_check_drafts_excluding": (
+        "031_dedup_exclude_versions.sql",
+        "031 建: 改稿查重时点名排除旧版那几行, 在库里比(算法照 019 的 deskcore_check_drafts)",
+    ),
     "deskcore_commit_fingerprints": (
         "019_dedup_gin_first.sql",
         "005 换 6 参 + 包含度重查, 019 取候选先走 GIN(签名不变)",

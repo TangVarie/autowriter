@@ -172,7 +172,7 @@ fail-open 的范围**只有四个工具**：`list_projects` / `borrow_lessons` /
 | | `open_project` | **一次拿全**写作简报：stable / p0 / p1 / tactics；另带最近发出去 / 写过的标题 `recent_titles`，以及最近的稿子在哪几处都写成一个样子 `recent_structure`（都是 2026-10-20，见 §3.1） |
 | | `draw_angles` | 发牌：n 组互不重复、避开台账的坐标，带可直接贴的 `prompt_block`（2026-10-30 起每篇那行带完整的 `angle_key`：「第1篇 [angle_key=…]」，模型照着贴进 `check_drafts` / `score_drafts`，不再自己编） |
 | | `borrow_lessons` | 转调 TV 馆员，**再**借一批真实爆款经验卡（`open_project` 已随简报借过一次，见 `lessons` / `lessons_status`）。最多等 `BORROW_LESSONS_WAIT_SEC`（默认 18 秒），`open_project` 起的那次选卡还在跑就等它，不再发第二次（§3.26）。借到的卡里有三篇以上有封面记录、而且有哪一项至少两篇一样时回包最后多带一栏 `cover_note`（`open_project` 是 `lessons_cover_note`；值是 `{text, task}`，§3.36）。品牌没登记进 TV 外部参考书架的品类、或者书架这次读不了时多一句 `external_note`（`open_project` 是 `lessons_external_note`）：为什么没有外部参考卡，用户问起才说（2026-11-30，§3.42） |
-| 写稿后 | `check_drafts` | **硬闸**：全量历史 + 本批内互比。改的是已经存过的那篇时带 `replaces_version_id`（2026-10-30，同 `score_drafts` 的字段、同一套核对 `_lookup_replacements`）：旧 item 全部版本的指纹不算它的对手，别的稿子照常比（2026-11-30 起：这一次存档真会摘掉的旧版对整批每一篇都不算，和 `score_drafts` 一个口径，见 §3.42）；**仍然只读**，不摘指纹。库里那一路（`deskcore_check_drafts`）每路只回最像的一条的标题、排除不了哪几行，不加迁移的做法是在 Python 里补（`_without_own_versions`）：先拿旧版那几行逐路比，库里回的命中比得过它们就是别的稿子、照用；比不过的那一路在去掉旧版之后的历史上重比——开头按哈希点查，标题语义 / 四字串把项目指纹拉回来再比（只拉要比的列，只给最佳命中是被替换旧版的那几篇；拉不全时新稿不重比，§3.42）。被旧版挡在后面的别的稿子照样拦。id 对不上判 reject、`gate="replace_lookup"`。原来不认这个字段，改稿一查就被自己的旧版拦下（「正文开头与历史稿完全一致」），`archive_pending` 那句才叫模型改稿时跳过查重 |
+| 写稿后 | `check_drafts` | **硬闸**：全量历史 + 本批内互比。改的是已经存过的那篇时带 `replaces_version_id`（2026-10-30，同 `score_drafts` 的字段、同一套核对 `_lookup_replacements`）：旧 item 全部版本的指纹不算它的对手，别的稿子照常比（2026-11-30 起：这一次存档真会摘掉的旧版对整批每一篇都不算，和 `score_drafts` 一个口径，见 §3.42）；**仍然只读**，不摘指纹。库里那一路（`deskcore_check_drafts`）每路只回最像的一条的标题、排除不了哪几行，这一步由 `_without_own_versions` 补：先拿旧版那几行逐路比，库里回的命中比得过它们就是别的稿子、照用；比不过的那一路在去掉旧版之后的历史上重比——开头按哈希点查，标题语义 / 四字串在库里点名排除那几行再比（`migrations/031`，2026-12-22，§3.63；只给最佳命中是被替换旧版的那几篇）。没跑 031 的库照旧把项目指纹拉回来比（只拉要比的列；拉不全时新稿不重比，§3.42），结果一样。被旧版挡在后面的别的稿子照样拦。id 对不上判 reject、`gate="replace_lookup"`。原来不认这个字段，改稿一查就被自己的旧版拦下（「正文开头与历史稿完全一致」），`archive_pending` 那句才叫模型改稿时跳过查重 |
 | | `judge_draft` / `repair_plan_for` | **写后参考判定（可选，影子期不拦）**：deskcore 用服务端的管理 key 转发到 judge 的 `/judge_draft`，`write` / `return_rows` 钉死 false；项目号、品类按 `tv_project_map` 定（与 §3.8 的影子判定同一条路）。写手只有 deskcore 这一个 MCP，不再在自己机器上起 judge 仓的 `judge.mcp_server`（2026-10-09） |
 | | `list_banks` | judge 上的题库清单（每家族最新版；暗题只报个数） |
 | | `score_drafts`（旧名 `commit_drafts`，同一个函数） | 存档 + 参考分：写指纹 + 建身份（batch/item/version）+ 给坐标销账。**交付的同一轮里调，不等用户说定稿**（2026-09-18 起；此前等人开口那道门漏掉了 91%）。入库是「待审」，不代表定稿；哪些真的发了由飞书 → TV 的 `tv-sync` 按内容对照回来。改稿带 `replaces_version_id`：先摘旧版指纹再过闸，成功后同一个 item 升一版（`replaced`），被拒或异常把指纹原样放回。进程在这几秒里被杀（SIGKILL / OOM / 重启）放不回：item 的 best 还是旧版、旧版一行指纹都没有——每晚的 `tv-sync` 顺手查一遍接着的写作台项目里写作台自己的（`ai_engine = deskcore`）定稿版本有没有指纹行，没有的拿项目写锁按 `backfill` 那一套补回、打 WARNING、报 `fingerprint_gap`（外部评审 11-04 F05，2026-11-04；补回的行没有 `angle_key`）。同一个 item 别的版本还有指纹行的不补、只数 `skipped`：那是改稿的新指纹入了库、挂到旧 item 上失败（`replace_warning`），旧版的行是故意撤的，补回去新旧两版就都在查重里（复审 11-04）；新版连 versions 行都没建成的认不出来，照补。改成一个事务（RPC 里删旧写新）是后续项，这次没动 `score_drafts` 的顺序。摘指纹与原子写入不在一个事务里，所以 commit 全程持项目写锁（与 `ingest_published` 同一把，`009` 的 `ingest_locks`）：同一项目的入库与补录排队，等超时报 409 重试即可。锁放掉之后把真的建成了 versions 行的稿子发给 judge（影子期只记不拦，返回里的 `judge`，另带 `elapsed_ms` / `phase_ms`，见 §3.8）。2026-10-20 起项目有交付模板时带拼好的 `delivery`（§3.9），带 check 的规则有命中时带 `rule_checks`（§3.10）。2026-10-27 起带了 key 却对不上台账的另数（`unknown_angle_keys` / `used_angle_keys`，按形状分编的、别的项目的牌、台账没写进去），传回的飞轮臂对不上服务端发的时以服务端为准、重启过核对不了的另标（§3.12）。2026-11-10 起同一批里的重复说法和正文里混进来的版式残留带 `draft_checks`、开头一样的提示带 `batch_hints`（§3.21） 2026-11-12 起回包带 `view`：这批稿子排好版的页面的链接（服务端拿存下的稿子拼的，逐篇可复制，改稿重存后刷新就是最新一版）；有交付模板时那一句接在 `delivery.text` 的最后一行，没有模板时 `next_step` 里另有一份默认的排法；一次交付分几组存的，后一组的链接带上前面几组、一页上连着编号（§3.29）。2026-12-02 起每篇可以多带一格可选的 `cover_text`（封面文案，写手说的「封面字」）：跟着 `delivery_parts` 存，有的时候交付稿、页面多出来，没有时回包一字不变；参考分和规则题看不到它，这一批有带的 `next_step` 多一句（§3.48） |
@@ -2782,7 +2782,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 - 这一次存档**真会摘掉**的旧版（`_pulled_replacements`：和 `commit_drafts` 一样先拿掉页面那一行，正文不空、自带的 `version_id` 核得上），对这一批每一篇（新稿也算）都不算对手；
 - 正文空的、自带 id 核不上的改稿，存档不摘它的旧版（它自己反正被拒），那几行只对它自己不算（同以前），对别的稿子照旧算；
 - 判了 reject 的改稿存不进去、旧版事后放回去：有改稿被判 reject，就把它的旧版放回对手里再判一遍，直到没有新的 reject（每一遍只会更严；平常一遍）。这一条**比存档严**：存档那边被拒改稿的旧版是事后才放回去的，同批照抄它的那篇照样存得进去（两份一样的字都在库里）——查重不跟着放这个口子，存档那边的口子记在 TV W-69 ③；
-- 下推那一路排除旧版要把历史拉回来重比（`store.fingerprints`，4000 条上限）：拉不全时只有改稿那几篇重比，新稿留着库里那一路（全量）的命中——按最近这一截重比可能漏掉更早的撞车，存档那边是全量、会拦；「改过的那几篇这次只和最近的 N 篇比了」也只在改稿真重比了时才说。
+- 下推那一路排除旧版要把历史拉回来重比（`store.fingerprints`，4000 条上限；2026-12-22 起跑过 `031` 的库在库里比全量，没有这个上限，§3.63）：拉不全时只有改稿那几篇重比，新稿留着库里那一路（全量）的命中——按最近这一截重比可能漏掉更早的撞车，存档那边是全量、会拦；「改过的那几篇这次只和最近的 N 篇比了」也只在改稿真重比了时才说。
 
 被替换的那几篇在这一批里有新版，本批内互比照旧比得到；这一次没被替换的存档稿照旧是整批的对手。没有改稿的批次一次多余的查询都不加，同以前。复审（11-30，四个角度、每条发现再核一遍）找出的头两条和最后一条都是第一版这么改时漏的：第一版把这一次所有被替换的旧版一律排除，于是正文空的改稿、被拒的改稿的旧版也不算了，同批照抄它的新稿查重放行、存档拦下。
 
@@ -3638,6 +3638,24 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **回归。** `tests/test_comment_delivery_copy.py`（两段的样子、只有读者 / 只有贴主、自定义贴主评论位、给模型那一句、配了那一列时同一份且不含贴主回复、判定服务挂了 / 线程占满 / 查库出错照样带、帖子没对上不带、`comments_for` 只说一次、工具说明）；`tests/test_comment_rules_1111.py` 一处跟着改（`next_step` 结尾多一句）；`tests/test_rules_page_freshness.py` 的说明快照认这一条新加的。
 
+### 3.63 改稿查重：排除旧版在库里比（2026-12-22）
+
+**为什么。** 改稿过 `check_drafts` 时不许和自己存过档的旧版比（`replaces_version_id`，§3.42）。库里那条 `deskcore_check_drafts` 每一路只回最像的一条的标题，点不了名说哪几行不算；改稿的标题、正文多半和旧版很像，于是几乎每次都命中旧版，写作台就把整个项目的历史指纹（每条 400 个 hash + 768 维向量）翻页拉回来，去掉旧版那几行再逐条比。项目越大越慢，还占着写作台的内存和线程。
+
+**怎么做。** `migrations/031_dedup_exclude_versions.sql` 加一个函数 `deskcore_check_drafts_excluding`：每篇带一份「这几行不比」（`exclude_ids`），四字串、标题语义两路在库里比完，每篇只回一行。`core._without_own_versions` 原来「拉回来比」的那一步换成调它（`_recheck_in_db`），哪几篇、哪几路要重比的判断一个字没动；开头精确撞车照旧按哈希点查。没有改稿的批次不调它，存档那条路（`deskcore_commit_fingerprints`）也没动。
+
+**结果和原来一样**（W-62 期间查重口径不能动）：
+
+- 算法照抄 `019` 的 `deskcore_check_drafts`，只多一个排除条件；分数打平时取最近存的那条，和原来在 Python 里从新到旧逐条比一样，所以报出来的「撞了哪一篇」也不变。`tests/test_dedup_exclude_versions.py` 把这几处反着换回去、要求剩下的和 `019` 逐字相同：以后只改了其中一条函数会红。
+- `tests/sql_parity_check.py` 在真 PostgreSQL 16 上造一个项目，把同一批稿子（一次改一篇、一次改几篇夹着新稿、改稿被拒、照抄别的稿子、打平）分别走「拉回来比」和「在库里比」，每篇的整份回执逐项相同。
+- 两处说清楚：标题相似度在库里按单精度累加、Python 按双精度，同一对能差 1e-7 上下（新稿查重本来就是库里这个数）；一个项目的历史超过 4000 条时原来只比最近的 4000 条，在库里比的是全量——2026-12 最大的项目约 1,300 条，眼下两边一样。
+
+**上线。** 代码和迁移谁先谁后都行：函数不在时（PostgREST 报找不到函数）自动走原来那条路；负责人确认、在 SQL Editor 用 `postgres` 整份跑一次 `031` 之后，下一次改稿查重自动用上，不用重新部署。别的错误照旧往上抛（查重是硬闸，不当成没撞车，也不悄悄换一条路）。
+
+**怎么撤。** `drop function if exists autowriter.deskcore_check_drafts_excluding(uuid, jsonb, integer);`，下一次调用就退回原来那条路，不用动代码。
+
+**回归。** `tests/test_check_drafts_revision.py`（原来那些例子在三条路上各跑一遍，跑过 031 的那条路一行历史都不许拉）、`tests/test_dedup_exclude_versions.py`、`tests/test_baseline_parity.py`、`tests/test_migration_doctor.py`、`tests/sql_parity_check.py`。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3697,8 +3715,9 @@ env：
 `015_rule_compiles.sql` / `016_tv_notes_skip_vanished.sql` / `017_tv_link_text_fp.sql` /
 `018_draft_snapshots.sql` / `019_dedup_gin_first.sql` / `020_tv_link_gate.sql` /
 `021_style_distillation_cas.sql` / `022_lesson_exposure.sql` /
-`023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql` / `028_batch_commit_helpers.sql` / `029_knowledge.sql`
-**二十九个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
+`023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql` / `028_batch_commit_helpers.sql` / `029_knowledge.sql` /
+`030_knowledge_drafts.sql` / `031_dedup_exclude_versions.sql`
+**三十一个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
 Supabase branch 库跑 + `get_advisors` 核验再进 prod）。每个各自不跑会怎样，看
 `migrations/README.md` 的清单表，那份是唯一真源。
 
@@ -3734,6 +3753,7 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
 - `028_batch_commit_helpers.sql`（2026-12-14，Card I）：存稿小批写入辅助 RPC `deskcore_consume_angles` 与 `deskcore_supersede_snapshots`（只授 `service_role`）。配合应用层批量插入 `items` / `versions`，把 10 篇三段 DB 请求从 `61` 趟降至 `5` 趟，保留本人角度优先、并发锁与超时重试幂等。**完全可降级，先后都行；生产库需负责人单独确认后再执行**（未执行时应用层自动回退纯 PostgREST / 逐篇路径，不重放已成功条目）。`doctor` 用空数组只读探测两个 RPC。
 - `029_knowledge.sql`（2026-12-18，D-238，§3.60）：行业知识库三张新表 `knowledge_packs`（包代号、名字、标签维度、谁建 / 谁改）、`knowledge_entries`（一条一个知识点：状态、类型、标题、`body` jsonb、内容指纹、版本号、谁建 / 谁改、核过 / 退役的时刻；`(pack, entry_key)` 唯一，随包级联删；核过的条目一条部分索引）和 `knowledge_revisions`（每改一次一行：版本号、动作 save / status / import、改成了什么、谁改的；只追加，随包级联删）。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等。**完全可降级，先后都行**：没跑时开关开着也只是三个出口都没有（工具回 `unavailable`），运营面板「行业知识」页说表还没建（503），CLI 说「先跑 029」。**生产库 12-18 已执行**（负责人「合并后跑 029」，工程跑、当天只读核过，读数在 runbook §1.25）。
+- `031_dedup_exclude_versions.sql`（2026-12-22，§3.63）：新函数 `deskcore_check_drafts_excluding`，改稿查重时点名排除旧版那几行、在库里比，不再把整个项目的历史指纹拉回来。算法照 `019`，原来的两个查重函数一个字没动；只读，只授 `service_role`，幂等。**完全可降级，先后都行**：没跑时自动走原来那条路，结果一样、只是慢。**生产库还没跑**，等负责人确认。`doctor` 用空数组只读探测。
 - `030_knowledge_drafts.sql`（2026-12-18，D-238 续，§3.61）：自动起草知识包的单子 `knowledge_draft_jobs`（包代号、状态 pending / running / done / failed、要覆盖什么 ≤ 200 字、小红书搜索词数组、想要几条 1～40、面板采的小红书摘要 jsonb 和里面几条笔记、下单人、认领 / 心跳 / 做完的时刻、认领次数、worker 写回的计数 jsonb、失败类别 ≤ 40 字）；一个包同时最多一单在排队或起草（部分唯一索引），随包级联删。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等；要先有 `029`。**完全可降级，先后都行**：没跑时面板「自动起草」说表还没建（503），看条目、手动改条目照常。**生产库 12-18 已执行**（负责人「合并并跑 030」，迁移记录名 `aw_030_knowledge_drafts`，读数在 TV D-239「执行」）。
 - `027_writer_layers.sql`（2026-12-09，D-208 / W-76）：多写手团队层 / 个人层隔离。`autowriter.memories` 新增 `layer TEXT NOT NULL DEFAULT 'team'`（存量自动归入团队层，两条部分索引），`deskcore_save_style_cas` 升级为 6 参（加可选 `_team_id`），`deskcore_rule_set_state` / `deskcore_rule_undo` 升级为 10 / 8 参（加可选 `_team_id` / `_team_rule_admin`，个人层只允许本人改、团队层需 `team_rule_admin`）。单人/共号模式向后兼容；**切换 `DESKCORE_KEYS` 为独立 `user_id` + `team_id` 之前必须先跑 `027`**（另按 `scripts/migrate_calibration_notes_w76.sql` 先清理并迁入历史共享 `user_calibration_notes`）。`doctor` 探 `memories.layer` 与 6 参 `deskcore_save_style_cas`，另探规定页调的 10 参 `deskcore_rule_set_state`（12-10，§3.50；12-11 起对话里的 `set_rule_state` 也调它，§3.52）和 8 参 `deskcore_rule_undo`（12-11，§3.51）。
 - `026_strategy_current.sql`（2026-12-08，owner：策略版本存在我们自己的库里，写作台只拿摘要；**12-08 合并（aw#200）后生产库已执行，当天只读核过**，读数见 runbook §1.22）：新函数 `deskcore_strategy_current(_project_id)`，经 `tv_project_map` 读 TV 的 `strategy.v_current`（每个项目当前那一版，「当前版」怎么算只在 TV 那边写一处），每个对上的 TV 代号一行：版本号、本周方向到哪天、内容方向、本周方向（过了到期日是 NULL）、给写手的要点。**不回原文和文档链接**，也不回谁改的、几号起。只授 `service_role`。**先跑 TV 的 `schemas/strategy_v1.sql`**（生产库上 12-08 已跑过、核过），顺序反了也不坏（读不到就返回空）；两份都用 `postgres` 跑，`strategy`、`v_current` 和这个函数的属主不是同一个角色时它一直返回空（runbook §1.22 有核对的 SQL）。今天没有调用方，规定页和简报读它是后面的 PR；`doctor` 探这个 RPC。

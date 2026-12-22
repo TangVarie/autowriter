@@ -36,6 +36,7 @@ import random
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -383,7 +384,8 @@ def main() -> int:
                "deskcore_tv_clear_lineage",                          # 017
                "deskcore_strategy_current",                          # 026
                "deskcore_consume_angles",                            # 028
-               "deskcore_supersede_snapshots"):                      # 028
+               "deskcore_supersede_snapshots",                       # 028
+               "deskcore_check_drafts_excluding"):                   # 031
         n = sql("SELECT count(*) FROM pg_proc p JOIN pg_namespace ns "
                 "ON ns.oid = p.pronamespace "
                 f"WHERE ns.nspname='autowriter' AND p.proname='{fn}';")
@@ -648,7 +650,7 @@ def main() -> int:
     # 同 008: 019 是 CREATE OR REPLACE, 签名和返回列没动, 结论也不变 —— 记号丢了(或者被后面的迁移盖回
     # 旧写法)从调用侧完全看不出来, 只是悄悄慢回去。这里只验写法在不在; **不断言计划**: 本 harness 的表只有
     # 几行, 计划器对小表本来就选顺序扫描, 写法对不对都一样。计划在生产库上用 019 文件末尾那句 EXPLAIN 核。
-    for fn in ("deskcore_check_drafts", "deskcore_commit_fingerprints"):
+    for fn in ("deskcore_check_drafts", "deskcore_commit_fingerprints", "deskcore_check_drafts_excluding"):
         code = re.sub(r"--[^\n]*", "", sql(
             "SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
             f"WHERE n.nspname='autowriter' AND p.proname='{fn}';"))
@@ -843,6 +845,7 @@ def main() -> int:
     bad += _check_rule_edits_prod_shape()
     bad += _check_writer_layers()
     bad += _check_card_i_batch_and_dedup_counterexamples(None, "完整链条(含第二遍)")
+    bad += _check_dedup_excluding(None, "完整链条(含第二遍)")
     bad += _check_dedup_no_seqscan(None, "完整链条(含第二遍)")
     bad += _check_no_stale_overloads(files[0])
 
@@ -2348,11 +2351,11 @@ LEGACY_SIGNATURES = [
 ]
 
 
-DEDUP_NO_SEQSCAN_FUNCS = ("deskcore_check_drafts", "deskcore_commit_fingerprints")
+DEDUP_NO_SEQSCAN_FUNCS = ("deskcore_check_drafts", "deskcore_commit_fingerprints", "deskcore_check_drafts_excluding")
 
 
 def _check_dedup_no_seqscan(db, label: str) -> int:
-    """migrations/023: 两个查重函数的 proconfig 里必须带 enable_seqscan=off。
+    """migrations/023: 查重函数的 proconfig 里必须带 enable_seqscan=off(031 那条写在函数头里, 一起查)。
 
     `CREATE OR REPLACE FUNCTION` 会把 proconfig 换成新语句里写的 SET —— 以后谁照 019 / 基线的
     写法重建这两个函数、又没再加这个开关, 它就悄悄没了: 查重结论不变, 只是大一点的批又会超过
@@ -2369,7 +2372,7 @@ def _check_dedup_no_seqscan(db, label: str) -> int:
                   "重建这个函数的迁移要再加一次开关(见 migrations/023)")
             bad += 1
     if not bad:
-        print(f"  ✓ {label}: 两个查重函数都带 enable_seqscan=off(migrations/023)")
+        print(f"  ✓ {label}: {len(DEDUP_NO_SEQSCAN_FUNCS)} 个查重函数都带 enable_seqscan=off(migrations/023、031)")
     return bad
 
 
@@ -2432,6 +2435,219 @@ def _check_no_stale_overloads(baseline) -> int:
     bad += _check_rule_edits(db, "只跑基线的库")
     bad += _same_rule_edits_catalog(db, "只跑基线的库")
     bad += _check_card_i_batch_and_dedup_counterexamples(db, "只跑基线的库")
+    bad += _check_dedup_excluding(db, "只跑基线的库")
+    return bad
+
+
+def _sql_in(text: str, db: str | None = None) -> str:
+    """同 ``sql()``, 走标准输入: 一批稿子的 hash 和向量超过一个命令行参数能放的长度。"""
+    r = subprocess.run(_psql(db) + ["-qtA"], input=text, capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"SQL 失败:\n{r.stderr[-3000:]}")
+    return r.stdout.strip()
+
+
+def _check_dedup_excluding(db: str | None, label: str, *, rows: int = 120, dims: int = 6, batches: int = 12) -> int:
+    """031: 改稿查重排除旧版, 「在库里比」和「把历史拉回来在 Python 里比」逐篇一样(W-62 期间查重口径不能动)。
+
+    造一个项目: 有重名的、正文一样标题不同的(打平)、标题向量一样的、照抄一段的、只剩一两个 hash 的、
+    别的模型产的向量、没有向量的; 其中一部分是存过档的稿(一篇几版, 有的旧版下另有一行发布文字)。再造几十批查重(一次改一篇、一次改几篇夹着新稿、改成照抄别人的、照抄
+    这一次要换掉的旧版、正文空的), 每批用同一个 check_drafts 跑两遍, 只差库里有没有 031。比三样:
+      ① 重比的每一篇、每一路: 分数、撞了哪一篇、样本量(相似度允许差 1e-6: 库里可能按单精度算);
+      ② 整份回执逐项相同;
+      ③ 真值: 把旧版那几行真删掉再跑原来那条 deskcore_check_drafts, 四个分数一样。
+    另查权限。``rows`` / ``dims`` 调大可以拿真 pgvector 的库、照生产的规模跑一遍。"""
+    from deskcore import store as _store
+    from tests.fakes import FakeClient as _FakeClient
+
+    bad = 0
+    sig = "autowriter.deskcore_check_drafts_excluding(UUID, JSONB, INT)"
+    got = [sql(f"SELECT has_function_privilege('{r}', '{sig}', 'EXECUTE');", db=db)
+           for r in ("service_role", "anon", "authenticated", "public")]
+    if got != ["t", "f", "f", "f"]:
+        print(f"  [FAIL] {label}: {sig} 的权限不对(service_role / anon / authenticated / public): {got}")
+        bad += 1
+
+    pid, me = "99999999-1111-4111-8111-111111111111", "99999999-2222-4222-8222-222222222222"
+    rng = random.Random(20261222)
+    model = core.dedup.EMBEDDING_MODEL
+
+    def uid() -> str:
+        return str(uuid.UUID(int=rng.getrandbits(128), version=4))
+
+    # ── 造稿子: 几十个「题」, 同题的标题向量相近、正文可能是同一篇改出来的 ──
+    def new_topic() -> tuple[list[float], list[str]]:
+        return [rng.gauss(0, 1) for _ in range(dims)], [doc(rng, 1) for _ in range(rng.randint(14, 40))]
+
+    topics = [new_topic() for _ in range(max(10, rows // 12))]
+    vecs: dict[str, list[float]] = {}
+
+    def title_of(k: int, fresh: bool = False) -> str:
+        t = f"第{k}题的第{rng.randint(1000, 9999) if fresh else rng.randint(1, 5)}种标题"
+        if t not in vecs:
+            twin = next((v for name, v in vecs.items() if name.startswith(f"第{k}题") and rng.random() < 0.15), None)
+            spread = rng.choice([0.05, 0.3, 0.5, 0.7])
+            vecs[t] = twin or [x + rng.gauss(0, spread) for x in topics[k][0]]
+        return t
+
+    def body_of(k: int) -> str:
+        own = topics[k][1]
+        how = rng.random()
+        if how < 0.15:
+            return "".join(own)                                    # 一模一样: 打平
+        if how < 0.35:
+            return "".join(own[:rng.randint(8, len(own))])          # 照抄开头一段: 包含度
+        keep = rng.choice([0.0, 0.3, 0.5, 0.6, 0.8])
+        return "".join(s if rng.random() < keep else doc(rng, 1) for s in own)
+
+    def fp_row(title: str, body: str, version_id: str | None, at: int) -> dict:
+        kind, grams = rng.random(), fp.ngram_hashes(body)
+        if version_id is None and rng.random() < 0.12:
+            grams = sorted(grams)[:rng.randint(1, 3)]               # 退化行: 只剩一两个 hash, 包含度算出来是 1、样本量不够
+        return {"id": uid(), "version_id": version_id, "title": title, "opening_hash": fp.opening_hash(body),
+                "ngram_hashes": grams, "title_embedding": vecs[title] if kind > 0.06 else None,
+                "embedding_model": (model if kind > 0.25 else "retired-other-model") if kind > 0.06 else None,
+                "created_at": f"2026-11-{1 + at % 25:02d}T{at % 3:02d}:00:00+00:00"}
+
+    hist, versions, archived = [], [], []
+    while len(hist) < rows:
+        k = rng.randrange(len(topics))
+        if rng.random() < 0.35:                                     # 存过档的一篇, 一到三版
+            if rng.random() < 0.4:                                  # 有的题只有它自己写过: 去掉旧版就没得撞
+                k = len(topics)
+                topics.append(new_topic())
+            item, title, body = uid(), title_of(k), body_of(k)
+            names = []
+            for n in range(1, rng.randint(1, 3) + 1):
+                vid = uid()
+                names.append(vid)
+                versions.append({"id": vid, "item_id": item, "version_num": n, "created_at": "2026-12-20T00:00:00+00:00",
+                                 "items": {"id": item, "user_id": me, "status": "pending", "decision_source": None,
+                                           "batch_id": f"b-{item}", "created_at": "2026-12-20T00:00:00+00:00",
+                                           "batches": {"project_id": pid}}})
+                hist.append(fp_row(title, body + doc(rng, n), vid, len(hist)))
+                if rng.random() < 0.3:
+                    hist.append(fp_row(title_of(k), body, vid, len(hist)))      # 旧版下的发布文字
+            archived.append((k, title, body, names[-1]))
+        else:
+            hist.append(fp_row(title_of(k), body_of(k), None, len(hist)))
+
+    sql(f"DELETE FROM autowriter.projects WHERE id = '{pid}'; "
+        f"INSERT INTO autowriter.projects (id, owner_id, name) VALUES ('{pid}', '{me}', 'dedup-excluding');", db=db)
+    cols = "id, version_id, title, opening_hash, ngram_hashes, embedding_model, created_at"
+    for start in range(0, len(hist), 100):
+        chunk = json.dumps([{**r, "title_embedding": json.dumps(r["title_embedding"]) if r["title_embedding"] else None}
+                            for r in hist[start:start + 100]], ensure_ascii=False)
+        _sql_in(f"INSERT INTO autowriter.draft_fingerprints (project_id, {cols}, title_embedding) "
+                f"SELECT '{pid}', {cols}, title_embedding::extensions.vector FROM jsonb_to_recordset($j${chunk}$j$) AS t("
+                "id uuid, version_id uuid, title text, opening_hash text, ngram_hashes text[], embedding_model text, "
+                "created_at timestamptz, title_embedding text);", db)
+    # 假库里的行从真库读回来: 向量的写法、时间的写法和 PostgREST 回的一样
+    stored = json.loads(_sql_in(
+        f"SELECT json_agg(t) FROM (SELECT project_id, user_id, opening, angle_key, {cols}, title_embedding::text "
+        f"FROM autowriter.draft_fingerprints WHERE project_id = '{pid}') t;", db))
+
+    def rpc(fn: str):
+        return lambda a: json.loads(_sql_in(
+            f"SELECT coalesce(json_agg(t ORDER BY t.idx), '[]') FROM autowriter.{fn}('{pid}', "
+            f"$j${json.dumps(a['_rows'], ensure_ascii=False)}$j$::jsonb, {a['_contain_min_sample']}) t;", db))
+
+    c = _FakeClient(rows={"projects": [{"id": pid, "name": "dedup-excluding", "brand": "x", "owner_id": me}],
+                          "versions": versions, "draft_fingerprints": stored})
+    c.rpc_impl["deskcore_check_drafts"] = rpc("deskcore_check_drafts")
+
+    # ── 造查重: 改稿 + 新稿 ──
+    def revision(k: int, title: str, body: str, vid: str) -> dict:
+        how = rng.random()
+        if how < 0.45:
+            new = body + doc(rng, 1)                                # 小改: 最像的就是旧版
+        elif how < 0.7:
+            new = body_of(k)                                        # 改成和同题的别的稿子像
+        elif how < 0.8:
+            new = rng.choice(archived)[2]                           # 照抄别的存档稿(可能这一次也要换掉)
+        elif how < 0.85:
+            new = ""                                                # 存档不收: 旧版照旧算
+        else:
+            new = doc(rng, 12)
+        return {"title": title if rng.random() < 0.5 else title_of(k, fresh=True), "body": new, "replaces_version_id": vid}
+
+    seen = {"drafts": 0, "rechecked": 0, "status": set()}
+    raw_diffs, truth_diffs, diffs = [], [], []
+    real_recheck, real_available, real_embed = core._recheck_in_db, core.dedup.embeddings_available, core.dedup.embed_texts
+
+    def compared(client, project_id, redo, own_ids, grams, new_vecs):
+        """① 和 ③: 真去库里比一遍, 顺手拿 Python 逐行比、拿「真删掉再查」各算一遍。"""
+        out = real_recheck(client, project_id, redo, own_ids, grams, new_vecs)
+        if out is None:
+            return None
+        prepped = core._sketch_rows(_store.fingerprints(client, project_id)[0])
+        asked = []
+        for i, h in out.items():
+            vec = core._vec_at(new_vecs, i) if "title" in redo[i] else None
+            want = core._best_hits([x for x in prepped if str(x[0]["id"]) not in own_ids[i]], "", grams[i], vec)
+            seen["rechecked"] += 1
+            if ("title" in redo[i] and (abs(h.sim - want.sim) > 1e-6 or h.sim_title != want.sim_title)
+                    or redo[i] & {"ngram", "contain"}
+                    and (abs(h.jac - want.jac) > 1e-12 or abs(h.contain - want.contain) > 1e-12
+                         or (h.j_title, h.contain_title, h.contain_sample)
+                         != (want.j_title, want.contain_title, want.contain_sample))):
+                raw_diffs.append((sorted(redo[i]), h, want))
+            gone = ",".join(f"'{x}'" for x in sorted(own_ids[i]))
+            row = json.dumps([{"opening_hash": None, "ngram_hashes": sorted(grams[i]),
+                               "title_embedding": json.dumps(vec) if vec else None,
+                               "embedding_model": model if vec else None}])
+            asked.append(f"BEGIN; DELETE FROM autowriter.draft_fingerprints WHERE id IN ({gone}); "
+                         f"SELECT row_to_json(t) FROM autowriter.deskcore_check_drafts('{pid}', $j${row}$j$::jsonb, "
+                         f"{fp.CONTAIN_MIN_SAMPLE}) t; ROLLBACK;")
+        for (i, h), line in zip(out.items(), _sql_in("\n".join(asked), db).splitlines(), strict=True):
+            truth = json.loads(line)
+            if ("title" in redo[i] and abs(h.sim - truth["best_sim"]) > 1e-9
+                    or redo[i] & {"ngram", "contain"} and (abs(h.jac - truth["best_j"]) > 1e-12
+                                                           or abs(h.contain - truth["best_c"]) > 1e-12)):
+                truth_diffs.append((sorted(redo[i]), h, truth))
+        return out
+
+    try:
+        core.logger.disabled = True                                 # 夹具里故意有没向量的行, 每批都会响一句, 免得刷屏
+        core.dedup.embeddings_available = lambda: True
+        core.dedup.embed_texts = lambda ts: [vecs.get(t) for t in ts]
+        for b in range(batches):
+            picked = rng.sample(archived, min(len(archived), 1 if b % 3 == 0 else rng.randint(2, 6)))
+            drafts = [revision(*one) for one in picked]
+            for _ in range(rng.randint(0, 2)):                      # 夹几篇新稿, 有的照抄这一次要换掉的旧版
+                k = rng.randrange(len(topics))
+                drafts.append({"title": title_of(k), "body": rng.choice(picked)[2] if rng.random() < 0.5 else body_of(k)})
+            rng.shuffle(drafts)
+            c.rpc_impl.pop("deskcore_check_drafts_excluding", None)
+            before = core.check_drafts(c, pid, drafts, user_id=me)
+            c.rpc_impl["deskcore_check_drafts_excluding"] = rpc("deskcore_check_drafts_excluding")
+            core._recheck_in_db = compared
+            core._reset_title_embedding_cache()
+            after = core.check_drafts(c, pid, drafts, user_id=me)
+            core._recheck_in_db = real_recheck
+            core._reset_title_embedding_cache()
+            seen["drafts"] += len(drafts)
+            seen["status"] |= {r["status"] for r in after["results"]}
+            if before != after:
+                diffs.append((before, after))
+    finally:
+        core.logger.disabled = False
+        core._recheck_in_db = real_recheck
+        core.dedup.embeddings_available, core.dedup.embed_texts = real_available, real_embed
+        core._reset_title_embedding_cache()
+        sql(f"DELETE FROM autowriter.projects WHERE id = '{pid}';", db=db)
+
+    for what, found in (("库里比出来的和 Python 逐行比的", raw_diffs), ("和真删掉旧版再查的", truth_diffs),
+                        ("整份查重回执", diffs)):
+        if found:
+            print(f"  [FAIL] {label}: 031 {what}对不上, {len(found)} 处, 头一处: {found[0]}")
+            bad += 1
+    if seen["rechecked"] < batches or seen["status"] != {"pass", "warn", "reject"}:
+        print(f"  [FAIL] {label}: 031 的比对没比到东西(重比 {seen['rechecked']} 篇, 结论 {sorted(seen['status'])}) —— 夹具坏了")
+        bad += 1
+    if not bad:
+        print(f"  ✓ {label}: 031 改稿查重排除旧版, 在库里比和拉回来比逐篇一样({batches} 批 {seen['drafts']} 篇, 其中 "
+              f"{seen['rechecked']} 篇次重比过, 历史 {len(hist)} 行; 通过 / 警告 / 拦下都有); 只有 service_role 能调")
     return bad
 
 

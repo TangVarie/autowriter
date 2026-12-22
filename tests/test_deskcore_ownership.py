@@ -260,6 +260,7 @@ UNGATED_WITH_REASON = {
                               "版本归属由 store.items_for_versions 的 inner join 钉死, 别的项目的版本查不出来",
     "_own_fingerprints":      "只被已过闸的 check_drafts 调: 读 _lookup_replacements 核过、属于本项目的旧 item 的指纹行, 不写库",
     "_without_own_versions":  "私有辅助函数, 只被 _history_probe(由已过闸的 check_drafts 经 _gate 调)用; 只读本项目的指纹",
+    "_recheck_in_db":         "私有辅助函数, 只被 _without_own_versions(见上一条)用; 只读本项目的指纹(migrations/031, 12-22)",
     "_pulled_replacements":   "只被 _gate_revisions(由已过闸的 check_drafts 调)用: 核调用方自带的 version_id(_caller_version_problems, "
                               "按本项目钉死归属的只读查询), 不写库 (2026-11-30)",
     "_gate_revisions":        "私有辅助函数, 只被已过闸的 check_drafts 调: 读本项目被替换旧 item 的指纹行、跑 _gate, 只读 (2026-11-30)",

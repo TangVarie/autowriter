@@ -2125,8 +2125,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
     ⚠️ 只有"RPC 不存在"才降级到 B。查重是 deskcore 唯一不 fail-open 的路径,
     其它异常(权限 / 库故障)一律冒泡。
 
-    ``own``: 每篇不比的行(这一次被替换的旧 item 的指纹, 见 _gate / _gate_revisions)。A 路径库里排除不了, 交给
-    _without_own_versions 在 Python 里补; B 路径本来就把历史拉回来了, 直接跳过那几行。``revising`` 见 _gate。
+    ``own``: 每篇不比的行(这一次被替换的旧 item 的指纹, 见 _gate / _gate_revisions)。A 路径这一次查询排除不了, 交给
+    _without_own_versions 补; B 路径本来就把历史拉回来了, 直接跳过那几行。``revising`` 见 _gate。
     """
     # ⚠️ ``embed_texts`` 是**逐位对齐**的, 但某一位可能是 None —— 那条稿子没有
     # 可嵌入的标题(空标题)。所以判据必须是"这一位有没有向量", 不能只判
@@ -2209,8 +2209,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
                 int(r.get("c_sample") or 0),
             )
 
-        # 下推路径比的是【全量】—— 库里没有 4000 条那个上限, 所以库里那一路永不截断。改稿那几篇排除旧版重比时要把历史
-        # 拉回 Python(store.fingerprints, 同样 4000 条上限), 那一步截了就照实带出去(2026-10-30 复审: 原来只记日志,
+        # 下推路径比的是【全量】—— 库里没有 4000 条那个上限, 所以库里那一路永不截断。改稿那几篇排除旧版重比时, 没有
+        # migrations/031 的库要把历史拉回 Python(store.fingerprints, 同样 4000 条上限), 那一步截了就照实带出去(2026-10-30 复审: 原来只记日志,
         # history_truncated 恒为 False, 写手听不到「更早的没参与查重」)。
         if own:
             probe, cap = _without_own_versions(client, project_id, _probe, own, o_hashes, grams, new_vecs,
@@ -2342,20 +2342,48 @@ def _best_hits(rows: list[tuple[dict, set, list | None]], o_hash: str, grams_i: 
 #   1. 拿旧版那几行和这篇逐路比一次(几行而已)。库里回的最佳命中比得过它们(更像), 或者标题和它们都对不上, 那就是别的
 #      稿子, 照用 —— 这时"其余历史里最像的"就是它;
 #   2. 比不过的(命中的就是旧版, 或者分不清): 这一路在去掉旧版之后的历史上重比。开头精确撞车按开头哈希点查(取旧版行数 + 1
-#      行就够分清有没有别的稿子); 标题语义 / 四字串把项目指纹拉回来、去掉旧版那几行再比, 只拉要比的列, 一次查重只拉一遍。
+#      行就够分清有没有别的稿子); 标题语义 / 四字串在库里点名排除那几行再比(migrations/031, 2026-12-22, _recheck_in_db)。
+#      031 没跑的库上照旧: 把项目指纹拉回来、去掉旧版那几行在这里比, 只拉要比的列, 一次查重只拉一遍 —— 两边结果一样。
 # 拿不准时一律当成"命中的是旧版"去重比: 重比算的就是去掉旧版之后的真值, 多比一次只是慢, 不会错。改稿时标题、正文多半和
-# 旧版很像, 所以第 2 步在改稿时几乎总要走 —— 那是这条路的代价(同 Python 路径)。2026-11-30 起有改稿的批次里新稿也可能走
+# 旧版很像, 所以第 2 步在改稿时几乎总要走。2026-11-30 起有改稿的批次里新稿也可能走
 # (它的最佳命中正是被替换的旧版时); 没有改稿的批次一行都不多拉。
 SIM_TIE_EPS = 1e-3          # 库里(pgvector)和这里(double)算同一对余弦能差出来的量; 差在这以内的当打平
 SKETCH_TIE_EPS = 1e-9       # sketch 的两个比值两边都是整数相除, 只差浮点误差
+
+
+def _recheck_in_db(client, project_id: str, redo: dict[int, set[str]], own_ids: dict[int, set[str]],
+                   grams: list[set], new_vecs) -> dict[int, HistHit] | None:
+    """``redo`` 里要重比四字串 / 标题的那几篇, 在库里去掉各自的旧版比一遍(migrations/031)。回 ``{下标: HistHit}``(开头那一路
+    不在里面), 031 没跑回 None。比的是全量, 没有条数上限。"""
+    todo = [i for i, sig in redo.items() if sig - {"opening"}]
+    rows = []
+    for i in todo:
+        vec = _vec_at(new_vecs, i) if "title" in redo[i] else None
+        rows.append({"ngram_hashes": sorted(grams[i]) if redo[i] & {"ngram", "contain"} else [],
+                     "title_embedding": f"[{','.join(repr(float(x)) for x in vec)}]" if vec else None,
+                     "embedding_model": dedup.EMBEDDING_MODEL if vec else None,
+                     "exclude_ids": sorted(own_ids[i])})
+    got = store.check_drafts_excluding_sql(client, project_id, rows, fp.CONTAIN_MIN_SAMPLE)
+    if got is None:
+        return None
+    by_idx = {int(r.get("idx", -1)): r for r in got}
+    missing = [k for k in range(len(todo)) if k not in by_idx]
+    if missing:                 # 同 _history_probe: 少一行 = 那一篇没比过, 不能当成没撞车
+        raise RuntimeError(f"deskcore_check_drafts_excluding 回执缺 {len(missing)}/{len(todo)} 篇(idx={missing[:5]}) "
+                           "—— 拒绝按'没撞车'放行")
+    return {i: HistHit(float(r.get("best_sim") or 0.0), r.get("sim_title"),
+                       float(r.get("best_j") or 0.0), r.get("j_title"), False, None,
+                       float(r.get("best_c") or 0.0), r.get("c_title"), int(r.get("c_sample") or 0))
+            for i, r in ((i, by_idx[k]) for k, i in enumerate(todo))}
 
 
 def _without_own_versions(client, project_id: str, probe, own: dict[int, list[dict]],
                           o_hashes: list[str], grams: list[set], new_vecs, *, revising: set[int] | None = None):
     """库里那一路的 ``probe`` → 改稿那几篇不算旧版之后的 ``(probe, 截断)``(见上面那段说明)。出错照样上抛: 查重是硬闸。
 
-    截断(2026-10-30 复审): 重比要把历史拉回来(store.fingerprints, 有条数上限), 拉不全时回实际比了的条数, 否则 0;
-    _history_probe 原样交给 _gate, 写手那边照 history_truncated 的规矩说一句「更早的没参与查重」。
+    截断(2026-10-30 复审): 库里没有 migrations/031 时重比要把历史拉回来(store.fingerprints, 有条数上限), 拉不全时回实际
+    比了的条数, 否则 0; _history_probe 原样交给 _gate, 写手那边照 history_truncated 的规矩说一句「更早的没参与查重」。
+    有 031 时在库里比, 比的是全量, 恒为 0。
 
     ``revising``(2026-11-30): 这一批里改稿的那几篇; None = ``own`` 里的每一篇都是。``own`` 现在整批都有(_gate_revisions),
     新稿也会撞上被替换的旧版、要重比。可拉回来的历史有条数上限: 拉不全时新稿**不重比**, 留着库里那一路(全量)的命中 ——
@@ -2400,7 +2428,10 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
                                          open_title=(other.get("title") or "") if other is not None else None)
     heavy = {s for sig in redo.values() for s in sig} - {"opening"}
     cap = 0
-    if heavy:
+    redone = _recheck_in_db(client, project_id, redo, own_ids, grams, new_vecs) if heavy else {}
+    where = "库里比"
+    if redone is None:                  # 031 没跑: 把历史拉回来在这里比
+        redone, where = {}, "拉回来比"
         revising = set(own) if revising is None else set(revising)
         history, truncated = store.fingerprints(client, project_id, vectors="title" in heavy)
         if truncated and any(sig & heavy for i, sig in redo.items() if i in revising):
@@ -2413,18 +2444,20 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
                 continue
             if truncated and i not in revising:
                 continue                # 新稿: 拉回来的历史不全, 留着库里那一路的全量命中(见上)
-            m = _best_hits([x for x in prepped if str(x[0].get("id")) not in own_ids[i]],
-                           "", grams[i], _vec_at(new_vecs, i) if "title" in sig else None)
-            patch: dict = {}
-            if "title" in sig:
-                patch.update(sim=m.sim, sim_title=m.sim_title)
-            if "ngram" in sig:
-                patch.update(jac=m.jac, j_title=m.j_title)
-            if "contain" in sig:
-                patch.update(contain=m.contain, contain_title=m.contain_title, contain_sample=m.contain_sample)
-            fixed[i] = fixed[i]._replace(**patch)
-        logger.info("check_drafts: %d 篇排除了这一次被替换的旧版重比(project=%s, 信号=%s, 历史 %d 行)",
-                    len(redo), project_id, sorted(heavy), len(history))
+            redone[i] = _best_hits([x for x in prepped if str(x[0].get("id")) not in own_ids[i]],
+                                   "", grams[i], _vec_at(new_vecs, i) if "title" in sig else None)
+    for i, m in redone.items():
+        sig, patch = redo[i], {}
+        if "title" in sig:
+            patch.update(sim=m.sim, sim_title=m.sim_title)
+        if "ngram" in sig:
+            patch.update(jac=m.jac, j_title=m.j_title)
+        if "contain" in sig:
+            patch.update(contain=m.contain, contain_title=m.contain_title, contain_sample=m.contain_sample)
+        fixed[i] = fixed[i]._replace(**patch)
+    if heavy:
+        logger.info("check_drafts: %d 篇排除了这一次被替换的旧版重比(project=%s, 信号=%s, %s)",
+                    len(redo), project_id, sorted(heavy), where)
     return (lambda i: fixed[i] if i in fixed else probe(i)), cap
 
 
@@ -9181,6 +9214,8 @@ MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
 MIGRATION_KNOWLEDGE = "029_knowledge.sql"
 # 030 建自动起草知识包的单子(knowledge_draft_jobs, §3.61, D-238 续)。表探得到。
 MIGRATION_KNOWLEDGE_DRAFTS = "030_knowledge_drafts.sql"
+# 031 建 deskcore_check_drafts_excluding(改稿查重时排除旧版, 在库里比)。RPC 探得到: 空数组一篇都不比, 回空。
+MIGRATION_DEDUP_EXCLUDE = "031_dedup_exclude_versions.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -9760,6 +9795,14 @@ def migration_state(client) -> dict:
     if state == "denied":
         state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 030(它自己带 GRANT, 不是 007)。" + note
     _add(MIGRATION_KNOWLEDGE_DRAFTS, "表 knowledge_draft_jobs", state, note, drafts_impact)
+
+    # ── 031: 改稿查重时排除旧版, 在库里比。只读函数, 空数组一篇都不比 ──
+    state, note = _probe_ok(lambda: client.rpc("deskcore_check_drafts_excluding", {
+        "_project_id": _PROBE_NIL_UUID, "_rows": [], "_contain_min_sample": fp.CONTAIN_MIN_SAMPLE,
+    }).execute())
+    _add(MIGRATION_DEDUP_EXCLUDE, "deskcore_check_drafts_excluding", state, note,
+         "可降级(先后都行): 函数不在时改稿查重把整个项目的历史指纹拉回来比(结果一样, 历史多的项目慢几秒, 超过 4000 条"
+         "只比最近的); 新稿查重和存档不受影响。跑了之后不用重新部署; 生产库执行前需负责人单独确认")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑

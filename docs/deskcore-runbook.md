@@ -321,6 +321,15 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.27 `031_dedup_exclude_versions` —— 改稿查重排除旧版在库里比（2026-12-22，`docs/deskcore.md` §3.63，**生产库还没跑，等负责人确认**）
+
+加一个只读函数 `autowriter.deskcore_check_drafts_excluding`（改稿查重时点名排除旧版那几行，四字串和标题语义在库里比），只授 `service_role`；不建表、不建索引、不碰数据，原来的两个查重函数一个字没动。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
+
+- **安全降级**：先于或后于部署都行。函数不在时 `check_drafts` 自动走原来那条路（把项目的历史指纹拉回来比），结果一样、只是慢。
+- **执行**：负责人确认后在 SQL Editor（身份 `postgres`）整份跑合进默认分支的那一版 `migrations/031_dedup_exclude_versions.sql`，跑一次。不锁表，不影响正在写的人。
+- **只读核**：跑文件头那句（一行：`proconfig` 里有 `enable_seqscan=off`，`service_role` 是 `t`，`anon` 是 `f`）；`doctor` 里「deskcore_check_drafts_excluding」是 applied。之后有人改稿查重时，写作台日志那一行「排除了这一次被替换的旧版重比」结尾是「库里比」（没跑时是「拉回来比」）。
+- **回滚**：`drop function if exists autowriter.deskcore_check_drafts_excluding(uuid, jsonb, integer);`，写作台下一次调用就退回原来那条路，不用重新部署。
+
 ### 1.26 `030_knowledge_drafts` —— 自动起草知识包的单子（2026-12-18，D-238 续，`docs/deskcore.md` §3.61，**生产库还没跑，等负责人确认**）
 
 建 `autowriter.knowledge_draft_jobs`（一单一行：包代号、状态、要覆盖什么、小红书搜索词、想要几条、面板采的小红书摘要、下单人、认领 / 心跳 / 做完的时刻、worker 写回的计数和失败类别；一个包同时最多一单在排队或起草，随包级联删），只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一段；要先有 `029`。
