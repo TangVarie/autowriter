@@ -2489,11 +2489,15 @@ CREATE FUNCTION pg_temp.call(tool TEXT, mins INT, outcome TEXT, ms INT, extra JS
         jsonb_build_object('mode', 'tool_call', 'tool', tool, 'outcome', outcome, 'elapsed_ms', ms) || extra, now() - make_interval(mins => mins)) $f$;
 SELECT pg_temp.call('draw_angles', 300, 'ok', 10), pg_temp.call('draw_angles', 120, 'failed', 30), pg_temp.call('draw_angles', 60, 'error_result', 20),
        pg_temp.call('draw_angles', 44640, 'failed', 9999);                              -- 31 天前的不算
+SELECT pg_temp.call('draw_angles', 50, 'interrupted', 9), pg_temp.call('draw_angles', 45, 'refused', 9),      -- 断开、回绝都救不了连着失败的 2 次
+       pg_temp.call('draw_angles', 1500, 'interrupted', 9);                             -- 25 小时前断的, 不在近 24 小时里
 SELECT pg_temp.call('check_drafts', i * 10, CASE WHEN i = 1 THEN 'refused' ELSE 'ok' END, i * 100) FROM generate_series(1, 25) i;   -- 最近 20 次里慢的是 1900
+SELECT pg_temp.call('comments_for', i, 'interrupted', 22000) FROM generate_series(20, 23) i;                  -- 有人来, 一次都没成
 SELECT pg_temp.call('score_drafts', 60, 'ok', 5, '{"not_done": "nothing_written"}'), pg_temp.call('score_drafts', 2100, 'ok', 5, '{"not_done": "nothing_written"}'),
        pg_temp.call('score_drafts', 2220, 'ok', 5, '{"not_done": "nothing_written"}'),  -- 37 小时前的不算
-       pg_temp.call('score_drafts', 30, 'ok', 5, '{"part_done": "some_rejected"}');
-SELECT pg_temp.call('record_rule', i, 'failed', 5) FROM generate_series(1, 3) i;        -- 名单外的只回一个最多连着几次
+       pg_temp.call('score_drafts', 45, 'interrupted', 5), pg_temp.call('score_drafts', 30, 'ok', 5, '{"part_done": "some_rejected"}');  -- 断过一次, 后来成了
+SELECT pg_temp.call('record_rule', i, 'failed', 5) FROM generate_series(3, 5) i;        -- 名单外的只回一个最多连着几次, 断开、回绝同样不清零
+SELECT pg_temp.call('record_rule', 2, 'interrupted', 5), pg_temp.call('record_rule', 1, 'refused', 5);
 SELECT pg_temp.call('save_my_style', 5, 'failed', 5), pg_temp.call('save_my_style', 4, 'ok', 5);
 -- 借卡: 该借的、按规定不给的、别的工具带着借卡结局的
 SELECT pg_temp.call(t, m, 'ok', 5, jsonb_build_object('lessons', jsonb_build_object('st', st)), c) FROM (VALUES
@@ -2631,12 +2635,14 @@ INSERT INTO workbench.snapshot_runs VALUES ('2026-12-20', '2026-12-20 00:10+00',
 # 每一段该回什么。时刻不写死的写成「几小时前」("h:5" = 5 小时前, 差 2 分钟以内都算); 别的一个字不差。
 _FLOW_DESK_WANT = {
     "tools": {
-        "open_project": {"last_at": "h:0.05", "last_ok": "h:0.05", "last_bad": None, "bad_streak": 0, "p95_ms": 7},
-        "draw_angles": {"last_at": "h:1", "last_ok": "h:5", "last_bad": "h:1", "bad_streak": 2, "p95_ms": 30},
-        "check_drafts": {"last_at": "h:0.1667", "last_ok": "h:0.1667", "last_bad": None, "bad_streak": 0, "p95_ms": 1900},
-        "score_drafts": {"last_at": "h:0.3333", "last_ok": "h:0.3333", "last_bad": None, "bad_streak": 0, "p95_ms": 5, "nothing_36h": 2},
-        "check_rules": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": "h:1.5", "bad_streak": 0, "p95_ms": 5},
-        "score_comments": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": None, "bad_streak": 0, "p95_ms": 5}},
+        "open_project": {"last_at": "h:0.05", "last_ok": "h:0.05", "last_bad": None, "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 10, "p95_ms": 7},
+        "draw_angles": {"last_at": "h:0.75", "last_ok": "h:5", "last_bad": "h:1", "bad_streak": 2, "cut_streak": 1, "cut_24h": 1, "ok_24h": 1, "p95_ms": 30},
+        "check_drafts": {"last_at": "h:0.1667", "last_ok": "h:0.3333", "last_bad": None, "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 24, "p95_ms": 1900},
+        "comments_for": {"last_at": "h:0.3333", "last_ok": None, "last_bad": None, "bad_streak": 0, "cut_streak": 4, "cut_24h": 4, "ok_24h": 0, "p95_ms": 22000},
+        "score_drafts": {"last_at": "h:0.3333", "last_ok": "h:0.3333", "last_bad": None, "bad_streak": 0, "cut_streak": 0, "cut_24h": 1, "ok_24h": 3, "p95_ms": 5,
+                         "nothing_36h": 2},
+        "check_rules": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": "h:1.5", "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 8, "p95_ms": 5},
+        "score_comments": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": None, "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 4, "p95_ms": 5}},
     "tools_other": {"bad_streak": 3},
     "borrow": {"recent_ok": True, "bad_streak": 2, "none_streak": 1},
     "commits": {"last_at": "cn:1 12:00", "last3_written": 6, "last3_judged": 4, "day": "cn:1", "day_written": 6, "day_judged": 4, "ledger_lost_7d": 1,
@@ -2766,6 +2772,15 @@ def _check_flow_signals(baseline: Path) -> int:
     for text in ("示例", "demo", "品类", "0000-4000"):        # 名字、代号、编号、格子里写的字都不许出来
         if text in json.dumps([desk, _flow_call(db, "tv")], ensure_ascii=False):
             fail(f"回包里有不该出来的字: {text}")
+
+    # 工具先连着失败 6 次、再断开 4 次: 断开的不许把它洗成好了; 之后真成了一次才清零
+    calls = ("INSERT INTO autowriter.batch_metrics (user_id, meta, created_at) SELECT gen_random_uuid(), jsonb_build_object('mode', 'tool_call', 'tool', 'score_comments', "
+             "'outcome', o, 'elapsed_ms', 5), now() - make_interval(secs => s) FROM unnest(array[%s]) WITH ORDINALITY x(o, n), LATERAL (SELECT 60 - n) y(s); ")
+    down = ["'failed'"] * 6 + ["'interrupted'"] * 4
+    for outcomes, want in ((down, (6, 4)), (down + ["'refused'"], (6, 4)), (down + ["'ok'"], (0, 0))):
+        got = _flow_call(db, "desk", calls % ", ".join(outcomes))["tools"]["score_comments"]
+        if (seen := (got.get("bad_streak"), got.get("cut_streak"))) != want:
+            fail(f"score_comments 按先后 {outcomes} 之后, 连着失败和断开该是 {want}, 得到 {seen}")
 
     # 借到过的那几次都退回 5 天前: 近 4 天没借到过, 之后没借到的全数进来(最后那次还没满 10 分钟, 不算)
     got = _flow_call(db, "desk", "UPDATE autowriter.batch_metrics SET created_at = now() - interval '5 days' WHERE meta->'lessons'->>'st' = 'borrowed'; ")["borrow"]

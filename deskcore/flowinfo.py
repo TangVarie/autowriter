@@ -45,7 +45,7 @@ def _keys(names: str) -> dict:
     return dict.fromkeys(names.split())
 
 
-_TOOL = _keys("last_at last_ok last_bad bad_streak p95_ms")
+_TOOL = _keys("last_at last_ok last_bad bad_streak cut_streak cut_24h ok_24h p95_ms")
 _JUDGED = _keys("last_at last_ok dead_streak partial_24h")
 SHAPE: dict[str, dict] = {
     "desk": {

@@ -67,17 +67,22 @@ DECLARE v jsonb; r jsonb := '{}'::jsonb;
 BEGIN
   IF _part = 'desk' THEN
     BEGIN  -- tools: 名单里的写手工具: 最近成功/失败、连着失败几次、最近 20 次里慢的有多慢。名单外的只回一个「最多连着失败几次」(tools_other)。借卡那个工具不在名单里, 不回它的时刻
+           -- 断在半路的 (interrupted: 写手那头等不及先断了, 或者正好在重新部署) 和按规矩回绝的 (refused) 不算成功也不算失败: 算成功的话, 写作台卡死时
+           -- 人人等不及断开, 反而一片成功; 算失败的话, 填错一格也报警。断开的另数两个: 近 24 小时几次 (cut_24h)、上次成功以后几次 (cut_streak)
       WITH m AS (
-        SELECT b.meta->>'tool' tool, b.created_at at, (b.meta->>'elapsed_ms')::numeric ms, b.meta->>'not_done' nd,
+        SELECT b.meta->>'tool' tool, b.created_at at, (b.meta->>'elapsed_ms')::numeric ms, b.meta->>'not_done' nd, b.meta->>'outcome' oc,
                (b.meta->>'outcome') IN ('failed', 'error_result') bad
           FROM autowriter.batch_metrics b
          WHERE b.created_at > now() - interval '30 days' AND b.meta->>'mode' = 'tool_call'),
-      c AS (SELECT m.*, max(m.at) FILTER (WHERE NOT m.bad) OVER (PARTITION BY m.tool) ok_at,
+      c AS (SELECT m.*, max(m.at) FILTER (WHERE m.oc = 'ok') OVER (PARTITION BY m.tool) ok_at,
                    row_number() OVER (PARTITION BY m.tool ORDER BY m.at DESC) rn FROM m),
-      t AS (SELECT c.tool, count(*) FILTER (WHERE c.bad AND c.at > coalesce(c.ok_at, '-infinity')) streak,
-                   jsonb_build_object('last_at', max(c.at), 'last_ok', max(c.at) FILTER (WHERE NOT c.bad),
+      t AS (SELECT c.tool,
+                   jsonb_build_object('last_at', max(c.at), 'last_ok', max(c.ok_at),
                      'last_bad', max(c.at) FILTER (WHERE c.bad),
                      'bad_streak', count(*) FILTER (WHERE c.bad AND c.at > coalesce(c.ok_at, '-infinity')),
+                     'cut_streak', count(*) FILTER (WHERE c.oc = 'interrupted' AND c.at > coalesce(c.ok_at, '-infinity')),
+                     'cut_24h', count(*) FILTER (WHERE c.oc = 'interrupted' AND c.at > now() - interval '24 hours'),
+                     'ok_24h', count(*) FILTER (WHERE c.oc = 'ok' AND c.at > now() - interval '24 hours'),
                      'p95_ms', percentile_disc(0.95) WITHIN GROUP (ORDER BY c.ms) FILTER (WHERE c.rn <= 20))
                    || CASE WHEN c.tool = 'score_drafts' THEN jsonb_build_object('nothing_36h',   -- 存稿正常返回、却一篇都没存进去的次数
                         count(*) FILTER (WHERE c.nd = 'nothing_written' AND c.at > now() - interval '36 hours')) ELSE '{}'::jsonb END j
@@ -87,7 +92,7 @@ BEGIN
       r := r || jsonb_build_object('tools_other', (SELECT jsonb_build_object('bad_streak', coalesce(max(q.n), 0)) FROM (
              SELECT count(*) FILTER (WHERE z.bad AND z.at > coalesce(z.ok_at, '-infinity')) n FROM (
                SELECT b.meta->>'tool' tool, b.created_at at, (b.meta->>'outcome') IN ('failed', 'error_result') bad,
-                      max(b.created_at) FILTER (WHERE (b.meta->>'outcome') NOT IN ('failed', 'error_result')) OVER (PARTITION BY b.meta->>'tool') ok_at
+                      max(b.created_at) FILTER (WHERE b.meta->>'outcome' = 'ok') OVER (PARTITION BY b.meta->>'tool') ok_at
                  FROM autowriter.batch_metrics b
                 WHERE b.created_at > now() - interval '30 days' AND b.meta->>'mode' = 'tool_call'
                   AND b.meta->>'tool' NOT IN ('open_project', 'draw_angles', 'check_drafts', 'score_drafts', 'check_rules', 'comments_for', 'score_comments')) z
