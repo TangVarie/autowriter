@@ -3016,19 +3016,16 @@ BEGIN
 
     BEGIN  -- borrow: 该借卡的那几次借到没有 (按规定不给卡的那些次先去掉, 不回它们的数)
       WITH e AS (
-        SELECT b.project_id, b.created_at at, b.meta->'lessons'->>'st' st
+        SELECT b.created_at at, b.meta->'lessons'->>'st' st
           FROM autowriter.batch_metrics b
          WHERE b.created_at > now() - interval '30 days' AND b.meta->>'mode' = 'tool_call'
            AND b.meta->>'tool' IN ('open_project', 'borrow_lessons')
            AND coalesce(b.meta->'lessons'->>'st', 'withheld') <> 'withheld'),
-      f AS (
-        SELECT e.at, CASE WHEN e.st = 'borrowed' THEN 'ok'
-                          WHEN e.st = 'empty' THEN 'none'
-                          WHEN EXISTS (SELECT 1 FROM e x WHERE x.project_id IS NOT DISTINCT FROM e.project_id
-                               AND x.st = 'borrowed' AND x.at BETWEEN e.at AND e.at + interval '10 minutes') THEN 'ok'
-                          ELSE 'bad' END k
+      f AS (   -- 没借到的那次, 过后补借到了就不算: 补借到的更晚, 下面只数最近一次借到以后的。还没满 10 分钟的先不判, 可能正在补
+        SELECT e.at, CASE e.st WHEN 'borrowed' THEN 'ok' WHEN 'empty' THEN 'none' ELSE 'bad' END k
           FROM e WHERE e.st IN ('borrowed', 'empty') OR e.at < now() - interval '10 minutes'),
-      g AS (SELECT coalesce(max(f.at) FILTER (WHERE f.k = 'ok'), '-infinity'::timestamptz) ok_at FROM f)
+      g AS MATERIALIZED (   -- 先算好这一个时刻。不写 MATERIALIZED, 它会对每一行重算一遍, 用时按次数的平方涨
+        SELECT coalesce(max(f.at) FILTER (WHERE f.k = 'ok'), '-infinity'::timestamptz) ok_at FROM f)
       SELECT jsonb_build_object(   -- 只回这三个数。不回时刻、不回总次数: 回了就能倒推出按规定不给卡的是哪些天
                'recent_ok', coalesce(bool_or(f.k = 'ok' AND f.at > now() - interval '4 days'), false),
                'bad_streak', count(*) FILTER (WHERE f.k = 'bad' AND f.at > g.ok_at),
@@ -3078,12 +3075,13 @@ BEGIN
         SELECT b.created_at, 'comments', b.meta->'comments'->>'judge_status' = 'ok', b.meta->'comments'->>'judge_status' <> 'ok'
           FROM autowriter.batch_metrics b
          WHERE b.created_at > now() - interval '30 days' AND b.meta->>'mode' = 'tool_call' AND b.meta->>'tool' = 'score_comments'
-           AND b.meta->>'outcome' = 'ok' AND coalesce(b.meta->'comments'->>'judge_status', 'not_configured') <> 'not_configured')
+           AND b.meta->>'outcome' = 'ok' AND coalesce(b.meta->'comments'->>'judge_status', 'not_configured') <> 'not_configured'),
+      c AS (SELECT k.*, max(k.at) FILTER (WHERE NOT k.dead) OVER (PARTITION BY k.k) live_at FROM k)
       SELECT coalesce(jsonb_object_agg(q.k, q.j), '{}'::jsonb) INTO v FROM (
-        SELECT k.k, jsonb_build_object('last_at', max(k.at), 'last_ok', max(k.at) FILTER (WHERE k.ok),
-                 'dead_streak', count(*) FILTER (WHERE k.dead AND k.at > coalesce((SELECT max(z.at) FROM k z WHERE z.k = k.k AND NOT z.dead), '-infinity')),
-                 'partial_24h', count(*) FILTER (WHERE NOT k.ok AND NOT k.dead AND k.at > now() - interval '24 hours')) j
-          FROM k GROUP BY k.k) q;
+        SELECT c.k, jsonb_build_object('last_at', max(c.at), 'last_ok', max(c.at) FILTER (WHERE c.ok),
+                 'dead_streak', count(*) FILTER (WHERE c.dead AND c.at > coalesce(c.live_at, '-infinity')),
+                 'partial_24h', count(*) FILTER (WHERE NOT c.ok AND NOT c.dead AND c.at > now() - interval '24 hours')) j
+          FROM c GROUP BY c.k) q;
       r := r || jsonb_build_object('judge_calls', v);
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('judge_calls', jsonb_build_object('err', SQLSTATE)); END;
 
