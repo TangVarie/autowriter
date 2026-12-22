@@ -284,9 +284,10 @@ def _forms(text: str) -> dict[str, dict]:
                 out[attrs.get("value")] = cur
     for f in out.values():
         f.pop("_attrs", None)
-    labels = re.findall(r'name="memory_id" value="([^"]+)".*?<button type="submit">([^<]+)</button>', text)
-    for mid, label in labels:
-        out[mid]["button"] = label
+    labels = re.findall(r'name="memory_id" value="([^"]+)".*?<button type="submit" aria-label="([^"]+)">([^<]+)</button>', text)
+    for mid, name, label in labels:
+        assert name.startswith(label + "："), "读屏的名字先念按钮上的字, 再念是哪一条"
+        out[mid]["button"], out[mid]["name"] = label, name
     return out
 
 
@@ -480,9 +481,9 @@ def test_a_writer_gets_buttons_only_on_their_own_rules_of_this_project(http, db)
     forms = _forms(r.text)
     assert set(forms) == {R_B, R_B_MUTED, R_B_DIR}, "团队规则只读; 所有项目通用的、试用的没有按钮"
     assert forms[R_B] == {"op": "mute", "memory_id": R_B, "seen_status": "confirmed", "seen_muted_until": "",
-                          "button": "停用 90 天"}
+                          "button": "停用 90 天", "name": "停用 90 天：写手乙的个人规则"}
     assert forms[R_B_MUTED] == {"op": "unmute", "memory_id": R_B_MUTED, "seen_status": "confirmed",
-                                "seen_muted_until": FAR, "button": "恢复"}
+                                "seen_muted_until": FAR, "button": "恢复", "name": "恢复：写手乙停着的个人规则"}
     assert forms[R_B_DIR]["op"] == "mute"
     words = r.text
     assert "写手甲的私密个人规则" not in words and "别的项目的规则" not in words
@@ -1421,13 +1422,13 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "80b3c4a06e3e5935483e909a2cca1f6241162669609e57f86dc6611f22d3018a"
+_V3_SHA256 = "0e93f2c2c665779c8f63ce2da22aa019d0eb5897ac71edb3ef3aa11703fa9dfa"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)      # 不看钟: 链接快到期那天才多一格
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 17218
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 17301
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001", now=0) == out
@@ -1738,7 +1739,7 @@ def test_the_recent_block_sits_after_soft_rules_and_its_forms_are_inert(http, db
     assert form["_attrs"] == {"method": "post", "class": "act"}, "没有 action, 交回这一页"
     assert [(i["type"], i["name"]) for i in form["_inputs"]] == [("hidden", "op"), ("hidden", "edit_id")]
     assert {i["name"] for i in form["_inputs"]} == UNDO_FIELDS and form["edit_id"] == "1"
-    assert '<button type="submit">撤销</button>' in page
+    assert '<button type="submit" aria-label="撤销：停用到 3 月 5 日，写手乙的个人规则">撤销</button>' in page
     assert ".log .act{" in page and re.search(r'<li title="[^"]*">(?:(?!</li>).)*</form></li>', page), "按钮跟在那一行后面"
     doc = _Doc(page)
     assert not doc.named("script") and not doc.named("a") and not doc.named("img")
@@ -1829,7 +1830,13 @@ def _card_post(http, db, op, label=None, text="", key=None):
 def test_writer_card_personal_through_all_views(http, db, writer_card):
     orig = writer_card["card"]["direction"]
     old = _my_card_page(db)
-    assert "<h2>我的背景卡</h2>" in http.get(f"/v/{_v4()}").text
+    shown = http.get(f"/v/{_v4()}").text
+    assert "<h2>我的背景卡</h2>" in shown
+    # 第几版写手用不上, 不在标题旁边, 在页尾那一处说明里; 编辑框的名字是它改的那一样, 不是一溜「改字」
+    block, notes = shown.split("<h2>我的背景卡</h2>", 1)[1].split("<details class=\"more\">", 1)
+    assert "版" not in block.split("<div class=\"pane\">", 1)[0] and f"团队的原卡现在是第 {writer_card['version']} 版。" in notes
+    names = re.findall(r'<(?:textarea|select) name="text"[^>]*aria-label="([^"]*)"', block)
+    assert names == [row["label"] for row in old["rows"] if not row["off"]] + ["加一行"]
     assert "我的背景卡" not in http.get(f"/v/{_v3()}").text
     assert _card_post(http, db, "card_change", "策略方向", "从个人经历开始") == "card_saved"
     r = _post(http, _v4(), op="card_add", stamp=old["stamp"], text="过期提交")
@@ -1865,8 +1872,11 @@ def test_writer_card_red_lines_numbers_limits_and_rate(http, db, writer_card):
     assert _card_post(http, db, "card_change", "红线", "写准备步骤") == "card_saved"
     assert "写准备步骤" in core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["red_lines"][0]
     assert _card_post(http, db, "card_add", text="甲"*61) == "card_invalid"
+    assert viewpage.CARD_FULL not in http.get(f"/v/{_v4()}").text
     for word in "甲乙丙丁戊":
         assert _card_post(http, db, "card_add", text=word) == "card_saved"
+    full = http.get(f"/v/{_v4()}").text
+    assert viewpage.CARD_FULL in full and 'value="card_add"' not in full, "加的地方不见了, 要说一句为什么"
     assert _card_post(http, db, "card_add", text="己") == "card_invalid"
     key = _my_card_page(db)["extras"][0][0]
     assert _card_post(http, db, "card_delete", key=key) == "card_saved"

@@ -519,13 +519,13 @@ h1{margin:0;font-size:26px;line-height:1.35}
 h1 .n{margin-left:12px;font-size:18px}
 .now{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
 .stale{padding:2px 10px;border-radius:8px;background:var(--warn-bg);color:var(--warn)}
-.row{display:grid;grid-template-columns:152px minmax(0,620px) minmax(0,1fr);gap:0 28px}
+.row{display:grid;grid-template-columns:152px minmax(0,1.8fr) minmax(0,1fr);gap:0 28px}
 .single .row{grid-template-columns:152px minmax(0,1fr)}
 .row+.row{margin-top:36px}
 .meta{position:sticky;top:20px;align-self:start;padding-top:24px}
 .badge{margin:0;color:var(--sub);font-size:14px;line-height:1.6}
 .badge b{display:inline-block;width:100%;color:var(--text);font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
-.post{display:grid;grid-template-columns:minmax(0,1fr) auto;align-content:start;gap:0 20px;padding:24px 28px 20px;background:var(--card);border:1px solid var(--line);border-radius:16px;transition:border-color 140ms var(--ease-out)}
+.post{display:grid;grid-template-columns:minmax(0,1fr) auto;align-self:start;align-content:start;gap:0 20px;padding:24px 28px 20px;background:var(--card);border:1px solid var(--line);border-radius:16px;transition:border-color 140ms var(--ease-out)}
 h2{margin:0;font-size:21px;line-height:1.5;font-weight:700}
 .mk,.badge i{display:inline-block;width:1px;height:1em;margin-right:-1px;overflow:hidden;white-space:pre;vertical-align:top}
 .body{grid-column:1/-1;margin-top:14px}
@@ -795,10 +795,10 @@ meter{-webkit-appearance:none;appearance:none;display:block;flex:0 1 64px;min-wi
 meter::-webkit-meter-bar{height:6px;border:0;border-radius:0;background:var(--gap)}
 meter::-webkit-meter-optimum-value{background:var(--held)}
 meter::-moz-meter-bar{background:var(--held)}
-:root{--held:#8fa3bf;--gap:#f0b45a;--sw:#1456c8}
-@media (prefers-color-scheme:dark){:root{--held:#6f86a8;--gap:#c98d31;--sw:#3a74d8}}
+:root{--held:#8fa3bf;--gap:#f0b45a;--sw:#1456c8;--sw-off:#868f9d}
+@media (prefers-color-scheme:dark){:root{--held:#6f86a8;--gap:#c98d31;--sw:#3a74d8;--sw-off:#737c8a}}
 .lock{justify-self:end;position:relative;width:12px;height:9px;margin:12px 14px 0 0;border-radius:2px;background:var(--faint);opacity:.7}
-.lock::before,.tag.locked::before{content:"";position:absolute;left:2px;bottom:100%;width:8px;height:6px;border:1.5px solid var(--faint);border-bottom:0;border-radius:4px 4px 0 0}
+.lock::before,.tag.locked::before{content:"";position:absolute;left:2px;bottom:100%;width:4px;height:5px;border:2px solid var(--faint);border-bottom:0;border-radius:4px 4px 0 0}
 .note+.gov{margin-top:-10px}
 .gov{margin:0 0 20px;border-radius:12px;background:var(--warn-bg);color:var(--text);font-size:15px}
 .gov summary{padding:10px 16px;color:var(--warn);cursor:pointer;font-weight:600}
@@ -831,13 +831,14 @@ meter::-moz-meter-bar{background:var(--held)}
 .more dt{color:var(--text);font-weight:600}
 .more dd{margin:0 0 14px}
 .more dd:last-child{margin-bottom:0}
-@media (max-width:960px){.wrap.rules{max-width:720px}}
+@media (max-width:960px){.wrap.rules{max-width:720px}.rules .now{justify-content:flex-start}}
 @media (pointer:coarse){.rule summary{margin:-6px 0;padding-top:6px;padding-bottom:6px}.rule summary::after{top:16px}.more summary,.gov summary{min-height:40px}}
-@media (max-width:620px){.keep{margin-top:-4px}.rules .now{justify-content:flex-start}.hd,.acts-on .hd{padding-right:0}
+@media (max-width:780px){.hd,.acts-on .hd{padding-right:0}
 .rule summary{position:relative;padding-right:22px}.rule summary::after{position:absolute;right:4px;top:10px}
 .rule,.acts-on .rule{grid-template-columns:auto minmax(0,1fr) auto;gap:6px 14px;padding:14px 16px}
 .txt{grid-column:1/-1;grid-row:1}.when{padding:0;align-self:center}.met{padding:0;align-self:center;justify-content:flex-start}.met b{text-align:left}
-.lock{align-self:center;margin:6px 10px 0 0}
+.lock{align-self:center;margin:6px 10px 0 0}}
+@media (max-width:620px){.keep{margin-top:-4px}
 .log li{grid-template-columns:auto minmax(0,1fr) auto;gap:2px 12px}.log .what{grid-column:1/-1}.list .log{padding:0 16px}.pane{padding:16px}}
 """.rstrip()
 
@@ -923,7 +924,7 @@ _RULES_EDIT_CSS = """
 .rule .act{justify-content:flex-end}
 .rule .act button{display:inline-flex;align-items:center;gap:10px;min-height:32px;margin-top:-1px;padding:0 0 0 6px;border:0;background:none;color:transparent}
 .rule .act button::after{content:"";flex:none;width:38px;height:22px;border-radius:11px;background:radial-gradient(circle at 27px 50%,#fff 0 8px,transparent 8.6px),var(--sw)}
-.rule.off .act button::after{background:radial-gradient(circle at 11px 50%,#fff 0 8px,transparent 8.6px),var(--reader)}
+.rule.off .act button::after{background:radial-gradient(circle at 11px 50%,#fff 0 8px,transparent 8.6px),var(--sw-off)}
 .rule:hover .act button,.rule .act button:focus-visible{color:var(--sub)}
 .rule .act button:hover{color:var(--pill)}
 .log .act{justify-content:flex-end}
@@ -951,7 +952,7 @@ USE_NONE_WHY = {"code": "代码查的, 不留每条的结果", "comments": "只�
 USE_PARTIAL_WHY = {"code": "只算送去查的那部分, 代码查的那部分不留每条的结果",
                    "unchecked": "这条只查了一部分, 没查的不在数里",
                    "both": "只算送去查的那部分, 别的部分代码查的或没查, 不在数里"}
-USE_HINT = ("「近 {days} 天守住几篇」: 前面是守住的, 后面是查过的; 「—」是这条查不到, 点开那一条写着为什么。下一批会不会带上, "
+USE_HINT = ("「近 {days} 天守住几篇」: 前面是守住的, 后面是查过的; 「—」是这条查不到或者还没查过, 点开那一条写着是哪一种。下一批会不会带上, "
             "照写作台挑规则的同一套算(硬约束每批都带; 软规则通用的、本项目的各最多 {cap} 条, 排不进的标「挤不进下一批」; "
             "只管另一种贴的只管卡上标了那种贴的稿, 不算没用)。"
             "按这批写什么(打法、题目)还会再筛一道, 这里没算: 跟这批不相干的会拿掉, 挤不进去的可能因此补上, 打法定了方向的那一批里"
@@ -976,14 +977,16 @@ def _short_day(value, sent: datetime | None) -> str:
     return f"{d:%m-%d}" if sent is not None and sent - d < timedelta(days=330) else f"{d:%Y-%m}"
 
 
-def _edit_form(edit: dict) -> str:
-    """一条规则右边的开关(v4): 一个不带 action 的表单, 隐藏的几项都过 _e。按钮上的字就是点了会怎样, 画成开关见 _RULES_EDIT_CSS。"""
+def _edit_form(edit: dict, head: str = "") -> str:
+    """一条规则右边的开关(v4): 一个不带 action 的表单, 隐藏的几项都过 _e。按钮上的字就是点了会怎样, 画成开关见 _RULES_EDIT_CSS。
+    ``head``: 规则开头几个字, 只进读屏的名字 —— 一页几十个开关, 光念「停用 90 天」分不清是哪一条。"""
     op = "unmute" if edit.get("op") == "unmute" else "mute"
     fields = (("op", op), ("memory_id", edit.get("memory_id")), ("seen_status", edit.get("status")),
               ("seen_muted_until", edit.get("muted_until")))
     return ("<form method=\"post\" class=\"act\">"
             + "".join(f"<input type=\"hidden\" name=\"{_e(k)}\" value=\"{_e(v)}\">" for k, v in fields)
-            + f"<button type=\"submit\">{_e(_EDIT_LABELS[op])}</button></form>")
+            + "<button type=\"submit\"" + (f" aria-label=\"{_e(_EDIT_LABELS[op])}：{_e(head)}\"" if head else "")
+            + f">{_e(_EDIT_LABELS[op])}</button></form>")
 
 
 def _edit_hint(edit: dict, mute_until) -> str:
@@ -1020,7 +1023,7 @@ def _recent_row(r: dict) -> str:
     if r.get("can_undo") and isinstance(edit_id, int) and not isinstance(edit_id, bool) and edit_id > 0:
         form = ("<form method=\"post\" class=\"act\"><input type=\"hidden\" name=\"op\" value=\"undo\">"
                 f"<input type=\"hidden\" name=\"edit_id\" value=\"{_e(edit_id)}\">"
-                f"<button type=\"submit\">{_e(RECENT_UNDO_LABEL)}</button></form>")
+                f"<button type=\"submit\" aria-label=\"{_e(RECENT_UNDO_LABEL)}：{_e(what)}，{_e(head)}\">{_e(RECENT_UNDO_LABEL)}</button></form>")
     more = " · ".join(([via] if via else []) + [f"编号 {r.get('mid8') or ''}"])
     return (f"<li title=\"{_e(more)}\">{_log_time(r.get('when'))}<span class=\"who\">{_e(str(r.get('by') or '').strip() or '不详')}</span>"
             f"<span class=\"what\">{_e(what)}</span><span class=\"of\">{_e(head)}</span>{form}</li>")
@@ -1123,7 +1126,7 @@ def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=Non
     elif copy:
         about.append(f"<p>要改它, 把这一句复制回写作台的对话里:</p><p class=\"say\">{_e(copy)}</p>")
     # 右边那一格: 能改的是开关, 改不了的是一把锁(为什么在 title 和点开之后); 只读的页面上谁都不能点, 这一格整个不要
-    right = (_edit_form(edit) if edit is not None else
+    right = (_edit_form(edit, _head(r.get("content"))) if edit is not None else
              f"<span class=\"lock\" role=\"img\" aria-label=\"{_e(lock)}\" title=\"{_e(lock)}\"></span>" if editing and lock else "")
     cls = "rule" + ("" if state in ("生效中", "方向不符") else " off") + (" week" if r.get("week") else "")
     return (f"<article class=\"{cls}\"><time class=\"when\"" + (f" title=\"{_e(day)}录入\"" if day else " title=\"录入日期不详\"")
@@ -1418,7 +1421,8 @@ def _notes(page: dict, *, editing: bool, days: int, use: dict, use_on: bool, fre
     if editing and isinstance(page.get("recent"), dict):
         items.append((RECENT_TITLE, _e(RECENT_HINT)))
     if editing and page.get("card"):
-        items.append(("我的背景卡", _e(CARD_HINT)))
+        version = page["card"].get("version") if isinstance(page["card"], dict) else None
+        items.append(("我的背景卡", _e((f"团队的原卡现在是第 {version} 版。" if version else "") + CARD_HINT)))
     items += [("话题", _e(TAGS_HINT if managed else "这个项目的交付模板不管话题: 话题照上面的规则写。" if isinstance(tags, dict)
                         else "这个项目没有交付模板: 话题照上面的规则写。")),
               ("评论", _e(("" if page.get("comments") else "这个项目没有另外定评论的条数和配比。")
@@ -1433,6 +1437,7 @@ def _notes(page: dict, *, editing: bool, days: int, use: dict, use_on: bool, fre
 TAGS_HINT = ("每篇带几个话题、固定带哪几个, 交付稿按这里的设置拼; 上面的规则里写了别的个数或固定话题的, 以这里为准。话题该写什么"
              "内容照规则。要改个数和固定带的, 在写作台的对话里直接说(比如「这个项目以后每篇写 4 个话题」); 带锁的是负责人锁的, "
              "对话里去不掉, 它和按条件加的都找负责人。")
+CARD_FULL = "已经满五行了, 删掉一行才能再加"
 CARD_HINT = ("改动只用于你自己的写作, 不影响运营和同事。红线必须保留, 只能改建议说法; 事实里的数字要和原文一致。"
              "团队换过原文的那几处, 对照新的内容再决定要不要重新改。我的补充最多五行, 每行 60 字; 评论工具不用这里的内容。")
 
@@ -1555,6 +1560,7 @@ _CARD_CSS = """
 .writer-card .fix .act:has(textarea,select){flex:1 0 100%}
 .writer-card .fix p{flex:1 0 100%;margin:0;color:var(--sub);font-size:14px}
 .writer-card textarea{flex:1 1 220px;padding:.6rem;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);font:inherit;line-height:1.5;resize:vertical}
+.writer-card textarea::placeholder{color:var(--faint);opacity:1}
 .writer-card select{max-width:100%;min-height:40px;padding:0 .6rem;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);font:inherit}
 .writer-card .own{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 0;border-top:1px solid var(--line)}
 .writer-card .own p{margin:0;overflow-wrap:anywhere}
@@ -1573,17 +1579,17 @@ def _writer_card(data: dict) -> str:
     head = "<section class=\"blk writer-card\"><div class=\"hd\"><h2>我的背景卡</h2>"
     if data.get("unavailable"):
         return head + '</div><p class="note">这次没读到背景卡，请稍后刷新。</p></section>'
-    parts = [head + f"<span class=\"n\">团队第 {_e(data['version'])} 版</span></div><div class=\"pane\">"]
+    parts = [head + "</div><div class=\"pane\">"]
 
-    def form(op, label, key="", value="", cap=0, choices=(), example=""):
+    def form(op, label, key="", value="", cap=0, choices=(), example="", name=""):
         fields = {"op": op, "line": key, "stamp": data["stamp"]}
         hidden = "".join(f'<input type="hidden" name="{k}" value="{_e(v)}">' for k, v in fields.items())
-        area = (f'<textarea name="text" rows="{1 if example else 2}" maxlength="{cap}" aria-label="{_e(label)}"'
+        area = (f'<textarea name="text" rows="{1 if example else 2}" maxlength="{cap}" aria-label="{_e(name or label)}"'
                 + (f' placeholder="{_e(example)}"' if example else "") + f' required>{_e(value)}</textarea>') if cap else ""
         if choices:
             options = "".join(f'<option value="{_e(code)}"{" selected" if code == value else ""}>{_e(title)}</option>'
                               for code, title in choices)
-            area = f'<select name="text" aria-label="{_e(label)}">{options}</select>'
+            area = f'<select name="text" aria-label="{_e(name or label)}">{options}</select>'
         return f'<form method="post" class="act">{hidden}{area}<button type="submit">{_e(label)}</button></form>'
 
     before = None
@@ -1601,7 +1607,7 @@ def _writer_card(data: dict) -> str:
                      + (f'<span class="chip{"" if row["off"] else " mine"}">{chip}</span>' if chip else "") + '</summary><div class="fix">')
         before = kind
         if not row["off"]:
-            parts.append(form("card_change", "改字", key, row["text"], row["cap"], row["choices"]))
+            parts.append(form("card_change", "改字", key, row["text"], row["cap"], row["choices"], name=label))
             if label.startswith("事实"):
                 parts.append("<p>数字要和原文一致</p>")
         if not row["locked"]:
@@ -1621,4 +1627,6 @@ def _writer_card(data: dict) -> str:
         parts.append(f'<div class="own"><p>{_e(text)}</p>' + form("card_delete", "删掉", key) + "</div>")
     if data["remaining"]:
         parts.append('<div class="add">' + form("card_add", "加一行", cap=data["max_text"], example="比如：少写参数，多写手感") + "</div>")
+    else:                                           # 加的地方不见了, 不说一句会以为是坏了
+        parts.append(f'<div class="own"><p class="was">{CARD_FULL}</p></div>')
     return "".join(parts) + "</div></section>"

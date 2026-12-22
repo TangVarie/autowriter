@@ -406,6 +406,10 @@ def test_header_badge_title_tags_and_counts():
     assert "第0篇的第一段。" in paragraphs and "第0篇的第二段。[捂脸R]" in paragraphs, "按换行分段, 空行不出空段"
     assert out.count("<p></p>") == 0
     assert doc.named("html")[0] == {"lang": "zh-CN"} and "prefers-color-scheme:dark" in out and "max-width:960px" in out
+    # 三栏按比例分: 稿子那一栏写死宽度的话, 961 到 1100 宽的窗口里评论只剩一百来像素, 一行放不下几个字
+    css = out.split("<style", 1)[1].split("</style>", 1)[0]
+    assert ".row{display:grid;grid-template-columns:152px minmax(0,1.8fr) minmax(0,1fr);" in css
+    assert "align-self:start" in re.search(r"\n\.post\{([^}]*)\}", css).group(1), "评论比稿子长时, 稿子那张卡不跟着拉长"
 
 
 def test_no_direction_gives_a_plain_badge_and_missing_dates_are_left_out():
