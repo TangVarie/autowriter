@@ -23,7 +23,7 @@ requests>=2.31.0,<3.0
 # -P 包名==版本):
 #   uv pip compile requirements.txt -o requirements.lock --python-version 3.11 \
 #     --custom-compile-command "uv pip compile requirements.txt -o requirements.lock"
-# 2026-12-22 老网页界面删了, streamlit 那一支(20 个包)从锁里去掉(TV D-待定); 其中 fastapi / uvicorn / mcp 还要的 8 个
+# 2026-12-22 老网页界面删了, streamlit 那一支(20 个包)从锁里去掉(TV D-264); 其中 fastapi / uvicorn / mcp 还要的 8 个
 # 改由 deskcore/requirements.txt 按原版本钉。tests/test_dependency_pins.py 钉住这几个版本。
 Pillow>=10.0.0,<14.0
 # 审计 SUP-003: dedup 的成批余弦走矩阵乘。没有别的包带它进来, 只靠这里【显式】声明

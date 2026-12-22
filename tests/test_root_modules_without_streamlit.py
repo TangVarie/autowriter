@@ -1,4 +1,4 @@
-"""写作台不再要 Streamlit(2026-12-22, TV D-待定)。
+"""写作台不再要 Streamlit(2026-12-22, TV D-263)。
 
 根目录的 config / db / memory / projects / image_handler 原来都 import Streamlit(老网页界面留下的), 写作台进程跟着把它整个
 装进来。这里钉两件事:
@@ -42,6 +42,15 @@ def test_no_code_imports_streamlit():
             names = ([a.name for a in node.names] if isinstance(node, ast.Import)
                      else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
             hits += [f"{path.name}:{node.lineno} {n}" for n in names if n.split(".")[0] in GONE]
+    assert not hits, hits
+
+
+def test_no_leftover_cache_clearing():
+    """db 的读函数不再有缓存外壳, 还去清它只会每次抛 AttributeError 再被吞掉。"""
+    hits = [f"{path.name}:{node.lineno}" for path in list(ROOT.glob("*.py")) + list((ROOT / "deskcore").rglob("*.py"))
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Attribute) and node.attr == "clear" and isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name) and node.value.value.id in ("db", "memory", "projects")]
     assert not hits, hits
 
 
@@ -98,6 +107,8 @@ def test_delete_items_deletes_only_these_ids_in_chunks():
     db.delete_items(client, ids + [None, ""])
     assert [r["id"] for r in client.rows["items"]] == ["keep"]
     assert len(_writes(client, "delete")) == 3, "100 个一块"
+    asked = [v for c in _writes(client, "delete") for f in c["filters"] if f[0] == "in" for v in f[2]]
+    assert asked == ids, "空的 id 不能混进去: 真库里 id 是 uuid, 混进一个空串整块删除都会报错"
     db.delete_items(client, [])
     assert len(_writes(client, "delete")) == 3, "空名单一次库都不碰"
 

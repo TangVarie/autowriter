@@ -1,4 +1,4 @@
-"""老的 Streamlit 网页工作台和后台 worker 2026-12-22 从仓里删了(TV D-待定)。
+"""老的 Streamlit 网页工作台和后台 worker 2026-12-22 从仓里删了(TV D-262)。
 
 线上只有两个服务: 写作台 ``uvicorn deskcore.app:app`` 和每日 cron ``python -m deskcore.cli``。12-15 有一轮
 提示和撤销条做在老 ``app.py`` 上, 线上一行没生效 —— 所以这里钉住: 老文件不回来, 也没有代码再 import 它们。

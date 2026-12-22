@@ -169,8 +169,7 @@ def build_layered_system_prompt(
 ) -> dict:
     """Same content as ``build_system_prompt`` but returned as 5 separately
     addressable layers, so callers can apply ``cache_control`` per layer.
-    Live caller: deskcore ``core.build_writing_brief``; the stopped
-    老界面的生成路径(``ClaudeEngine``)原来也用它。
+    线上只有 deskcore 的 ``core.build_writing_brief`` 调它; 老界面的生成路径(``ClaudeEngine``)原来也用。
 
     Returns a dict with keys ``stable / tactic / p0 / p1 / p2``; any layer
     can be empty string. Stability ordering (most stable first):
@@ -939,10 +938,6 @@ def _legacy_cas_update(
     rows = q.execute().data or []
     if not rows:
         return None
-    try:
-        db.list_projects.clear()
-    except Exception:
-        pass
     return rows[0]
 
 

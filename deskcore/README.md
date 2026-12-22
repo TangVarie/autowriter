@@ -1,6 +1,6 @@
 # deskcore · 写作台内核
 
-内容工作台的能力内核，做成 MCP 工具服务。老的 Streamlit 界面 2026-10-16 停服（TV D-041、W-14），代码 2026-12-22 删了（TV D-待定）；库里的积累一条不迁。
+内容工作台的能力内核，做成 MCP 工具服务。老的 Streamlit 界面 2026-10-16 停服（TV D-041、W-14），代码 2026-12-22 删了（TV D-262）；库里的积累一条不迁。
 
 完整设计见 [`docs/deskcore.md`](../docs/deskcore.md)；**上线手册 / 对接 / 待办 / 已知不一致**见 [`docs/deskcore-runbook.md`](../docs/deskcore-runbook.md)。决策在 truth-vault：`DECISIONS.md` D-041 / `docs/10-sister-repo-followups.md` R-034。
 

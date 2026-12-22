@@ -311,7 +311,7 @@ AUTH_COOKIE_SECURE: bool = (
 # ── Memory system thresholds ───────────────────────────────────────────────
 # 下面这几个数值项(以及 MAX_INJECTED_MEMORIES_PER_SCOPE / DEDUP_* / MAX_IMAGE_DIMENSION / SESSION_SEAL_THRESHOLD)
 # 都走 _bounded_number(ROC1.0 审查): 写坏退回默认、越界夹到界内, 不再在 import 时抛 ValueError 拖垮 deskcore。
-# 读法因此跟 _bounded_number 一样先 env 再 st.secrets(原来只读 env); 生产没有 secrets.toml, 实际一样。
+# 读法跟 _bounded_number 一样, 只读环境变量。
 MEMORY_AUTO_CONFIRM_THRESHOLD: int = int(_bounded_number("MEMORY_AUTO_CONFIRM_THRESHOLD", 3, 1, 50))
 
 # When True, user-typed feedback / extra_instructions are routed

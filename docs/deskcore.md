@@ -11,7 +11,7 @@
 > **给谁看**：要把写作能力挂到 WorkBuddy / Claude Code / CodeBuddy 的人；以及以后维护 deskcore 的人。
 >
 > **一句话**：Streamlit 界面停用，内核做成 MCP 工具继续用。库里几年的积累一条不迁。
-> （Streamlit 工作台 **2026-10-16 已停服**：在 Railway 上停掉，Supabase 一行不动；代码 2026-12-22 从仓里删了，TV D-待定。见 runbook 待办 P1 #5。）
+> （Streamlit 工作台 **2026-10-16 已停服**：在 Railway 上停掉，Supabase 一行不动；代码 2026-12-22 从仓里删了，TV D-262。见 runbook 待办 P1 #5。）
 >
 > 决策在 truth-vault：`DECISIONS.md` D-041 · `docs/10-sister-repo-followups.md` R-034
 

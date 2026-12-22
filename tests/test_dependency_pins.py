@@ -1,7 +1,7 @@
 """线上装哪些包、装哪一版: 只读三个 requirements 文件, 不装、不 import。
 
 - S-23(2026-12): Pillow 12.3.0 在 OSV 上有 62 条(有标 CRITICAL 的), 13.0.0 是 0 条。锁退回 12.x 在这儿先红。
-- 2026-12-22(TV D-待定): 老网页界面删了, streamlit 那一支从锁里去掉。写作台的 fastapi / uvicorn / mcp 有几个包原来靠它
+- 2026-12-22(TV D-264): 老网页界面删了, streamlit 那一支从锁里去掉。写作台的 fastapi / uvicorn / mcp 有几个包原来靠它
   「顺带」钉着, 掉出锁以后每次部署都会现解最新的 —— 所以在 deskcore/requirements.txt 里按原版本钉住。
 """
 

@@ -5,8 +5,8 @@
 它们仍然有效、也仍然在跑 —— 本目录**不是**去替换它们, 而是立一个能长期加用例的地基。
 详见 docs/audit-2026-08-23-full.md §7.1。
 
-Supabase 的三个 env 必须在 import 任何业务模块【之前】设好: config.py 是**模块级**读取的,
-缺了会在 import 期就抛。给占位值即可, 测试全走假件, 不连网。
+Supabase 的三个 env 在 import 任何业务模块【之前】就给占位值: config.py 是**模块级**读取的, 晚了就读不到。
+占位是免得哪条用例误连真库; 测试全走假件, 不连网。
 """
 
 from __future__ import annotations

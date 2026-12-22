@@ -9569,8 +9569,7 @@ def migration_state(client) -> dict:
     _add(MIGRATION_REVIEW_PROVENANCE, "items 的 decision_note / decided_within_s 两列",
          state, note,
          "⚠️ 硬失败, 但只打 review_drafts: 它无条件写 human_via_agent + 这两列, 缺了"
-         "每条都报 failed(db.update_item_status 会翻译成人话)。Streamlit 的通过 / 打回"
-         "仍写 human + 三列, 不受影响")
+         "每条都报 failed(db.update_item_status 会翻译成人话)")
 
     # ── 013: 人在发布前改了什么 + 'edited' 一档(D-120 / W-23) ──
     state, note = _probe_ok(lambda: (client.table("tv_edit_diffs").select("note_id, edited_sentences").limit(1).execute(),
