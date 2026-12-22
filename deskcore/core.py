@@ -100,12 +100,14 @@ ARCHIVE_PENDING_DAYS = 1
 # 原来这里说「要先过 check_drafts 的话」, 读起来是可以跳过; 它在离交付最近的回包里, 协议和它说法不同时模型照它做。
 # 同一次复审: cards 是整个团队的(共用一个身份), 和协议「5. score_drafts」那段一样说清只管这一场自己用的牌 —— 不然存完自己的
 # 还剩几张, 模型会当存档没成(W-31 那种误会)。
+# 2026-12-22(§3.64, D-待定): 写手现在各有各的钥匙(D-208), 这笔账只数调用者这个身份抽的牌, 不再是整个团队的 —— 话跟着改:
+# 数的是这位写手的, 这一场存完还在的是他别的对话里的。几个人还共用一把钥匙的团队, 这句的做法也一样(只管这一场自己用的)。
 ARCHIVE_PENDING_NEXT_STEP = (
     "查重通过的稿子, 交给用户之前就在同一轮里调 score_drafts 存档(每篇带 angle_key, 不等用户表态); "
     "按反馈改的是已经存过的那篇, 就让那篇带上 replaces_version_id 先过 check_drafts(不会拿它和自己的旧版比), "
     "再带同一个 replaces_version_id 调 score_drafts(它会先摘掉旧版再存); 整篇推翻、换角度重写的当新稿, 先过 check_drafts "
-    "再存; cards 数的是整个团队这一天在这个项目上没存的牌(大家共用一个身份), 只管这一场自己用的那几张, 存完它还在就是"
-    "别人手上的, 不用管; 这一场的都存完再给用户看"
+    "再存; cards 数的是这位写手这一天在这个项目上没存的牌, 只管这一场自己用的那几张, 存完它还在就是"
+    "别的对话里的, 不用管; 这一场的都存完再给用户看"
     "(存档是你这边的事, 别跟用户提「存档」、也别让用户做什么: 用户写完贴进飞书就行, 查重时带了 angle_key 的稿子"
     "发出去以后写作台会自己从飞书对回来)。")
 # 认不出调用者 / 项目不归这个身份时念给写手的话(2026-10-30 复审, 和 protocol.md「例外：403」那段同一个口径): 找负责人, 不重试,
@@ -2690,6 +2692,7 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
             exposure = lesson_exposure(project_id, user_id)
         check_id = str(uuid.uuid4())
         rows = []
+        ids: dict[int, str] = {}
         for i, d in enumerate(drafts):
             title = (d.get("title") or "").strip()
             body = _no_view_note(d.get("body") or "").strip()      # 那一行页面链接不进底稿(见 _no_view_note)
@@ -2697,7 +2700,8 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
                 continue                                # 没正文的对不上任何帖(W-30 / W-36), 不记
             key = d.get("angle_key")
             key = key.strip()[:SNAPSHOT_ANGLE_KEY_MAX] if isinstance(key, str) and key.strip() else None
-            rows.append({"project_id": project_id, "user_id": user_id, "check_id": check_id,
+            ids[i] = str(uuid.uuid4())                  # 行号在这里定(原来由库给): 查重的回包要拿它当 draft_id
+            rows.append({"id": ids[i], "project_id": project_id, "user_id": user_id, "check_id": check_id,
                          "title": title, "body": body, "angle_key": key,
                          "text_fp": _draft_text_fp(title, body),
                          "status": status if status is not None else verdicts.get(i),
@@ -2709,6 +2713,7 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
             # (底稿上没有这一列), 拿 params.check_id 的前 8 位对回这一行的 meta.client_mark。不是工具调用(cli check)时什么都不做。
             # record_edit 记的那一行同样记在 record_edit 那次调用上
             calllog.note(check8=check_id[:8])
+            _attach_draft_ids(gate, ids)
         return n
     except Exception as exc:                            # noqa: BLE001 — 判定已经算好了(或原来的错照旧上抛), 记不上只少一份底稿
         if what != "check_drafts":
@@ -2721,6 +2726,153 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
             logger.warning("check_drafts: 记底稿失败 (project=%s), 判定照常返回; 这一批发出去以后认不回写作台, 除非存了档",
                            project_id, exc_info=True)
         return 0
+
+
+# ── 存档时只给 draft_id, 不用把整篇再传一遍(2026-12-22, aw-16) ───────────────────────────────────────────────
+# 12-22 只读量过近 30 天: 一场写作平均查重 5.4 次、存档 3.6 次, 存档那几次又把 14.6 篇、约 4,200 字的标题正文逐字重打一遍;
+# 查重回来到开始存档中间隔 28 秒(中位), 大半花在这上面。查重时稿子已经记成底稿了(draft_snapshots), 所以判 pass / warn 的
+# 每一行带上底稿的行号 ``draft_id``, score_drafts 的那一篇可以只给它: 服务端按它取回查过的那一版标题和正文。
+# 可选: 不给 draft_id 的照旧传全文, 一个字不变。取回来之后走的还是同一条存档路(照样再查一次重)。
+class DraftIdError(ValueError):
+    """draft_id 用不了(查不到 / 标题对不上 / 是旧的一版)。工具层映成 400, 一篇都没存。"""
+
+
+def _attach_draft_ids(gate: dict | None, ids: dict[int, str]) -> None:
+    """底稿真记上了才调: 判 pass / warn 的那几行带上 ``draft_id``。reject 的存不进去, 不给。"""
+    for r in (gate or {}).get("results") or []:
+        if r.get("status") in ("pass", "warn") and r.get("index") in ids:
+            r["draft_id"] = ids[r["index"]]
+
+
+def fill_drafts_by_id(client, project_id: str, drafts, *, user_id: str | None, team_id: str | None = None):
+    """只给了 ``draft_id``、没给正文的那几篇: 换成查重时记下的标题和正文(没带 angle_key 的顺带补上当时那个)。
+    给了正文的以正文为准, draft_id 不看。一篇都没用 draft_id 时原样返回、不查库。
+
+    只认本项目、调用者自己查过的底稿。这三种整次抛 DraftIdError, 一篇都没存(不会半批存进去半批没存):
+      · 查不到(抄错了、别人的、别的项目的、判了 reject 的);
+      · 另给的标题和查过的不一样 —— 改了就是新的一版, 得再查重;
+      · 那一稿之后, 同一个标题或同一个 angle_key 又记过不一样的稿子(后来又改过、又查过): 多半是拿错了旧的 id, 存进去的就是
+        写手已经不要的那一版。真要存旧的那一版, 传全文就行。"""
+    if not isinstance(drafts, list):
+        return drafts
+    want = {i: str(d.get("draft_id") or "").strip() for i, d in enumerate(drafts)
+            if isinstance(d, dict) and str(d.get("draft_id") or "").strip() and not str(d.get("body") or "").strip()}
+    if not want:
+        return drafts
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    good = sorted({v for v in want.values() if _is_uuid(v)})
+    rows = store.draft_snapshots_by_id(client, project_id, user_id, good) if good else {}
+
+    def refuse(bad: list[int], why: str):
+        if bad:
+            raise DraftIdError(f"drafts 里 index 是 {'、'.join(map(str, bad))} 的 {why}。这一次一篇都没存")
+
+    refuse([i for i, v in want.items() if v not in rows], "draft_id 找不到对应的那一稿: 把这几篇的标题和正文传全, 再调一次")
+    refuse([i for i, v in want.items() if str(drafts[i].get("title") or "").strip() not in ("", rows[v].get("title") or "")],
+           "标题和 draft_id 那一稿的不一样: 改过的稿子先过 check_drafts, 再用新的 draft_id 或者把标题和正文传全")
+    since = min((str(rows[v].get("checked_at") or "") for v in want.values()), default="")
+    later = store.draft_snapshots_after(client, project_id, user_id, since) if since else []
+
+    def outdated(row: dict) -> bool:
+        return any(str(r.get("checked_at") or "") > str(row["checked_at"])
+                   and (r.get("title") == row.get("title") or (row.get("angle_key") and r.get("angle_key") == row["angle_key"]))
+                   and (r.get("title"), r.get("body")) != (row.get("title"), row.get("body")) for r in later)
+
+    refuse([i for i, v in want.items() if outdated(rows[v])],
+           "draft_id 是旧的一版, 这一篇后来又改过: 用最近一次 check_drafts 回的 draft_id, 或者把标题和正文传全")
+    out = list(drafts)
+    for i, v in want.items():
+        row, d = rows[v], drafts[i]
+        out[i] = {**d, "title": row.get("title") or "", "body": row.get("body") or "",
+                  **({} if str(d.get("angle_key") or "").strip() or not row.get("angle_key")
+                     else {"angle_key": row["angle_key"]})}
+    return out
+
+
+# ── 查重时顺带把存档那一步才报的代码检查先报出来(2026-12-22, aw-30) ───────────────────────────────────────────
+# 禁词、字数这类带 check 的规则(rulecheck)、同一批里的重复说法和混进正文的标记(_draft_checks)原来只在 score_drafts 里报:
+# 稿子已经存了、分也打了, 才知道要改, 又得查重、存档、打分各来一遍。12-22 只读量过: 近 30 天 265 次存档里 30 次报了重复说法、
+# 5 次报了禁词 / 字数。这里用同一套检查在查重时先算一遍, 只读、不碰判定(status 一个不改)、不拦; 存档那一步照旧再报。
+#
+# 有三种这一步拿不准, 不提前报, 留给存档: ① 只管产品向 / 流量向的规则(查重不知道这场的 tactic 和卡上的贴型); ② 要看话题 /
+# 评论的「必须带」(那两样多半存档时才传); ③ 规则编出来的代码检查(归 check_rules —— 提前报会让它的「必须改」条数变少, 那是
+# 对照实验在看的数, 不动)。
+EARLY_CHECKS_ENV = "DESKCORE_CHECK_EARLY_HINTS"     # 默认开; 设成 0 / off 就不带, 回包和原来一字不差
+EARLY_CHECKS_NEXT_STEP = ("index 是 {idx} 的 {n} 篇有代码当场查出来的问题(rule_checks 里标「必须改」的、draft_checks 里的): 现在就改, "
+                          "改完这几篇再过一次 check_drafts, 再和其余的一起交给 score_drafts —— 不改的话存完档照样会报。改过一轮"
+                          "还查出来的, 照常往下走, 交付时照实说一句。")
+EARLY_SOFT_NEXT_STEP = ("rule_checks 里标「建议改」的不用专门为它改一轮, 这会儿也不用跟用户说: 本来就要改的那几篇顺手带上, "
+                        "存档时还会列。")
+
+
+def early_checks_on() -> bool:
+    return _switch_on(EARLY_CHECKS_ENV)
+
+
+def _early_rule(rule: dict) -> bool:
+    """这条带 check 的规则查重这一步能不能先查(哪几种不能, 见上面那段)。"""
+    spec = rulecheck.spec_of(rule)
+    if spec is None or any(t in (rule.get("applicability") or "") for t in DIRECTION_TAGS):
+        return False
+    return spec["kind"] != "required_phrase" or set(spec["where"]) <= {"title", "body"}
+
+
+def early_checks(client, project_id: str, drafts: list[dict], gate: dict, *, user_id: str | None = None,
+                 team_id: str | None = None) -> dict:
+    """check_drafts 判完之后调(归属闸在那里过过了): 回要挂上去的键 ``rule_checks`` / ``rule_checks_more`` / ``draft_checks``
+    (有命中才带, 样子和 score_drafts 的一样)和 ``next_step``(私有, 工具层拼进自己那一句)。没有就回空的。**不抛**: 只是提前
+    说一声, 出了错照旧等存档那一步报。只记几个数进调用留痕(calllog.note)。"""
+    if not early_checks_on():
+        return {}
+    t0 = time.monotonic()
+    try:
+        status = {r.get("index"): r.get("status") for r in gate.get("results") or []}
+        idx = [i for i, d in enumerate(drafts) if isinstance(d, dict) and str(d.get("body") or "").strip()]
+        if not idx:
+            return {}
+        project = store.project_row(client, project_id) or {}
+        try:
+            tpl = delivery.template_of(project)
+        except Exception:                               # noqa: BLE001 — 模板坏了照没有模板查, 存档那边会记日志
+            tpl = None
+        out: dict = {}
+        hard, soft = store.shared_memories(client, project_id, user_id, team_id=_effective_team(user_id, team_id),
+                                           rule_kinds=rulecheck.CHECK_KINDS)
+        rules = [r for r in map(_comment_check_rule, hard + soft) if _early_rule(r)]
+        if rules:
+            checked, tags = _as_delivered(tpl, [drafts[i] for i in idx])
+            hits, _stats = rulecheck.check(rules, checked, indices=idx, tags=tags)
+            if hits:
+                out["rule_checks"], more = rulecheck.top_hits(hits)
+                if more:
+                    out["rule_checks_more"] = more
+        # 重复说法只在过了的几篇里数: reject 的反正要重写
+        keep = [i for i in idx if status.get(i) != "reject"]
+        revised = {i for i in keep if drafts[i].get("replaces_version_id")}
+        if keep:
+            scratch: dict = {"delivery": True} if tpl is not None else {}
+            _draft_checks(client, project, project_id, user_id, [drafts[i] for i in keep], keep, scratch, tpl=tpl,
+                          revised=revised, team_id=team_id)
+            # 改稿那几篇的写法问题不在这里叫改: 存档那一步也只照实说一句(改一轮就够, 见 _draft_checks_steps)
+            rows = [r for r in scratch.get("draft_checks") or [] if r["index"] not in revised]
+            if rows:
+                out["draft_checks"] = rows
+        must = {h["index"] for h in out.get("rule_checks") or [] if h["severity"] == "hard"}
+        todo = sorted(must | {r["index"] for r in out.get("draft_checks") or []})
+        steps = ([EARLY_CHECKS_NEXT_STEP.format(idx="、".join(map(str, todo)), n=len(todo))] if todo else [])
+        if any(h["severity"] != "hard" for h in out.get("rule_checks") or []):
+            steps.append(EARLY_SOFT_NEXT_STEP)
+        if steps:
+            out["next_step"] = " ".join(steps)
+        if out:
+            hard_n = sum(1 for h in out.get("rule_checks") or [] if h["severity"] == "hard")
+            calllog.note(early={"must": hard_n, "suggest": len(out.get("rule_checks") or []) - hard_n,
+                                "style": len(out.get("draft_checks") or []), "ms": _ms_since(t0)})
+        return out
+    except Exception as exc:                            # noqa: BLE001 — 判定已经算好了, 这里只少几句提前的提醒
+        logger.warning("check_drafts: 提前查规则和写法没查成 (project=%s): %s; 判定照常返回, 存档时照旧会查",
+                       project_id, type(exc).__name__)
+        return {}
 
 
 def _gate(client, project_id: str, titles: list[str], bodies: list[str],
@@ -10330,8 +10482,8 @@ def archive_pending(client, project_id: str, *, user_id: str | None) -> dict | N
     oldest_drawn_at 就早于这次发牌。同一次发牌的牌 drawn_at 都一样。
 
     复用简报 angle_debt 那一条查询(store.angle_debt, 只取最早的一行 + 精确计数): 每次调用只多一次查询, 走
-    (project_id, drawn_at) 那个索引。只数 drawn_by = 调用者这个身份的行, 别的身份、别的项目的牌都不算 —— 但团队共用一个
-    身份, 所以数到的是整个团队这一天在这个项目上没存的牌, 不只是这一场抽的(2026-10-30 复审)。因此只挂在这一场确实在用牌的
+    (project_id, drawn_at) 那个索引。只数 drawn_by = 调用者这个身份的行, 别的身份、别的项目的牌都不算 —— 但同一位
+    写手这一天可能开了几场, 数到的不只是这一场抽的(几个人共用一把钥匙时更是)。因此只挂在这一场确实在用牌的
     回包上: 不过归属闸, 只被已过闸的 draw_angles、带 angle_key 的 check_drafts 在它们成功之后调(tools._archive_pending)。
     查询失败时 store.angle_debt 自己留痕、回 0, 这里就回 None; 工具层再兜一层, 怎么都不会把工具结果弄坏。
 
@@ -10410,8 +10562,8 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
 
     「牌其实写完存了、不用为它们再写」只对 unknown / used 说: 那两种是这个项目的牌写了却带错了 key。别的项目的牌、
     台账里没有这一行的, 这个项目挂着的牌跟那几篇无关。「不要自己编号、缩写或改写」只对形状不对的(unknown)说。
-    记的是 (项目, 身份), 团队共用一个身份, 所以那几篇可能是队友的对话存的(2026-10-30 复审): 只给模型看, 不叫它问用户
-    —— 这一场存的那几篇, score_drafts 当时的 angle_key_warning 已经说过; 别人存的, 这一场的写手管不着。"""
+    记的是 (项目, 身份), 不分是哪一场, 所以那几篇可能是这位写手别的对话存的: 只给模型看, 不叫它问用户
+    —— 这一场存的那几篇, score_drafts 当时的 angle_key_warning 已经说过。"""
     unknown, used = n.get(store.ANGLE_KEY_UNKNOWN, 0), n.get(store.ANGLE_KEY_USED, 0)
     other, missing = n.get(store.ANGLE_KEY_OTHER_PROJECT, 0), n.get(store.ANGLE_KEY_NOT_IN_LEDGER, 0)
     parts = []
@@ -10426,7 +10578,7 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
     if missing:
         parts.append(f"有 {missing} 篇带的 angle_key 形状是对的({fp.ANGLE_KEY_HEX_LEN} 位十六进制), 但台账里没有这一行: "
                      "多半是发牌时台账没写进去, 不是编的或抄错的。")
-    parts.append("这几篇可能是这一场存的, 也可能是团队别的对话存的(大家共用一个身份); 这一场存的, score_drafts 当时已经说过。"
+    parts.append("这几篇可能是这一场存的, 也可能是这位写手别的对话存的; 这一场存的, score_drafts 当时已经说过。"
                  "不用回头处理, 也不跟用户提。")
     return "".join(parts)
 

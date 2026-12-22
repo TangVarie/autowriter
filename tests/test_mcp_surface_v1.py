@@ -33,6 +33,14 @@ from deskcore import tools
 
 GOLDEN = Path(__file__).parent / "golden" / "mcp_surface_v1.json"
 REGEN = "python -m tests.test_mcp_surface_v1 > tests/golden/mcp_surface_v1.json"
+# 现在这一版协议号。别的用例要钉「这个功能没动协议」时从这里拿, 不各抄一份: 有意升级协议时只重新生成快照这一处。
+PINNED_PROTOCOL_VERSION = json.loads(GOLDEN.read_text(encoding="utf-8"))["protocol_version"]
+
+
+
+def pinned_description(name: str) -> str:
+    """快照里这个工具说明的 sha256(同上: 别的用例钉「这个工具的说明没动」时从这里拿)。"""
+    return _golden()["tools"][name]["description_sha256"]
 
 
 def _norm(text: str | None) -> str:

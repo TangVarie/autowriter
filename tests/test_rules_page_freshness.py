@@ -30,6 +30,7 @@ import pytest
 import db as aw_db
 from deskcore import core, store, tools, viewpage
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION, pinned_description
 from tests.test_viewpage import _Doc
 from tests.test_writer_facing_text import FORBIDDEN
 
@@ -404,45 +405,19 @@ def test_with_the_card_switch_off_the_card_part_says_it_is_not_open_to_writers_y
 
 # ── 3. 别处一个字没动 ─────────────────────────────────────────────────────────────────────────────
 
-# b3f3f78(这一步开始前)全部工具说明拼起来的 sha256(先 cleandoc 再算: 3.13 编译时去缩进, 3.11 不去)、MCP 入参的 sha256
-# D-232 W2: 有意更新了 check_rules 的说明(软建议 Top 3 / folded_low_priority / batch_focus_suggestions), 其余工具说明未动。
-_TOOL_DOCS_SHA256 = "57216a9d8842aca38d5b35396d8edcd4b69806ce49a1c2c1ebf545c2a6274610"
+# b3f3f78(这一步开始前)MCP 入参的 sha256; 之后新加的工具不比。工具说明的文字 2026-12-22(§3.64)整份压短过, 从那以后只在
+# tests/golden/mcp_surface_v1.json 里钉一份, 这里不另抄。
 _MCP_SCHEMAS_SHA256 = "b7de830aa020421a5f93e910e74361700d371885e6c7bf38f3fc732baf60b8bf"
-_PROTOCOL_VERSION = "00ff79b30fcc"
 
 
-def _without_bullet(doc: str, marker: str) -> str:
-    """去掉说明串「返回」里以 ``· <marker> ——`` 开头的那一条(连同它缩进更深的续行)。score_comments 那几条的写法是
-    「· ``<marker>``(…)」, 也认。"""
-    lines = doc.split("\n")
-    i = next(k for k, x in enumerate(lines) if f"· {marker} ——" in x or f"· ``{marker}``" in x)
-    indent = len(lines[i]) - len(lines[i].lstrip())
-    j = i + 1
-    while j < len(lines) and len(lines[j]) - len(lines[j].lstrip()) > indent:
-        j += 1
-    return "\n".join(lines[:i] + lines[j:])
-
-
-# 之后有意改的说明(每一处都在 docs/deskcore.md 写明), 去掉再比 b3f3f78 那一版, 别处一个字没动照样钉得住:
-#   · 2026-12-12 §3.55: comments_for 的 project_card;
-#   · 2026-12-18 §3.60(D-238): comments_for 的 domain_knowledge、open_project 的 knowledge, 新工具 domain_knowledge 整个不比;
-#   · 2026-12-21 §3.62: score_comments 的 delivery_copy(评论默认放进代码块交)。
-_LATER_BULLETS = {"comments_for": ("project_card", "domain_knowledge"), "open_project": ("knowledge",),
-                  "score_comments": ("delivery_copy",)}
 _LATER_TOOLS = ("domain_knowledge",)
 
 
-def test_tool_descriptions_and_protocol_version_did_not_change():
-    def doc(name, fn):
-        text = inspect.cleandoc(fn.__doc__ or "")
-        for marker in _LATER_BULLETS.get(name, ()):
-            text = _without_bullet(text, marker)
-        return text
-
-    docs = "\n\x00\n".join(f"{name}\n{doc(name, fn)}" for name, (fn, _who) in sorted(tools.TOOLS.items())
-                           if name not in _LATER_TOOLS)
-    assert hashlib.sha256(docs.encode("utf-8")).hexdigest() == _TOOL_DOCS_SHA256
-    assert tools.protocol_text()[1] == _PROTOCOL_VERSION
+def test_tool_descriptions_and_protocol_version_match_the_snapshot():
+    for name, (fn, _who) in tools.TOOLS.items():
+        sha = hashlib.sha256(inspect.cleandoc(fn.__doc__ or "").encode("utf-8")).hexdigest()
+        assert sha == pinned_description(name), name
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 def test_the_mcp_input_schemas_did_not_change():

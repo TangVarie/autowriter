@@ -4869,6 +4869,27 @@ def version_times(sb, version_ids: list[str]) -> dict[str, str]:
     return out
 
 
+def draft_snapshots_by_id(sb, project_id: str, user_id: str | None, ids: list[str]) -> dict[str, dict]:
+    """按行号取查重时记下的底稿 ``{id: {title, body, angle_key, status, checked_at}}``(score_drafts 只给 draft_id 时用)。只取本项目、
+    这位写手自己查重判过 pass / warn 的; 别的一律当没有。"""
+    out: dict[str, dict] = {}
+    if not user_id:
+        return out
+    for chunk in db._in_chunks(list(dict.fromkeys(str(i) for i in ids)), 100):
+        rows = (sb.table("draft_snapshots").select("id, title, body, angle_key, status, checked_at")
+                .eq("project_id", project_id).eq("user_id", user_id).in_("status", ["pass", "warn"])
+                .in_("id", chunk).execute()).data or []
+        out.update({str(r["id"]): r for r in rows})
+    return out
+
+
+def draft_snapshots_after(sb, project_id: str, user_id: str | None, since: str) -> list[dict]:
+    """这位写手在本项目 ``since`` 之后记下的底稿(新的在前, 最多 500 行)。fill_drafts_by_id 拿它看某一稿后来有没有又改过。"""
+    return (sb.table("draft_snapshots").select("id, title, body, angle_key, checked_at")
+            .eq("project_id", project_id).eq("user_id", user_id).gt("checked_at", since)
+            .order("checked_at", desc=True).limit(500).execute()).data or []
+
+
 def snapshot_states(sb, ids: list[str]) -> dict[str, str | None]:
     """这几行底稿现在转没转正: ``{id: 转到的 version_id}``, 还没转正的是 None, 已经删了的不在里面。"""
     out: dict[str, str | None] = {}

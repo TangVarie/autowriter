@@ -3660,6 +3660,47 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **回归。** `tests/test_check_drafts_revision.py`（原来那些例子在三条路上各跑一遍，跑过 031 的那条路一行历史都不许拉）、`tests/test_dedup_exclude_versions.py`、`tests/test_baseline_parity.py`、`tests/test_migration_doctor.py`、`tests/sql_parity_check.py`。
 
+### 3.64 协议升版：说明压短、说法改准；查重时先报能直接算的问题；存档可以只给 id（2026-12-22，D-待定）
+
+**为什么。** 三件事一起做，写手只碰上一次重启：
+
+- 每个新对话都固定带着协议和 30 个工具的说明，合起来约 7.5 万字（估算约 4 万 token）。
+- 协议里没写后来加的五个工具（`domain_knowledge`、`export_to_feishu`、`project_context`、`set_comment_mix`、`set_delivery_tags`），几处还写「整个团队共用一个身份」，和 D-208 的团队层 / 个人层不符（TV `OPEN-ITEMS.md` 的 ROC-13）。
+- 字数、禁词、同批重复这些代码当场就能算的问题，原来要等存完档才报，改一次就多一轮。
+
+**协议 `00ff79b30fcc` → `d55e604f2184`**（以 `python -m deskcore.cli sync-skill --check` 为准；部署后 `/health` 的 `build.protocol_version` 应是它）。
+
+| | 原来 | 现在 |
+|---|---|---|
+| 协议正文 | 21,615 字 / 48.4 KB | 19,157 字 / 41.9 KB（新写进去的五个工具也在里面） |
+| 30 个工具的说明 | 51,051 字 | 40,495 字 |
+| 合计（加 skill 头），估算 token | 约 39,600 | 约 32,300 |
+
+- 只删了四种字：别处已经说过一遍的、回包自己就带着全文的（`recent_titles.task`、`delivery_copy_next_step` 这类）、多出来的例子和理由、给工程看的背景和历史日期。写手的模型要守的规矩一条没删，逐条核过去向。
+- `borrow_lessons` 的说明一个字没动；讲借来的卡、分数、`check_rules` 结果怎么读的几处只收字，意思不变（W-62）。
+- 「团队共用一个身份」全部换掉：规则和笔记分团队的和他自己的；抽了没存的牌数的是这位写手自己的，剩下的是他别的对话里的（`ARCHIVE_PENDING_NEXT_STEP`、`angle_key_mismatch` 的说明跟着改）。
+- `score_drafts` 的回包已经带 `rules_check` 时不用再单独调 `check_rules`：工具说明早就这么写，协议原来漏了，补上。
+- `tests/test_protocol_tool.py` 里定了上限（协议 20,000 字、工具说明 43,000 字），防它悄悄长回去。
+
+**查重时先报（只提醒）。** `check_drafts` 判完之后，对没被拒的那几篇顺手跑一遍代码检查，查出来才在回包里多 `rule_checks` / `draft_checks`（样子和 `score_drafts` 的一样）和 `next_step` 里的一句。
+
+- 判定、篇数、写库都不变，不算 reject；出错只少这一块，查重照常。
+- 只查这一步就说得准的：项目里带 check 的规则（禁词、必须带的话、字数、固定写法），和 `poststyle` 的重复说法 / 混进正文的标记。带方向的规则、要看话题或评论的「必须带」不提前报（那两样存档时才齐），规则编出来的代码检查归 `check_rules`，这里不碰。
+- 近 30 天 265 次存档里，存完才报出来的：带 check 的规则 5 次，写法 30 次（43 篇）。每次多一轮「改 → 再查 → 再存」。版式问题 11 次多半是话题、评论条数，这两样写手通常到存档才传，没有提前。
+- `DESKCORE_CHECK_EARLY_HINTS=0` 关掉，回包和原来一个字不差。
+
+**存档可以只给 `draft_id`（老用法不变）。** 查重判 pass / warn 的每一行带 `draft_id`（就是 `draft_snapshots` 那一行的 id）。`score_drafts` / `commit_drafts` 的那一篇可以只传 `{"draft_id": …, "title": …}`，标题、正文、`angle_key` 从那一行取；别的字段照旧自己传。
+
+- 存档那道闸照样全跑。id 查不到、是别人的、标题对不上、后来又查过更新的一版的，整次不收、一篇都没存，报错说清是第几篇、怎么改。
+- 近 30 天平均一场写作查重 5.4 次、存档 3.6 次 14.6 篇、一篇约 270 字：存档时把正文再打一遍，一场约 4,100 字。
+- 没做「开项目和抽角度合一步」：132 次开项目里只有 61 次接着抽牌，两次之间中位数不到 10 秒；合进去会让本来就长的简报再多约 5,900 字，DSH 裁大回包时有把硬约束裁掉的风险，只是来看看的对话还会白抽一批牌。
+
+**没改：存档后「有没有规则可查」。** `core._has_compiled_rules_for` 只看本项目的规则、不看团队通用的。改了会让一个只有通用规则的项目多出一份随存档带回的 `check_rules` 结果，动到 W-62 次要指标「每次必须改条数」的行数，2027-02-08 之后再说。
+
+**怎么撤。** 只关提前提醒：`DESKCORE_CHECK_EARLY_HINTS=0`。整个撤：`git revert` 这一次合并、重新部署，协议号回到 `00ff79b30fcc`；DSH 插件每 30 分钟重取一次协议，新开的对话立刻就是旧的那份。没有迁移，库里不用动。
+
+**回归。** `tests/test_check_early_and_draft_id.py`、`tests/test_protocol_tool.py`、`tests/test_protocol_release_cleanup.py`、`tests/test_archive_pending.py`；快照 `tests/golden/mcp_surface_v1.json`。别的用例要钉「没动协议」时从 `tests/test_mcp_surface_v1.py` 的 `PINNED_PROTOCOL_VERSION` 拿，不再各抄一份版本号。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3697,6 +3738,7 @@ env：
 | `DESKCORE_VIEW_SECRET` | 可选 | 页面链接签名用的秘密，16 个字符以上。不设就从 `SUPABASE_SERVICE_ROLE_KEY` 派生（够用；只是轮换 service_role 时没到期的链接一起失效）。设了但太短 = 功能关着，`/health` 的 `view_page.reason` 是 `secret_too_short` |
 | `DESKCORE_RULES_PAGE_EDIT` | 可选 | 默认开。规定页上的停用 / 恢复（§3.50）和「最近改过的」、撤销（§3.51）。`0` / `false` / `no` / `off`（不分大小写）关：之后只发只读的链接，已经发出去的能改的链接照样打得开、但没有按钮，点了说「这个链接现在不能改规则」 |
 | `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET /ops/context`、`POST /ops/context`、`GET /ops/codes`、`POST /ops/extract` 用的钥匙（§3.55）：随机 ≥ 32 个字符，和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。没设、或去掉首尾空白后不到 32 个字符 = 这四个路由 404，和没有这个功能一样；`/health` 的 `config.ops_context.configured` 只报配好了没有 |
+| `DESKCORE_CHECK_EARLY_HINTS` | 可选 | 默认开。`0` / `false` / `no` / `off` 关掉「查重时先报」（§3.64）：`check_drafts` 不再带 `rule_checks` / `draft_checks`，这些问题照旧存档时才报 |
 | `DESKCORE_KNOWLEDGE` | 可选 | 默认关。行业知识库的三个出口（§3.60）：`comments_for` 的 `domain_knowledge`、`open_project` 的 `knowledge`、`domain_knowledge` 工具。`1` / `true` / `on` / `yes` 开；关着时三个出口一个字不变、不读库，工具回 `status=off`。开之前先跑 `029`；条目、核过、订阅都由团队在运营面板「行业知识」页上做（关着时面板照样能改）；`/health` 的 `config.knowledge.on` 只报开关 |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 飞书群机器人的 webhook 地址。写手新建项目时往这里发一条，提醒负责人接判定服务（§3.35）。不设就不发，建项目的返回里改成请写手转告。机器人的关键词填「写作台」，不要开签名校验 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，`export_to_feishu` 往飞书表里建行用（§3.45）。两个都配了才算接上；不配时这个工具回「找负责人配置」，别的功能不受影响。应用要开多维表格的权限，并在每张目标表里加成可编辑的协作者 |

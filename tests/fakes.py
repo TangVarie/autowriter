@@ -19,6 +19,7 @@ CI 的那些 heredoc 块里已经各自写过四五份形状相近的假件 —�
 
 from __future__ import annotations
 
+import re
 import uuid as _uuid
 
 # 建表 SQL 里写了 NOT NULL、而且【有代码依赖这个约束真的会拦】的列。
@@ -406,3 +407,14 @@ class FakeClient:
         if any(("(" in n) or (":" in n) or (n == "*") for n in names):
             return row                      # 关联/别名: 不裁, 见 docstring
         return {k: v for k, v in row.items() if k in names}
+
+
+def mask_draft_ids(text):
+    """查重回包里的 draft_id 每次都是新的(底稿的行号): 比「回包一个字不变」的用例先把它盖掉。字符串、dict、list 都行。"""
+    if isinstance(text, str):
+        return re.sub(r'(draft_id\\*"\s*:\s*\\*")[0-9a-f-]{36}', r"\g<1>-", text)
+    if isinstance(text, dict):
+        return {k: "-" if k == "draft_id" else mask_draft_ids(v) for k, v in text.items()}
+    if isinstance(text, (list, tuple)):
+        return type(text)(mask_draft_ids(v) for v in text)
+    return text

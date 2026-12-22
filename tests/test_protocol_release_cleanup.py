@@ -28,7 +28,7 @@ SEC_SCORE = _between(BODY, "**5. `score_drafts`**", "**5a. `check_rules`**")
 
 
 @pytest.mark.parametrize("stale", [
-    "每周最多一次", "desk_gap", "只换那几行", "别再抽一批新的", "导出", "审核", "人审",
+    "每周最多一次", "desk_gap", "只换那几行", "别再抽一批新的", "审核", "人审", "共用一个身份",
     "只能给自己建", "那把 key", "停下来问用户要对的", "要告诉用户这件事", "工程侧", "backfill",
     "存完把每篇的分数", "先照它的 `task` 做完再写稿", "`commit_drafts`（",
 ])
@@ -238,9 +238,10 @@ def test_resend_of_the_table_gives_every_group():
 
 
 def test_archive_pending_is_only_about_this_conversations_cards():
-    """复审(on aw#137): 共用一个身份, archive_pending 数的是整个团队的牌 —— 只管这场自己用的, 没用牌就当没看到、不提。"""
+    """复审(on aw#137): archive_pending 只管这场对话自己用的牌, 没用牌就当没看到、不提。2026-12-22: 每位写手一把钥匙(D-208),
+    它数的是这位写手自己抽的牌, 剩下的是他别的对话里的, 不再说「别人手上的」。"""
     para = next(c for c in BODY.split("\n\n") if "`archive_pending`" in c)
-    for must in ("团队共用一个身份", "这场对话自己用的牌", "别人手上的", "就当没看到", "不跟用户提"):
+    for must in ("这位写手", "这场对话自己用的牌", "别的对话里的", "就当没看到", "不跟用户提"):
         assert must in para, must
     assert "record_rule" not in para
 
@@ -435,7 +436,7 @@ def test_archive_pending_key_mismatch_note_is_for_the_model_only(problems):
     """复审(on aw#137): 那一笔按 (项目, 身份) 记, 团队共用一个身份 —— 可能是队友的对话存的。只给模型看, 不叫它去问用户,
     也不说是「你」抽的、「你」编的。"""
     note = core._angle_key_mismatch_note(problems)
-    assert note.endswith("不用回头处理, 也不跟用户提。") and "团队别的对话" in note
+    assert note.endswith("不用回头处理, 也不跟用户提。") and "这位写手别的对话" in note
     for bad in ("跟用户确认", "你在别的项目", "不是你编的", "存错了项目"):
         assert bad not in note, (bad, note)
 

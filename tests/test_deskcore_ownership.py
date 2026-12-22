@@ -117,7 +117,7 @@ GATED_ENTRYPOINTS = [
     "build_writing_brief", "draw_angles", "check_drafts", "commit_drafts",
     "export_drafts",
     "record_rule", "record_edit", "save_my_style", "my_style", "borrow_lessons",
-    "check_rules", "set_comment_mix", "set_delivery_tags",
+    "check_rules", "set_comment_mix", "set_delivery_tags", "fill_drafts_by_id",
 ]
 
 
@@ -247,6 +247,8 @@ UNGATED_WITH_REASON = {
     "_record_snapshots":      "W-38(10-29), 只被 check_drafts(过了归属闸之后: 判定算完, 或查重本身抛了、记成 gate_error 再上抛, "
                               "11-26)和 record_edit(过了归属闸之后, 写手手改版记成 writer_edit, 11-26)调: 把稿子记进 "
                               "draft_snapshots(本项目、调用者自己), 失败只记 WARN",
+    "early_checks":           "aw-30(12-22), 只被 tools.check_drafts 在 core.check_drafts 过了归属闸、判完之后调: 只读本项目的规则和模板, "
+                              "把存档那一步的代码检查提前报出来, 不写库",
     "_checked_angle_keys":    "W-38(10-29), 只被已过闸的 build_writing_brief 和 commit_drafts(存档后的 angle_debt, 10-30 复审)调: "
                               "读调用者自己在本项目查重时带过的 angle_key(draft_snapshots), 不写库",
     "_supersede_snapshots":   "W-38 复审(10-29), 只被已过闸的 commit_drafts 调: 把它刚存成版本的那几篇, 本项目里同样文字的底稿"
@@ -420,6 +422,7 @@ def test_create_project_takes_no_owner_from_the_caller():
                                          at="2026-11-11T00:00:00+00:00"),
     lambda sb, pid: core.set_delivery_tags(sb, pid, user_id=ME, content=9, fixed=[], by="示例写手",
                                            at="2026-11-28T00:00:00+00:00"),
+    lambda sb, pid: core.fill_drafts_by_id(sb, pid, [{"draft_id": "cccccccc-0000-0000-0000-00000000000c"}], user_id=ME),
 ], ids=GATED_ENTRYPOINTS)
 def test_entrypoint_refuses_someone_elses_project(call):
     """上一条验"调了校验", 这一条验"调了之后真的拦得住"。

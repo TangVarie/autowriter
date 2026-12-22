@@ -30,7 +30,7 @@ import pytest
 
 import config
 from deskcore import core, fingerprint as fp, tools, tvlink
-from tests.fakes import FakeClient
+from tests.fakes import FakeClient, mask_draft_ids
 
 ME = "11111111-1111-1111-1111-111111111111"
 PROJ = "aaaaaaaa-0000-4000-8000-0000000000c3"
@@ -142,7 +142,7 @@ def test_no_reference_means_the_reply_is_byte_identical(monkeypatch, empty):
     plain = tools.check_drafts(PROJ, drafts, _user_id=ME)
     _desk(monkeypatch)
     given = tools.check_drafts(PROJ, drafts, reference_text=empty, _user_id=ME)
-    assert _dump(given) == _dump(plain)
+    assert mask_draft_ids(_dump(given)) == mask_draft_ids(_dump(plain))
     assert "reference" not in plain["summary"] and not any("reference_overlap" in r for r in plain["results"])
 
 
@@ -354,7 +354,7 @@ def test_an_over_limit_reference_does_not_cost_the_round(monkeypatch, caplog, ov
     note = out.pop("reference_skipped_note")
     assert note == tools.REFERENCE_SKIPPED_NOTE.format(max_n=3, max_chars=6000, n=n, longest=longest)
     assert out["summary"].pop("reference") == {"count": n, "checked": 0, "flagged": 0, "skipped": True}
-    assert _dump(out) == _dump(plain), "判定、next_step 和不传参考原文时一个字节都不差"
+    assert mask_draft_ids(_dump(out)) == mask_draft_ids(_dump(plain)), "判定、next_step 和不传参考原文时一个字节都不差"
     assert "再调一次 check_drafts" in note and "拆成两三段" in note
     for text in (REF_MARK, "四十分钟", "札幌"):
         assert text not in _dump(c.rows) and text not in note and text not in caplog.text
