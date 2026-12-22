@@ -935,15 +935,23 @@ def test_chat_set_rule_state_kicks_a_compile_on_unmute_too():
 
 # ── 10. 写手看得到的字 ───────────────────────────────────────────────────────────────────────────
 
-def test_the_model_is_told_about_the_page_as_it_looks_now():
+def test_the_model_is_told_about_the_page_as_it_looks_now(http, db):
     """写作台在对话里教人用规定页的两处(my_rules 的说明、回包里的 page_next_step), 说法要和页面上看到的一样: 每条右边一个开关,
-    复制回对话的那一句点开那条规则才有(12-22 重排)。照旧页面教, 写手在页面上找不到那两个按钮。"""
+    复制回对话的那一句点开那条规则才有(12-22 重排), 而且只有没开关、自己又改得了的才有。照旧页面教, 写手在页面上找不到。"""
     assert "右边的开关" in viewpage.EDIT_FOOT and "点开它" in viewpage.VIEW_FOOT
     for text in (" ".join(tools.my_rules.__doc__.split()), core.RULES_PAGE_NEXT_STEP):
         assert "点一下右边的开关就改好了(关掉是停用 90 天)" in text
         for old in ("点「停用 90 天」", "或「恢复」", "下面有一句"):
             assert old not in text, old
-    assert "规则点开有一句给用户复制回来的话" in core.RULES_PAGE_NEXT_STEP
+    said = "没有开关、用户又改得了的本项目规则(比如试用的), 点开有一句给用户复制回来的话(比如「让这条规则生效("
+    assert said in core.RULES_PAGE_NEXT_STEP and "用户改不了的团队规则、所有项目通用的规则页面上没有这一句" in core.RULES_PAGE_NEXT_STEP
+    arts = re.findall(r"<article.*?</article>", http.get(f"/v/{_v4()}").text, re.S)
+    rows = {k: x for x in arts for k in ("写手乙的个人规则", "写手乙试用的个人规则", "团队规则一条", "团队所有项目通用的规则") if f">{k}<" in x}
+    assert len(rows) == 4, sorted(rows)
+    assert {k for k, x in rows.items() if "<button" in x} == {"写手乙的个人规则"}
+    assert {k for k, x in rows.items() if "复制回写作台的对话里" in x} == {"写手乙试用的个人规则"}
+    assert "让这条规则生效(" in rows["写手乙试用的个人规则"]
+    assert viewpage.TEAM_RULE_READONLY_NOTE in rows["团队规则一条"] and viewpage.GLOBAL_RULE_NOTE in rows["团队所有项目通用的规则"]
 
 
 def test_every_new_writer_facing_string_passes_the_forbidden_list():
