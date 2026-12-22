@@ -29,7 +29,7 @@ import db                                                 # noqa: E402
 import deskcore.app as A                                  # noqa: E402
 from deskcore import calllog, core, store, tools          # noqa: E402
 from deskcore.identity import Caller                      # noqa: E402
-from tests.fakes import FakeClient                        # noqa: E402
+from tests.fakes import FakeClient, mask_draft_ids        # noqa: E402
 from tests.test_comment_set_score import (                # noqa: E402
     BRAND, BRANDED, COL, PLAIN, _client as _comment_client, _judge, _view)
 from tests.test_deskcore_judge_tools import wired         # noqa: E402,F401 — fixture
@@ -404,7 +404,7 @@ def test_a_store_failure_does_not_change_the_reply(log, monkeypatch, caplog):
         return real_table(name)
     broken.table = table
     with caplog.at_level(logging.INFO):
-        assert call(broken) == baseline, "留痕写不进库, 回包一个字都不变"
+        assert mask_draft_ids(call(broken)) == mask_draft_ids(baseline), "留痕写不进库, 回包一个字都不变"
     assert calllog.stats() == {"written": 0, "dropped": 0, "failed": 2, "pending": 0, "queue_max": calllog.QUEUE_MAX}
     assert not broken.rows.get("batch_metrics")
     mine = [x for x in caplog.records if x.name == "deskcore.calllog"]

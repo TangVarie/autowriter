@@ -343,6 +343,11 @@ def build(job: dict) -> dict:
     items = _items(args)
     if items is not None:
         meta["items"] = items
+    if tool in ("score_drafts", "commit_drafts") and isinstance(args.get("drafts"), list):
+        # 只给了 draft_id、没再传正文的有几篇(2026-12-22, core.fill_drafts_by_id); 一篇都没有就不带
+        by_id = sum(1 for d in args["drafts"] if isinstance(d, dict) and d.get("draft_id") and not d.get("body"))
+        if by_id:
+            meta["by_id"] = by_id
     if result is not None:
         meta["reply_chars"] = _reply_chars(result)
     matched = _uuid(res.get("project_id"))
@@ -353,6 +358,9 @@ def build(job: dict) -> dict:
     if result is not None:
         if tool == "check_drafts":
             meta["check"] = _check_block(res)
+            if isinstance(notes.get("early"), dict):
+                # 查重时提前报的代码检查(2026-12-22, core.early_checks): 必须改 / 建议改 / 写法问题各几条、用了几毫秒
+                meta["check"]["early"] = notes["early"]
         elif tool == "check_rules":
             meta["rules"] = _rules_block(res)
         elif tool in COMMENT_TOOLS:

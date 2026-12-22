@@ -842,6 +842,14 @@ def _add_check_next_step(out: dict) -> None:
         out["next_step"] = CHECK_NEXT_STEP.format(n=n, warn=line.format(m=warn) if warn else "")
 
 
+def _add_early_checks(out: dict, early: dict) -> None:
+    """core.early_checks 查出来的挂到查重的回包上; 该现在就改的那一句放在「交给 score_drafts」前面。没查出来就一个字不变。"""
+    step = early.pop("next_step", "")
+    out.update(early)
+    if step:
+        out["next_step"] = f"{step} {out['next_step']}" if out.get("next_step") else step
+
+
 def _skill_versions_now() -> dict | None:
     """近 24 小时报上来的 skill 版本构成(skillcheck.health), 交给 core 写进存档那一行指标(meta.skill_versions; 审计 A8:
     计数原来只在进程内存里, 要带 key 读 /skill-versions, 重新部署就清零)。只有计数。读不出协议版本就不带; **不抛**。"""
@@ -1037,13 +1045,16 @@ def check_drafts(project_id: str, drafts: list[dict], reference_text: str | list
     # 查重照常); 正文 / 标题放错了字段的先对上(_draft_fields), 不然这一篇只按标题查。
     refs, skipped = _reference_texts(reference_text)
     drafts = _draft_fields(drafts, "check_drafts", project_id)
-    out = core.check_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id, record_snapshot=True)
+    client = core.sb()                                  # 下面先报那一步接着用同一个: 不为一句提醒再取一次(取不到会把判定弄丢)
+    out = core.check_drafts(client, project_id, drafts, user_id=_user_id, team_id=_team_id, record_snapshot=True)
     # 参考原文那一层叠在查重的判定之后(底稿已经按查重自己的判定记下了)、next_step 之前(warn 的篇数要算进去)
     if skipped:
         _skip_reference(out, refs, skipped)
     else:
         _apply_reference(out, drafts, refs)
     _add_check_next_step(out)
+    _add_early_checks(out, core.early_checks(client, project_id, drafts, out, user_id=_user_id, team_id=_team_id)
+                      if isinstance(out, dict) and isinstance(drafts, list) else {})
     note = _angles_not_drawn(drafts)
     if note and isinstance(out, dict):
         out["angles_note"] = note
@@ -1368,7 +1379,7 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
     # 故意不包 _safe: 这是【写】操作。_safe 会把异常变成一个看起来成功、只带 error 字段的结果, 而存档失败若被当成
     # 成功, 稿子静默缺席指纹库, 查重的历史出现空洞, 同样的稿子以后能再过一次闸。
     # 正文 / 标题放错了字段的先对上(_draft_fields): 存进 versions 的正文就是对上的那份, 之后 check_rules 查的也是它。
-    drafts = _draft_fields(drafts, "score_drafts", project_id)
+    drafts = _drafts_by_id(_draft_fields(drafts, "score_drafts", project_id), project_id, _user_id, _team_id)
     return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
                               flywheel_arm=flywheel_arm or None, tactic=tactic or "",
                               skill_versions=_skill_versions_now())
@@ -1448,7 +1459,7 @@ def commit_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", t
     """旧名, 和 ``score_drafts`` 完全一样(存档 + 参考分)。新版 skill 只调 score_drafts; 这个名字留着是为了还没升级
     skill 的写手 —— 别在新对话里调它, 参数、返回值、怎么读分数都看 score_drafts 的说明。"""
     # 同 score_drafts: 写操作, 不包 _safe; 放错字段的一样先对上。
-    drafts = _draft_fields(drafts, "commit_drafts", project_id)
+    drafts = _drafts_by_id(_draft_fields(drafts, "commit_drafts", project_id), project_id, _user_id, _team_id)
     return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
                               flywheel_arm=flywheel_arm or None, tactic=tactic or "",
                               skill_versions=_skill_versions_now())
@@ -1491,6 +1502,16 @@ def _first(d: dict, keys: tuple) -> str:
         if v is not None and str(v).strip():
             return str(v).strip()
     return ""
+
+
+def _drafts_by_id(drafts: Any, project_id: str, user_id: str | None, team_id: str | None) -> Any:
+    """只给了 draft_id 的那几篇换成查重时记下的标题和正文(core.fill_drafts_by_id)。没人用 draft_id 时不碰库。"""
+    if not (isinstance(drafts, list) and any(isinstance(d, dict) and d.get("draft_id") for d in drafts)):
+        return drafts
+    try:
+        return core.fill_drafts_by_id(core.sb(), project_id, drafts, user_id=user_id, team_id=team_id)
+    except core.DraftIdError as exc:
+        raise InvalidInput(str(exc)) from exc
 
 
 def _draft_fields(drafts: Any, tool: str, project_id: str) -> Any:
