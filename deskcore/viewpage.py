@@ -1206,8 +1206,9 @@ def _fresh_last(iso, days) -> tuple[str, bool]:
     return f"{FRESH_LAST}约 {shown}（{ago}）", days > FRESH_STALE_DAYS
 
 
-def _fresh_line(fresh: dict) -> str:
-    """整行: 团队规则最后新记 · 项目底稿（共享基线） · 背景卡 · 本周方向, 收在页尾的说明里。字都过 _e。"""
+def _fresh_line(fresh: dict, *, card_here: bool) -> str:
+    """整行: 团队规则最后新记 · 项目底稿（共享基线） · 背景卡 · 本周方向, 收在页尾的说明里。``card_here`` 是这一页上有没有
+    背景卡。字都过 _e。"""
     if fresh.get("error"):
         return f"<dd class=\"fresh\">{_e(FRESH_ERROR)}</dd>"
     parts = [_fresh_last(fresh.get("team_rule_last_added"), fresh.get("days_since"))[0]]
@@ -1217,7 +1218,7 @@ def _fresh_line(fresh: dict) -> str:
                                else _fresh_yes(fresh.get("has_background_card"))))
     direction = str(fresh.get("weekly_direction") or "").strip()
     if direction:
-        parts.append(FRESH_DIRECTION + direction)
+        parts.append(FRESH_DIRECTION + (WEEKLY_CARD_NOT_HERE if direction == WEEKLY_IN_CARD and not card_here else direction))
     return f"<dd class=\"fresh\">{_e(' · '.join(parts))}</dd>"
 
 
@@ -1242,8 +1243,10 @@ def _fresh_issues(fresh: dict, *, any_rule: bool) -> list[tuple[str, bool]]:
 
 # 「本周方向」那条团队规则的开头(同 core.RULES_PAGE_WEEKLY_RULE_HEADS, tests/test_rules_page_freshness.py 钉着两边一样)
 WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
-# 方向写在背景卡里时 core 给的那一句(同 core.RULES_PAGE_WEEKLY_CARD_DIRECTION): 不缺什么, 页头不写, 页尾照写
-WEEKLY_IN_CARD = "已随项目背景卡同步（见本页下方背景卡方向）"
+# 方向写在背景卡里时 core 给的那一句(同 core.RULES_PAGE_WEEKLY_CARD_DIRECTION): 不缺什么, 页头不写, 页尾照写。
+# 只有 v4 链接的页面上有那一块; 别的页面(只读链接、卡没读到)说「见本页」是让人白找, 换第二句
+WEEKLY_IN_CARD = "已随项目背景卡同步（见本页「我的背景卡」）"
+WEEKLY_CARD_NOT_HERE = "写在项目的背景卡里，写稿时会带上"
 
 
 def _lift_weekly(rules: list[dict]) -> tuple[list[dict], bool]:
@@ -1430,7 +1433,8 @@ def _notes(page: dict, *, editing: bool, days: int, use: dict, use_on: bool, fre
               ("项目总要求", _e("负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着, 这里只列开头; 要改找负责人。"))]
     body = "".join(f"<dt>{_e(k)}</dt><dd>{v}</dd>" for k, v in items)
     if fresh is not None:
-        body += "<dt>这个项目现在</dt>" + _fresh_line(fresh)
+        card = page.get("card") if editing else None
+        body += "<dt>这个项目现在</dt>" + _fresh_line(fresh, card_here=isinstance(card, dict) and not card.get("unavailable"))
     return f"<details class=\"more\"><summary>{_e(MORE_SUMMARY)}</summary><dl>{body}</dl></details>"
 
 

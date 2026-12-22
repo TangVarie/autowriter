@@ -11678,7 +11678,7 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
 #   · 别的出错(本不该有): 整项是 ``{"error": True}``, 页面那一行写「这次没读到」, 别的照出。
 RULES_PAGE_FRESH_BUDGET_SEC = 1.0
 RULES_PAGE_WEEKLY_DIRECTION = "见团队规则里「评论区：本周方向」那条"
-RULES_PAGE_WEEKLY_CARD_DIRECTION = "已随项目背景卡同步（见本页下方背景卡方向）"
+RULES_PAGE_WEEKLY_CARD_DIRECTION = "已随项目背景卡同步（见本页「我的背景卡」）"
 RULES_PAGE_WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
 _RULES_PAGE_FRESH_STATES = ("生效中", "方向不符")
 

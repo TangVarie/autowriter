@@ -950,7 +950,7 @@ def test_every_new_writer_facing_string_passes_the_forbidden_list():
     page = (list(viewpage.EDIT_RESULTS.values())
             + [viewpage.EDIT_KEEP, viewpage.VIEW_FOOT, viewpage.CARD_HINT, viewpage.TAGS_HINT, viewpage.GOV_NOTE, viewpage.GOV_UNKNOWN,
                viewpage.USE_UNREAD_NOTE, viewpage.EDIT_MUTE_LABEL, viewpage.EDIT_UNMUTE_LABEL, viewpage.EDIT_MUTE_HINT, viewpage.EDIT_UNMUTE_HINT,
-               viewpage.EDIT_FOOT, viewpage.RULES_EDIT_NOTE, core.RULES_PAGE_NEXT_STEP,
+               viewpage.EDIT_FOOT, viewpage.RULES_EDIT_NOTE, viewpage.WEEKLY_CARD_NOT_HERE, core.RULES_PAGE_NEXT_STEP,
                core.RULE_EDITS_IMPACT])
     for t in page + [tools.my_rules.__doc__]:
         bad = [f for f in FORBIDDEN if f in t]
@@ -1829,6 +1829,19 @@ def writer_card(db, monkeypatch):
 
 def _my_card_page(db):
     return core.rules_page_data(db, PROJ, 2000000000, viewer_user_id=WRITER_B, editor=_editor())["card"]
+
+
+def test_where_this_weeks_direction_is_depends_on_whether_the_card_is_on_the_page(http, db, writer_card, monkeypatch):
+    """方向写在背景卡里时: 页面上有卡的那种链接说「见本页「我的背景卡」」, 看不到卡的(只读链接、开关关着、这次没读到卡)不说。"""
+    assert "见本页「我的背景卡」" in viewpage.WEEKLY_IN_CARD and "本页" not in viewpage.WEEKLY_CARD_NOT_HERE
+    with_card = http.get(f"/v/{_v4()}").text
+    assert "<h2>我的背景卡</h2>" in with_card and "本周方向：" + viewpage.WEEKLY_IN_CARD in with_card
+    monkeypatch.setattr(core, "_rules_page_writer_card", lambda *a, **kw: {"unavailable": True})
+    unread = http.get(f"/v/{_v4()}").text
+    read_only = http.get(f"/v/{_v3()}").text
+    monkeypatch.setenv("DESKCORE_RULES_PAGE_EDIT", "off")
+    for page in (unread, read_only, http.get(f"/v/{_v4()}").text):
+        assert "本周方向：" + viewpage.WEEKLY_CARD_NOT_HERE in page and "见本页" not in page
 
 
 def _card_post(http, db, op, label=None, text="", key=None):

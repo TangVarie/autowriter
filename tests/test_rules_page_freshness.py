@@ -406,7 +406,8 @@ def test_a_direction_kept_on_the_card_is_not_announced_in_the_header():
         "weekly_direction": core.RULES_PAGE_WEEKLY_CARD_DIRECTION}}
     out = viewpage.render_rules(page, "n")
     assert viewpage.WEEKLY_IN_CARD == core.RULES_PAGE_WEEKLY_CARD_DIRECTION
-    assert _issues(out) == [] and _line(out).endswith(" · 本周方向：" + viewpage.WEEKLY_IN_CARD)
+    assert _issues(out) == [] and _line(out).endswith(" · 本周方向：" + viewpage.WEEKLY_CARD_NOT_HERE)
+    assert "见本页" not in out, "只读的页面上没有背景卡, 别让人在这一页上找"
 
 
 def test_the_page_and_the_ledger_agree_on_which_rule_is_the_weekly_one():
