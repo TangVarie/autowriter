@@ -2986,8 +2986,9 @@ DECLARE v jsonb; r jsonb := '{}'::jsonb;
 BEGIN
   IF _part = 'desk' THEN
     BEGIN  -- tools: 名单里的写手工具: 最近成功/失败、连着失败几次、最近 20 次里慢的有多慢。名单外的只回一个「最多连着失败几次」(tools_other)。借卡那个工具不在名单里, 不回它的时刻
-           -- 断在半路的 (interrupted: 写手那头等不及先断了, 或者正好在重新部署) 和按规矩回绝的 (refused) 不算成功也不算失败: 算成功的话, 写作台卡死时
-           -- 人人等不及断开, 反而一片成功; 算失败的话, 填错一格也报警。断开的另数两个: 近 24 小时几次 (cut_24h)、上次成功以后几次 (cut_streak)
+           -- 断在半路的 (interrupted: 服务端把那次调用取消了) 和按规矩回绝的 (refused) 不算成功也不算失败: 都没做成, 算成功会把前面的失败洗掉;
+           -- 算失败的话, 填错一格也报警。断在半路的另数两个: 近 24 小时几次 (cut_24h)、上次成功以后几次 (cut_streak)。
+           -- 写手那头等不及先走了不在这里面: 服务端照样跑完、记 ok, 只看得出那次用了很久 (p95_ms)
       WITH m AS (
         SELECT b.meta->>'tool' tool, b.created_at at, (b.meta->>'elapsed_ms')::numeric ms, b.meta->>'not_done' nd, b.meta->>'outcome' oc,
                (b.meta->>'outcome') IN ('failed', 'error_result') bad

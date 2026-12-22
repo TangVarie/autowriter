@@ -696,3 +696,51 @@ def test_a_good_call_has_no_bad_args(log, monkeypatch):
     assert _mcp_call("check_drafts", {"project_id": PID, "drafts": DRAFTS}).isError is False
     (row,) = _rows(c)
     assert "bad_args" not in row["meta"] and _gap(row) == ("ok", None, None)
+
+
+# ── 写手那头等不及先断开(12-22 复审: 工作流图曾经以为这种会留 interrupted) ──────────────────────────────────────
+
+@pytest.mark.parametrize("channel", ["rest", "mcp"])
+def test_a_caller_that_hangs_up_does_not_stop_the_tool_and_the_row_says_ok(log, monkeypatch, channel):
+    """请求发完就断开, 工具还在跑: 服务端照样跑完, 留的不是 interrupted。库里因此分不出「写手等到了」和「写手早走了」, 只看得出
+    那次用了很久(docs/deskcore.md §3.65)。升级 starlette / mcp 之后这里红了, 就是断开会取消调用了: 那一段说明、032 里的注释要跟着改。"""
+    gone, seen = threading.Event(), []
+
+    def slow(_user_id=None):
+        assert gone.wait(10), "那头没断开"
+        return {"projects": []}
+    monkeypatch.setitem(tools.TOOLS, "list_projects", (slow, True))
+    monkeypatch.setattr(calllog, "submit", lambda **kw: seen.append((kw["tool"], kw["channel"], kw["outcome"], kw["error_class"])))
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_projects", "arguments": {}}}
+    path, raw = ("/tool/list_projects", b"{}") if channel == "rest" else ("/", json.dumps(call).encode())     # 挂到 /mcp 之后里面看到的是 /
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+             "raw_path": path.encode(), "query_string": b"", "root_path": "", "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 80),
+             "headers": [(b"host", b"127.0.0.1"), (b"x-deskcore-key", FAKE_KEY.encode()), (b"content-type", b"application/json"),
+                         (b"accept", b"application/json, text/event-stream"), (b"content-length", str(len(raw)).encode())]}
+
+    async def run():
+        asked = iter([{"type": "http.request", "body": raw, "more_body": False}])
+
+        async def receive():
+            return next(asked, {"type": "http.disconnect"})             # 请求体之后就是断开
+
+        async def send(_message):
+            pass
+
+        async def let_go():
+            await anyio.sleep(0.3)                                      # 工具已经在跑、那头已经断了, 再让它跑完
+            gone.set()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(let_go)
+            if channel == "rest":
+                await A.app(scope, receive, send)
+            else:                                                       # A.app 里那一个只能起一次, 这里另起一个一样的
+                mcp = A._register_mcp()
+                inner, token = mcp.streamable_http_app(), A._caller.set(Caller(ME))
+                try:
+                    async with mcp.session_manager.run():
+                        await inner(scope, receive, send)
+                finally:
+                    A._caller.reset(token)
+    anyio.run(run)
+    assert seen == [("list_projects", channel, None, None)]

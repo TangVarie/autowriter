@@ -314,7 +314,8 @@ def _log_tool_failure(name: str, kwargs: dict, exc: BaseException, elapsed_ms: i
                            channel, name, label, pid, uid, elapsed_ms)
             return
         if not isinstance(exc, Exception):
-            # 取消 / 进程退出: 多半是客户端断了或在重新部署, 工具线程可能还在跑。不是故障, 但要看得见调到了这里。
+            # 取消 / 进程退出: 比如进程被强行停下, 工具线程可能还在跑。不是故障, 但要看得见调到了这里。
+            # 客户端等不及先断开不走这里: 工具照样跑完、记 ok(tests/test_tool_call_log.py 钉着)。
             logger.warning("%s tool %s interrupted: %s (project=%s user=%s %dms)",
                            channel, name, label, pid, uid, elapsed_ms)
             return
