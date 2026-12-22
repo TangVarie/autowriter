@@ -6803,7 +6803,15 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
         plan_lines = [over if line == THREAD_NO_SLOT_PLAN else line for line in plan_lines]
     thread_fix = ([set_line] if set_line else []) + plan_lines
     ends = checks["ends"]
-    thread_hints = ([ends["thread_hint"]] if ends["thread_hint"] else []) + hints_extra + _thread_lines(res.get("hints"))
+    thread_hints = ([ends["thread_hint"]] if ends["thread_hint"] else []) + hints_extra
+    jev_hints = _thread_lines(res.get("hints"))
+    if res.get("thread_judged") is False:
+        # 整组那几道参考题这次一道没判成(2026-12-22 起 Jev 单条结果照回、这个字段是 false): 它的 hints 就是说这件事的那一句,
+        # 不占两条的名额 —— 被截掉的话, 写手看到的和「整组没问题」一个样。没有这个字段(老的 Jev)当判成了
+        thread_hints = thread_hints[:2] + jev_hints
+        calllog.note(thread_judged=False)
+    else:
+        thread_hints = (thread_hints + jev_hints)[:2]
     out = {**head, "check_scope": COMMENT_SCOPE_FULL, "remote_judged": True,
            "passed": bool(res.get("passed")) and not any(style) and not set_fail,
            "needs_review": bool(res.get("needs_review")),
@@ -6816,7 +6824,7 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
     if thread_fix:
         out["thread_fix"] = thread_fix[:SCORE_MAX_FIXES]
     if thread_hints:
-        out["thread_hints"] = thread_hints[:2]
+        out["thread_hints"] = thread_hints
     if any(style):
         out["style_next_step"] = COMMENT_STYLE_NEXT_STEP
     step = _set_next_step(checks)

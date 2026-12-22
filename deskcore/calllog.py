@@ -316,6 +316,75 @@ def _clean(value, depth: int = 0):
 
 _COVER_KEYS = ("lessons_cover_note", "cover_note")     # 同 covernote.KEYS(open_project / borrow_lessons 各自的键)
 
+
+# ── 没做成的不混在 ok 里(2026-12-22) ──────────────────────────────────────────────────────────────────
+# outcome = ok 只说「没抛、回包不是出错的形状」。有几个工具没做成也这样正常回: 一篇都没存进去、判定服务没判成、资料没存上。
+# 光看 outcome 分不出来, 就再记两个词: not_done 是要做的那件事一点没做成, part_done 是做成了一部分; 值是差在哪。
+# outcome 一个字不改 —— 周报、TV 的使用率都按它数。都做成了的那一行没有这两个键。
+_JUDGE_ONLY_TOOLS = frozenset({"judge_draft", "repair_plan_for", "list_banks", "score_comments"})
+_STATUS_NOT_DONE = {"project_context": ("not_stored", "unavailable"), "domain_knowledge": ("unavailable",)}
+_COMMIT_LOOSE_ENDS = (("identity_warning", "no_identity"), ("replace_warning", "not_replaced"), ("rpc_warning", "bad_receipt"))
+_EXPORT_LOOSE_ENDS = (("missing_version_ids", "missing_versions"), ("cover_not_written", "no_cover"),
+                      ("writer_not_written", "no_writer"), ("ledger_warning", "no_ledger"))
+
+
+def _first_present(res: dict, pairs) -> str | None:
+    return next((word for key, word in pairs if res.get(key)), None)
+
+
+def _ingest_gap(res: dict) -> tuple[str | None, str | None]:
+    """补录: 身份、指纹两步里有没有没写成的。一条指纹都没写上算没做成。"""
+    minted, written = _int(res.get("minted")) or 0, _int(res.get("fingerprinted")) or 0
+    word = ("no_fingerprint" if res.get("fingerprint_error") or written < minted else
+            "no_identity" if res.get("identity_error") else None)
+    return (None, word) if written else (word, None)
+
+
+def _commit_gap(res: dict) -> tuple[str | None, str | None]:
+    """存档: 一篇都没存进去是没做成; 有几篇被拒、底稿没建全、参考分一篇都没判回来是做成了一部分。"""
+    if _int(res.get("written")) == 0:
+        return "nothing_written", None
+    judge = res.get("judge") if isinstance(res.get("judge"), dict) else {}
+    judged = judge.get("summary") if isinstance(judge.get("summary"), dict) else {}
+    unjudged = f"judge_{max(judged, key=judged.get)}" if judged and not judged.get("ok") else None   # judge_timeout 这样, 最多的那种
+    return None, "some_rejected" if res.get("rejected") else _first_present(res, _COMMIT_LOOSE_ENDS) or unjudged
+
+
+def _shortfall(tool: str, args: dict, res: dict, notes: dict) -> tuple[str | None, str | None]:
+    """这一次没做成 / 只做成一部分的话差在哪: ``(not_done, part_done)``, 都是固定的 ASCII 词, 没有就是 None。
+    check_rules 不在这里: 查没查、查了几版、几版判回来了, ``rules`` 那一块本来就有。"""
+    if res.get("error"):                                # 出错的形状(outcome 已经是 error_result): error 是个固定的词就记下是哪一种
+        return _valid_word_status(res["error"]) or None, None
+    if tool in COMMENT_TOOLS and res.get("resolved") is False:
+        return COMMENT_UNRESOLVED_STATUS, None
+    if tool in _JUDGE_ONLY_TOOLS and res:
+        status = _valid_word_status(res.get("judge_status")) or COMMENT_STATUS_FALLBACK
+        if status != "ok":
+            return status, None
+        return None, "thread_not_judged" if notes.get("thread_judged") is False else None
+    if tool in ("score_drafts", "commit_drafts"):
+        return _commit_gap(res)
+    if tool == "ingest_published":
+        return _ingest_gap(res)
+    if tool == "export_to_feishu":
+        return None, _first_present(res, _EXPORT_LOOSE_ENDS)
+    if res.get("status") in _STATUS_NOT_DONE.get(tool, ()):
+        return res["status"], None
+    if tool == "record_edit":
+        return ("not_stored" if res.get("stored") is False else None,
+                "not_distilled" if res.get("distillation_status") == "pending" else None)
+    if tool == "create_project" and res.get("created") is False:
+        return "already_exists", None
+    if tool == "draw_angles":
+        want, got = _int(res.get("requested")) or 0, _int(res.get("delivered")) or 0
+        return ("none_delivered", None) if want and not got else (None, "fewer_delivered" if got < want else None)
+    if tool == "reembed_my_rules" and res.get("warning"):
+        return "none_updated", None
+    if tool == "save_my_style" and (_int(res.get("edits_absorbed")) or 0) < _count(args.get("edit_ids")):
+        return None, "some_not_absorbed"
+    return None, None
+
+
 def build(job: dict) -> dict:
     """一次调用 → 要写进 ``batch_metrics`` 的那一行(``project_id / user_id / phase_ms / counters / meta``)。
 
@@ -356,6 +425,7 @@ def build(job: dict) -> dict:
     if project_id and column is None:
         meta["project8"] = project_id[:8]
     if result is not None:
+        meta["not_done"], meta["part_done"] = _shortfall(tool, args, res, notes)     # 都做成了是 None, _clean 会拿掉
         if tool == "check_drafts":
             meta["check"] = _check_block(res)
             if isinstance(notes.get("early"), dict):
@@ -367,6 +437,8 @@ def build(job: dict) -> dict:
             meta["comments"] = _comment_block(tool, res, notes)
     elif tool == "score_comments":
         meta["judge_status"] = outcome
+    if isinstance(notes.get("bad_args"), dict):
+        meta["bad_args"] = notes["bad_args"]            # 参数写错、没调到工具就被挡下的(2026-12-22): {参数名: 错在哪}, 不带内容
     if notes.get("skill") is not None:
         meta["skill"] = notes["skill"]                  # 入口工具这次报上来的 skill 版本: up_to_date / outdated / unknown
     if isinstance(notes.get("view"), bool):

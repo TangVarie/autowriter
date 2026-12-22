@@ -21,10 +21,45 @@ from collections import OrderedDict
 from typing import Any, Optional
 from datetime import datetime, timezone, timedelta
 
+import httpx
 from supabase import create_client, Client
 from supabase.client import ClientOptions
 import config
 import telemetry
+
+
+# ── 查库用的连接(2026-12-22) ──────────────────────────────────────────────
+# supabase-py 自己建的连接开着 HTTP/2: 一个 client 的请求全挤在一条连接上, 请求头的压缩表也只有一份, 而 httpcore 往里写
+# 请求头那一步没有锁。打开项目时四路线程一起查, 撞上了就报「deque mutated during iteration」, 或者发出去的头解不开、网关
+# 把整条连接断掉, 几路查询一起失败(12-17、12-21 各一次)。所以我们自己给它一个只走 HTTP/1.1 的连接池: 每个正在进行的
+# 请求各占一条连接, 池子自己有锁, 几个线程可以一起用。tests/test_db_client_thread_safety.py 守着。
+_SERVICE_TIMEOUT = 120.0                     # 秒; 同 postgrest-py 的默认值
+_service_http: Optional[httpx.Client] = None
+_SERVICE_HTTP_LOCK = threading.Lock()
+
+
+def _http_pool(timeout: float) -> httpx.Client:
+    """只走 HTTP/1.1 的连接池(不传 ``http2=True`` 就是)。不限条数: 正在用的条数由写作台自己的线程数管着。"""
+    return httpx.Client(timeout=timeout, follow_redirects=True,
+                        limits=httpx.Limits(max_connections=None, max_keepalive_connections=20))
+
+
+def _shared_service_http() -> httpx.Client:
+    """整个进程共用的那一个池子: client 每次调用都新建, 连接不跟着新建, 也不留一地没关的。"""
+    global _service_http
+    with _SERVICE_HTTP_LOCK:
+        if _service_http is None:
+            _service_http = _http_pool(_SERVICE_TIMEOUT)
+        return _service_http
+
+
+def make_client(key: str, timeout: float) -> Client:
+    """带网络层超时、连接池自己一份的 client(/health 探测和页面用; 调用方留成单例)。"""
+    client = create_client(
+        config.SUPABASE_URL, key,
+        options=ClientOptions(schema="autowriter", postgrest_client_timeout=timeout, httpx_client=_http_pool(timeout)))
+    client.postgrest.timeout = timeout       # 自己给了连接池, supabase-py 就不把超时传下去了; .schema() 另开的那条要按它走
+    return client
 
 
 def get_service_client() -> Client:
@@ -35,7 +70,7 @@ def get_service_client() -> Client:
     config.py）; 未配时抛错而不是静默退化, 避免拿 anon key 走 RLS 读不到数据还
     查不出原因。
 
-    每次调用都新建一个, 由调用方自己持有一份。
+    每次调用都新建一个, 由调用方自己持有一份; 底下的连接是进程里共用的(见上), 所以不要去关它。
     """
     key = getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "")
     if not key:
@@ -45,7 +80,7 @@ def get_service_client() -> Client:
         )
     return create_client(
         config.SUPABASE_URL, key,
-        options=ClientOptions(schema="autowriter"),
+        options=ClientOptions(schema="autowriter", httpx_client=_shared_service_http()),
     )
 
 

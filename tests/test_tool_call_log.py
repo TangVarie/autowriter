@@ -553,3 +553,138 @@ def test_the_lessons_block_keeps_only_ints_and_ascii_words():
     plain = calllog.build({"tool": "open_project", "channel": "rest", "user_id": None, "args": {}, "sink": {},
                            "elapsed_ms": 9, "result": {}, "outcome": "ok"})
     assert "lessons" not in plain["meta"] and plain["meta"]["v"] == calllog.VERSION == 1
+
+
+# ── 7. 没做成的不混在 ok 里(2026-12-22): not_done / part_done ─────────────────────────────────────
+
+def _gap(row) -> tuple:
+    return row["meta"]["outcome"], row["meta"].get("not_done"), row["meta"].get("part_done")
+
+
+def test_a_save_that_stored_nothing_can_be_told_from_one_that_did(log, monkeypatch):
+    """真的存三次: 存进去了、一批里有一篇被拒、整批都被拒。三次回的都是 200、outcome 都是 ok。"""
+    c = _drafts_client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
+    for drafts in ([DRAFTS[2]], DRAFTS[:2], [DRAFTS[0]]):
+        assert _rest().post("/tool/score_drafts", headers=H, json={"project_id": PID, "drafts": drafts}).status_code == 200
+    first, some, none = _rows(c)
+    assert _gap(first) == ("ok", None, "judge_not_configured"), "存了, 参考分一篇都没判回来(测试里没接判定服务)"
+    assert _gap(some) == ("ok", None, "some_rejected")
+    assert _gap(none) == ("ok", "nothing_written", None)
+    for row in (first, some, none):
+        _no_text(row, REQ_MARK)
+
+
+def test_other_tools_that_reply_normally_without_doing_it(log, monkeypatch):
+    """都是真的工具: 判定服务没接、手改稿和原稿一样没入库、项目重名没新建。"""
+    c = _drafts_client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    monkeypatch.delenv("JUDGE_API_URL", raising=False)
+    same = {"ai_title": "一样", "ai_body": BODY_A, "my_title": "一样", "my_body": BODY_A}
+    for tool, args in (("judge_draft", {"project_id": PID, "title": "标题", "body": BODY_A}),
+                       ("record_edit", {"project_id": PID, **same}),
+                       ("create_project", {"name": "测试项目", "brand": "测试品"})):
+        r = _rest().post(f"/tool/{tool}", headers=H, json=args)
+        assert r.status_code == 200, (tool, r.text)
+    assert [(r["meta"]["tool"], *_gap(r)) for r in _rows(c)] == [
+        ("judge_draft", "ok", "not_configured", None), ("record_edit", "ok", "not_stored", None),
+        ("create_project", "ok", "already_exists", None)]
+
+
+def test_a_comment_set_whose_thread_part_was_not_judged_says_so(log, monkeypatch, wired):
+    """单条都判回来了、整组那几道参考题没判成(thread_judged = false): 判稿状态还是 ok, 记一句只做成一部分。"""
+    _calls, reply = wired
+    c = _comment_client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    for thread in ({"thread_judged": False, "hints": [{"slot": None, "why": f"{REPLY_MARK}这次没判成"}]}, {"thread_judged": True}):
+        reply["fn"] = _judge([_view("提问") for _ in PLAIN[:2]], **thread)
+        r = _rest().post("/tool/score_comments", headers=H, json={"link": LINK, "comments": [{"text": t} for t in PLAIN[:2]]})
+        assert r.status_code == 200
+    unjudged, judged = _rows(c)
+    assert _gap(unjudged) == ("ok", None, "thread_not_judged") and _gap(judged) == ("ok", None, None)
+    assert unjudged["meta"]["comments"]["judge_status"] == "ok"
+    _no_text(unjudged, REPLY_MARK)
+
+
+@pytest.mark.parametrize("tool, args, res, sink, want", [
+    ("score_drafts", {}, {"written": 2, "rejected": [], "judge": {"summary": {"ok": 1, "timeout": 1}}}, {}, ("ok", None, None)),
+    ("score_drafts", {}, {"written": 2, "rejected": [], "judge": {"summary": {"timeout": 2, "error": 1}}}, {}, ("ok", None, "judge_timeout")),
+    ("commit_drafts", {}, {"written": 2, "rejected": [], "identity_warning": "字"}, {}, ("ok", None, "no_identity")),
+    ("score_drafts", {}, {"written": 2, "replace_warning": "字"}, {}, ("ok", None, "not_replaced")),
+    ("score_drafts", {}, {"written": 2, "rpc_warning": "字"}, {}, ("ok", None, "bad_receipt")),
+    ("score_comments", {}, {"judge_status": "timeout"}, {}, ("ok", "timeout", None)),
+    ("score_comments", {}, {"judge_status": "ok"}, {}, ("ok", None, None)),
+    ("score_comments", {}, {"judge_status": "ok"}, {"thread_judged": False}, ("ok", None, "thread_not_judged")),
+    ("score_comments", {}, {"judge_status": "error", "resolved": False}, {}, ("ok", "unresolved_post", None)),
+    ("comments_for", {}, {"resolved": False, "need": ["帖子正文"]}, {}, ("ok", "unresolved_post", None)),
+    ("comments_for", {}, {"resolved": True, "project_id": PID}, {}, ("ok", None, None)),
+    ("list_banks", {}, {"judge_status": "unavailable"}, {}, ("ok", "unavailable", None)),
+    ("repair_plan_for", {}, {"judge_status": "ok"}, {}, ("ok", None, None)),
+    ("project_context", {}, {"status": "not_stored"}, {}, ("ok", "not_stored", None)),
+    ("project_context", {}, {"status": "failed"}, {}, ("ok", None, None)),       # 读到了: 那张卡以前没整理成, 不是这次没做成
+    ("domain_knowledge", {}, {"status": "unavailable"}, {}, ("ok", "unavailable", None)),
+    ("ingest_published", {}, {"minted": 3, "fingerprinted": 3}, {}, ("ok", None, None)),
+    ("ingest_published", {}, {"minted": 3, "fingerprinted": 1, "fingerprint_error": "字"}, {}, ("ok", None, "no_fingerprint")),
+    ("ingest_published", {}, {"minted": 3, "fingerprinted": 0, "fingerprint_error": "字"}, {}, ("ok", "no_fingerprint", None)),
+    ("ingest_published", {}, {"minted": 2, "fingerprinted": 2, "identity_error": "字"}, {}, ("ok", None, "no_identity")),
+    ("ingest_published", {}, {"minted": 0, "fingerprinted": 0}, {}, ("ok", None, None)),     # 都补过了, 没有要补的
+    ("record_edit", {}, {"stored": True, "distillation_status": "pending"}, {}, ("ok", None, "not_distilled")),
+    ("draw_angles", {"n": 5}, {"requested": 5, "delivered": 0}, {}, ("ok", "none_delivered", None)),
+    ("draw_angles", {"n": 5}, {"requested": 5, "delivered": 3}, {}, ("ok", None, "fewer_delivered")),
+    ("draw_angles", {"n": 5}, {"error": "layer_invalid", "requested": 5, "delivered": 0}, {}, ("error_result", "layer_invalid", None)),
+    ("reembed_my_rules", {}, {"updated": 0, "remaining": 4, "warning": "字"}, {}, ("ok", "none_updated", None)),
+    ("save_my_style", {"edit_ids": ["a", "b"]}, {"saved": True, "edits_absorbed": 1}, {}, ("ok", None, "some_not_absorbed")),
+    ("save_my_style", {}, {"saved": True, "edits_absorbed": 0}, {}, ("ok", None, None)),
+    ("export_to_feishu", {}, {"ok": False, "status": "not_open", "error": "not_open"}, {}, ("error_result", "not_open", None)),
+    ("export_to_feishu", {}, {"ok": True, "status": "exported", "cover_not_written": 2}, {}, ("ok", None, "no_cover")),
+    ("export_to_feishu", {}, {"ok": True, "status": "exported"}, {}, ("ok", None, None)),
+    ("my_rules", {}, {"error": "RuntimeError (ref 0a1b2c3d)"}, {}, ("error_result", None, None)),
+])
+def test_what_was_not_done_is_one_fixed_word_and_the_outcome_stays_as_it_was(tool, args, res, sink, want):
+    row = calllog.build({"tool": tool, "channel": "mcp", "user_id": ME, "elapsed_ms": 1, "args": args, "sink": sink,
+                         "result": res})
+    assert _gap(row) == want
+    assert row["meta"]["v"] == 1 and not CJK.search(json.dumps(row, ensure_ascii=False))
+
+
+# ── 8. 参数写错、没调到工具就被挡下的也留一行(2026-12-22): 只有参数名和错在哪 ────────────────────
+
+@pytest.mark.parametrize("args, want", [
+    ({"project_id": PID}, {"drafts": "missing"}),
+    ({"project_id": PID, "drafts": [f"{REQ_MARK} 一整篇正文直接当字符串传", ASCII_MARK]}, {"drafts": "dict_type"}),
+    ({"project_id": 7, "drafts": DRAFTS, "reference_text": [{REQ_MARK: ASCII_MARK}]},
+     {"project_id": "string_type", "reference_text": "string_type"}),
+])
+def test_an_mcp_call_stopped_by_argument_checks_leaves_one_row(log, monkeypatch, args, want):
+    c = _drafts_client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    monkeypatch.setattr(core, "check_drafts", lambda *a, **k: pytest.fail("参数没过, 不该调到工具"))
+    assert _mcp_call("check_drafts", args).isError is True
+    (row,) = _rows(c)
+    meta = row["meta"]
+    assert meta["bad_args"] == want
+    assert (meta["tool"], meta["channel"], meta["outcome"], meta["error_class"]) == (
+        "check_drafts", "mcp", "refused", "deskcore.tools.InvalidInput")
+    assert row["project_id"] is None and row["user_id"] == ME
+    _no_text(row, REQ_MARK, ASCII_MARK, "MARKER")
+
+
+def test_a_rest_call_with_wrong_argument_names_says_which(log, monkeypatch):
+    c = _drafts_client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    r = _rest().post("/tool/check_drafts", headers=H, json={"project_id": PID, "MARKER": "x"})
+    assert r.status_code == 400
+    (row,) = _rows(c)
+    assert row["meta"]["outcome"] == "refused"
+    assert row["meta"]["bad_args"] == {"drafts": "missing", "other": "unexpected"}, "不认识的参数名是调用方给的, 不记"
+    _no_text(row, "MARKER")
+
+
+def test_a_good_call_has_no_bad_args(log, monkeypatch):
+    c = _drafts_client()
+    monkeypatch.setattr(core, "sb", lambda: c)
+    monkeypatch.setattr(core.dedup, "embeddings_available", lambda: False)
+    assert _mcp_call("check_drafts", {"project_id": PID, "drafts": DRAFTS}).isError is False
+    (row,) = _rows(c)
+    assert "bad_args" not in row["meta"] and _gap(row) == ("ok", None, None)

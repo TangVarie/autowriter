@@ -553,7 +553,54 @@ def _exc_label(exc: BaseException) -> str:
     return label
 
 
-def _tv_sync(core, sb, args) -> int:
+# 每晚那一趟跑没跑、成没成, 记一行 batch_metrics(2026-12-22)。原来只有 cron 的日志、Railway 只留 7 天, 哪晚没跑、哪个项目
+# 炸了, 过一周就查不到。不加表: meta.mode 分得开, batch_id / project_id 空着, 读这张表的地方本来就都按 mode 或 batch_id 筛。
+# 开跑先记 running, 跑完改成结局 —— 中途被杀的那晚留着 running, 一行都没有就是没跑。只记 --all 的真同步(cron 那一条;
+# 人手动跑同一条命令也记, railway = false)。记不上只打一行, 不影响同步。查法见 docs/deskcore-runbook.md §1.5。
+NIGHTLY_MODE = "tv_sync_run"
+# user_id 那一列非空、没有外键; 这一趟不是哪个写手跑的, 用全零的 uuid 占位
+NIGHTLY_USER = "00000000-0000-0000-0000-000000000000"
+
+
+def _tv_sync_logged(core, sb, args) -> int:
+    """``_tv_sync`` 外面包一层留痕。结局: ok(退出码 0)/ partial(有项目炸了、或有一步没做成)/ failed(一个项目都没对成, 或没跑完就抛了)。"""
+    if not args.all or args.tv_project or args.dry_run or getattr(args, "rescore_misses", False):
+        return _tv_sync(core, sb, args)
+    import os
+    import time
+    from . import store as S
+    t0 = time.monotonic()
+    meta = {"v": 1, "mode": NIGHTLY_MODE, "status": "running", "write_tv": bool(args.write_tv),
+            "railway": bool(os.environ.get("RAILWAY_SERVICE_ID"))}
+    row_id = None
+
+    def save() -> None:
+        nonlocal row_id
+        try:
+            if row_id is None:                          # 开跑那一下没记上的, 收尾时补一行
+                row_id = S.insert_commit_metrics(sb, project_id=None, user_id=NIGHTLY_USER, phase_ms={}, counters={},
+                                                 meta=dict(meta))
+            else:
+                S.update_commit_metrics_meta(sb, row_id, dict(meta))
+        except Exception as exc:                        # noqa: BLE001 — 留痕写不进去不是同步的事
+            print(f"\n⚠️ 这一晚的结局没记进库: {_exc_label(exc)}")
+
+    save()
+    try:
+        rc = _tv_sync(core, sb, args, meta)
+        synced = meta.get("projects", 0) - len(meta.get("crashed") or {})
+        meta["status"] = "ok" if not rc else "partial" if synced else "failed"
+        return rc
+    except BaseException as exc:
+        meta.update(status="failed", error=_exc_label(exc))
+        raise
+    finally:
+        meta["elapsed_s"] = int(time.monotonic() - t0)
+        save()
+
+
+def _tv_sync(core, sb, args, record: dict | None = None) -> int:
+    """``record``: 这一趟的留痕(``_tv_sync_logged``), 往里填同步了几个 TV 项目、哪几个炸了或没全成。"""
     from . import store as S
     if not args.tv_project and not args.all:
         print("要 --tv-project <id> 或 --all")
@@ -565,9 +612,13 @@ def _tv_sync(core, sb, args) -> int:
         return 1
     if getattr(args, "rescore_misses", False):
         return _tv_rescore_misses(core, sb, args, targets)
-    rc = 0
     repoint = _tv_repoint_mode(args)
+    crashed: dict[str, str] = {}                        # {TV 项目: 异常类型}
+    rcs: dict[str, int] = {}                            # {TV 项目: 退出码}
+    if record is not None:
+        record.update(projects=len(targets), crashed=crashed, warned=[])
     for tv in targets:
+        rc = 0
         try:
             out = core.tv_sync(sb, tv, dry_run=args.dry_run, write_tv=args.write_tv,
                                since=args.since, rematch=args.rematch, gate_all=getattr(args, "gate_all", False),
@@ -577,7 +628,7 @@ def _tv_sync(core, sb, args) -> int:
             # 每天只跑一次的 cron, 一个项目的错不该让其它项目当天一行对照都没有
             # (TV 2026-10-08 审计 A-02)。记下来、退出码非零, 继续下一个。
             print(f"\n{tv}: ❌ tv-sync 失败: {_exc_label(exc)}")
-            rc = 1
+            crashed[tv], rcs[tv] = _exc_label(exc), 1
             continue
         head = "[dry-run] " if args.dry_run else ""
         print(f"\n{head}{tv}: {out['note']}")
@@ -706,6 +757,10 @@ def _tv_sync(core, sb, args) -> int:
             print(f"  ? 分不出 {smp['note_id']} 「{smp['title']}」: "
                   + "; ".join(f"{c['version_id'][:8]}({c['score']}, {c['lag_days']}d)"
                               for c in smp["candidates"]))
+        rcs[tv] = rc
+    if record is not None:
+        record["warned"] = [tv for tv, bad in rcs.items() if bad and tv not in crashed]
+    rc = max(rcs.values())
     if args.all and not args.dry_run:
         # W-38: 查重底稿留够天数就删(存的是稿子全文)。一晚一次, 不按 TV 项目
         try:
@@ -2011,7 +2066,7 @@ def _dispatch(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.cmd == "tv-map":
         return _tv_map(core, sb, args)
     if args.cmd == "tv-sync":
-        return _tv_sync(core, sb, args)
+        return _tv_sync_logged(core, sb, args)
     if args.cmd == "tv-resolve":
         return _tv_resolve(core, sb, args)
     if args.cmd == "delivery-format":
