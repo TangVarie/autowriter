@@ -2794,10 +2794,12 @@ def _check_flow_signals(baseline: Path) -> int:
     if got != {"recent_ok": False, "bad_streak": 4, "none_streak": 2}:
         fail(f"5 天前借到、之后没再借到的, 借卡那段不对: {got}")
 
-    # 每晚对稿: 线上那趟还在跑(没有结束时刻); 之后有人手动补跑成了, 就算补上; 一行都没有是 null
+    # 每晚对稿: 线上那趟还在跑(没有结束时刻); 之后有人手动补跑成了, 就算补上; 一行都没有是 null。
+    # 补跑那一行的时刻是 now()、又写着跑了 10 分钟(开跑没记上、收尾才补的就是这样): 结束时刻不许落到将来
     run = "INSERT INTO autowriter.batch_metrics (user_id, meta, created_at) VALUES (gen_random_uuid(), '{\"mode\": \"tv_sync_run\", %s}', now()); "
     for before, want in ((run % '"railway": true, "status": "running"', {"at": "h:0", "state": "running", "ended_at": None}),
-                         (run % '"railway": false, "write_tv": true, "status": "ok", "elapsed_s": 30', {"at": "h:0", "state": "ok", "ended_at": "h:0"}),
+                         (run % '"railway": true, "status": "failed"', {"at": "h:0", "state": "failed", "ended_at": None}),       # 没写跑了多久: 不许编一个
+                         (run % '"railway": false, "write_tv": true, "status": "ok", "elapsed_s": 600', {"at": "h:0", "state": "ok", "ended_at": "h:0"}),
                          ("DELETE FROM autowriter.batch_metrics; ", None)):
         for line in _flow_diff(want, _flow_call(db, "desk", before)["links"]["nightly_run"], now, "desk.links.nightly_run"):
             fail(line)

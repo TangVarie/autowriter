@@ -222,9 +222,12 @@ BEGIN
                'unlinked_36h', (SELECT count(*) FROM nn, u WHERE nn.mk IS NULL AND nn.i < u.t - interval '36 hours'),
                'new_14d', (SELECT count(*) FROM nn WHERE nn.mk <> 'ingested'),
                'matched_14d', (SELECT count(*) FROM nn WHERE nn.mk NOT IN ('unmatched', 'ingested')),
-               -- 线上那条定时跑的才算数; 人在自己电脑上补跑, 跑成了算补上, 没跑成不算线上坏。结束时刻是开跑加耗时, 半路被杀的没有
+               -- 线上那条定时跑的才算数; 人在自己电脑上补跑, 跑成了算补上, 没跑成不算线上坏。结束时刻是开跑加耗时, 半路被杀的没有;
+               -- 开跑那一下没记上的, 收尾才补一行, 那一行的时刻已经是跑完了, 再加一遍耗时就落到将来, 所以不许晚过现在。没写耗时的也没有:
+               -- least 不管空的那个, 会把「现在」当成结束时刻
                'nightly_run', (SELECT jsonb_build_object('at', b.created_at, 'state', b.meta->>'status', 'ended_at',
-                                        CASE WHEN b.meta->>'status' <> 'running' THEN b.created_at + make_interval(secs => (b.meta->>'elapsed_s')::int) END)
+                                        CASE WHEN b.meta->>'status' <> 'running' AND b.meta->>'elapsed_s' IS NOT NULL
+                                             THEN least(b.created_at + make_interval(secs => (b.meta->>'elapsed_s')::int), now()) END)
                                  FROM autowriter.batch_metrics b
                                 WHERE b.meta->>'mode' = 'tv_sync_run' AND b.created_at > now() - interval '30 days'
                                   AND (b.meta->>'railway' = 'true' OR (b.meta->>'status' = 'ok' AND b.meta->>'write_tv' = 'true'))
