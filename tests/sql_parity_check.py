@@ -2507,9 +2507,10 @@ SELECT pg_temp.call(t, m, 'ok', 5, jsonb_build_object('lessons', jsonb_build_obj
     ('open_project', 35, 'withheld', 'a'), ('open_project', 34, 'withheld', 'b'), ('borrow_lessons', 33, 'withheld', 'b'),
     ('score_drafts', 20, 'timeout', 'a'), ('open_project', 5, 'timeout', 'b')) v(t, m, st, c);   -- 最后这次还没满 10 分钟, 先不判
 SELECT pg_temp.call('open_project', 3, 'ok', 7);                                    -- 没有借卡结局的不算
--- 查违规: 0 条(后来好了, 翻篇) / 判全了 / 判了一部分 / 两次 0 条 / 一版都没有 / 项目没接上 / 那时还没接上、后来接上了 / 这次调用本身没成
+-- 查违规: 0 条(后来好了, 翻篇) / 判全了 / 又 0 条(后来判出一部分, 也算好了) / 判了一部分 / 两次 0 条 / 一版都没有 / 项目没接上 / 那时还没接上、后来接上了 / 这次调用本身没成
 SELECT pg_temp.call('check_rules', m, 'ok', 5, jsonb_build_object('rules', r::jsonb), c) FROM (VALUES
-    (330, '{"versions": 1, "judged": 0}', 'a'), (300, '{"versions": 2, "judged": 4, "not_finished": 0}', 'a'), (240, '{"versions": 2, "judged": 1, "not_finished": 1}', 'a'),
+    (330, '{"versions": 1, "judged": 0}', 'a'), (300, '{"versions": 2, "judged": 4, "not_finished": 0}', 'a'),
+    (270, '{"versions": 1, "judged": 0}', 'a'), (240, '{"versions": 2, "judged": 1, "not_finished": 1}', 'a'),
     (180, '{"versions": 1, "judged": 0}', 'a'), (120, '{"versions": 1}', 'a'), (60, '{"versions": 0, "judged": 0}', 'a'),
     (30, '{"versions": 1, "judged": 0}', 'b'), (150, '{"versions": 1, "judged": 0}', 'd')) v(m, r, c);
 SELECT pg_temp.call('check_rules', 90, 'failed', 5);
@@ -2648,7 +2649,7 @@ _FLOW_DESK_WANT = {
         "comments_for": {"last_at": "h:0.3333", "last_ok": None, "last_bad": None, "bad_streak": 0, "cut_streak": 4, "cut_24h": 4, "ok_24h": 0, "p95_ms": 22000},
         "score_drafts": {"last_at": "h:0.3333", "last_ok": "h:0.3333", "last_bad": None, "bad_streak": 0, "cut_streak": 0, "cut_24h": 1, "ok_24h": 3, "p95_ms": 5,
                          "nothing_36h": 2},
-        "check_rules": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": "h:1.5", "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 8, "p95_ms": 5},
+        "check_rules": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": "h:1.5", "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 9, "p95_ms": 5},
         "score_comments": {"last_at": "h:0.5", "last_ok": "h:0.5", "last_bad": None, "bad_streak": 0, "cut_streak": 0, "cut_24h": 0, "ok_24h": 4, "p95_ms": 5}},
     "tools_other": {"bad_streak": 3},
     "borrow": {"recent_ok": True, "bad_streak": 2, "none_streak": 1},
