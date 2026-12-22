@@ -44,6 +44,7 @@ sys.path.insert(0, str(REPO))
 
 from deskcore import fingerprint as fp     # noqa: E402
 from deskcore import core                 # noqa: E402
+from deskcore import flowinfo             # noqa: E402
 import db as _awdb                        # noqa: E402
 
 PGHOST = sys.argv[1] if len(sys.argv) > 1 else "/tmp/awpg"
@@ -2699,7 +2700,8 @@ def _check_flow_signals(baseline: Path) -> int:
     """032: 首页工作流图要的数。在一个只跑过 000 的新库上再跑 032, 造几行假数据, 每一段的数逐个核。
 
       1. 库里没有 truth_vault / workbench: 照样建得起来, 只有用到它们的那几段回五位码;
-      2. 每一段的键和数都对(键多一个、少一个都红); 借卡那段恰好三个键, 写手工具那段没有借卡的工具;
+      2. 每一段的键和数都对(键多一个、少一个都红); 借卡那段恰好三个键, 写手工具那段没有借卡的工具; 写作台出门那道
+         白名单(flowinfo.SHAPE)原样放行, 一个都不误扣;
       3. 缺一张表、缺一列、少一条授权: 只有那一段坏, 回的是五位码, 没有原文;
       4. 按规定不给卡的那些次, 有多少、在哪天, 借卡那段的回包一个字节都不变;
       5. 只有 service_role 能调, 两个函数的 search_path 都是空的, 读 workbench 的那个是 SECURITY DEFINER;
@@ -2766,6 +2768,9 @@ def _check_flow_signals(baseline: Path) -> int:
 
     # 3. 缺表、缺列、少授权: 只坏那一段
     whole = {"desk": desk, "tv": _flow_call(db, "tv")}
+    for part, got in whole.items():                         # 出门那道白名单(flowinfo.SHAPE)一个键、一个数都不会误扣
+        for line in _flow_diff(got, flowinfo.clean(flowinfo.SHAPE[part], got), now, f"出门之后 {part}"):
+            fail(line)
     for part, before, want in (
             ("desk", "ALTER TABLE autowriter.knowledge_entries RENAME TO gone; ", {"knowledge": "42P01"}),
             ("desk", "ALTER TABLE autowriter.angle_ledger RENAME COLUMN dims TO gone; ", {"draw": "42703"}),

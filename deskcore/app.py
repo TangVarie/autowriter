@@ -38,8 +38,8 @@
              (GET /v/{令牌}, 见 viewpage.py): 都不配也能用 —— 签名的钥匙从 service_role 派生, 地址用
              Railway 给的公网域名; DESKCORE_VIEW_PAGE=0 整个关掉。
              DESKCORE_PLAIN_LAYOUT=0 不给没有交付模板的项目那句默认的排法(core.PLAIN_LAYOUT_NEXT_STEP, 默认给)。
-          DESKCORE_OPS_TOKEN        可选, 随机 ≥ 32 个字符: 运营面板(监控服务)服务对服务打 /ops/context 用的那一把
-             (docs/deskcore.md §3.55)。没设或太短 = 这两个路由 404, 和没有这个功能一样。
+          DESKCORE_OPS_TOKEN        可选, 随机 ≥ 32 个字符: 运营面板(监控服务)服务对服务打 /ops/… 那几个路由用的那一把
+             (docs/deskcore.md §3.55、§3.65)。没设或太短 = 这几个路由 404, 和没有这个功能一样。
           DESKCORE_ALLOWED_ORIGINS  可选, 逗号分隔的完整 origin; 不设 = 允许全部。
              放开是安全的: 身份靠显式传的 key, 从不靠 cookie, 浏览器不会自动
              附上 —— 没有 CSRF 面。见 CORS 那段。
@@ -75,7 +75,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from logger_utils import SecretMaskingFormatter
 
-from . import (calllog, clientmark, core, dshindex, feishuexport, identity, knowledge, knowledge_ops, opsdoc,
+from . import (calllog, clientmark, core, dshindex, feishuexport, flowinfo, identity, knowledge, knowledge_ops, opsdoc,
                skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
@@ -404,6 +404,8 @@ def _record_call(name: str, channel: str, args, t0: float, sink, *, result=None,
         calllog.submit(tool=name, channel=channel, user_id=_caller.get().user_id, args=args, sink=sink,
                        elapsed_ms=int((time.monotonic() - t0) * 1000), result=result, outcome=outcome, error_class=label,
                        client=clientmark.current().as_dict())
+        if exc is None:
+            flowinfo.note_call(name, clientmark.current())      # 写手插件来取协议的时刻(只记在内存里, 工作流图用)
     except Exception:  # noqa: BLE001
         pass
 
@@ -515,15 +517,18 @@ def _is_view_request(request: Request) -> bool:
 # 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放 _OPS_ROUTES 里写明的(动词, 路径),
 # 整个相等才算: ``GET`` / ``POST /ops/context``(交文件、看卡)、``GET /ops/codes``(写作台认得的代号, 面板给项目定「写作台
 # 代号」用)、``POST /ops/extract``(只抽字不存, 面板的 AI 读方向文件用)、``GET`` / ``POST /ops/knowledge``(面板上看、改
-# 行业知识库, 12-18, deskcore/knowledge_ops.py)。不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、
-# 这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
+# 行业知识库, 12-18, deskcore/knowledge_ops.py)、``GET /ops/flow``(首页工作流图要的个数和时刻, 12-22, deskcore/flowinfo.py)。
+# 不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个
+# scope["path"]。
 _OPS_PATH = "/ops/context"
 _OPS_CODES_PATH = "/ops/codes"
 _OPS_EXTRACT_PATH = "/ops/extract"
 _OPS_KNOWLEDGE_PATH = "/ops/knowledge"
+_OPS_FLOW_PATH = "/ops/flow"
 _OPS_ROUTES = frozenset({("GET", _OPS_PATH), ("POST", _OPS_PATH),
                          ("GET", _OPS_CODES_PATH), ("POST", _OPS_EXTRACT_PATH),
-                         ("GET", _OPS_KNOWLEDGE_PATH), ("POST", _OPS_KNOWLEDGE_PATH)})
+                         ("GET", _OPS_KNOWLEDGE_PATH), ("POST", _OPS_KNOWLEDGE_PATH),
+                         ("GET", _OPS_FLOW_PATH)})
 
 
 def _is_ops_request(request: Request) -> bool:
@@ -1630,6 +1635,27 @@ async def ops_knowledge_act(request: Request):
         logger.warning("ops knowledge: write failed (%s)", _exc_label(exc))
         return JSONResponse({"error": "unavailable", "message": knowledge_ops.UNAVAILABLE_MSG}, status_code=503)
     return JSONResponse(result)
+
+
+# 运营面板首页工作流图要的数  GET /ops/flow  (2026-12-22, TV D-274, deskcore/flowinfo.py, docs/deskcore.md §3.65)
+# 什么时候读库、哪些键能出门、读不到说哪个词, 都在 flowinfo 里。这里只有鉴权和「手上没有就等一会儿」: 等的线程用自己的额度
+# (_FLOW_LIMITER), 不和传文件、查代号抢 _OPS_LIMITER 那两个; 排队也算在 10 秒里。它不是写手工具, 不进调用留痕。
+_FLOW_LIMITER = anyio.CapacityLimiter(2)
+
+
+@app.get(_OPS_FLOW_PATH)
+async def ops_flow(request: Request):
+    """``{v, desk, tv, errors, proc}``, 只有个数和时刻。一部分读不到是 null + ``errors`` 里一个词, 照样 200; 两部分都读不到
+    503(``not_ready``: migrations/032 还没跑; ``unavailable``: 别的)。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    flowinfo.refresh(_view_client)
+    if flowinfo.waiting():
+        with anyio.move_on_after(flowinfo.FIRST_WAIT):
+            await anyio.to_thread.run_sync(flowinfo.wait, limiter=_FLOW_LIMITER, abandon_on_cancel=True)
+    status, body = flowinfo.reply(BUILD_COMMIT)
+    return JSONResponse(body, status_code=status)
 
 
 @app.get("/skill-versions")
