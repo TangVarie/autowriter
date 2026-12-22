@@ -109,11 +109,11 @@ def test_viewpage_renders_collapsible_governance_only_when_present():
     page = {"project": "示例项目", "rules": [], "comments": [], "baseline": {}, "tags": None,
             "use": {"cap": 12, "days": 30}, "governance": gov}
     html = viewpage.render_rules(page, nonce="n" * 16)
-    assert viewpage.GOV_TITLE in html and "<details class=\"gov\">" in html
+    assert "<details class=\"gov\"><summary>疑似冲突 1 处 · 重复 1 组 · 可归档 1 条</summary>" in html
     assert "aaaaaaaa" in html and "bbbbbbbb" in html
     assert "标题字数上限不一致" in html
     plain = viewpage.render_rules({**page, "governance": None}, nonce="n" * 16)
-    assert viewpage.GOV_TITLE not in plain
+    assert "class=\"gov\"" not in plain and viewpage.GOV_UNKNOWN not in plain
 
 
 # ── check_rules 三级降噪 / 跨篇聚簇(复用 test_check_rules 的假 Jev) ──────────────

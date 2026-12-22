@@ -666,10 +666,12 @@ def test_the_rules_page_lists_create_and_merge_as_chat_rows_without_an_undo_butt
     text = html.unescape(page)
     mid8 = c.rows["rule_edits"][1]["memory_id"][:8]
     head = CONTENT[:30]
-    assert f" · {NAME_B} · 对话 · 「{head}」(编号 {mid8}) · 合并</li>" in text
-    assert f" · {NAME_B} · 对话 · 「{head}」(编号 {mid8}) · 新记</li>" in text
+    rows = re.findall(r'<li title="([^"]*)"><time title="[^"]+">[^<]+</time><span class="who">([^<]*)</span>'
+                      r'<span class="what">([^<]*)</span><span class="of">([^<]*)</span>', text)
+    assert (f"在对话里改的 · 编号 {mid8}", NAME_B, "合并", head) in rows
+    assert (f"在对话里改的 · 编号 {mid8}", NAME_B, "新记", head) in rows
     assert _undo_ids(page) == ["1"], "只有那次档位改动有撤销按钮"
-    assert "时间不详" not in text and "改了</li>" not in text, "库里的时间默认值照出、不说「改了」"
+    assert "时间不详" not in text and ">改了</span>" not in text, "库里的时间默认值照出、不说「改了」"
 
 
 def test_the_recent_read_handles_a_null_before():

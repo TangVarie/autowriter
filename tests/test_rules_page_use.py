@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import html
 import re
 import threading
 import time
@@ -96,11 +97,30 @@ def words(db) -> str:
     return "\n".join(text for tag, text in _Doc(out).text if tag not in ("style", "script", "title"))
 
 
+def _row(db, content: str) -> str:
+    """那条规则那一行的 HTML。"""
+    out = viewpage.render_rules(page(db), "n0nce")
+    (got,) = [x for x in re.findall(r"<article class=\"rule.*?</article>", out, re.S)
+              if f"<span class=\"body\">{viewpage._e(content)}</span>" in x]
+    return got
+
+
 def use_line(db, content: str) -> str:
-    """那条规则下面「用没用上」那一行的字。"""
-    lines = words(db).split("\n")
-    at = lines.index(content)
-    return lines[lines.index("用没用上", at) + 1]
+    """那条规则点开之后「用没用上」那一整句。右边那一格的 title 是同一句里说查稿的那一截(12-22, TV D-277)。"""
+    row = _row(db, content)
+    line = html.unescape(re.search(r"<p class=\"use\">(.*?)</p>", row, re.S).group(1))
+    assert html.unescape(re.search(r"<p class=\"met[^>]*title=\"([^\"]*)\"", row).group(1)) in line
+    return line
+
+
+def cell(db, content: str) -> tuple[str, bool]:
+    """右边那一格看得见的字、是不是标黄(没读到)。"""
+    got = re.search(r"<p class=\"(met[^\"]*)\"[^>]*>(.*?)</p>", _row(db, content), re.S)
+    return re.sub(r"<[^>]+>", "", got.group(2)), " un" in got.group(1)
+
+
+def chips(db, content: str) -> list[str]:
+    return re.findall(r"<span class=\"chip[^>]*>([^<]*)</span>", _row(db, content).split("</summary>", 1)[0])
 
 
 # ── 1. 下一批会不会带上 ─────────────────────────────────────────────────────────────────────────────
@@ -170,9 +190,13 @@ def test_the_page_says_it_in_words_and_says_once_what_is_not_counted():
     assert use_line(db, other).startswith("只管另一种贴; "), "另一个方向的不算没用"
     assert use_line(db, other_out).startswith("只管另一种贴, 现在挤不进去; ")
     assert use_line(db, "停着的软规则").startswith("现在停着, 到期之前的批次不带; ")
+    # 不用点开就看得见的: 挤不进去的有小标签, 会带上的什么都不标, 只管另一种贴的写管哪种, 停着的写到哪天
+    assert chips(db, "规则甲：标题不超过 20 字") == [] and chips(db, squeezed) == ["挤不进下一批"]
+    assert chips(db, other) == ["只管流量向"] and chips(db, other_out) == ["只管流量向", "挤不进下一批"]
+    assert chips(db, "停着的软规则") == ["停到 1 月 5 日"] and chips(db, "试用档的软规则") == ["试用"]
     assert "这个项目不用" not in w, "方向不符的那句说明不再说成不用"
     # 「生效中」那句说明和「现在挤不进去」不打架; 方向不符的硬约束照守没标贴型的稿
-    assert "生效中: 每次" not in w and "排不进上限的那几条下一批不带" in w
+    assert "生效中: 每次" not in w and "多了排不进上限的那几条标着「挤不进下一批」" in w
     assert "是硬约束的, 卡上没写是哪种贴的稿也照守" in w
     assert use_line(db, "规则乙：只管流量贴的硬约束").startswith("下一批会带上; ")
 
@@ -943,66 +967,71 @@ def test_doubt5_a_broken_title_or_body_part_is_not_called_comments_only(monkeypa
 
 # ── 6. 先看到规则本身(2026-12-13, WD-3) ──────────────────────────────────────────────────────────────
 
-def _head_words(out: str) -> list[str]:
-    """页头(</header>)和第一块之间的字(「多久没更新」那一行另算, 不在里面)。"""
-    between = re.sub(r"<p class=\"fresh\">.*?</p>", "", out.split("</header>", 1)[1].split("<section", 1)[0], flags=re.S)
-    return [t for _tag, t in _Doc(between).text if t.strip()]
-
-
 def test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details():
-    """第一次用的写手打开页面先看到规则: 页头下面只有一句; 状态和「用没用上」的两段长说明一字不少, 都在两块规则后面一个
-    默认关着的「这些说法是什么意思」里; 硬约束 / 软规则的小字只留短的那半句。"""
+    """第一次用的写手打开页面先看到规则(12-13): 说明一句不少, 都在页尾一个默认关着的「口径和怎么改」里(12-22, TV D-277);
+    规则前面只有有事才出的那几样。"""
     db = client(_crowded())
     pg = page(db)
     out = viewpage.render_rules(pg, "n0nce")
-    # D-232 W2: >=30 条规则的项目顶部多一块折叠治理建议(只读); 其余版式/说明位置与 WD-3 一致, 摘掉它再核旧口径。
-    assert "governance" in pg and pg["governance"]["total"] >= 30
-    g0 = out.index("<details class=\"gov\">")
-    g1 = out.index("</details>", g0) + len("</details>")
-    gov = out[g0:g1]
-    assert viewpage.GOV_TITLE in gov and "规则池瘦身" in gov and "open" not in _Doc(gov).named("details")[0]
-    rest = out[:g0] + out[g1:]
-    assert _head_words(rest) == ["每条下面写着：下一批会不会带上、近 30 天查了几篇、守住几篇。"]
+    assert "governance" in pg and pg["governance"]["total"] >= 30 and not pg["governance"]["duplicate_clusters"]
+    assert "class=\"gov\"" not in out, "体检过、没有重复也没有冲突: 不占地方"
+    rest = out
+    between = rest.split("</header>", 1)[1].split("<section", 1)[0]
+    assert not between.strip(), "页头和第一块规则之间什么都没有"
     use_hint = viewpage._e(viewpage.USE_HINT.format(cap=pg["use"]["cap"], days=pg["use"]["days"]))
     state_hint = viewpage._e(viewpage._RULE_STATE_HINT)
     first_rule = rest.index("<article class=\"rule")
-    d0, d1 = rest.index("<details"), rest.index("</details>")
+    d0, d1 = rest.index("<details class=\"more\">"), rest.rindex("</details>")
     assert rest.count(use_hint) == 1 and rest.count(state_hint) == 1, "说明一字不少、只说一次"
-    assert first_rule < rest.index(use_hint), "第一条规则在 USE_HINT 全文前面"
-    assert first_rule < d0 < rest.index(state_hint) < d1 and d0 < rest.index(use_hint) < d1, "两段长说明都在 <details> 里"
-    assert rest.index("<h2>软规则") < d0, "放在两块规则后面"
+    assert first_rule < rest.index("<h2>软规则") < rest.index("<h2>项目总要求") < d0, "放在最后"
+    assert d0 < rest.index(state_hint) < rest.index(use_hint) < d1, "两段长说明都在 <details> 里"
     doc = _Doc(rest)
-    (details,) = doc.named("details")
-    assert "open" not in details, "默认关着"
-    assert [t for tag, t in doc.text if tag == "summary"] == [viewpage.MORE_SUMMARY] == ["这些说法是什么意思"]
-    hard_hint = re.search(r"<h2>硬约束\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", rest).group(1)
-    soft_hint = re.search(r"<h2>软规则\(\d+ 条\)</h2><p class=\"hint\">(.*?)</p>", rest).group(1)
-    assert hard_hint == viewpage.HARD_HINT == "不能违反的要求。"
-    assert soft_hint == viewpage.SOFT_HINT == ("调性和习惯上的偏好, 适用的时候用。"
-                                               "每条前面那几个词是什么意思, 点开所有规则下面的「这些说法是什么意思」。")
-    assert "每条前面那几个词的意思同上" not in out, "说明挪走了, 不留指向上面的那半句"
-    # 复审: 指向的说明挪到了规则后面, 软规则那半句改成指过去 —— 指的名字就是那个框的标题, 框在这句后面, 写手往下找得到
-    assert f"「{viewpage.MORE_SUMMARY}」" in viewpage.SOFT_HINT
-    assert out.index(viewpage._e(viewpage.SOFT_HINT)) < d0
-    assert viewpage.MORE_SUMMARY not in viewpage.HARD_HINT, "硬约束那句照条目只留短的"
+    assert not any("open" in a for a in doc.named("details")), "默认关着"
+    assert [t for tag, t in doc.text if tag == "summary"] == [viewpage.MORE_SUMMARY] == ["口径和怎么改"]
+    assert "硬约束是不能违反的要求" in state_hint and "软规则是调性和习惯上的偏好, 适用的时候用" in state_hint
+    # 标题那一行只有名字、条数和右边那一列的列名; 列名在一块里只写一次, 不是每条下面写一遍
+    heads = re.findall(r"<div class=\"hd\">(.*?)</div>", rest)[:2]
+    for name, head in zip(("硬约束", "软规则"), heads):
+        n = sum(1 for r in pg["rules"] if (r["severity"] == "hard") is (name == "硬约束"))
+        assert head == f"<h2>{name}<span class=\"n\">{n}</span></h2><span class=\"n\">近 30 天守住几篇</span>"
+    assert "\n用没用上\n" not in words(db).split("口径和怎么改", 1)[0]
     css = out.split("<style", 1)[1].split("</style>", 1)[0]
-    assert ".more summary{" in css and ".more summary:focus-visible{" in css
+    assert ".more summary{" in css and "\nsummary:focus-visible{" in css
 
 
 def test_with_no_hard_rule_the_first_soft_rule_still_comes_first():
     out = viewpage.render_rules(page(client([rule(1, "规则丁：只有软规则")])), "n0nce")
-    assert "硬约束(0 条)" in out
-    assert out.index("<article class=\"rule") < out.index("<details") < out.index(viewpage._e(viewpage._RULE_STATE_HINT))
+    assert "<h2>硬约束<span class=\"n\">—</span></h2>" in out
+    assert out.index("<article class=\"rule") < out.index("<details class=\"more\">") < out.index(viewpage._e(viewpage._RULE_STATE_HINT))
 
 
-def test_the_head_sentence_follows_the_days_and_only_shows_with_the_use_line():
+def test_the_column_name_follows_the_days_and_only_shows_with_the_use_cell():
     base = {"project": "示例项目丙", "rules": [{"content": "合成规则", "state": "生效中", "severity": "soft",
                                               "scope": "project", "use": {"next": "carried", "check": {"checked": 1, "held": 1}}}]}
     out = viewpage.render_rules(dict(base, use={"cap": 8, "days": 7}), "n")
-    assert _head_words(out) == ["每条下面写着：下一批会不会带上、近 7 天查了几篇、守住几篇。"]
-    assert "近 7 天(北京时间)查过的稿子" in out.split("<details", 1)[1]
-    # 没有「用没用上」那一行(12-09 之前的页面数据): 页头下面什么都不加, 「这些说法是什么意思」里只有状态那段
+    assert out.count("<span class=\"n\">近 7 天守住几篇</span>") == 1
+    assert "近 7 天(北京时间)查过的稿子" in out.split("<details class=\"more\">", 1)[1]
+    # 没有「用没用上」的(12-09 之前的页面数据): 列名、那一格、那一段说明都不出
     old = viewpage.render_rules({"project": "示例项目丙", "rules": [dict(base["rules"][0], use=None)]}, "n")
-    assert _head_words(old) == [] and "<p class=\"use\">" not in old and "每条下面写着" not in old
-    details = old.split("<details", 1)[1].split("</details>", 1)[0]
+    assert "天守住几篇" not in old and "<p class=\"use\">" not in old and "<p class=\"met" not in old
+    details = old.split("<details class=\"more\">", 1)[1].split("</details>", 1)[0]
     assert viewpage._e(viewpage._RULE_STATE_HINT) in details and viewpage.USE_HINT[:20] not in details
+
+
+def test_the_cell_draws_a_bar_a_dash_or_an_amber_dash_and_never_a_zero():
+    """右边那一格(12-22, TV D-277): 有数的画条、写「守住/查过」; 查不到、没查过的是「—」; 没读到的「—」标黄, 规则前面另有一句。"""
+    def one(**use):
+        r = {"content": "合成规则", "state": "生效中", "severity": "soft", "scope": "project", "use": dict({"next": "carried"}, **use)}
+        return viewpage.render_rules({"project": "示例项目丙", "use": {"cap": 8, "days": 30}, "rules": [r, dict(r, use={
+            "next": "carried", "check": {"checked": 2, "held": 2}})]}, "n")
+    got = one(check={"checked": 11, "held": 8})
+    assert ("<p class=\"met\" title=\"近 30 天查了 11 篇、守住 8 篇\"><meter min=\"0\" max=\"11\" value=\"8\" "
+            "aria-label=\"近 30 天查了 11 篇、守住 8 篇\"></meter><b>8/11</b></p>") in got and "class=\"note\"" not in got
+    assert "<span class=\"chip\">部分</span><meter" in one(check={"checked": 3, "held": 3, "partial": "code"})
+    for check in ({"checked": 0, "held": 0}, {"none": "code"}):
+        got = one(check=check)
+        assert "aria-label" in got and ">—</b>" in got and "met un" not in got and "0/0" not in got and "class=\"note\"" not in got
+    got = one(check=None)
+    assert "<p class=\"met un\"" in got and "<p class=\"note\">有 1 条规则近 30 天守住几篇, 这次没读到。刷新页面再看。</p>" in got
+    got = one(next=None, check={"checked": 2, "held": 1})
+    assert "<p class=\"note\">有 1 条规则下一批带不带, 这次没读到。刷新页面再看。</p>" in got and "met un" not in got

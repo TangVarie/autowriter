@@ -632,13 +632,13 @@ def test_chat_edits_do_not_use_up_the_pages_thirty_per_hour():
 
 def test_the_recent_hint_says_chat_edits_are_listed_too():
     assert viewpage.RECENT_HINT == ("这里列你在这一页看得到的规则最近 20 次改动(页面上点的和在对话里改的都在)。"
-                                    "每次改动只能撤销一次; 那次之后这条规则又改过的, 撤销不了, 直接在规则下面点停用或恢复。")
+                                    "每次改动只能撤销一次; 那次之后这条规则又改过的, 撤销不了, 直接点规则右边的开关。")
     assert "还不记在这里" not in viewpage.RECENT_HINT
 
 
 def test_a_read_only_page_is_still_byte_for_byte_the_same():
     from tests.test_rules_page_edit import _V3_PAGE, _V3_SHA256
-    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001")
+    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)
     assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256
 
 

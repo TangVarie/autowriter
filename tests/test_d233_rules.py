@@ -4,8 +4,9 @@
   1. 门槛照旧: 规则池 29 条不生成治理块, 30 条才生成(core.rules_page_data 的 30 条触发条件, 这一页一个字不去碰);
   2. 折叠摘要计全量: duplicate_clusters 的组数、retire_candidates 去重后的候选 ID 数、conflicts 的处数; 明细截断到 12 组 /
      12 处也不改总数; 只有聚类、没有候选时照报聚类;
-  3. 仅在成功核验且三项全零时写「生效 N 条 · 暂无明显重复或冲突」; 已达门槛但数据缺失 / 失败写「暂无法核验」, 缺的那几项
-     一律不当 0;
+  3. 12-22(TV D-277)起只在有事时出声: 折叠条上只写不是零的那几项; 成功核验且三项全零的不出那一条, 页尾说明里写「这次查了
+     N 条, 没有明显的重复和冲突」; 已达门槛但数据缺失 / 失败的在规则前面写「没核验成」, 缺的那几项一律不当 0 ——
+     没核验成和没毛病看着不一样;
   4. _gov_id 的脱敏(只留前 8 位)和 HTML 转义照旧, 特殊字符原样当字;
   5. 治理块是原生 <details class="gov">, 纯服务端渲染: 没有脚本、没有内联样式、没有归档入口、没有写操作、没有越权;
   6. 个人卡: details 下边线 var(--line), textarea 依次 var(--btn-line) / var(--btn) / var(--text), 旧裸色在目标选择器里为 0;
@@ -53,6 +54,13 @@ def _gov_html(page: dict) -> str:
     return out[start:out.index("</details>", start) + len("</details>")]
 
 
+def _no_gov(page: dict) -> str:
+    """整页的 HTML, 先看过里面没有那一条。"""
+    out = viewpage.render_rules(page, NONCE)
+    assert "class=\"gov\"" not in out, "不该有治理块"
+    return out
+
+
 def _summary(block: str) -> str:
     return re.search(r"<summary>(.*?)</summary>", block, flags=re.S).group(1)
 
@@ -67,16 +75,16 @@ def _page_with(gov) -> dict:
 def test_29_active_rules_make_no_governance_block_and_30_do():
     below = _team_page(client(_pool(29)))
     assert "governance" not in below, "低于门槛 core 不带这个键"
-    out = viewpage.render_rules(below, NONCE)
-    assert "<details class=\"gov\">" not in out and viewpage.GOV_TITLE not in out
-    assert "暂无法核验" not in out and "暂无明显重复或冲突" not in out
+    out = _no_gov(below)
+    assert viewpage.GOV_UNKNOWN not in out and viewpage.GOV_NOTE not in out
 
     at = _team_page(client(_pool(30)))
     assert at["governance"]["total"] == 30
-    block = _gov_html(at)
-    assert _summary(block).startswith(viewpage.GOV_TITLE + "（")
-    assert viewpage.GOV_LEAD.format(n=30) in block, "原来的那一句说明照旧"
-    assert "open" not in _Doc(block).named("details")[0], "默认关着"
+    out = _no_gov(at)
+    assert viewpage.GOV_NOTE + viewpage.GOV_CLEAN.format(n=30) in out.split("<details class=\"more\">", 1)[1], "查过了、没事: 页尾说一句"
+    # 再多一条一模一样的就出声
+    dup = _gov_html(_team_page(client(_pool(30) + [rule(1900, "合成团队规则第000条：写清使用场景0")])))
+    assert _summary(dup) == "重复 1 组 · 可归档 1 条" and "open" not in _Doc(dup).named("details")[0], "默认关着"
 
 
 def test_the_threshold_follows_what_the_viewer_sees():
@@ -106,43 +114,49 @@ def test_summary_counts_every_cluster_candidate_and_conflict_not_the_listed_rows
                   "detail": f"标题字数上限不一致({18 + i} vs {25 + i})"} for i in range(13)]
     block = _gov_html(_page_with({"total": 70, "duplicate_clusters": clusters, "retire_candidates": retire,
                                   "conflicts": conflicts}))
-    assert _summary(block) == "规则池治理建议（重复 15 组 · 可归档 15 条 · 疑似冲突 13 处）"
+    assert _summary(block) == "疑似冲突 13 处 · 重复 15 组 · 可归档 15 条"
     doc = _Doc(block)
-    assert len(doc.named("li")) == 12 + 12, "明细各只列前 12 条"
+    assert len(doc.named("li")) == 12 + 1 + 12 + 1, "明细各只列前 12 条, 各多一行说还有几条"
     assert viewpage.GOV_MORE_CLUSTERS.format(n=3) in block and viewpage.GOV_MORE_CONFLICTS.format(n=1) in block
-    assert viewpage.GOV_DUP.format(clusters=15, retire=15) in block
-    assert viewpage.GOV_CONFLICT.format(n=13) in block
 
 
 def test_a_cluster_without_candidates_is_still_reported():
     block = _gov_html(_page_with({"total": 44, "duplicate_clusters": [{"keep": "aaaaaaaa-1111", "retire": []}],
                                   "retire_candidates": [], "conflicts": []}))
-    assert _summary(block) == "规则池治理建议（重复 1 组 · 可归档 0 条 · 疑似冲突 0 处）"
-    assert "暂无明显重复或冲突" not in block
-    assert "<li>保留 <code>aaaaaaaa</code>，可归档 <code></code></li>" in block
+    assert _summary(block) == "重复 1 组", "是零的那两项不写"
+    assert "<li>保留 <code>aaaaaaaa</code></li>" in block
 
 
 def test_only_conflicts_says_so_and_lists_them():
     block = _gov_html(_page_with({"total": 31, "duplicate_clusters": [], "retire_candidates": [],
                                   "conflicts": [{"type": "required_vs_forbidden", "rule_ids": ["aaaaaaaa-1", "bbbbbbbb-2"],
                                                  "detail": "必含词与禁用词互相冲突"}]}))
-    assert _summary(block) == "规则池治理建议（重复 0 组 · 可归档 0 条 · 疑似冲突 1 处）"
-    assert viewpage.GOV_CONFLICT.format(n=1) in block and "必含词与禁用词互相冲突" in block
-    assert viewpage.GOV_DUP.format(clusters=0, retire=0) not in block
+    assert _summary(block) == "疑似冲突 1 处" and "必含词与禁用词互相冲突" in block and "重复" not in block
 
 
-def test_all_zero_after_a_successful_audit_says_how_many_rules_are_in_force():
-    block = _gov_html(_page_with({"total": 30, "duplicate_clusters": [], "retire_candidates": [], "conflicts": []}))
-    assert _summary(block) == "规则池治理建议（生效 30 条 · 暂无明显重复或冲突）"
-    assert viewpage.GOV_NONE in block
-    assert "重复 0 组" not in block and "可归档 0 条" not in block
+def test_the_rows_quote_the_rule_when_it_is_on_this_page():
+    """编号后面跟着那条规则开头几个字(只用这一页上本来就有的), 不用拿编号去下面找; 断在半截的带省略号。"""
+    long = "合成规则：标题不超过二十个字, 正文不超过 500 字, 写不下就少写一点"
+    page = dict(_page_with({"total": 30, "duplicate_clusters": [{"keep": "aaaaaaaa-1111", "retire": ["bbbbbbbb-2222"]}],
+                            "retire_candidates": ["bbbbbbbb-2222"], "conflicts": []}),
+                rules=[{"content": long, "state": "生效中", "severity": "soft", "scope": "project",
+                        "copy": "停用这条规则(编号 aaaaaaaa): 「合成」"}])
+    block = _gov_html(page)
+    assert f"<li>保留 <code>aaaaaaaa</code>「{long[:24]}…」，可归档 <code>bbbbbbbb</code></li>" in block
+
+
+def test_all_zero_after_a_successful_audit_is_silent_above_the_rules_and_says_so_in_the_notes():
+    out = _no_gov(_page_with({"total": 30, "duplicate_clusters": [], "retire_candidates": [], "conflicts": []}))
+    above, notes = out.split("<details class=\"more\">", 1)
+    assert "这次查了 30 条, 没有明显的重复和冲突。" in notes and viewpage.GOV_UNKNOWN not in out
+    assert "冲突" not in above.split("<main", 1)[1] and " 0 组" not in out and " 0 条" not in out and " 0 处" not in out
 
 
 def test_a_real_pool_of_30_without_duplicates_reads_the_same_way():
     """真跑一次 ruleaudit: 30 条互不像的规则 → 三项全零。"""
     gov = ruleaudit.audit_rules(_pool(30))
     assert gov["total"] == 30 and not gov["duplicate_clusters"] and not gov["retire_candidates"] and not gov["conflicts"]
-    assert _summary(_gov_html(_page_with(gov))) == "规则池治理建议（生效 30 条 · 暂无明显重复或冲突）"
+    assert viewpage.GOV_CLEAN.format(n=30) in _no_gov(_page_with(gov))
 
 
 # ── 3. 已达门槛但数据缺失 / 失败: 暂无法核验, 不补零 ──────────────────────────────────────────────────
@@ -161,15 +175,14 @@ def test_a_real_pool_of_30_without_duplicates_reads_the_same_way():
     {"status": "error", "total": 30, "duplicate_clusters": [], "retire_candidates": [], "conflicts": []},
 ])
 def test_missing_or_failed_data_says_it_cannot_be_verified_and_never_fills_zeros(gov):
-    block = _gov_html(_page_with(gov))
-    assert _summary(block) == "规则池治理建议（暂无法核验）"
-    assert viewpage.GOV_UNKNOWN in block
-    for zero in ("重复 0 组", "可归档 0 条", "疑似冲突 0 处", "暂无明显重复或冲突", "生效 30 条"):
-        assert zero not in block, zero
+    out = _no_gov(_page_with(gov))
+    assert f"<p class=\"note\">{viewpage.GOV_UNKNOWN}</p>" in out.split("<section", 1)[0], "在第一块规则前面, 标黄"
+    for zero in (" 0 组", " 0 条", " 0 处", "没有明显的重复和冲突"):
+        assert zero not in out, zero
 
 
 def test_an_audit_that_raises_at_the_threshold_says_it_cannot_be_verified(monkeypatch):
-    """D-235: 规则池 >= 30 条、ruleaudit.audit_rules 抛错时, core 带核验失败的形状, 页面写「暂无法核验」——
+    """D-235: 规则池 >= 30 条、ruleaudit.audit_rules 抛错时, core 带核验失败的形状, 页面写「没核验成」——
     原来不带键, 页面一个字不出, 和「规则池健康、不用治理」看起来一样。低于门槛照旧不带键、不调分析。"""
     calls = []
 
@@ -179,20 +192,19 @@ def test_an_audit_that_raises_at_the_threshold_says_it_cannot_be_verified(monkey
     monkeypatch.setattr(ruleaudit, "audit_rules", boom)
     at = _team_page(client(_pool(30)))
     assert calls == [30] and at["governance"] == {"status": "unavailable"}
-    block = _gov_html(at)
-    assert _summary(block) == viewpage.GOV_SUMMARY_UNKNOWN and viewpage.GOV_UNKNOWN in block
-    for zero in ("0 组", "0 条", "0 处", "暂无明显重复或冲突", "生效 30 条"):
-        assert zero not in block, zero
+    out = _no_gov(at)
+    assert f"<p class=\"note\">{viewpage.GOV_UNKNOWN}</p>" in out
+    for zero in (" 0 组", " 0 条", " 0 处", "没有明显的重复和冲突"):
+        assert zero not in out, zero
     below = _team_page(client(_pool(29)))
     assert "governance" not in below and calls == [30]
 
 
 def test_no_governance_key_still_renders_nothing():
     """门槛没到(core 不带这个键)或者给的是 None: 一个字都不出, 和改前一样。"""
-    out = viewpage.render_rules(_page_with(None), NONCE)
-    assert viewpage.GOV_TITLE not in out and "<details class=\"gov\">" not in out
-    out = viewpage.render_rules({k: v for k, v in _page_with(None).items() if k != "governance"}, NONCE)
-    assert viewpage.GOV_TITLE not in out and "<details class=\"gov\">" not in out
+    for page in (_page_with(None), {k: v for k, v in _page_with(None).items() if k != "governance"}):
+        out = _no_gov(page)
+        assert viewpage.GOV_UNKNOWN not in out and viewpage.GOV_NOTE not in out
 
 
 # ── 4. 脱敏与转义 ─────────────────────────────────────────────────────────────────────────────────
@@ -211,7 +223,7 @@ def test_ids_stay_masked_and_every_word_is_escaped():
         assert not doc.named(tag), tag
     assert not any(k.startswith("on") for _t, a in doc.tags for k in a)
     assert "aaaaaaaa-1111-2222-3333" not in out and "bbbbbbbb-2222-3333-4444" not in out, "编号只留前 8 位"
-    assert "<code>aaaaaaaa</code>" in block and "<code>bbbbbbbb、" in block
+    assert "<code>aaaaaaaa</code>" in block and "<code>bbbbbbbb</code>、<code>" in block
     assert "<script>alert(1)</script>" not in out and "<img src=x" not in out
     words = "".join(text for tag, text in doc.text if tag not in ("style", "script", "title"))
     assert "<script>alert(1)</script>" in words and "「已经转义过的&amp;」" in words, "原样当字显示, 不二次解码"
@@ -237,7 +249,7 @@ def test_conflict_rows_say_what_clashes_in_chinese_not_internal_codes():
     assert "正文上限 500 小于另一条的下限 800" in words and "标题上限 18 小于另一条的下限 20" in words
     assert "body " not in words and "title " not in words
     assert "「合成词」含禁用词「合成」" in words, "别的明细原样"
-    assert len(_Doc(block).named("code")) == len(conflicts), "只有编号还在 <code> 里"
+    assert len(_Doc(block).named("code")) == 2 * len(conflicts), "只有编号还在 <code> 里, 一个编号一格"
 
 
 # ── 5. 只读、纯服务端渲染、无越权 ───────────────────────────────────────────────────────────────────
@@ -323,6 +335,12 @@ def test_the_page_keeps_its_body_type_and_the_hard_soft_layers():
     css = _css(out)
     assert re.search(r"body\{[^}]*font:16px/1\.75", css), "长正文 16 / 28 不动"
     plain = viewpage.render_rules({**{k: v for k, v in _card_page().items() if k not in ("edit", "card")}}, NONCE)
-    assert plain.index("<h2>硬约束(0 条)</h2>") < plain.index("<h2>软规则(0 条)</h2>")
-    assert viewpage.HARD_HINT in plain and viewpage.SOFT_HINT in plain
+    one = {"content": "合成规则", "state": "生效中", "scope": "project"}
+    layers = _css(viewpage.render_rules({**_card_page(), "rules": [dict(one, severity="soft"), dict(one, severity="hard")]}, NONCE))
+    both = viewpage.render_rules({**_card_page(), "rules": [dict(one, severity="soft"), dict(one, severity="hard")]}, NONCE)
+    assert both.index("<h2>硬约束") < both.index("<h2>软规则"), "硬约束在前"
+    # 轻重不靠标题下面的一句话, 靠样子: 硬约束左边一道红、字加粗, 软规则没有
+    assert "var(--mark)" in _rule_of(layers, ".hard .list") and "font-weight:600" in _rule_of(layers, ".hard .body")
+    assert "<section class=\"blk hard" in both and "<section class=\"blk soft" in both and ".soft " not in layers
+    assert "硬约束是不能违反的要求" in plain and "软规则是调性和习惯上的偏好" in plain, "两种各是什么意思, 页尾说一次"
     assert not re.search(r"\.writer-card details\s*\{", _css(plain)), "只有带个人卡的页才多这一段样式"

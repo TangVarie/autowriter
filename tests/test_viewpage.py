@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import base64
 import pathlib
+import re
 import uuid
 from html.parser import HTMLParser
 
@@ -85,7 +86,7 @@ class _Doc(HTMLParser):
         return [a for a in self.named("button") if a.get("data-kind") == kind]
 
     def drawn(self) -> list[str]:
-        """页面自己的小字(字数、「评论 N 条」、「这篇没有评论」): 放在 data-t 里由样式画出来, 不是元素里的字。"""
+        """页面自己的小字(字数、「作者」): 放在 data-t 里由样式画出来, 不是元素里的字。"""
         return [a["data-t"] for _t, a in self.tags if "data-t" in a]
 
 
@@ -319,7 +320,7 @@ def test_nothing_from_the_database_becomes_markup(payload):
     scripts = doc.named("script")
     assert len(scripts) == 1 and scripts[0] == {"nonce": "n0nce"}, "只有页面自己那一段脚本, 没有 src"
     assert {t for t, _a in doc.tags} <= {"html", "head", "meta", "link", "title", "style", "body", "main", "header", "span",
-                                         "h1", "p", "div", "button", "section", "article", "h2", "b", "script"}
+                                         "h1", "p", "div", "button", "section", "article", "h2", "b", "i", "time", "script"}
     assert doc.named("link") == [{"rel": "icon", "href": "data:,"}], "只有那个空图标(不发请求)"
     for tag, attrs in doc.tags:
         assert not [k for k in attrs if k.startswith("on")], attrs
@@ -360,39 +361,51 @@ def test_two_columns_when_any_post_has_comments():
     drafts[2].pop("comments")
     doc = _Doc(viewpage.render(_page(BLOCKS, drafts)))
     classes = [a.get("class") for _t, a in doc.tags]
-    assert "wrap" in classes and "cols" in classes and classes.count("side") == 3
+    assert "wrap" in classes and classes.count("side") == 3, "没评论的那篇右边也占着那一格, 稿子那一列上下对齐"
     assert len(doc.buttons("post")) == 3 and len(doc.buttons("comments")) == 2 and len(doc.buttons("all")) == 1
     assert "data-copy" not in doc.buttons("all")[0], "「复制全部」不另存一份: 由每篇那一份连起来"
-    texts = [text for _tag, text in doc.text]
-    assert doc.drawn().count("这篇没有评论") == 1 and doc.drawn().count("评论 2 条") == 2
-    assert "这篇没有评论" not in texts and "评论 2 条" not in texts, "页面自己的小字拖选 / 全选时带不走"
+    # 几条评论、有没有评论: 看得见的靠右边那一列里有几条(12-22, TV D-277), 念给读屏听的在那一格的 aria-label
+    assert [a["aria-label"] for a in doc.named("section")] == ["评论 2 条", "评论 2 条", "这篇没有评论"]
+    seen = [text for _tag, text in doc.text] + doc.drawn()
+    assert "这篇没有评论" not in seen and "评论 2 条" not in seen
+    assert [(a["data-label"], a["aria-label"]) for a in doc.buttons("comments")] == [("复制", "复制第1篇的评论"),
+                                                                                     ("复制", "复制第2篇的评论")]
     assert [a["class"] for a in doc.named("div") if (a.get("class") or "").startswith("cmt")] == ["cmt reader", "cmt author"] * 2
 
 
 def test_single_centred_column_when_no_post_has_comments():
     doc = _Doc(viewpage.render(_page(None, _drafts(4, comments=False))))
     classes = [a.get("class") for _t, a in doc.tags]
-    assert "wrap single" in classes and "cols" not in classes and "side" not in classes
+    assert "wrap single" in classes and "side" not in classes
     assert not doc.buttons("comments") and len(doc.buttons("post")) == 4
 
 
 def test_header_badge_title_tags_and_counts():
     page = _page(TABLE, _drafts(2))
     page["posts"][1]["kind"] = "产品贴"
-    out = viewpage.render(page)
+    out = viewpage.render(page, now=page["expires_at"] - 10 * 86400)
     doc = _Doc(out)
     texts = [text for _tag, text in doc.text]
-    assert "示例项目" in texts and "共 2 篇笔记" in texts
-    assert "2026 年 11 月 12 日 14:30 写好(北京时间)" in texts, "库里是 UTC 06:30, 页面上是北京时间"
-    assert "链接到 11 月 18 日前有效" in texts, "1795000000 是北京时间 2026-11-18 19:06: 说得保守一点, 那天之前都打得开"
-    assert "第1篇 · 第0篇的方向" in texts and "第2篇 · 第1篇的方向 · 产品贴" in texts
-    assert texts.count("【标题】") == 2 and "【正文】" not in texts, "页面上只显示【标题】; 【正文】只在复制出去的那一份里"
+    assert "示例项目" in texts and "2 篇" in texts
+    # 几时写好的只露一个短的, 整句和链接到哪天在它的 title 里
+    assert "11-12 14:30" in texts, "库里是 UTC 06:30, 页面上是北京时间"
+    whole = doc.named("time")[0]["title"]
+    assert "2026 年 11 月 12 日 14:30 写好(北京时间)" in whole
+    assert "链接到 11 月 18 日前有效" in whole, "1795000000 是北京时间 2026-11-18 19:06: 说得保守一点, 那天之前都打得开"
+    badges = ["".join(x) for x in re.findall(r'<p class="badge"><b>([^<]+)</b><i>([^<]+)</i>([^<]+)</p>', out)]
+    assert badges == ["第1篇 · 第0篇的方向", "第2篇 · 第1篇的方向 · 产品贴"]
+    marks = [i for i, (_tag, text) in enumerate(doc.text) if text == "【标题】"]
+    assert [doc.text[i][0] for i in marks] == ["span", "span"] and "【正文】" not in texts, "【正文】只在复制出去的那一份里"
+    assert [doc.text[i + 1] for i in marks] == [("h2", "合成标题第0篇"), ("h2", "合成标题第1篇")], "【标题】紧跟着标题, 都在 h2 里: 拖选带得走"
+    assert out.count('<span class="mk" aria-hidden="true">【标题】</span>') == 2, "不画出来: 字号最大的那一行就是标题"
     assert "#话题0甲 #话题0乙 #固定话题" in texts
-    assert "标题 7 字 · 正文 21 字" in doc.drawn() and not any("字 · 正文" in t for t in texts)
+    counts = [(a["data-t"], a["title"]) for a in doc.named("span") if a.get("class") == "count"]
+    assert counts == [("7 字", "标题 7 字"), ("21 字", "正文 21 字")] * 2, "字数贴着它数的那一段, 不写是标题还是正文"
+    assert not any(t in ("7 字", "21 字") for t in texts)
     paragraphs = [text for tag, text in doc.text if tag == "p"]
     assert "第0篇的第一段。" in paragraphs and "第0篇的第二段。[捂脸R]" in paragraphs, "按换行分段, 空行不出空段"
     assert out.count("<p></p>") == 0
-    assert doc.named("html")[0] == {"lang": "zh-CN"} and "prefers-color-scheme:dark" in out and "max-width:820px" in out
+    assert doc.named("html")[0] == {"lang": "zh-CN"} and "prefers-color-scheme:dark" in out and "max-width:960px" in out
 
 
 def test_no_direction_gives_a_plain_badge_and_missing_dates_are_left_out():
@@ -424,11 +437,11 @@ def test_the_page_does_not_use_the_words_the_desk_never_says_to_a_writer():
         visible = " ".join(text for _tag, text in _Doc(out).text if _tag not in ("style", "script"))
         visible += " ".join(_Doc(out).drawn())
         assert "存档" not in visible and "重存" not in visible, visible[:200]
-    assert "改过稿子之后刷新这个页面" in pages[0]
+    assert "改过稿子之后刷新这个页面" in _Doc(pages[0]).named("time")[0]["title"]
 
 
 def test_a_hand_selection_takes_only_the_post():
-    """写手习惯拖选一篇直接贴进飞书(参考页没有按钮; 复制失败时页面也叫她手动选)。按钮上的字、字数那一行、「评论 N 条」跟着
+    """写手习惯拖选一篇直接贴进飞书(参考页没有按钮; 复制失败时页面也叫她手动选)。按钮上的字、字数、画出来的「作者」跟着
     进了格子, tv-sync 会把它们当成正文(PAGE-3)。按钮不许选中; 那几行小字是样式画出来的, 不在元素的文字里。"""
     out = viewpage.render(_page(BLOCKS, _drafts(2)))
     css = out.split("<style", 1)[1].split("</style>", 1)[0]
@@ -440,18 +453,23 @@ def test_a_hand_selection_takes_only_the_post():
             assert rule.strip().startswith(".copy{"), "小标签和那几行小字不用 user-select:none: 从它们上面起手拖会什么都选不中"
     doc = _Doc(out)
     words = [text for tag, text in doc.text if tag not in ("style", "script", "button", "title")]
-    assert not any("字 · 正文" in w or "评论 2 条" in w or "复制" in w for w in words), words
-    assert sorted(set(doc.drawn())) == ["标题 7 字 · 正文 21 字", "评论 2 条"]
-    count = next(a for t, a in doc.tags if t == "p" and a.get("class") == "count")
-    assert count["data-t"] == "标题 7 字 · 正文 21 字"
+    assert not any(re.fullmatch(r"\d+ 字", w) or w == "作者" or "复制" in w for w in words), words
+    assert sorted(set(doc.drawn())) == ["21 字", "7 字", "作者"]
+    # 反过来: 不画在页面上的「【标题】」「读者：」「作者回复：」字得在, 拖选才带得走 —— 不许藏成 display:none 那种拿不到的
+    assert "【标题】" in words and "读者：" in words and "作者回复：" in words
+    for cls in (".mk,.badge i{", ".who{"):
+        rule = next(r for r in css.split("}") if r.strip().startswith(cls))
+        assert "display:inline-block" in rule and "width:0" not in rule and "absolute" not in rule, rule
 
 
 def test_the_badge_is_spelled_like_the_default_layout_line():
     """对话里那一行是「第N篇 · 场景」(core.PLAIN_LAYOUT_NEXT_STEP), 页面的小标签写法一样: 拿「第2篇」在页面上查找查得到(PAGE-4)。"""
     from deskcore import core
     assert "「第N篇 · 这篇的场景" in core.PLAIN_LAYOUT_NEXT_STEP
-    texts = [text for _tag, text in _Doc(viewpage.render(_page(None, _drafts(12, comments=False)))).text]
-    assert "第2篇 · 第1篇的方向" in texts and "第12篇 · 第11篇的方向" in texts
+    out = viewpage.render(_page(None, _drafts(12, comments=False)))
+    texts = [text for _tag, text in _Doc(out).text]
+    assert "第2篇" in texts and "第12篇" in texts
+    assert "<b>第2篇</b><i> · </i>第1篇的方向</p>" in out and "<b>第12篇</b><i> · </i>第11篇的方向</p>" in out
     assert not any(t.startswith("第 ") for t in texts)
 
 
@@ -551,7 +569,22 @@ def test_posts_are_numbered_across_batches_and_capped():
     big = viewpage.build_page("示例项目", None, [{"created_at": None, "drafts": many}], expires_at=EXP)
     assert len(big["posts"]) == viewpage.MAX_POSTS and big["more"] == 3
     out = viewpage.render(big)
-    assert f"共 {viewpage.MAX_POSTS + 3} 篇笔记" in out and "还有 3 篇没排上" in out
+    assert f'<span class="n">{viewpage.MAX_POSTS + 3} 篇</span></h1>' in out and "还有 3 篇没排上" in out
+
+
+def test_one_post_has_no_total_and_no_copy_all():
+    """只有一篇时「1 篇」和「复制全部笔记」都是把那一篇再说一遍: 不出。"""
+    doc = _Doc(viewpage.render(_page(None, _drafts(1))))
+    assert not doc.buttons("all") and [(a["data-label"], a["aria-label"]) for a in doc.buttons("post")] == [("复制", "复制第1篇笔记")]
+    assert "1 篇" not in [text for _tag, text in doc.text]
+
+
+def test_the_expiry_shows_only_when_the_link_is_about_to_die():
+    for left, shown in ((-1, False), (3600, True), (viewpage.DUE_SOON_DAYS * 86400 - 1, True),
+                        (viewpage.DUE_SOON_DAYS * 86400, False), (10 * 86400, False)):
+        page = _page()
+        texts = [text for _tag, text in _Doc(viewpage.render(page, now=page["expires_at"] - left)).text]
+        assert ("链接 11 月 18 日到期" in texts) is shown, left
 
 
 def test_odd_draft_shapes_do_not_break_the_page():
