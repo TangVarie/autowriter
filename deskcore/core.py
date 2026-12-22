@@ -11114,16 +11114,16 @@ def my_rules(client, project_id: str, *, user_id: str,
 #     项目总要求(负责人建项目时写的整体要求, system_prompt; 只说有没有、多少字、开头一小段; 12-09 前页面上叫「项目基线」)。
 #   · 只读这一个项目: 项目行、这个项目的项目规则、项目 owner 名下的 global 规则(它们在这个项目上也生效, 页面上标着
 #     「所有项目通用」)。别的项目的规则、话题、配比一个字不读。
-#   · 页面本身不写库。每条规则带一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
+#   · 页面本身不写库。每条规则点开有一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
 #     那一句里的编号是 memory_id 的前 8 位。
-#   · 2026-12-10(docs/deskcore.md §3.50): my_rules 拿得到调用者的钥匙指纹时发 v4 链接, 那一页上写手能改的本项目规则直接有
-#     「停用 90 天」/「恢复」两个按钮(rules_page_edit, 只走 027 的 deskcore_rule_set_state), 那几条不再带复制回对话的那一句。
+#   · 2026-12-10(docs/deskcore.md §3.50): my_rules 拿得到调用者的钥匙指纹时发 v4 链接, 那一页上写手能改的本项目规则右边直接有
+#     停用 / 恢复的开关(rules_page_edit, 只走 027 的 deskcore_rule_set_state), 那几条不再带复制回对话的那一句。
 #     读页面(GET)照旧不写库。
 RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(规则、交付稿的话题、评论的配比、项目总要求都在上面, "
                         "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
                         "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。page.note 里说能在页面上停用、恢复的, "
-                        "用户自己能改的本项目规则在页面上直接点「停用 90 天」或「恢复」就改好了, 不用再在对话里改一遍。"
-                        "页面上其余本项目的规则下面有一句给用户"
+                        "用户自己能改的本项目规则点一下右边的开关就改好了(关掉是停用 90 天), 不用再在对话里改一遍。"
+                        "页面上其余本项目的规则点开有一句给用户"
                         "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
                         "在 rules 里找到那一条, 用 set_rule_state 照做。所有项目通用的规则页面上没有这一句, 写的是要改找负责人。")
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
@@ -11157,7 +11157,7 @@ def rules_page_link(project: dict, *, user_id: str | None = None,
 
 
 def _rule_copy_line(entry: dict) -> str:
-    """页面上一条规则下面那一句(写手复制回对话里, 模型照做): 动作 + memory_id 的前 8 位 + 规则开头的几个字。"""
+    """页面上点开一条规则看到的那一句(写手复制回对话里, 模型照做): 动作 + memory_id 的前 8 位 + 规则开头的几个字。"""
     first = next((ln.strip() for ln in str(entry.get("content") or "").splitlines() if ln.strip()), "")
     head = first[:RULES_PAGE_COPY_HEAD_CHARS] + ("…" if len(first) > RULES_PAGE_COPY_HEAD_CHARS else "")
     verb = _RULE_COPY_VERBS.get(entry.get("state"), "停用这条规则")

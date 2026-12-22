@@ -935,6 +935,17 @@ def test_chat_set_rule_state_kicks_a_compile_on_unmute_too():
 
 # ── 10. 写手看得到的字 ───────────────────────────────────────────────────────────────────────────
 
+def test_the_model_is_told_about_the_page_as_it_looks_now():
+    """写作台在对话里教人用规定页的两处(my_rules 的说明、回包里的 page_next_step), 说法要和页面上看到的一样: 每条右边一个开关,
+    复制回对话的那一句点开那条规则才有(12-22 重排)。照旧页面教, 写手在页面上找不到那两个按钮。"""
+    assert "右边的开关" in viewpage.EDIT_FOOT and "点开它" in viewpage.VIEW_FOOT
+    for text in (" ".join(tools.my_rules.__doc__.split()), core.RULES_PAGE_NEXT_STEP):
+        assert "点一下右边的开关就改好了(关掉是停用 90 天)" in text
+        for old in ("点「停用 90 天」", "或「恢复」", "下面有一句"):
+            assert old not in text, old
+    assert "规则点开有一句给用户复制回来的话" in core.RULES_PAGE_NEXT_STEP
+
+
 def test_every_new_writer_facing_string_passes_the_forbidden_list():
     page = (list(viewpage.EDIT_RESULTS.values())
             + [viewpage.EDIT_KEEP, viewpage.VIEW_FOOT, viewpage.CARD_HINT, viewpage.TAGS_HINT, viewpage.GOV_NOTE, viewpage.GOV_UNKNOWN,

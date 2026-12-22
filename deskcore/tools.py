@@ -1703,7 +1703,7 @@ def my_rules(project_id: str, _user_id: str | None = None,
 
     返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接, 比这份台账全。用户问「这个项目有哪些
     规定」「哪一条是什么时候、怎么录进去的」「哪条用上了」时, 把 ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排
-    一份网页。``page.note`` 里说能在页面上停用、恢复的, 用户自己能改的本项目规则在页面上点「停用 90 天」或「恢复」就改好了, 不用
+    一份网页。``page.note`` 里说能在页面上停用、恢复的, 用户自己能改的本项目规则点一下右边的开关就改好了(关掉是停用 90 天), 不用
     再在对话里改一遍; 别的(改字、删除、试用转生效、改方向)还是在对话里说。
     每条规则的 ``user_said`` 是录这条规则时用户的原话; 没有这一项的是当时没有记, 照实说。
     用户把页面上的一句贴回来(比如「停用这条规则(编号 xxxxxxxx): …」): 编号是 memory_id 的前 8 位, 在这份台账里找到那一条,
@@ -1711,7 +1711,7 @@ def my_rules(project_id: str, _user_id: str | None = None,
     """
     _require_caller(_user_id, "my_rules", "规则台账不可用")
     # 读, 可降级: 看不到台账不影响写稿。认不出人不是"看不到台账", 上面那行已经拒了(同项目归属的口径)。
-    # _caller_key_fp: 链接上带它(v4), 页面上才有停用 / 恢复的按钮; 点的时候按它查**现在的**钥匙记录(docs/deskcore.md §3.50)
+    # _caller_key_fp: 链接上带它(v4), 页面上才有停用 / 恢复的开关; 点的时候按它查**现在的**钥匙记录(docs/deskcore.md §3.50)
     return _safe(core.my_rules, core.sb(), project_id, user_id=_user_id, team_id=_team_id,
                  team_rule_admin=_team_rule_admin, key_fp=_caller_key_fp)
 
