@@ -4,7 +4,7 @@
   1. 鉴权同 ``/ops/…`` 那几个: 没设钥匙 404、钥匙不对 401(写手钥匙也不行); 只认 GET; 不进调用留痕;
   2. 只有写明的键能出门, 值只许是数、真假、时刻: 库里多回了项目名、代号、异常原文, 回包和日志里都没有;
   3. 借卡那段恰好三个键(W-62), 写手工具那段没有借卡的工具 —— 函数的原文里也一样;
-  4. 两部分各存各的(180 / 900 秒), 有旧的马上回旧的、后台换新; 没有的一起读、合计最多等 10 秒; 同一部分同一时刻只读一趟;
+  4. 两部分各存各的(170 / 900 秒), 有旧的马上回旧的、后台换新; 没有的一起读、合计最多等 10 秒; 同一部分同一时刻只读一趟;
      读挂了 30 秒内不再读; 一部分读不到照样 200, 两部分都读不到 503, 函数还没建是 not_ready;
   5. 等的线程用自己的额度, 不占传文件、查代号那两个;
   6. 写手插件来取协议(REST、MCP 两条路)记一下时刻, 别的工具、curl、Claude Code、没取成的都不记。
@@ -235,18 +235,28 @@ def test_the_function_itself_gives_borrow_three_keys_and_drops_the_withheld_firs
 def test_each_part_is_kept_for_its_own_time(flow):
     _get(flow)
     assert sorted(flow.db.calls) == ["desk", "tv"]
-    flow.now["t"] += 179
+    flow.now["t"] += 169
     _get(flow)
     _settled()
-    assert sorted(flow.db.calls) == ["desk", "tv"], "180 秒之内不再读"
+    assert sorted(flow.db.calls) == ["desk", "tv"], "170 秒之内不再读"
     flow.now["t"] += 2
     _get(flow)
     _settled()
-    assert sorted(flow.db.calls) == ["desk", "desk", "tv"], "写作台那部分 180 秒换一次, TV 那部分 900 秒"
-    flow.now["t"] += 720
+    assert sorted(flow.db.calls) == ["desk", "desk", "tv"], "写作台那部分 170 秒换一次, TV 那部分 900 秒"
+    flow.now["t"] += 730
     _get(flow)
     _settled()
     assert flow.db.calls.count("tv") == 2
+
+
+def test_a_panel_that_asks_every_three_minutes_gets_a_new_desk_reading_every_time(flow):
+    """面板 180 秒问一次, 而一份数从读完那一刻起算。存得和问的一样久, 就隔一次才换新, 手上的数最旧 6 分钟。"""
+    _get(flow)
+    for n in range(2, 6):
+        flow.now["t"] += 180 - 1                            # 上一趟读了 1 秒才完
+        _get(flow)
+        _settled()
+        assert flow.db.calls.count("desk") == n
 
 
 def test_an_old_reading_comes_back_at_once_with_its_own_time_while_a_new_one_is_read(flow, monkeypatch):
