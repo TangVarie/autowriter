@@ -1902,7 +1902,7 @@ def test_writer_card_compact_and_hidden_facts_never_drop_red_lines(http, db, wri
     assert len(fitted["stable"]) <= 9500
 
 
-def test_compact_keeps_red_lines_when_a_long_sixth_fact_moves_up(http, db, writer_card):
+def test_compact_keeps_red_lines_and_facts_when_a_fact_is_hidden(http, db, writer_card):
     from deskcore import context
     card = writer_card["card"]
     for i in (1, 2):
@@ -1913,10 +1913,23 @@ def test_compact_keeps_red_lines_when_a_long_sixth_fact_moves_up(http, db, write
     assert _card_post(http, db, "card_off", "事实") == "card_saved"
     compact, _ = core._ctx_brief_block(db, {"id": PROJ}, 10, user_id=WRITER_B)
     assert compact and len(compact) <= context.CAPS[context.COMPACT]
-    assert "一对一课程共12节" not in compact and "丙" * 80 in compact and "丁" * 80 not in compact
+    assert "一对一课程共12节" not in compact and all(w * 80 in compact for w in "甲丙丁"), "藏一条短的, 别的照样都在"
     assert all(line["rule"] in compact for line in card["red_lines"])
     full, _ = core._ctx_brief_block(db, {"id": PROJ}, 0, user_id=WRITER_B)
     assert "丁" * 80 in full
+
+
+def test_a_card_with_my_own_lines_still_fills_only_to_the_usual_length(http, db, writer_card):
+    """写手自己补了一句的卡走另一条拼法: 精简版照样装到 FILL(900 字)为止, 不会一路装到硬上限 1300。"""
+    from deskcore import context
+    card = writer_card["card"]
+    for i, word in enumerate("甲乙丙丁戊己庚辛壬", start=4):
+        card["facts"].append(dict(id=f"F{i}", text=word * 80, quote="所有新学员可以免费试听一次", sayable="careful"))
+    assert not context.validate(card)
+    assert _card_post(http, db, "card_add", text="写一写日常") == "card_saved"
+    compact, _ = core._ctx_brief_block(db, {"id": PROJ}, 10, user_id=WRITER_B)
+    assert context.FILL[context.COMPACT] - 100 < len(compact) <= context.FILL[context.COMPACT]
+    assert "写一写日常" in compact and all(line["rule"] in compact for line in card["red_lines"])
 
 
 def test_expired_rules_deadline_skips_writer_card(db, writer_card, monkeypatch):

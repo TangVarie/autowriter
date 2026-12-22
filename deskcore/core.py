@@ -853,11 +853,11 @@ def _ctx_librarian_line(project: dict, *, mapped: bool | None, now: datetime | N
 
 # open_project 回包放不放得下 full 卡(复审 r2 12-01)。卡用哪一档原来只看项目规则有几条(≥ 10 条用精简版), 可规则少的新项目
 # 回包并不短: 借到的经验卡一张就上千字, 生产里一个一条规则都没有的项目头一天的 open_project 回包就有 7.5k~8.7k 字(calllog 的
-# 紧凑 JSON), 再加一张 full 卡(约 1.2k)就过了 DSH 的 8192 —— DSH 只留头 4096 + 尾 1024, 中间那一段(p1、正反案例、中间
-# 几张经验卡)写手模型整段看不见。所以 open_project 的回包拼完之后(tools 层: edit_digest / skill_update / desk_first 都加上了)
+# 紧凑 JSON), 再加一张 full 卡(约 1.2k)就过了 DSH 的 8192 —— 会话快满时 DSH 只留头 4096 + 尾 1024, 中间那一段(p1、正反案例、
+# 中间几张经验卡)写手模型整段看不见。所以 open_project 的回包拼完之后(tools 层: edit_digest / skill_update / desk_first 都加上了)
 # 按线上的样子量一次: FastMCP 把工具结果写成 indent=2 的 JSON(mcp 的 func_metadata 用 pydantic_core.to_json(..., indent=2)),
-# 比 calllog 量的紧凑 JSON 长约 6%。带的是 full 卡、量出来超过 CONTEXT_FULL_REPLY_MAX 就换成精简版(≤ 500 字, 必带的
-# 是品类人群、前 5 条事实和全部红线)。7800 和 DISTILL_RESULT_BUDGET_CHARS 同一个账: 8192 留 392 字给 FastMCP 的外壳和
+# 比 calllog 量的紧凑 JSON 长约 6%。带的是 full 卡、量出来超过 CONTEXT_FULL_REPLY_MAX 就换成精简版(装到 900 字, 必带的
+# 是品类人群、前 3 条事实和全部红线)。7800 和 DISTILL_RESULT_BUDGET_CHARS 同一个账: 8192 留 392 字给 FastMCP 的外壳和
 # 量法的细差(json.dumps 和 pydantic 的)。精简版不再往下换: 不带卡的回包本来就过了 8192 的, 卡在头 4096 里照样看得见。
 CONTEXT_FULL_REPLY_MAX = 7800
 

@@ -75,7 +75,7 @@ deskcore/
 ├── rulecheck.py    带 check 的规则逐篇代码查(纯函数, 2026-10-20, 见 docs/deskcore.md §3.10)
 ├── rulecompile.py  Jev 编译规则的结果: sha / 发给 Jev 的形状 / 拼题库 / 读答案(纯函数, 2026-10-20, D-121, 见 docs/deskcore.md §3.11)
 ├── structure.py    简报里的 recent_structure: 问哪几题、怎么算扎堆(纯函数, 2026-10-20, 见 docs/deskcore.md §3.1)
-├── context.py      项目背景卡 ctx_card_v1: 校验 / 渲染(full ≤1200, compact ≤500) / 给馆员的那一行(纯函数, 2026-12-01, §3.47)
+├── context.py      项目背景卡 ctx_card_v1: 校验 / 渲染(full 装到 1200, compact 装到 900) / 给馆员的那一行(纯函数, 2026-12-01, §3.47)
 ├── vocab.py        闭集: essence 来自 vendor JSON, surface 引用 generator.py
 ├── identity.py     API key → user_id, 「个人风格私有」的前提
 ├── tools.py        MCP 工具面, docstring 是给模型看的

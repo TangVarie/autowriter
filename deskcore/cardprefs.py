@@ -175,15 +175,10 @@ def render(state, level):
     if state["additions"]:
         sections.append(context._Section("mine", "【我的补充】", state["additions"], 0, -1, False))
     chosen = {s.key: min(s.must, len(s.items)) for s in sections}
-    # Hiding a short fact can move a longer sixth fact into the compact top five.
-    # Keep the longest prefix that fits with every red line. Full/show stay intact.
-    if level == context.COMPACT:
-        while chosen["facts"] and len(context._text(header, sections, chosen)) > context.CAPS[level]:
-            chosen["facts"] -= 1
     for section in sorted(sections, key=lambda s: s.prio):
         for n in range(chosen[section.key] + 1, len(section.items) + 1):
             trial = dict(chosen, **{section.key: n})
-            if len(context._text(header, sections, trial)) > context.CAPS[level]:
+            if len(context._text(header, sections, trial)) > context.FILL[level]:
                 break
             chosen = trial
     text = context._text(header, sections, chosen)

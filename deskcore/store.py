@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 import db
 
 from . import clientmark, vocab
+from .context import CARD_FIT
 
 logger = logging.getLogger("deskcore.store")
 
@@ -6220,7 +6221,9 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
 #     失败的, 不算退掉的)的资料带过来(carried), 再接上这一段 —— 只贴一段补充, 新卡也照全部资料整理。放不下时先丢最早
 #     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒。丢了几段记在回执的 ``dropped`` 里(工具和 CLI 都
 #     照实说, 那几段里可能有客户的禁用说法);
-#   · 每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理;
+#   · 对话里、CLI 里每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理。运营面板传的
+#     文件(src = ops)一次就是完整的一份, 没有「下一段」要等: claimable_at 就是现在(2026-12-22, 原来白等 90 秒); 那一版里
+#     还攒着对话 / CLI 刚贴的段时照旧等(后面可能还有);
 #   · 并进 pending 是比较并替换(materials_sha 和 updated_at 都没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
 #   · 一份资料切出来的几段(运营面板传的文件)用 insert_context_batch 一次读、一次写: 这几段都算这一次贴的, 不会被同一次的
 #     后几段挤掉; 要么全存下、要么一段都没存;
@@ -6299,12 +6302,14 @@ def _context_parts(row: dict | None) -> list[tuple[dict, str]]:
 
 
 def _context_join(entries: list[tuple[dict, str]]) -> tuple[str, list[dict]]:
+    """几段拼成一版。每一段都写上 ``card_fit``(这一版写作台的卡预算规矩, context.CARD_FIT): 三省六部看到才把事实全留在卡上。"""
     texts, parts, pos = [], [], 0
     for meta, text in entries:
         if texts:
             pos += len(CONTEXT_PART_SEP)
         parts.append({**{k: meta[k] for k in ("sha", "at", "src") if k in meta},
-                      "chars": len(text), "offset": pos, "carried": bool(meta.get("carried"))})
+                      "chars": len(text), "offset": pos, "carried": bool(meta.get("carried")),
+                      "card_fit": CARD_FIT})
         texts.append(text)
         pos += len(text)
     return CONTEXT_PART_SEP.join(texts), parts
@@ -6397,13 +6402,14 @@ def _context_cas(q, row: dict):
 
 def _context_write(sb, project_id: str, entries: list[tuple[dict, str]], *, pending: dict | None,
                    newest: dict | None, direction: str, hints: dict | None,
-                   at: datetime) -> tuple[int, str, list[dict]] | None:
+                   at: datetime, wait: bool = True) -> tuple[int, str, list[dict]] | None:
     """把放得下的这几段写进库(insert_context_part / insert_context_batch 共用): 有攒着的那一版就比较并替换地改它
-    (带了方向才改方向), 没有就开新的一版(方向 = 给的方向, 没给就沿用 ``newest`` 的)。回 ``(版本号, 资料, parts)``;
+    (带了方向才改方向), 没有就开新的一版(方向 = 给的方向, 没给就沿用 ``newest`` 的)。``wait`` 假 = 不会再有下一段, 马上就能
+    整理(claimable_at 就是现在)。回 ``(版本号, 资料, parts)``;
     比较并替换没写上、新开一版撞了唯一索引回 None —— 调用方重读再来。别的错原样上抛。"""
     materials, parts = _context_join(entries)
     payload = {"materials": materials, "parts": parts, "materials_sha": _sha256(materials),
-               "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat(),
+               "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC if wait else 0)).isoformat(),
                "updated_at": at.isoformat()}
     if hints:
         payload["hints"] = hints
@@ -6580,8 +6586,10 @@ def insert_context_batch(sb, project_id: str, texts, *, direction: str = "", sou
             before = [({**m, "carried": True}, t) for m, t in old if m.get("sha") not in seen] + mine
         entries = _context_fit(before)
         dropped = len(before) - len(entries)
+        # 面板传的文件一次就是一整份, 马上整理; 这一版里还有对话 / CLI 刚贴的段就照旧等(后面可能还有一段)
+        wait = any(m.get("src") != "ops" and not m.get("carried") for m, _t in entries)
         written = _context_write(sb, project_id, entries, pending=pending, newest=newest, direction=direction,
-                                 hints=hints, at=at)
+                                 hints=hints, at=at, wait=wait)
         if written is None:
             continue
         version, materials, parts = written
