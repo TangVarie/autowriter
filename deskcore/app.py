@@ -24,7 +24,7 @@
   check_drafts 例外 → 出错抛 500。查重静默放行 = 重演 config.py 那个
   ENABLE_DEDUP_REGEN 默认关着的老问题。
 
-部署 (Railway / Render, 与 worker.py 同为独立 service):
+部署 (Railway 上的独立 service):
   start:  uvicorn deskcore.app:app --host 0.0.0.0 --port $PORT
   env:    SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY   (service_role, 绕 RLS)
           GOOGLE_API_KEY          embedding; 不设则查重降级为纯确定性
@@ -48,7 +48,7 @@
   部署设置见 Railway 服务设置(抄本 docs/railway-service-settings.json)。
 
 ⚠️ import 顺序: 本模块通过包 __init__ 先设 AW_DISABLE_ST_CACHE=1 再 import db
-(R-042; 同 worker.py 顶部)。别在 __init__ 之前 import db。
+(R-042)。别在 __init__ 之前 import db。
 """
 
 from __future__ import annotations

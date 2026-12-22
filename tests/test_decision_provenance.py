@@ -34,9 +34,7 @@ def _call_sites():
     ``source`` 取的是 ``db.DecisionSource.X`` 里的那个 ``X``；写成别的形态
     (字面量、变量)时回 ``"<非常量>"`` —— 那也不该出现, 但要和"压根没写"区分开。
     """
-    for path in sorted(REPO.glob("*.py")):
-        if path.name.startswith("test_"):
-            continue
+    for path in sorted(REPO.glob("*.py")) + sorted((REPO / "deskcore").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         # 先建"行号 → 所在函数"的映射, 免得为每个调用点重新走一遍树。
         owner: dict[int, str] = {}
@@ -59,7 +57,7 @@ def _call_sites():
                     continue
                 src = (kw.value.attr if isinstance(kw.value, ast.Attribute)
                        else "<非常量>")
-            yield path.name, node.lineno, src, owner.get(node.lineno, "<模块顶层>")
+            yield path.relative_to(REPO).as_posix(), node.lineno, src, owner.get(node.lineno, "<模块顶层>")
 
 
 class _FakeTable:
@@ -179,30 +177,12 @@ def test_every_call_site_states_its_source():
         "去校准模型。见 migrations/006。")
 
 
-# 哪个函数里的标记该是哪种来源。**说错比不说更糟** —— 不说会当场 TypeError,
-# 说错了会安安静静地把查重的自动判定伪装成人工反馈。
-_EXPECTED_SOURCE_BY_FUNC = {
-    "_run_hard_constraint_check": "AUTO_HARD_RULE",   # 硬规则违规
-    "_try_regen_one": "AUTO_DEDUP",                   # 查重重生耗尽
-}
-
-
-def test_each_auto_path_uses_its_own_source():
-    """两条自动路径不许互相串, 也不许写成 HUMAN。
-
-    ``_run_hard_constraint_check`` 有编排录音守着, ``_try_regen_one`` 没有 ——
-    这条把两者一起钉住。判据是"这个函数里的标记必须是这个来源", 所以改了值
-    会红, 而单纯挪动代码不会。
-    """
-    seen: dict[str, set[str]] = {}
-    for _p, _ln, src, fn in _call_sites():
-        if fn in _EXPECTED_SOURCE_BY_FUNC and src:
-            seen.setdefault(fn, set()).add(src)
-
-    for fn, want in _EXPECTED_SOURCE_BY_FUNC.items():
-        got = seen.get(fn)
-        assert got, f"{fn} 里找不到带 source 的 update_item_status 调用了"
-        assert got == {want}, f"{fn} 的来源应该是 {want}, 实际 {sorted(got)}"
+def test_the_scanner_still_sees_the_live_call_sites():
+    """调用点都在 deskcore/ 里(老界面 2026-12 删了, 根目录一处都不剩)。扫描只看根目录的话上面那条
+    就是空转的: 一处都扫不到, 永远绿。这里钉住扫得到写作台审稿和重存那两处, 来源都写的是常量。"""
+    sites = {(p, fn): src for p, _ln, src, fn in _call_sites()}
+    assert {p for p, _fn in sites} == {"deskcore/core.py", "deskcore/store.py"}, sites
+    assert set(sites.values()) <= set(vars(DB.DecisionSource)), f"来源要写 db.DecisionSource 里的常量: {sites}"
 
 
 def test_the_scanner_would_actually_catch_a_bare_call(tmp_path):

@@ -9,7 +9,7 @@
      否则提示会在重跑前被丢掉；
   4. 任何被 ``st.error`` / ``st.warning`` 等直接展示的 except 异常文本，必须
      经过 ``logger_utils.mask_secrets`` 脱敏（或改写成不含原文的固定文案）；
-  5. 测试不 import app.py；纯状态机在普通 dict 上即可跑。
+  5. 纯状态机在普通 dict 上即可跑。
 
 所有文本与密钥都是测试里现编的。
 """
@@ -26,7 +26,7 @@ import logger_utils
 import ui_feedback
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-SOURCE_FILES = ("app.py", "memory.py", "projects.py")
+SOURCE_FILES = ("memory.py", "projects.py")
 DISPLAY_METHODS = {
     "error", "warning", "info", "success", "toast", "caption",
     "markdown", "code", "text", "write",

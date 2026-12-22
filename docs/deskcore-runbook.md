@@ -1282,7 +1282,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 
 ### 第 1 步 · 部署 deskcore service ✅ **已完成（2026-08-26，Railway）**
 
-新建一个 Railway service（与 `worker.py` 同级的独立 service），当时 config 指
+新建一个独立的 Railway service，当时 config 指
 `deskcore/railway.json`；2026-12-10 起设置只在 Railway 服务设置里（S-27），抄本 `docs/railway-service-settings.json`。
 
 | env | 必需 | 说明 |
@@ -1789,7 +1789,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | # | 事 | 为什么 |
 |---|---|---|
 | 4 | ~~**把真正的硬规则设成 `hard`**~~ | ✅ **2026-09-20 实查：已经在做了**。全库 465 条规则里 hard **53 条**（47 confirmed / 6 candidate），soft 412 条。P0 硬约束层不再是空的，这一条从待办降级为「继续攒」。（`protocol.md` 里那句「现存库里 300 多条全是 soft、一条 hard 都没有」也同步改了——它会让模型把真的配置问题当成正常） |
-| 5 | 老 Streamlit 工作台停服 | ✅ **2026-10-16 已执行**：owner 在 Railway 停掉了 Streamlit 服务；之后 deskcore、Jev、TV、tv-worker 的 `/health` 都正常，没停错服务。决策是"停服但不删仓，Supabase 一行不动"。两套同时开着会让指纹库漏记（Streamlit 写的稿子不走 `commit_drafts`）。✅ **前置已解除（2026-09-20，TV D-072）**：A/B/C 选了 **C** —— `prepublish_evaluations` 标成 legacy-only。那条链路事实上已经断了一个月（Streamlit 末次出稿 08-19、表末条 08-20、`review_drafts` 零调用），而且**那张表本来就没有消费者**（598 行里 `pred_tier_class` / `actual_tier` 一条没填）。**停 Streamlit 不再被这条挡着**；管子不拆、`review_drafts` 不下线，重新点亮的条件见 §3 |
+| 5 | 老 Streamlit 工作台停服 | ✅ **2026-10-16 已执行**：owner 在 Railway 停掉了 Streamlit 服务；之后 deskcore、Jev、TV、tv-worker 的 `/health` 都正常，没停错服务。决策是"停服但不删仓，Supabase 一行不动"；老界面和 worker 的代码 2026-12-22 删了（TV D-待定），库照旧没动。两套同时开着会让指纹库漏记（Streamlit 写的稿子不走 `commit_drafts`）。✅ **前置已解除（2026-09-20，TV D-072）**：A/B/C 选了 **C** —— `prepublish_evaluations` 标成 legacy-only。那条链路事实上已经断了一个月（Streamlit 末次出稿 08-19、表末条 08-20、`review_drafts` 零调用），而且**那张表本来就没有消费者**（598 行里 `pred_tier_class` / `actual_tier` 一条没填）。**停 Streamlit 不再被这条挡着**；管子不拆、`review_drafts` 不下线，重新点亮的条件见 §3 |
 | 6 | 观察 `borrow_lessons` 选卡质量 | TV 书架规模下的选卡准确率**从来没人测过**。不行就在 `librarian/core.py` 那个 `CANDIDATE_CAP`（TV D-089 起 50→24，D-088 起已有按项目的冷路径预筛）的口子再加 embedding 预筛 |
 | 7 | 让 `check_drafts` 的降级信号被人看见 | `semantic_degraded` / `empty_history_warning` 这两个字段没人盯的话，表现就是"查重跑了、全 pass、看着一切正常" |
 | 7b | ~~**推 TV 那边读 `decision_source`**~~ | ✅ **TV 已接**（`scripts/sync_autowriter_decisions_to_prepublish.py` 按 human / rule_based / unverified 分流，只有 `decision_source` 恰好等于 `human` 才算人工）。⚠️ **但这条管子现在零流量**，见下面 7d |
@@ -1808,7 +1808,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | ~~8~~ | ~~查重搬到 pgvector 服务端~~ ✅ 已经在库里比全量 | 查重下推（`004`，生产库已跑）在库里比全部历史，没有 4,000 条的上限。4,000 条（`store.fingerprints` 的 `limit`）只剩两处：`004` 不在时退回的 Python 逐对比对，和改稿那几篇去掉旧版之后的重比，超过就只比最近的这些、返回里带 `history_truncated_warning`。2026-11-04 只读：单项目指纹最多 937 条 |
 | 9 | commit 的原子重查覆盖语义信号 | 现在锁内只查确定性信号（开头精确 + 四字串 Jaccard），标题语义相似度没查——竞态窗口里"换个说法的同角度稿"仍可能两条都进。等 backfill 把历史向量补齐之后再做 |
 | 10 | "把我的调校笔记提升为项目基线" | 同一项目两人各自驯化会让风格分叉。指纹库共享、笔记不共享。跑一段时间看分叉严重程度 |
-| 11 | 拆 `db.py` / `memory.py` / `app.py` | TV R-020，触发式延后。真在这些文件里频繁改动时才做 |
+| 11 | 拆 `db.py` / `memory.py`（`app.py` 2026-12-22 删了） | TV R-020，触发式延后。真在这些文件里频繁改动时才做 |
 | 12 | 给 native 正例补 essence 标注 | 运营手标的正例没有 `external_source_id`，join 不到 `truth_vault.notes`，TV 的饱和度监控对它们只能报"无法评估" |
 | 13 | `projects` 加 `UNIQUE (owner_id, lower(btrim(name)))` | `create_project` 的撞名保护是**应用层 check-then-insert**，两次并发调用会各自查空、各自建成。判据（大小写与首尾空格都不算差异）已经和这个索引对齐，加索引就是把它下推给数据库——与 `docs/deskcore.md` §2.3-D「并发正确性交给数据库」同一口径。**做之前要先处理存量可能已有的重名行**，所以单独一次迁移。现网并发建项目的概率极低，不阻塞 |
 | 14 | `store.recent_angle_keys` 也走 `_paged` | 它读 `angle_ledger` 仍是裸 `.execute()`，同 COR-005/006/008 那一族的静默截断。台账被钳短的后果是**已经用过的角度组合会被当成没用过再抽一次**，跨批次去重悄悄退化。现网台账还很小，等它长起来之前做掉 |
@@ -2100,7 +2100,7 @@ httpx 默认）。跨源时这一跳是独立的失败路径：预检是针对 `
 | round-7 回归 | 空开头 / key map / 翻页 / 角度洗牌 |
 | round-8 回归 | 蒸馏搬给调用方模型的两步闭环 |
 | app 真的能起 | `/health` 不炸 + MCP 能握手 + 越权拒绝真的返 403 |
-| 真实 import 图 | 抓依赖 API 漂移（不 import `app.py`，它会跑 streamlit 脚本） |
+| 真实 import 图 | 抓依赖 API 漂移 |
 | supabase schema-aware client 契约 | TV 通道 2 sync 依赖 |
 | `list_items_for_batches` 必须分页 | 假件带 `server_cap`，模拟 PostgREST 把请求钳短 |
 
@@ -2126,7 +2126,7 @@ httpx 默认）。跨源时这一跳是独立的失败路径：预检是针对 `
 
    判据一句话：**失败之后调用方还会不会当作成功继续往下走。会 → 不能包。**
 2. **别在 `deskcore/__init__` 之前 import `db`。** 它要先设 `AW_DISABLE_ST_CACHE=1`
-   （R-042，同 `worker.py 顶部`），否则 headless 进程会拿 `st.cache_data` 的 30-60s 旧数据。
+   （R-042），否则 headless 进程会拿 `st.cache_data` 的 30-60s 旧数据。
 3. **读 embedding 必须过 `db._parse_pgvector`。** 不归一则 `cosine_similarity` 静默返回
    `0.0`——查重变哑弹且不报错（R-034）。`store.py` 已在读取边界统一处理。
 
@@ -2163,7 +2163,7 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 1. 改 `deskcore/protocol.md` 和 / 或 `skills/bywood-writing-desk/SKILL.md` 标记行以上的头。
 2. `python -m deskcore.cli sync-skill`，再 `python -m deskcore.cli sync-skill --check`：两边要是同一个新版本号。
 3. 这一版对写手来说有值得说的变化：在 `deskcore/skillcheck.py` 的 `WHATS_NEW` 里加一行 `"新版本号": "一句大白话"`（它在升级提醒的第一行里）。不加也行，提醒就只说有新版。
-4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 是 Python 3.11：本机是更新的 Python 时，另用 3.11 跑一次 `python -m compileall -q app.py *.py deskcore/`（3.12 才认的写法本机测不出来）。
+4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 是 Python 3.11：本机是更新的 Python 时，另用 3.11 跑一次 `python -m compileall -q *.py deskcore/`（3.12 才认的写法本机测不出来）。
 
 **合并后（owner 做，按这个顺序）**
 

@@ -54,7 +54,7 @@ def prepare_soft_context(context_text: str) -> SoftContext:
     """把 ``context_text`` 算成向量, 只调一次 embedding(审计 SUP-005)。
 
     调用方连着过两遍 soft 规则(global 一遍、project 一遍)是常态 ——
-    app.py 的队列路径和快速生成路径都是这么写的。每遍各自算一次 ctx 向量,
+    老界面的两条生成路径都是这么写的。每遍各自算一次 ctx 向量,
     等于**同一段文本发两次 embedding 请求**: 调用数和这一步的延迟直接翻倍,
     而两次的输入逐字相同。上层算一次传下来就没有这回事了。
     """

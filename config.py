@@ -364,7 +364,7 @@ MAX_INJECTED_MEMORIES_PER_SCOPE: int = int(_bounded_number("MAX_INJECTED_MEMORIE
 #   失败次数超过 DEDUP_REGEN_MAX_RETRIES → 标记 item.status='needs_revision'
 # 默认 OFF：自动重生会增加 token 成本和耗时；先用埋点观察基线，
 # 再决定是否开启。
-# ⚠️ 这一节三项只作用于已停服的 Streamlit/worker 路径(generation_service), 线上 deskcore 不读;
+# ⚠️ 这一节三项原来只有老界面的生成编排(generation_service.py, 2026-12-22 删了)读, 现在没有代码读它们;
 #    写作台查重的阈值在 deskcore/fingerprint.py(TITLE_SIM_HARD / TITLE_SIM_WARN)。
 ENABLE_DEDUP_REGEN: bool = (
     os.environ.get("ENABLE_DEDUP_REGEN", "0") not in ("0", "false", "False")

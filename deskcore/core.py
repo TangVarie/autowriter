@@ -8463,7 +8463,7 @@ def review_drafts(client, project_id: str, decisions: list[dict],
     「用户说了全过、模型照实记」。所以从此:
 
       · 这里**只写** ``db.DecisionSource.HUMAN_VIA_AGENT``, 永远不写 ``human`` ——
-        那个值留给 Streamlit 里真的点了按钮的路(app.py);
+        那个值原来留给老界面里真的点了按钮的路(2026-12 删了, 现在没有代码写它);
       · ``user_words`` **必填**: 用户给结论时的原话, strip 后 1 ~ 200 字, 落到
         ``items.decision_note``。缺了 / 空的 / 超长 → 整批不写, 回 ``error``;
       · ``decided_within_s`` 服务端算(距这批稿子 ``batches.created_at`` 的秒数),

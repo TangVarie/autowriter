@@ -11,7 +11,7 @@
 > **给谁看**：要把写作能力挂到 WorkBuddy / Claude Code / CodeBuddy 的人；以及以后维护 deskcore 的人。
 >
 > **一句话**：Streamlit 界面停用，内核做成 MCP 工具继续用。库里几年的积累一条不迁。
-> （Streamlit 工作台 **2026-10-16 已停服**：在 Railway 上停掉，代码不删仓，Supabase 一行不动；见 runbook 待办 P1 #5。）
+> （Streamlit 工作台 **2026-10-16 已停服**：在 Railway 上停掉，Supabase 一行不动；代码 2026-12-22 从仓里删了，TV D-待定。见 runbook 待办 P1 #5。）
 >
 > 决策在 truth-vault：`DECISIONS.md` D-041 · `docs/10-sister-repo-followups.md` R-034
 
@@ -53,7 +53,7 @@ WorkBuddy 项目 (mcp.json)      Claude Code / CodeBuddy
         │                              │
         └────── MCP over HTTP ─────────┘
                      │
-        deskcore/ (独立 service, 同 worker.py)
+        deskcore/ (独立 service)
                      │
    ┌─────────────────┼──────────────────┐
    │                 │                  │
@@ -398,7 +398,7 @@ vendor 的副本带 sha256，CI 和 `/health` 都校验——手改会被抓出�
 
 | 改了什么 | 为什么 |
 |---|---|
-| 工具只写 `decision_source=human_via_agent` | `human` 留给 Streamlit 里真的点了按钮的路（`app.py`，一个字没改）。下游一眼能分开，要不要把它当人工反馈由消费方定 |
+| 工具只写 `decision_source=human_via_agent` | `human` 当时留给老 Streamlit 界面里真的点了按钮的路（界面 2026-12-22 删了，现在没有代码写 `human`）。下游一眼能分开，要不要把它当人工反馈由消费方定 |
 | `user_words` **必填**（1~200 字，strip 后），落 `items.decision_note` | 用户给结论时的**原话**，给人复核"这条通过是不是真有人说过"。缺 / 空 / 超长 → 返回 `error`，**整批不写、库都不查** |
 | `decided_within_s` 服务端算（距这批稿子 `batches.created_at` 的秒数，batch 无时间存 NULL） | 入库几秒后就"审完 20 篇"一眼就看得出 |
 | `commit_drafts` 返回值多一句 `next_step` | 入库之后模型最常犯的下一步就是紧接着自己调 `review_drafts`，纪律要在最容易犯错的那一刻眼前 |
@@ -3664,7 +3664,7 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 ### 4.1 部署
 
-独立 service（跟 `worker.py` 同级），部署设置在 Railway 服务设置里（2026-12-10 起不再用 `deskcore/railway.json`，抄本 `docs/railway-service-settings.json`）。
+独立 service，部署设置在 Railway 服务设置里（2026-12-10 起不再用 `deskcore/railway.json`，抄本 `docs/railway-service-settings.json`）。
 
 env：
 
@@ -3885,7 +3885,7 @@ Claude Code：`claude mcp add --transport http deskcore <url>/mcp --header "X-De
 
 ## 5. ⚠️ 已经踩过的坑，别再踩
 
-**1. `AW_DISABLE_ST_CACHE`（R-042）。** deskcore 是 headless 进程，但 streamlit 在同一份 requirements 里装着，`db.py` 的缓存 shim 会走真 `st.cache_data` —— 跨进程缓存无法被 app 的 `.clear()` 失效，用户在 UI 改完记忆后 deskcore 会拿 30-60s 的旧数据。`deskcore/__init__.py` 已经在 import db 之前 setdefault 这个 env（同 `worker.py 顶部`）。**别在 `__init__` 之前 import db。**
+**1. `AW_DISABLE_ST_CACHE`（R-042）。** deskcore 是 headless 进程，但 streamlit 在同一份 requirements 里装着，`db.py` 的缓存 shim 会走真 `st.cache_data` —— 跨进程缓存无法被 app 的 `.clear()` 失效，用户在 UI 改完记忆后 deskcore 会拿 30-60s 的旧数据。`deskcore/__init__.py` 已经在 import db 之前 setdefault 这个 env。**别在 `__init__` 之前 import db。**
 
 **2. pgvector 反序列化（R-034）。** PostgREST 对 `vector(768)` 列的 JSON 序列化是**字符串** `"[0.1,...]"`，不是数组。不归一的话 `dedup.cosine_similarity` 因长度不等**静默返回 0.0** —— 查重变哑弹，一条都抓不到，而且不报错。所有读 embedding 的地方必须过 `db._parse_pgvector`（`store.py` 已经在读取边界统一处理）。
 

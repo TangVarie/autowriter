@@ -172,9 +172,8 @@ def close_client(client) -> None:
 def get_service_client() -> Client:
     """构造一个 service_role Supabase client（绕 RLS）。
 
-    线上调用方是写作台 deskcore（deskcore/store.py、deskcore/app.py）; 已停的后台
-    worker（worker.py）原来也用它。service_role 能读写所有用户的数据, 绝不能在
-    Streamlit app 路径里调用。需要 ``SUPABASE_SERVICE_ROLE_KEY`` 环境变量（见
+    调用方是写作台 deskcore（deskcore/store.py、deskcore/app.py）。service_role 能读写
+    所有用户的数据, 只能在服务端用。需要 ``SUPABASE_SERVICE_ROLE_KEY`` 环境变量（见
     config.py）; 未配时抛错而不是静默退化, 避免拿 anon key 走 RLS 读不到数据还
     查不出原因。
 
@@ -1085,7 +1084,7 @@ def _bucket_items(page: list[dict], grouped: dict[str, list[dict]]) -> None:
 # items.status 的**出处**。与 migrations/006 里那个 CHECK 是同一个闭集 ——
 # 加值必须两边一起加, 否则写进去会被数据库拒。
 class DecisionSource:
-    HUMAN = "human"                      # 人在 Streamlit 里亲手点了通过 / 打回
+    HUMAN = "human"                      # 人在老界面里亲手点了通过 / 打回(界面 2026-12 删了, 只剩老数据是它)
     # 用户给了结论、但经模型(deskcore review_drafts 工具)之手写入。审计 A-01:
     # 生产库里 'human' 的 32 行全是工具链里写的, 和真点按钮的分不开 —— 所以工具
     # 从此只写这个值, 原话落 decision_note, 让人能复核。
@@ -3212,7 +3211,7 @@ def count_session_messages(client: Client, session_id: str) -> int:
 # heartbeat / progress / finish / sweep（走 service client 绕 RLS）。
 # 状态机: pending →(claim)→ running →(handler)→ success | failed;
 # 失败且未超 max_attempts → 回 pending + next_retry_at 退避; sweeper 把心跳
-# 超时的 running 行也退回。详见 worker.py。
+# 超时的 running 行也退回。领任务的 worker 从没上过线, 代码 2026-12-22 删了。
 
 def _now_iso() -> str:
     """UTC ISO 字符串(秒精度), 给 jobs 的时间戳列用。"""

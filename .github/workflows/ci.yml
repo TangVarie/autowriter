@@ -16,9 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # 要历史: tests/test_generation_service.py 会 git show 搬迁前的 app.py,
-          # 逐字节比对"这次搬家真的没改逻辑"。默认的 depth=1 取不到父提交,
-          # 那条断言会 skip —— 而它恰好是这一步唯一有价值的那条。
+          # 要历史: 下面「写作台 DSH 插件的单元测试」要查插件索引里每个版本指向的提交,
+          # 默认的 depth=1 取不到。
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
@@ -26,7 +25,7 @@ jobs:
       - name: install pinned deps (lockfile)
         run: pip install -r requirements.lock
       - name: py_compile 所有模块 (抓语法错误, 不需要运行)
-        run: python -m compileall -q app.py *.py deskcore/
+        run: python -m compileall -q *.py deskcore/
 
       - name: deskcore selftest (查重硬闸 + 发牌 + vendor 词表完整性)
         run: |
@@ -45,8 +44,7 @@ jobs:
         run: |
           # 本仓在此之前一个 pytest 文件都没有 —— 回归全长在下面那十几个
           # heredoc 块里, 每块自带一份假件和一套 env。那些块仍然有效、也仍然
-          # 在跑, 这一步**不替换**它们; 它存在是因为下一批要把生成编排抽成
-          # generation_service, 而"大搬家"没有能反复加用例的地方就是裸奔。
+          # 在跑, 这一步**不替换**它们; 新用例都加在这里。
           #
           # 放在 selftest 之后、heredoc 群之前: 它需要 requirements.lock
           # (config/generator/memory 都 import 得到 streamlit·anthropic),
@@ -862,14 +860,14 @@ jobs:
           print("\n审计第一批止血回归: 5/5 通过 (ROB-003 见下方 app 冒烟)")
           PY
 
-      - name: 审计第二批回归 (数据一致性与并发 · COR-002/004/008/009/011/020/021/022 · ROB-009/018)
+      - name: 审计第二批回归 (数据一致性与并发 · COR-004/008/009/020/021/022 · ROB-009/018)
         run: |
           python - <<'PY'
           # docs/audit-2026-08-23-full.md 第 2 批。全部假件, 不联网。
           # 每条都先复现【失败模式】再证明修好 —— 只断言"现在是对的"挡不住回退。
-          import os, ast, types, inspect
+          import os, ast, inspect
           os.environ.setdefault("AW_DISABLE_ST_CACHE", "1")
-          import db, validator, telemetry, uuid
+          import db, validator
           import generator as G
 
           class _R:
@@ -1126,102 +1124,10 @@ jobs:
               G.get_engine = _orig_ge
           print("  ✓ COR-022 engines 去重保序; 单引擎路径不变; 空 engines 不炸")
 
-          # ══ COR-002: slot ↔ item 配对不能靠返回顺序, 缺行不能静默丢 ═════════
-          # 这两个纯函数原来在 app.py, 审计 ROB-001/002 之后搬到了
-          # generation_service.py。不写死文件名 —— 在候选里找, 找不到就报错,
-          # 免得下次再搬的时候这条断言变成静默跳过。
-          def _srcfile(fn_name):
-              for _f in ("generation_service.py", "app.py"):
-                  _t = ast.parse(open(_f, encoding="utf-8").read())
-                  if any(isinstance(x, ast.FunctionDef) and x.name == fn_name
-                         for x in _t.body):
-                      return _f
-              raise AssertionError(f"哪个文件里都找不到顶层函数 {fn_name}")
-          _tree = ast.parse(open(_srcfile("_save_batch_results"), encoding="utf-8").read())
-          _mod = types.ModuleType("appfrag")
-          _mod.__dict__.update(db=db, validator=validator, telemetry=telemetry, uuid=uuid)
-          for _n in _tree.body:
-              if isinstance(_n, ast.FunctionDef) and _n.name in ("_save_batch_results",
-                                                                 "_run_hard_constraint_check"):
-                  exec(compile(ast.Module([_n], []), "app.py", "exec"), _mod.__dict__)
-          class GR:
-              def __init__(s, t, b):
-                  s.title, s.body, s.ai_engine, s.error = t, b, "claude/x", None
-                  s.keywords = []; s.token_usage = {}
-          class _ISB:
-              def __init__(s, mode="ok"): s.mode = mode; s.inserted = []; s.deleted = []
-              def table(s, t):
-                  outer = s
-                  class _Q:
-                      def __init__(_): _.t = t; _.op = None
-                      def insert(_, rows, *a, **k): _.op = "ins"; _.rows = rows; return _
-                      def delete(_, *a, **k): _.op = "del"; return _
-                      def in_(_, c, v): _.ids = v; return _
-                      def eq(_, *a, **k): return _
-                      def execute(_):
-                          class R: pass
-                          r = R()
-                          if _.op == "del":
-                              outer.deleted.extend(getattr(_, "ids", [])); r.data = []; return r
-                          rows = [dict(x) for x in _.rows]
-                          if _.t == "items":
-                              outer.inserted.extend(rows)
-                              if outer.mode == "reversed": rows = list(reversed(rows))
-                              if outer.mode == "short":    rows = rows[:-1]
-                          r.data = rows; return r
-                  return _Q()
-          slots_in = [{"versions": [GR(f"标题{i}", f"正文{i}")], "ai_review_notes": f"note{i}"}
-                      for i in range(3)]
-          errs = []; sb = _ISB("reversed")
-          items, vers, _ = _mod._save_batch_results(sb, "b1", "u1", slots_in, "P：", errs)
-          assert not errs and len(items) == 3 and len(vers) == 3, (errs, len(items), len(vers))
-          notes = {r["id"]: r.get("ai_review_notes") for r in sb.inserted}
-          for i, v in enumerate(vers):
-              assert v["title"] == f"标题{i}", (i, v["title"])
-              assert notes[v["item_id"]] == f"note{i}", \
-                  f"第 {i} 篇挂到了别的 item 上 —— 按位置 zip 的老毛病"
-          errs = []; sb = _ISB("short")
-          items, vers, titles = _mod._save_batch_results(sb, "b1", "u1", slots_in, "P：", errs)
-          assert items == [] and vers == [] and titles == [], "回执缺行却继续往下走"
-          assert errs and "只回执 2/3" in errs[0], errs
-          assert len(sb.deleted) == 2, f"没回收已插的行: {sb.deleted}"
-          errs = []
-          items, vers, _ = _mod._save_batch_results(_ISB("ok"), "b1", "u1", slots_in, "P：", errs)
-          assert len(items) == 3 and len(vers) == 3 and not errs
-          print("  ✓ COR-002 回执逆序仍配对正确; 缺行→整批失败+回收, 不静默丢尾部")
-
-          # ══ COR-011: 同一 item 的多个违规 version 只标记一次 ════════════════
-          class _M:
-              def __init__(s): s.n = 0
-              def incr(s, k, v=1): s.n += v
-          calls = []
-          _orig_us = db.update_item_status
-          # 假件要**如实**接住新签名: source 是必填关键字参数。写成 (c,i,st)
-          # 的话真实调用会 TypeError, 被 _run_hard_constraint_check 自己的
-          # 错误处理吞掉, calls 变成空 —— 断言照旧红, 但红的原因就指错了地方。
-          # 顺便把 source 也记下来: 硬规则标记必须是 auto_hard_rule, 不能
-          # 混进人工反馈(审计 COR-004)。
-          db.update_item_status = (
-              lambda c, i, st, *a, source=None, reviewer_id=None, **k:
-                  calls.append((i, source, reviewer_id)))
-          try:
-              ivs = [{"item_id": "A", "title": "全网最低价", "body": "最好", "keywords": []},
-                     {"item_id": "A", "title": "最强", "body": "最", "keywords": []},
-                     {"item_id": "B", "title": "最快", "body": "", "keywords": []}]
-              e = []
-              _mod._run_hard_constraint_check(None, ivs, [{"content": "禁止出现'最'字"}], "P：", e, _M())
-              assert [c[0] for c in calls] == ["A", "B"], f"重复标记了: {calls}"
-              assert all(c[1] == "auto_hard_rule" and c[2] is None for c in calls), (
-                  f"硬规则的自动标记必须标成 auto_hard_rule 且无 reviewer: {calls}")
-              assert len(e) == 3, f"警告应逐条给出, 实际 {len(e)}"
-          finally:
-              db.update_item_status = _orig_us
-          print("  ✓ COR-011 同一 item 只标记一次(警告仍逐条); 不再反复击穿 list_items 缓存")
-
-          print("\n审计第二批回归: 10/10 通过")
+          print("\n审计第二批回归: 8/8 通过")
           PY
 
-      - name: 审计第三批回归 + codex review 7 条 (性能与成本 · SUP-001~008 / ROB-004/011/013)
+      - name: 审计第三批回归 + codex review (性能与成本 · SUP-001~008 / ROB-004/011/013)
         run: |
           python - <<'PY'
           import ast, inspect, os, random, textwrap, threading, time
@@ -1233,28 +1139,6 @@ jobs:
           import deskcore.core as C, deskcore.store as S
 
           FAIL = []
-
-          def _app_func_src(name):
-              """按名字切出一个顶层函数的源码。
-
-              app.py 不能 import —— 它一被 import 就开始跑 streamlit 脚本。所以读文本 +
-              走 ast 定位: 按缩进找边界会被**跨行的函数签名**骗到(那个 `) -> None:`
-              也顶格), 直接把函数截在签名处。
-
-              生成编排在审计 ROB-001/002 之后搬去了 generation_service.py, 所以两个
-              文件都找一遍。找不到要报错, 不能静默返回空串 —— 那样下面每一条
-              `assert "xxx" in src` 都会变成假绿。
-              """
-              for path in ("generation_service.py", "app.py"):
-                  src = open(path, encoding="utf-8").read()
-                  tree = ast.parse(src)
-                  fn = next((n for n in tree.body
-                             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                             and n.name == name), None)
-                  if fn is not None:
-                      return "\n".join(src.splitlines()[fn.lineno - 1:fn.end_lineno])
-              raise AssertionError(f"app.py / generation_service.py 里都找不到顶层函数 {name}")
-
 
           def check(name, fn):
               try:
@@ -1794,22 +1678,6 @@ jobs:
                   dedup.embed_texts, dedup.embeddings_available = real_embed, real_avail
 
 
-          def t_sup005_callsites():
-              # 两个调用点在 _queue_worker_impl 与 _quick_gen_worker 里, 它们在
-              # 审计 ROB-001/002 之后搬去了 generation_service.py。
-              F = "generation_service.py"
-              src = open(F, encoding="utf-8").read()
-              assert src.count("prepare_soft_context(") == 2, \
-                  f"{F} 的两个调用点没有都改成复用一次算好的 ctx 向量"
-              tree = ast.parse(src)
-              for node in ast.walk(tree):
-                  if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                          and node.func.attr == "filter_soft_by_relevance"):
-                      kws = {k.arg for k in node.keywords}
-                      assert "context" in kws, \
-                          f"{F}:{node.lineno} 的 filter_soft_by_relevance 没传 context, 又会多发一次 embedding"
-
-
           # ══════════════════════════════════════════════════════════════════
           # SUP-007 / ROB-013 · 无界缓存 / 全局清空 / FD 泄漏
           # ══════════════════════════════════════════════════════════════════
@@ -1827,18 +1695,6 @@ jobs:
               assert dec, "拿不到 _make_client_cached 的装饰器"
               kw = {k.arg for k in dec[0].keywords}
               assert {"ttl", "max_entries"} <= kw, f"缓存还是无上限无过期: {kw}"
-
-              # 登出不许再清全局 client 缓存(会波及所有在线用户)
-              out = inspect.getsource(__import__("auth").sign_out)
-              tree = ast.parse(textwrap.dedent(out))
-              bad = [n for n in ast.walk(tree)
-                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                     and n.func.attr == "clear"
-                     and isinstance(n.func.value, ast.Attribute)
-                     and n.func.value.attr == "_make_client_cached"]
-              assert not bad, "sign_out 又在清全局 client 缓存了(SUP-007)"
-              # 但按用户隔离的读缓存仍然要清 —— 别把这一条也顺手删了
-              assert "db.list_projects" in out and ".clear()" in out
 
 
           def t_rob013_close():
@@ -1884,19 +1740,6 @@ jobs:
               closed.clear()
               db.close_client(_Bad())
               assert closed == ["postgrest"], closed
-
-              # auth 的一次性 client 必须走会关连接的上下文管理器
-              import auth as A
-              a_src = inspect.getsource(A)
-              tree = ast.parse(a_src)
-              fns = {"sign_up", "sign_in", "sign_out", "_try_refresh_session", "_try_cookie_restore"}
-              for node in ast.walk(tree):
-                  if isinstance(node, ast.FunctionDef) and node.name in fns:
-                      raw = [n for n in ast.walk(node)
-                             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                             and n.func.id == "_fresh_auth_client"]
-                      assert not raw, f"{node.name} 还在裸调 _fresh_auth_client, 连接不会被关(ROB-013)"
-              assert "db.close_client(client)" in inspect.getsource(A._auth_client)
 
 
           # ══════════════════════════════════════════════════════════════════
@@ -2178,24 +2021,6 @@ jobs:
                   "探测 client 没有网络超时, 被放弃的线程会一直挂着"
 
 
-          def t_codex_p2_marked_after_success():
-              """标记去重要在【写成功之后】记, 否则一次瞬时错误会让 item 停在原状态。"""
-              tree = ast.parse(_app_func_src("_run_hard_constraint_check"))
-              add = [n for n in ast.walk(tree)
-                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                     and n.func.attr == "add"
-                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "marked_items"]
-              assert len(add) == 1, f"marked_items.add 出现 {len(add)} 次"
-              # 那次 add 必须在 try 体里、且排在 update_item_status 之后
-              tries = [n for n in ast.walk(tree) if isinstance(n, ast.Try)]
-              holder = [t for t in tries if any(a is c for c in ast.walk(t) for a in add)]
-              assert holder, "marked_items.add 不在 try 里 —— 写失败也会被记成'标过了'"
-              body_lines = [n.lineno for n in ast.walk(holder[0]) if isinstance(n, ast.Call)
-                            and getattr(n.func, "attr", "") == "update_item_status"]
-              assert body_lines and add[0].lineno > body_lines[0], \
-                  "marked_items.add 排在 update_item_status 之前, 等于没修"
-
-
           def t_codex_p2_concurrent_ttl_rebuild():
               """降级那一瞬间, 每个在途请求都要各自重拼 —— 不能因为开关已经翻了就上抛。"""
               import anthropic
@@ -2227,9 +2052,8 @@ jobs:
                   G._cache_ttl_disabled = False
 
 
-          def t_codex_p2_in_chunks_and_empty_memories():
-              """两条小的: in_ 要分块; 两个记忆表都空时不算 ctx 向量。"""
-              # ① rule_counts_bulk 走 db._in_chunks
+          def t_codex_p2_in_chunks():
+              """in_ 要分块: rule_counts_bulk 走 db._in_chunks。"""
               src = inspect.getsource(S.rule_counts_bulk)
               assert "_in_chunks" in src, "几百个 UUID 塞进一个 .in_() 会 414"
               N = 250
@@ -2244,22 +2068,6 @@ jobs:
                             if isinstance(c["filters"].get("project_id"), tuple))
               assert biggest <= 100, f"单次 .in_() 塞了 {biggest} 个 id"
 
-              # ② 两个记忆表都空 → 一次 embedding 都不发
-              # (调用点随 _queue_worker_impl / _quick_gen_worker 搬到了
-              #  generation_service.py, 审计 ROB-001/002)
-              src_app = open("generation_service.py", encoding="utf-8").read()
-              tree = ast.parse(src_app)
-              calls = [n for n in ast.walk(tree)
-                       if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                       and n.func.attr == "prepare_soft_context"]
-              assert len(calls) == 2, len(calls)
-              for c in calls:
-                  parent = next((n for n in ast.walk(tree)
-                                 if isinstance(n, ast.IfExp) and any(x is c for x in ast.walk(n))), None)
-                  assert parent is not None, \
-                      f"generation_service.py:{c.lineno} 的 prepare_soft_context 是无条件调用的 —— " \
-                      "无记忆的项目每批都会白发一次 embedding(codex P2)"
-
 
           for name, fn in [
               ("SUP-003 矩阵乘与逐元素逐条一致; 零向量/nan 不会赢; 维度参差自动退回", t_sup003),
@@ -2271,16 +2079,14 @@ jobs:
               ("codex-P1 基线里的 RPC 够得着自己引用的表", t_codex_p1_rpc_search_path),
               ("codex-P1 多引擎批次的版本号互不相同(否则整批不落库)", t_codex_p1_multi_engine_version_num),
               ("codex-P1 /health 的墙钟上限真的会触发(默认值不会)", t_codex_p1_health_timeout_actually_fires),
-              ("codex-P2 标记去重在写成功之后才记", t_codex_p2_marked_after_success),
               ("codex-P2 降级瞬间每个在途请求各自重拼", t_codex_p2_concurrent_ttl_rebuild),
-              ("codex-P2 in_ 分块 + 无记忆项目不白算 ctx 向量", t_codex_p2_in_chunks_and_empty_memories),
+              ("codex-P2 in_ 分块", t_codex_p2_in_chunks),
               ("ROB-004 /health 走私有线程额度 + 墙钟上限, 不与工具抢池子", t_rob004_health_pool),
               ("ROB-011 回填逐页消费, 峰值与项目历史总量无关", t_rob011_streaming),
               ("SUP-004 list_projects 查询次数与项目数无关; 不再为计数拉向量", t_sup004),
               ("SUP-004 批量计数判据与 shared_memories 一致(静音/note/空内容)", t_sup004_muted_and_type),
               ("SUP-005 两遍软规则过滤只发一次 embedding(旧路径两次)", t_sup005),
-              ("SUP-005 app.py 两个调用点都传了 context", t_sup005_callsites),
-              ("SUP-007 client 缓存带 ttl/上限; 登出不再清掉所有人的", t_sup007),
+              ("SUP-007 client 缓存带 ttl/上限", t_sup007),
               ("ROB-013 一次性 auth client 用完就关, 且不触发惰性子客户端构造", t_rob013_close),
               ("SUP-008 锁池有上限, 但正在被持有的锁绝不淘汰(换锁=互斥失效)", t_sup008),
               ("SUP-001 ttl=1h 打进四个断点与历史断点; cache_control 只有一处构造", t_sup001),
@@ -2292,7 +2098,7 @@ jobs:
           print()
           if FAIL:
               raise SystemExit("审计第三批回归 FAILED:\n  - " + "\n  - ".join(FAIL))
-          print("审计第三批回归 + codex review 7 条: 23/23 通过")
+          print("审计第三批回归 + codex review: 22/22 通过")
           PY
       - name: deskcore app 真的能起 + /health 不炸 + MCP 能握手 (round-6/7 P1)
         run: |
@@ -2558,21 +2364,15 @@ jobs:
           print("\ndeskcore app 冒烟: PASS")
           PY
 
-      - name: 真实 import 图 (抓依赖 API 漂移; 不 import app.py — 它会跑 streamlit 脚本)
+      - name: 真实 import 图 (抓依赖 API 漂移)
         run: |
           python - <<'PY'
           import config, clients, telemetry, logger_utils, validator
           import dedup, db, generator, memory, image_handler, exporter, projects
           import librarian_client  # R-032: TV 飞轮馆员 pull 客户端(import 安全, 用 requests)
           import judge_client      # 入库判定客户端(JevforCoentent 的 judge, 与馆员同形状, 用 requests)
-          import worker  # R-018: 后台 worker 入口(import 安全, main() 在 __main__ 守卫内)
-          # 生成编排(审计 ROB-001/002/SUP-011/SUP-012 从 app.py 搬出来的)。
-          # 它能被这一步 import 本身就是那次搬迁的意义: app.py 一 import 就开始跑
-          # streamlit 脚本, 所以下面那行注释说"不 import app.py" —— 而编排逻辑
-          # 现在不在 app.py 里了, worker 进程才拿得到它。
-          import generation_service
           # deskcore: 逻辑层要能 import(它复用 db/memory/dedup/clients/librarian_client)。
-          # app.py 不 import —— 那个要 fastapi + mcp SDK, 属 deskcore/requirements.txt
+          # deskcore/app.py 不 import —— 那个要 fastapi + mcp SDK, 属 deskcore/requirements.txt
           # 的增量依赖, 主 lockfile 里没有。
           from deskcore import core as deskcore_core, store as deskcore_store
           print("import graph OK")
