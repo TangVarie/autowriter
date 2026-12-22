@@ -2669,7 +2669,7 @@ _FLOW_DESK_WANT = {
 _FLOW_TV_WANT = {
     "sync": {"expected": 3, "today": 1, "prev": 2, "dropped": 1, "oldest_last": "d:0 01:00", "last_at": "d:0 03:05", "rows_seen": 9, "rows_saved": 3},
     "label": {"unlabeled_30h": 2, "unlabeled_54h": 1, "last_label": "h:0", "last_note": "h:1", "last_note_30h": "h:31", "last_comment": "h:2", "comments_quiet": 1,
-              "last_score": "h:72", "score_behind": 1},
+              "last_score": "h:72", "score_behind": 1, "notes_today": int},       # 今天几篇随几点跑变, 下面单独核
     "features": {"notes_30d": 31, "pending_30h": 27, "pending_54h": 26, "last_at": "h:72"},
     "first_image": {"pending": 12, "old_54h": 11, "over_since": "H:35", "last_at": "h:2", "done_36h": 1, "bank_new": True},
     "shelf": {"cards": 2, "uncurated": 1, "last_card": "h:24", "last_hit": "h:13", "hits_4d": 7, "last_select": "h:2"},
@@ -2688,6 +2688,8 @@ def _flow_diff(want, got, now: datetime.datetime, path: str = "") -> list[str]:
             return [f"{path}: 该是一组数, 得到 {got!r}"]
         out = [f"{path}.{k}: {'没有这个键' if k in want else '多出来的键'}" for k in sorted(want.keys() ^ got.keys())]
         return out + [line for k in want.keys() & got.keys() for line in _flow_diff(want[k], got[k], now, f"{path}.{k}")]
+    if want is int:                                         # 只核是个数, 是几不核
+        return [] if type(got) is int else [f"{path}: 该是个数, 得到 {got!r}"]
     if not (isinstance(want, str) and re.match(r"(h|H|u|d|cn):", want)):
         return [] if want == got and type(want) is type(got) else [f"{path}: 该是 {want!r}, 得到 {got!r}"]
     kind, rest = want.split(":", 1)
@@ -2793,6 +2795,13 @@ def _check_flow_signals(baseline: Path) -> int:
     got = _flow_call(db, "desk", "UPDATE autowriter.batch_metrics SET created_at = now() - interval '5 days' WHERE meta->'lessons'->>'st' = 'borrowed'; ")["borrow"]
     if got != {"recent_ok": False, "bad_streak": 4, "none_streak": 2}:
         fail(f"5 天前借到、之后没再借到的, 借卡那段不对: {got}")
+
+    # 今天进来几篇按北京的一天算: 零点前一分钟那篇不算, 零点整和后一分钟的算
+    day0 = "((now() AT TIME ZONE 'Asia/Shanghai')::date::timestamp AT TIME ZONE 'Asia/Shanghai' AT TIME ZONE 'UTC')"
+    got = _flow_call(db, "tv", "DELETE FROM truth_vault.notes; INSERT INTO truth_vault.notes (note_id, project_id, ingested_at) SELECT 'd' || m, 's1', "
+                     f"{day0} + make_interval(mins => m) FROM unnest(array[-1, 0, 1]) m; ")["label"].get("notes_today")
+    if got != 2:
+        fail(f"北京今天进来的该是 2 篇, 得到 {got}")
 
     # 每晚对稿: 线上那趟还在跑(没有结束时刻); 之后有人手动补跑成了, 就算补上; 一行都没有是 null。
     # 补跑那一行的时刻是 now()、又写着跑了 10 分钟(开跑没记上、收尾才补的就是这样): 结束时刻不许落到将来

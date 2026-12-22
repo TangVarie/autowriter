@@ -3229,6 +3229,7 @@ BEGIN
                'unlabeled_54h', count(*) FILTER (WHERE n.essence_annotated_at IS NULL AND n.ingested_at < u.t - interval '54 hours'),
                'last_label', max(n.essence_annotated_at) AT TIME ZONE 'UTC', 'last_note', max(n.ingested_at) AT TIME ZONE 'UTC',
                'last_note_30h', max(n.ingested_at) FILTER (WHERE n.ingested_at < u.t - interval '30 hours') AT TIME ZONE 'UTC',
+               'notes_today', count(*) FILTER (WHERE (n.ingested_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Shanghai')::date = (now() AT TIME ZONE 'Asia/Shanghai')::date),
                'last_comment', (SELECT max(c.created_at) AT TIME ZONE 'UTC' FROM truth_vault.comments c),
                'comments_quiet', (SELECT count(*) FROM cq, u x WHERE cq.act >= 7 AND cq.z < x.t - interval '5 days'),
                'last_score', (SELECT max(c.scored_at) FROM truth_vault.content_scores c),

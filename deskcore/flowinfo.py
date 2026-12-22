@@ -68,7 +68,7 @@ SHAPE: dict[str, dict] = {
     },
     "tv": {
         "sync": _keys("expected today prev dropped oldest_last last_at rows_seen rows_saved"),
-        "label": _keys("unlabeled_30h unlabeled_54h last_label last_note last_note_30h last_comment comments_quiet last_score score_behind"),
+        "label": _keys("unlabeled_30h unlabeled_54h last_label last_note last_note_30h notes_today last_comment comments_quiet last_score score_behind"),
         "features": _keys("notes_30d pending_30h pending_54h last_at"),
         "first_image": _keys("pending old_54h over_since last_at done_36h bank_new"),
         "shelf": _keys("cards uncurated last_card last_hit hits_4d last_select"),
