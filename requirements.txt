@@ -1,13 +1,12 @@
 # R-017 (2026-05-22 audit): 每个依赖都锁到「下一个 major」之前。
 # 只有 >= 时, 任意 fresh deploy 都可能拉到 breaking 的新 major:
-#   streamlit 2.0 改 session_state · anthropic 1.0 改 Messages API 默认参数
+#   anthropic 1.0 改 Messages API 默认参数
 #   google-genai 1.0 改 client 入参 · supabase 3.0 可能动 PostgREST .schema() 链式 API
 # (TV 通道 2 sync 完全靠 supabase-py 的 schema-aware client + embedded join,
 #  supabase-py 升小版本就可能让这些查询 silently 失败。)
 #
 # 要升某个 major 之前: 看上游 changelog → staging 跑 smoke import (见
 # .github/workflows/ci.yml) → 一次只升一个, 不要堆一起。
-streamlit>=1.30.0,<2.0
 anthropic>=0.40.0,<1.0
 # R-033: google-genai 0.x 的 ThinkingConfig 没有 thinking_budget 字段(1.x 起
 # 才有)——Gemini thinking 开关与 flash 系"关思考省钱"在 0.x 下均不可用(代码
@@ -20,19 +19,16 @@ python-docx>=1.0.0,<2.0
 openpyxl>=3.1.0,<4.0
 requests>=2.31.0,<3.0
 # S-23(2026-12): Pillow 12.3.0 在 OSV 上有 62 条(有 CRITICAL), 升到 13.0.0。13 要 Python >= 3.11(CI 3.11; Railway 上
-# deskcore 构建用 3.12、tv-sync cron 用 3.13)。1.66.1 之前的 streamlit 都声明 pillow<13, 所以 streamlit 同一个提交里从 1.57.0
-# 升到 1.66.1 —— 违反上面「一次只升一个」, 是被 streamlit 的上限逼的; 锁文件里 streamlit 不再要的 httptools 由
-# deskcore/requirements.txt 自己钉。锁的重新生成(头两行不变):
-#   uv pip compile requirements.txt -o requirements.lock -P pillow==13.0.0 -P streamlit==1.66.1 --python-version 3.11 \
+# deskcore 构建用 3.12、tv-sync cron 用 3.13)。锁的重新生成(头两行不变; 旧锁在原地, 没点名的包版本不动; 要升哪个加
+# -P 包名==版本):
+#   uv pip compile requirements.txt -o requirements.lock --python-version 3.11 \
 #     --custom-compile-command "uv pip compile requirements.txt -o requirements.lock"
-# tests/test_dependency_pins.py 钉住这几个版本。
+# 2026-12-22 老网页界面删了, streamlit 那一支(20 个包)从锁里去掉(TV D-待定); 其中 fastapi / uvicorn / mcp 还要的 8 个
+# 改由 deskcore/requirements.txt 按原版本钉。tests/test_dependency_pins.py 钉住这几个版本。
 Pillow>=10.0.0,<14.0
-extra-streamlit-components>=0.1.70,<1.0
-# 审计 SUP-003: dedup 的成批余弦走矩阵乘。numpy 本来就是 streamlit 的传递
-# 依赖(requirements.lock 里已经有), 这里【显式】声明是因为 dedup 属于查重硬闸
-# —— 依赖树一变(streamlit 换了后端、或某个部署只装 requirements.txt)就静默
-# 退回逐元素算法, 而那正是 SUP-003 要消掉的东西。dedup 里保留纯 Python 兜底,
-# 所以缺了它不会坏, 只会慢。
+# 审计 SUP-003: dedup 的成批余弦走矩阵乘。没有别的包带它进来, 只靠这里【显式】声明
+# —— 删了就静默退回逐元素算法, 而那正是 SUP-003 要消掉的东西。dedup 里保留纯
+# Python 兜底, 所以缺了它不会坏, 只会慢。
 numpy>=1.24,<3.0
 # codex review on aw#115(第四轮): 用户写的 forbidden_regex 执行期限时(validator.search_user_regex)。标准库 re 没有超时、
 # 在 C 里握着 GIL 跑, 静态闸(assert_regex_is_safe)只是尽力而为, 漏过去的慢正则能把共享的服务进程卡住几分钟; 这个包的

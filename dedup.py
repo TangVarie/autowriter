@@ -33,10 +33,9 @@ logger = logging.getLogger("dedup")
 # 属性查找与 zip 迭代, 每批多出 10-20 秒 CPU —— 而且是在 worker 线程里占着
 # GIL, 别的线程一起被拖慢。矩阵乘把同样的算术交给 BLAS。
 #
-# numpy 是 streamlit 的传递依赖(requirements.lock 里 numpy==2.4.6), 但本模块
-# 是【查重硬闸】的一部分, 不能因为某个部署只装了 requirements.txt 就整个失效
-# —— 所以 requirements.txt 里显式声明了它, 同时保留纯 Python 兜底: import 不到
-# 就退回逐元素算法, 结果完全一致, 只是慢。
+# numpy 在 requirements.txt 里显式声明(没有别的包带它进来)。本模块是【查重硬闸】的
+# 一部分, 不能因为少装一个包就整个失效, 所以保留纯 Python 兜底: import 不到就退回
+# 逐元素算法, 结果完全一致, 只是慢。
 try:
     import numpy as _np
 except Exception:      # pragma: no cover - 只有裁剪过依赖的部署会走到
