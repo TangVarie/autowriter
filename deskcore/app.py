@@ -730,7 +730,8 @@ def _health_probe_client():
                 return db.get_service_client()
             # 略小于墙钟预算: 让网络层先于 fail_after 收手, 这样常见情况下
             # 我们拿到的是一条**有信息的**超时错误, 而不是被取消掉的空壳。
-            _HEALTH_PROBE_CLIENT = db.make_client(key, max(1.0, _HEALTH_PROBE_TIMEOUT - 1.0))
+            _HEALTH_PROBE_CLIENT = db.make_client(
+                key, postgrest_client_timeout=max(1.0, _HEALTH_PROBE_TIMEOUT - 1.0))
     return _HEALTH_PROBE_CLIENT
 
 
@@ -1085,7 +1086,7 @@ def _view_client():
             key = getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "")
             if not key:
                 return db.get_service_client()      # 没配 service_role: 照常抛那条错, 页面回 503
-            _VIEW_CLIENT = db.make_client(key, max(1.0, _VIEW_TIMEOUT - 2.0))
+            _VIEW_CLIENT = db.make_client(key, postgrest_client_timeout=max(1.0, _VIEW_TIMEOUT - 2.0))
     return _VIEW_CLIENT
 
 

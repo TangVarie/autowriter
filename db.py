@@ -53,12 +53,13 @@ def _shared_service_http() -> httpx.Client:
         return _service_http
 
 
-def make_client(key: str, timeout: float) -> Client:
+def make_client(key: str, postgrest_client_timeout: float) -> Client:
     """带网络层超时、连接池自己一份的 client(/health 探测和页面用; 调用方留成单例)。"""
     client = create_client(
         config.SUPABASE_URL, key,
-        options=ClientOptions(schema="autowriter", postgrest_client_timeout=timeout, httpx_client=_http_pool(timeout)))
-    client.postgrest.timeout = timeout       # 自己给了连接池, supabase-py 就不把超时传下去了; .schema() 另开的那条要按它走
+        options=ClientOptions(schema="autowriter", postgrest_client_timeout=postgrest_client_timeout,
+                              httpx_client=_http_pool(postgrest_client_timeout)))
+    client.postgrest.timeout = postgrest_client_timeout       # 自己给了连接池, supabase-py 就不把超时传下去了; .schema() 另开的那条要按它走
     return client
 
 

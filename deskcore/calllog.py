@@ -355,12 +355,15 @@ def _shortfall(tool: str, args: dict, res: dict, notes: dict) -> tuple[str | Non
     check_rules 不在这里: 查没查、查了几版、几版判回来了, ``rules`` 那一块本来就有。"""
     if res.get("error"):                                # 出错的形状(outcome 已经是 error_result): error 是个固定的词就记下是哪一种
         return _valid_word_status(res["error"]) or None, None
+    if res.get("dry_run") is True or res.get("status") == "dry_run":    # 试跑(补录、导出飞书): 只数不写, 不算做成
+        return "dry_run", None
     if tool in COMMENT_TOOLS and res.get("resolved") is False:
         return COMMENT_UNRESOLVED_STATUS, None
     if tool in _JUDGE_ONLY_TOOLS and res:
         status = _valid_word_status(res.get("judge_status")) or COMMENT_STATUS_FALLBACK
         if status != "ok":
-            return status, None
+            # 项目配成只做本地检查的: 该做的都做了, 本来就不问判定服务
+            return (None, None) if notes.get("nc_reason") == "project_local_only" else (status, None)
         return None, "thread_not_judged" if notes.get("thread_judged") is False else None
     if tool in ("score_drafts", "commit_drafts"):
         return _commit_gap(res)
@@ -380,7 +383,7 @@ def _shortfall(tool: str, args: dict, res: dict, notes: dict) -> tuple[str | Non
         return ("none_delivered", None) if want and not got else (None, "fewer_delivered" if got < want else None)
     if tool == "reembed_my_rules" and res.get("warning"):
         return "none_updated", None
-    if tool == "save_my_style" and (_int(res.get("edits_absorbed")) or 0) < _count(args.get("edit_ids")):
+    if tool == "save_my_style" and res.get("warning"):  # 只有去重以后还没销完账时才有这一句; 不拿传来的条数比, 传重了会误报
         return None, "some_not_absorbed"
     return None, None
 

@@ -182,12 +182,14 @@ def busy_threads():
 
 
 def _view_client(monkeypatch):
+    pytest.importorskip("fastapi")                      # CI 第一遍不装 deskcore 的依赖, 第二遍装了再跑
     import deskcore.app as A
     monkeypatch.setattr(A, "_VIEW_CLIENT", None)
     return A._view_client()
 
 
 def _health_client(monkeypatch):
+    pytest.importorskip("fastapi")
     import deskcore.app as A
     monkeypatch.setattr(A, "_HEALTH_PROBE_CLIENT", None)
     return A._health_probe_client()

@@ -615,6 +615,8 @@ def test_a_comment_set_whose_thread_part_was_not_judged_says_so(log, monkeypatch
     ("score_drafts", {}, {"written": 2, "rpc_warning": "字"}, {}, ("ok", None, "bad_receipt")),
     ("score_comments", {}, {"judge_status": "timeout"}, {}, ("ok", "timeout", None)),
     ("score_comments", {}, {"judge_status": "ok"}, {}, ("ok", None, None)),
+    ("score_comments", {}, {"judge_status": "not_configured"}, {}, ("ok", "not_configured", None)),
+    ("score_comments", {}, {"judge_status": "not_configured"}, {"nc_reason": "project_local_only"}, ("ok", None, None)),
     ("score_comments", {}, {"judge_status": "ok"}, {"thread_judged": False}, ("ok", None, "thread_not_judged")),
     ("score_comments", {}, {"judge_status": "error", "resolved": False}, {}, ("ok", "unresolved_post", None)),
     ("comments_for", {}, {"resolved": False, "need": ["帖子正文"]}, {}, ("ok", "unresolved_post", None)),
@@ -628,17 +630,23 @@ def test_a_comment_set_whose_thread_part_was_not_judged_says_so(log, monkeypatch
     ("ingest_published", {}, {"minted": 3, "fingerprinted": 1, "fingerprint_error": "字"}, {}, ("ok", None, "no_fingerprint")),
     ("ingest_published", {}, {"minted": 3, "fingerprinted": 0, "fingerprint_error": "字"}, {}, ("ok", "no_fingerprint", None)),
     ("ingest_published", {}, {"minted": 2, "fingerprinted": 2, "identity_error": "字"}, {}, ("ok", None, "no_identity")),
-    ("ingest_published", {}, {"minted": 0, "fingerprinted": 0}, {}, ("ok", None, None)),     # 都补过了, 没有要补的
+    ("ingest_published", {}, {"to_write": 3, "minted": 0, "fingerprinted": 0, "dry_run": True}, {}, ("ok", "dry_run", None)),
+    ("ingest_published", {}, {"minted": 0, "fingerprinted": 0, "dry_run": False}, {}, ("ok", None, None)),     # 都补过了, 没有要补的
     ("record_edit", {}, {"stored": True, "distillation_status": "pending"}, {}, ("ok", None, "not_distilled")),
     ("draw_angles", {"n": 5}, {"requested": 5, "delivered": 0}, {}, ("ok", "none_delivered", None)),
     ("draw_angles", {"n": 5}, {"requested": 5, "delivered": 3}, {}, ("ok", None, "fewer_delivered")),
     ("draw_angles", {"n": 5}, {"error": "layer_invalid", "requested": 5, "delivered": 0}, {}, ("error_result", "layer_invalid", None)),
     ("reembed_my_rules", {}, {"updated": 0, "remaining": 4, "warning": "字"}, {}, ("ok", "none_updated", None)),
-    ("save_my_style", {"edit_ids": ["a", "b"]}, {"saved": True, "edits_absorbed": 1}, {}, ("ok", None, "some_not_absorbed")),
+    ("save_my_style", {"edit_ids": ["a", "b"]}, {"saved": True, "edits_absorbed": 1, "warning": "字"}, {},
+     ("ok", None, "some_not_absorbed")),
+    ("save_my_style", {"edit_ids": ["a", "a"]}, {"saved": True, "edits_absorbed": 1}, {}, ("ok", None, None)),   # 同一条传了两遍
     ("save_my_style", {}, {"saved": True, "edits_absorbed": 0}, {}, ("ok", None, None)),
     ("export_to_feishu", {}, {"ok": False, "status": "not_open", "error": "not_open"}, {}, ("error_result", "not_open", None)),
     ("export_to_feishu", {}, {"ok": True, "status": "exported", "cover_not_written": 2}, {}, ("ok", None, "no_cover")),
     ("export_to_feishu", {}, {"ok": True, "status": "exported"}, {}, ("ok", None, None)),
+    ("export_to_feishu", {}, {"ok": True, "status": "dry_run", "created": 0, "would_create": 3, "writer_not_written": 3}, {},
+     ("ok", "dry_run", None)),
+    ("export_to_feishu", {}, {"ok": True, "status": "dry_run", "created": 0, "would_create": 3}, {}, ("ok", "dry_run", None)),
     ("my_rules", {}, {"error": "RuntimeError (ref 0a1b2c3d)"}, {}, ("error_result", None, None)),
 ])
 def test_what_was_not_done_is_one_fixed_word_and_the_outcome_stays_as_it_was(tool, args, res, sink, want):
