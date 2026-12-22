@@ -31,7 +31,7 @@ from . import calllog, clientmark, store
 logger = logging.getLogger("deskcore.flowinfo")
 
 RPC = "flow_signals"
-TTL = {"desk": 170.0, "tv": 900.0}      # 一份数用多久(秒)。面板 180 秒来问一次, desk 要比它短: 一样长的话隔一次才换新, 手上的数最旧 6 分钟
+TTL = {"desk": 170.0, "tv": 900.0}      # 一份数用多久(秒)。面板 180 秒来问一次, desk 要比它短: 一样长的话隔一次才换新, 拿到手的数隔一次就旧 6 分钟
 TTL_BAD = 30.0                          # 读挂了隔多久再试
 FIRST_WAIT = 10.0                       # 手上没有时一个请求最多等多久(两部分合计, 连排队在内)
 

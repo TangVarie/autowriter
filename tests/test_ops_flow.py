@@ -250,7 +250,7 @@ def test_each_part_is_kept_for_its_own_time(flow):
 
 
 def test_a_panel_that_asks_every_three_minutes_gets_a_new_desk_reading_every_time(flow):
-    """面板 180 秒问一次, 而一份数从读完那一刻起算。存得和问的一样久, 就隔一次才换新, 手上的数最旧 6 分钟。"""
+    """面板 180 秒问一次, 而一份数从读完那一刻起算。存得和问的一样久, 就隔一次才换新, 拿到手的数隔一次就旧 6 分钟。"""
     _get(flow)
     for n in range(2, 6):
         flow.now["t"] += 180 - 1                            # 上一趟读了 1 秒才完
