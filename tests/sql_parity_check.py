@@ -2474,12 +2474,12 @@ GRANT USAGE ON SCHEMA autowriter, truth_vault TO service_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA truth_vault TO service_role;
 """
 
-# 写作台这边的假数据。项目 a / d 接上了 TV(d 是 2 小时前才接的), b / c 没接。时刻都从 now() 往回数; 按天算的几处钉在北京昨天、前天的白天。
+# 写作台这边的假数据。项目 a / d 接上了 TV(d 是 2 小时前才接的), b / c 没接; 5 ~ 8 只用来核「暂时不用」的标记。时刻都从 now() 往回数; 按天算的几处钉在北京昨天、前天的白天。
 _FLOW_DESK_DATA = """
 CREATE FUNCTION pg_temp.p(c TEXT) RETURNS UUID LANGUAGE sql AS $f$ SELECT (repeat(c, 8) || '-0000-4000-8000-000000000000')::uuid $f$;
 CREATE FUNCTION pg_temp.cn(d INT, h TEXT) RETURNS TIMESTAMPTZ LANGUAGE sql AS $f$
     SELECT ((now() AT TIME ZONE 'Asia/Shanghai')::date - d + h::time) AT TIME ZONE 'Asia/Shanghai' $f$;
-INSERT INTO autowriter.projects (id, name, owner_id) SELECT pg_temp.p(c), '示例项目' || c, pg_temp.p('9') FROM unnest(array['a','b','c','d']) c;
+INSERT INTO autowriter.projects (id, name, owner_id) SELECT pg_temp.p(c), '示例项目' || c, pg_temp.p('9') FROM unnest(array['a','b','c','d','5','6','7','8']) c;
 INSERT INTO autowriter.tv_project_map (tv_project_id, project_id, created_at)
     VALUES ('demo_a', pg_temp.p('a'), now() - interval '20 days'), ('demo_d', pg_temp.p('d'), now() - interval '2 hours');
 
@@ -2552,6 +2552,10 @@ INSERT INTO autowriter.batches (project_id, user_id, params, created_at) SELECT 
     FROM (VALUES ('a', '{}', 1), ('b', '{}', 2), ('c', '{}', 10), ('d', '{"source": "ingest"}', 1), ('d', '{}', 20)) v(c, p, d);
 
 -- 背景卡: a 第 1 版有事实、第 2 版在排队; b 最新那张没有事实, 是备用那家审的; c 最新一版没做成(旧的那张没有事实); d 资料太少的薄卡
+-- (没送审, 比最近一张送过审的晚出), 第 2 版正在做、第一家刚审完没成
+-- 5 / 6 标了暂时不用(一个存成对象、一个存成一整段字), 没做成和缺事实都不算; 7 那一格写坏了、8 写的是字 "true", 都当没标
+UPDATE autowriter.projects j SET default_params = v.d FROM (VALUES ('5', '{"archived": true}'::jsonb), ('6', to_jsonb('{"x": 1, "archived":true}'::text)),
+    ('7', to_jsonb('{"archived": '::text)), ('8', to_jsonb('{"archived": "true"}'::text))) v(c, d) WHERE j.id = pg_temp.p(v.c);
 INSERT INTO autowriter.project_context (project_id, version, status, card, run, claimable_at, claimed_at, heartbeat_at, ready_at, created_at)
 SELECT pg_temp.p(c), v, st, card::jsonb, run::jsonb, now() - interval '20 minutes', now() - interval '9 minutes', now() - interval '3 minutes',
        now() - r::interval, now() - interval '1 hour' FROM (VALUES
@@ -2561,8 +2565,11 @@ SELECT pg_temp.p(c), v, st, card::jsonb, run::jsonb, now() - interval '20 minute
     ('b', 2, 'ready', '{"facts": []}', '{"stages": [{"stage": "menxia", "model": "m1", "ok": false}, {"stage": "menxia", "model": "m2", "ok": true}]}', '2 hours'),
     ('c', 1, 'ready', '{}', '{"stages": [{"stage": "menxia", "model": "m1", "ok": false}, {"stage": "menxia", "model": "m1", "ok": true}]}', '10 days'),
     ('c', 2, 'failed', NULL, '{"stages": [{"stage": "zhongshu", "model": "m2", "ok": false}]}', NULL),
-    ('d', 1, 'ready', '{"facts": []}', '{"stages": [], "mode": "thin"}', '3 hours'),
-    ('d', 2, 'building', NULL, NULL, NULL)) v(c, v, st, card, run, r);
+    ('d', 1, 'ready', '{"facts": []}', '{"stages": [], "mode": "thin"}', '1 hour'),
+    ('d', 2, 'building', NULL, '{"stages": [{"stage": "menxia", "model": "m1", "ok": false}]}', NULL),
+    ('5', 1, 'ready', '{"facts": []}', NULL, '20 days'), ('5', 2, 'failed', NULL, NULL, NULL),
+    ('6', 1, 'ready', '{"facts": []}', NULL, '20 days'), ('6', 2, 'failed', NULL, NULL, NULL),
+    ('7', 1, 'failed', NULL, NULL, NULL), ('8', 1, 'failed', NULL, NULL, NULL)) v(c, v, st, card, run, r);
 INSERT INTO autowriter.knowledge_packs (pack, title) VALUES ('demo_a', '示例'), ('demo_b', '示例');
 INSERT INTO autowriter.knowledge_entries (pack, entry_key, kind, title, sha, status, reviewed_at) VALUES
     ('demo_a', 'e1', '概念', '示例', 'x', 'draft', NULL), ('demo_a', 'e2', '概念', '示例', 'x', 'draft', NULL), ('demo_a', 'e3', '概念', '示例', 'x', 'reviewed', now());
@@ -2655,8 +2662,8 @@ _FLOW_DESK_WANT = {
     "wiring": {"active_7d": 2, "active_14d": 3, "unwired_7d": 1, "unwired_14d": 2},
     "links": {"last_gate": "h:0", "last_synced": "h:0", "unsynced_26h": 1, "last_diff": None, "unlinked_36h": 1, "new_14d": 2, "matched_14d": 1,
               "nightly_run": {"at": "H:10", "state": "failed", "ended_at": "H:9.975"}},
-    "context": {"waiting": 1, "oldest_wait": "h:0.3333", "building": 1, "oldest_beat": "h:0.05", "last_created": "h:1", "last_ready": "h:2", "latest_failed": 1,
-                "fresh_n": 2, "fresh_ok": 1, "fresh_backup": 1, "last_review_ok": "h:24", "no_facts": 3},
+    "context": {"waiting": 1, "oldest_wait": "h:0.3333", "building": 1, "oldest_beat": "h:0.05", "last_created": "h:1", "last_ready": "h:1", "latest_failed": 3,
+                "fresh_n": 2, "fresh_ok": 1, "fresh_backup": 1, "last_review_sent": "h:2", "last_review_ok": "h:24", "no_facts": 3},
     "knowledge": {"jobs": 2, "waiting": 1, "oldest_wait": "h:0", "last_done": None, "last_failed": "h:0", "drafts": 2, "reviewed": 1, "oldest_draft": "h:0"},
 }
 _FLOW_TV_WANT = {

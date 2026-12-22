@@ -63,7 +63,7 @@ SHAPE: dict[str, dict] = {
         "links": {**_keys("last_gate last_synced unsynced_26h last_diff unlinked_36h new_14d matched_14d"),
                   "nightly_run": {"at": None, "state": frozenset({"running", "ok", "partial", "failed"}), "ended_at": None}},
         "context": _keys("waiting oldest_wait building oldest_beat last_created last_ready latest_failed fresh_n fresh_ok fresh_backup "
-                         "last_review_ok no_facts"),
+                         "last_review_sent last_review_ok no_facts"),
         "knowledge": _keys("jobs waiting oldest_wait last_done last_failed drafts reviewed oldest_draft"),
     },
     "tv": {

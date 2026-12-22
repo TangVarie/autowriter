@@ -3153,9 +3153,13 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('links', jsonb_build_object('err', SQLSTATE)); END;
 
     BEGIN  -- context: 背景卡排队、整理; 近 3 天出的卡, 审稿第一家真审过几张、靠备用那家几张 (资料太少的卡本来就不送审, 不算); 几个项目最新那张卡一条事实都没有
-      WITH latest AS (SELECT DISTINCT ON (p.project_id) p.status FROM autowriter.project_context p
-                       WHERE p.status <> 'retired' ORDER BY p.project_id, p.version DESC),
-      cards AS (SELECT DISTINCT ON (p.project_id) p.card->'facts' facts FROM autowriter.project_context p
+           -- 标了「暂时不用」的项目不算没做成、也不算缺事实: 没人会去重做。标记在 default_params 里, 有的行存成一整段字, 有的存成对象, 所以按字找;
+           -- 只认 true, 写坏的那一格按没标算 (同 deskcore/core.py 的 project_archived)
+      WITH used AS (SELECT p.* FROM autowriter.project_context p
+                     WHERE NOT EXISTS (SELECT 1 FROM autowriter.projects j WHERE j.id = p.project_id AND (j.default_params #>> '{}') ~ '"archived"\s*:\s*true')),
+      latest AS (SELECT DISTINCT ON (p.project_id) p.status FROM used p
+                  WHERE p.status <> 'retired' ORDER BY p.project_id, p.version DESC),
+      cards AS (SELECT DISTINCT ON (p.project_id) p.card->'facts' facts FROM used p
                  WHERE p.status = 'ready' ORDER BY p.project_id, p.version DESC),
       s AS (SELECT p.run->'stages' s, p.ready_at, coalesce(p.ready_at, p.heartbeat_at) at FROM autowriter.project_context p
              WHERE jsonb_typeof(p.run->'stages') = 'array'),
@@ -3173,6 +3177,8 @@ BEGIN
                'latest_failed', (SELECT count(*) FROM latest WHERE status = 'failed'),
                'fresh_n', (SELECT count(*) FROM rv WHERE fresh), 'fresh_ok', (SELECT count(*) FROM rv WHERE fresh AND a),
                'fresh_backup', (SELECT count(*) FROM rv WHERE fresh AND b AND NOT a),
+               -- 最近一张送过审的卡几点出的: 和 last_review_ok 比要拿它, 不能拿 last_ready (资料太少的卡不送审, 也算在那里面)。正在做的不算, 还没审完
+               'last_review_sent', (SELECT max(m.ready_at) FROM m WHERE m.m1 IS NOT NULL),
                'last_review_ok', (SELECT max(rv.at) FROM rv WHERE a),
                'no_facts', (SELECT count(*) FROM cards WHERE coalesce(jsonb_typeof(cards.facts), '') <> 'array' OR cards.facts = '[]'::jsonb)) INTO v
         FROM autowriter.project_context p;
