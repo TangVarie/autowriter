@@ -6,7 +6,7 @@
 ## 线上跑着什么
 
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
-- **老网页工作台的代码 12-22 删了**（TV D-待定）：根目录的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`Procfile`。Railway 上两个服务用自己的启动命令（`uvicorn deskcore.app:app` 和每日 cron，抄本 `docs/railway-service-settings.json`），没人用它们。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。要看老代码：`git show 8cf59f2:app.py`。
+- **老网页工作台的代码 12-22 删了**（TV D-待定）：根目录的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`，还有 `memory.py`、`projects.py`、`image_handler.py` 里的网页部分和 `db.py` 那层 Streamlit 缓存。Railway 上两个服务用自己的启动命令（`uvicorn deskcore.app:app` 和每日 cron，抄本 `docs/railway-service-settings.json`），没人用它们。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。要看老代码：`git show 8cf59f2:app.py`。
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
 - **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
@@ -91,6 +91,8 @@
 - **12-09 分层前存量老稿同团队替换放开**（W-76 收口，`docs/deskcore.md` §3.58）：以生产多写手拆分时刻 `2026-12-09T15:43:00Z` 为界，此前入库的本团队存量老稿（含挂在旧写手编号或团队共享 `team_id` 下的记录）允许同团队任意写手通过 `replaces_version_id` 查重 / 替换升版及 `check_rules` 单查；此后新建的稿件继续严格按个人 `items.user_id` 隔离。无迁移、无新增变量、`protocol_version` 不变。
 
 ## 12-15 写作台反馈分流与防吞错（D-228）
+
+> 这一节改的都是老 Streamlit 界面，线上一行没生效；12-22 连同老界面一起删了（只剩 `db.restore_negative_proposal`）。留作记录。
 
 - **纯模块 `ui_feedback.py`**：不 import streamlit / 不依赖 ScriptRunContext；`queue_toast` / `drain_toasts`（队列封顶最新 2 条、drain 后清空）、`push_notice` / `pop_notice` / `get_notice`（按 scope 持久提示，kind 限 error/warning/info/success，文本统一 `logger_utils.mask_secrets`）、`set_undo` / `get_undo` / `clear_undo`（默认 30s，过期静默移除且不消费有效项），并给纯 HTML 片段 `inline_note_html` / `undo_bar_html`。`app.py` 加 `.aw-inline-note` / `.aw-undo-bar` Studio 硬直角（`border-radius:0`）+ 4px 左缘强调条，认证后顶层与审核卡片 / 历史片段开头统一 drain。
 - **`app.py` 反馈接线**：太子自动学习成功排 toast + 持久回执（无新观察也留完成回执），失败写脱敏 warning notice（`重试提炼` / `知道了` 位于审核页批量操作上方，重试清回执并重新学习）；手动保存调教笔记、封窗重开、删除批次在 `st.rerun()` 前的 `st.success` 改为排队 toast；`_run_iteration` 沉淀成功仅一条路由 toast，沉淀异常改 toast + `item_{id}` warning（新版已生成、可去记忆管理手动添加）；手动精修用 `calib_ok` 标记，成功单条 toast，失败 toast + `item_{id}` warning，卡片内可关闭；token / 批次 / 指标面板异常提示均脱敏。

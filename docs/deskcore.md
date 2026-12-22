@@ -198,7 +198,7 @@ fail-open 的范围**只有四个工具**：`list_projects` / `borrow_lessons` /
 
 > 这六个我这边都建不了——不是没努力，是 deskcore 这套工具里压根没有「新建项目」这个动作。
 
-它没说错。建项目的代码只在 `projects.py`（停用中的 Streamlit 页面）里，MCP 这侧一个入口都没有。而 skill 又强制「动笔前必须先 `open_project`」——**想建建不了，想跳过又不让跳，新品牌完全进不来**。这个缺口在此前任何一份文档里都没写。
+它没说错。建项目的代码当时只在 `projects.py`（老 Streamlit 页面，2026-12-22 删了）里，MCP 这侧一个入口都没有。而 skill 又强制「动笔前必须先 `open_project`」——**想建建不了，想跳过又不让跳，新品牌完全进不来**。这个缺口在此前任何一份文档里都没写。
 
 三条设计决定，每条都对应一个已经踩过的坑：
 
@@ -3885,7 +3885,7 @@ Claude Code：`claude mcp add --transport http deskcore <url>/mcp --header "X-De
 
 ## 5. ⚠️ 已经踩过的坑，别再踩
 
-**1. `AW_DISABLE_ST_CACHE`（R-042）。** deskcore 是 headless 进程，但 streamlit 在同一份 requirements 里装着，`db.py` 的缓存 shim 会走真 `st.cache_data` —— 跨进程缓存无法被 app 的 `.clear()` 失效，用户在 UI 改完记忆后 deskcore 会拿 30-60s 的旧数据。`deskcore/__init__.py` 已经在 import db 之前 setdefault 这个 env。**别在 `__init__` 之前 import db。**
+**1. `AW_DISABLE_ST_CACHE`（R-042，2026-12-22 起不用管了）。** 以前 `db.py` 有一层给老界面用的 `st.cache_data` 缓存，写作台不先关掉它就会拿 30-60 秒的旧数据，所以 `deskcore/__init__.py` 赶在 import db 之前设这个变量。那层缓存随 Streamlit 一起删了，`db.py` 每次都真读库；变量现在只有 `/health` 的 `st_cache_disabled` 回显它。
 
 **2. pgvector 反序列化（R-034）。** PostgREST 对 `vector(768)` 列的 JSON 序列化是**字符串** `"[0.1,...]"`，不是数组。不归一的话 `dedup.cosine_similarity` 因长度不等**静默返回 0.0** —— 查重变哑弹，一条都抓不到，而且不报错。所有读 embedding 的地方必须过 `db._parse_pgvector`（`store.py` 已经在读取边界统一处理）。
 

@@ -46,9 +46,6 @@
           ⚠️ 【不需要】ANTHROPIC_API_KEY / DESKCORE_MODEL —— deskcore 不调 LLM,
              推理全部归调用方模型。见 core.py 里"故意没有 resolve_model"那段。
   部署设置见 Railway 服务设置(抄本 docs/railway-service-settings.json)。
-
-⚠️ import 顺序: 本模块通过包 __init__ 先设 AW_DISABLE_ST_CACHE=1 再 import db
-(R-042)。别在 __init__ 之前 import db。
 """
 
 from __future__ import annotations

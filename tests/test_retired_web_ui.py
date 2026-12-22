@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RETIRED_MODULES = ("app", "auth", "generation_service", "worker")
+RETIRED_MODULES = ("app", "auth", "generation_service", "ui_feedback", "worker")
 
 
 def _py_files():

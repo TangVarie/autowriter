@@ -1,7 +1,6 @@
 """
 Configuration module for XHS Content Workstation.
-Loads settings from environment variables, with fallback to st.secrets
-when running on Streamlit Cloud.
+Loads settings from environment variables.
 """
 
 import math
@@ -9,22 +8,15 @@ import os
 
 
 def _get_secret(key: str, default: str = "") -> str:
-    """Read from env var first, then fall back to st.secrets if available."""
-    val = os.environ.get(key, "")
-    if not val:
-        try:
-            import streamlit as st
-            val = str(st.secrets.get(key, ""))
-        except Exception:
-            pass
-    return val or default
+    """读环境变量；没配或配成空串都按没配算，回 ``default``。"""
+    return os.environ.get(key, "") or default
 
 
 def _bounded_number(key: str, default: float, lo: float, hi: float) -> float:
     """读一个数值型 env, 写坏或越界时退回默认值 / 夹到界内。
 
     ⚠️ 不直接 ``float(...)``: config 是模块级求值, 一个手滑写成 ``8s`` 的值会让
-    import 当场抛 ValueError —— deskcore / worker / Streamlit 三个进程一起起不来,
+    import 当场抛 ValueError —— 写作台和 tv-sync 一起起不来,
     而那只是一个增强项的超时。增强项的配置错了, 该退回默认值, 不该拖垮主服务。
 
     ⚠️ ``nan`` / ``inf`` 也算写坏(codex review P2 on #92)。``float("nan")`` 不抛, 而且
@@ -147,7 +139,7 @@ GEMINI_MODEL: str = _get_secret("GEMINI_MODEL") or "gemini-2.5-pro"
 # ── Supabase ───────────────────────────────────────────────────────────────
 SUPABASE_URL: str = _get_secret("SUPABASE_URL")
 SUPABASE_ANON_KEY: str = _get_secret("SUPABASE_ANON_KEY")
-# R-018: service_role key, 绕 RLS。从环境/secrets 注入, 不要硬编码。Streamlit app 路径绝不使用。
+# R-018: service_role key, 绕 RLS。从环境变量注入, 不要硬编码。
 # 写作台(deskcore)必需: 它用这把连库, 而且这把还兼两件事(ROC1.0 审查补记):
 #   · 钥匙指纹 key_fp 的 HMAC 根(deskcore/identity.key_fingerprint: 先用它, 没有才用 DESKCORE_VIEW_SECRET);
 #   · 查看链接签名钥匙的回退(deskcore/viewpage: 先用 DESKCORE_VIEW_SECRET, 没配才从它派生)。两处优先顺序相反,
@@ -199,7 +191,7 @@ LIBRARIAN_TIMEOUT_SEC: float = _bounded_number("LIBRARIAN_TIMEOUT_SEC", 60.0, 1.
 # check_drafts / commit_drafts 的查重(commit 还在项目写锁里)、夜里 tv-sync 的补向量都会一起卡死、不报错。到点抛超时,
 # dedup.embed_texts 原有的 except 接住、回 None, 查重走已有的 semantic_degraded 降级。连接、每次读各算一次, 不是总时长。
 # 10 秒: 一次 embedding 正常一两秒; open_project 主线程上那次也得留在 MCP 客户端 ~22 秒容忍之内。可选, 不设用默认; 夹在 1–120。
-# ⚠️ 同一个单例也给根目录 generator.py 的 GeminiEngine 用(Streamlit 那条生成链路, 生产没部署); 哪天恢复要把这个调大。
+# ⚠️ 同一个单例也给根目录 generator.py 的 GeminiEngine 用(老界面那条生成链路, 线上不跑); 哪天恢复要把这个调大。
 GOOGLE_HTTP_TIMEOUT_SEC: float = _bounded_number("GOOGLE_HTTP_TIMEOUT_SEC", 10.0, 1.0, 120.0)
 
 
@@ -328,8 +320,8 @@ MEMORY_AUTO_CONFIRM_THRESHOLD: int = int(_bounded_number("MEMORY_AUTO_CONFIRM_TH
 # (→ calibration notes), or a one-off session instruction (24h TTL).
 # Turn off to fall back to the legacy "write-straight-to-session-memory"
 # behavior introduced in 2.4.0.
-# ⚠️ 只作用于已停服的 Streamlit/worker 路径(memory.ingest_*), 线上 deskcore 不读它。ROC1.0 起默认关:
-# 开着每条反馈多一次 Claude 分类; 哪天重新拉起 Streamlit/worker 要先经 owner 批准(D-119)再显式设 1。
+# ⚠️ 只作用于老界面留下的那套代码(memory.ingest_*), 线上 deskcore 不读它。ROC1.0 起默认关:
+# 开着每条反馈多一次 Claude 分类; 哪天又要用, 先经 owner 批准(D-119)再显式设 1。
 ENABLE_MEMORY_MERGE: bool = (
     os.environ.get("ENABLE_MEMORY_MERGE", "0") not in ("0", "false", "False")
 )
@@ -381,8 +373,8 @@ DEDUP_SEMANTIC_THRESHOLD: float = _bounded_number("DEDUP_SEMANTIC_THRESHOLD", 0.
 # 加入避重清单后**恰好按缺口数**再调一次(每次调用最多补 1 刀, 不递归)。
 # 成本: 仅在出现缺口时多一次小调用; 仍补不满时保留原错误如实上报。
 # 整调用级 API 失败不补(retry middleware 已重试过)。
-# ⚠️ 只作用于已停服的 Streamlit/worker 路径(generator.py), 线上 deskcore 不读它。ROC1.0 起默认关:
-# 开着有缺口时多一次 Claude 调用; 哪天重新拉起 Streamlit/worker 要先经 owner 批准(D-119)再显式设 1。
+# ⚠️ 只作用于老界面留下的那套代码(generator.py), 线上 deskcore 不读它。ROC1.0 起默认关:
+# 开着有缺口时多一次 Claude 调用; 哪天又要用, 先经 owner 批准(D-119)再显式设 1。
 ENABLE_UNDERCOUNT_TOPUP: bool = (
     os.environ.get("ENABLE_UNDERCOUNT_TOPUP", "0") not in ("0", "false", "False")
 )
@@ -397,8 +389,8 @@ ENABLE_UNDERCOUNT_TOPUP: bool = (
 # 版本"，但 ``_apply_compliance_recheck`` 内部从未实装重生逻辑，开关存在但
 # 不生效。已删除以免运维误以为打开就能用——硬规则违规的重生路径走
 # ``_run_semantic_dedup_pass`` 的 ``regen_ctx`` 管线（按相似度阈值触发）。
-# ⚠️ 只作用于已停服的 Streamlit/worker 路径(generator.py), 线上 deskcore 不读它。ROC1.0 起默认关:
-# 开着每批多一次 Claude 调用; 哪天重新拉起 Streamlit/worker 要先经 owner 批准(D-119)再显式设 1。
+# ⚠️ 只作用于老界面留下的那套代码(generator.py), 线上 deskcore 不读它。ROC1.0 起默认关:
+# 开着每批多一次 Claude 调用; 哪天又要用, 先经 owner 批准(D-119)再显式设 1。
 ENABLE_COMPLIANCE_CHECK: bool = (
     os.environ.get("ENABLE_COMPLIANCE_CHECK", "0") not in ("0", "false", "False")
 )

@@ -11940,8 +11940,7 @@ def reembed_my_rules(client, *, user_id: str, batch: int = 50,
     所以它跟其它工具是同一套归属口径, 不是新开的管理面。
 
     **一次只补一批**: 补算要逐条调 embedding API, 一次几百条会把工具调用拖到
-    超时。返回 ``remaining`` 让调用方自己决定要不要再来一次 —— 与 Streamlit
-    那个「立即补算(最多 50 条)」按钮同一个节奏。
+    超时。返回 ``remaining`` 让调用方自己决定要不要再来一次。
     """
     if not user_id:
         raise PermissionError("无法识别调用者身份, 拒绝补算")
@@ -15180,7 +15179,7 @@ def create_project(client, name: str, *, brand: str = "",
     """新建一个项目。owner **恒由服务端按调用者所属团队定**, 不接受 owner 参数。
 
     为什么必须有这个工具(2026-08-27): 在此之前 deskcore 的十二个工具里没有
-    "新建项目"这个动作 —— 建项目的代码只在停用中的 Streamlit 工作台里。
+    "新建项目"这个动作 —— 建项目的代码当时只在老 Streamlit 工作台里。
     于是现场卡成死结: 文案想给新品牌开项目, 模型如实回答"我没有这个工具";
     想跳过项目直接写, skill 又强制要求先 open_project 取硬约束。**新品牌
     完全进不来**, 而这一层在任何文档里都没写。

@@ -1,6 +1,5 @@
 # R-017 (2026-05-22 audit): 依赖烟雾测试。
-# 目标不是跑业务逻辑(streamlit 需要 ScriptRunContext, 没法在 CI 裸跑),
-# 而是确保 pinned 依赖能装、能 import, 且 supabase-py 的 schema-aware
+# 目标不是跑业务逻辑, 而是确保 pinned 依赖能装、能 import, 且 supabase-py 的 schema-aware
 # client 契约没被新版本破坏 —— TV 通道 2 sync 完全依赖它。
 # 哪天某个依赖出 breaking change, 这里先红, 比 fresh deploy 后线上崩好查。
 name: ci
@@ -47,7 +46,7 @@ jobs:
           # 在跑, 这一步**不替换**它们; 新用例都加在这里。
           #
           # 放在 selftest 之后、heredoc 群之前: 它需要 requirements.lock
-          # (config/generator/memory 都 import 得到 streamlit·anthropic),
+          # (db/generator/memory 要 import supabase·anthropic),
           # 但**不**需要 deskcore/requirements.txt 的 fastapi·mcp —— 那些
           # 只在后面的 app-smoke 步骤里装。第三批就在这上面栽过一次
           # (ModuleNotFoundError: fastapi), 所以这里明确写下边界。
@@ -90,7 +89,6 @@ jobs:
           # round-5 codex review 的回归测试。全部用假对象, 不联网。
           import os, sys, types
 
-          os.environ.setdefault("AW_DISABLE_ST_CACHE", "1")
 
           # ── 1. _safe 的适用范围是结构性约定, 直接钉死 ────────────────────────
           import deskcore.tools as T
@@ -582,7 +580,6 @@ jobs:
           # docs/audit-2026-08-23-full.md 第 1 批(止血)的回归。全部假件, 不联网。
           # ROB-003(deskcore fail-closed)在下面 "app 冒烟" 那一步里测, 因为它要真起服务。
           import ast, os, hashlib, inspect, textwrap
-          os.environ.setdefault("AW_DISABLE_ST_CACHE", "1")
           import db, memory as M, deskcore.store as S
 
           class _R:
@@ -860,13 +857,12 @@ jobs:
           print("\n审计第一批止血回归: 5/5 通过 (ROB-003 见下方 app 冒烟)")
           PY
 
-      - name: 审计第二批回归 (数据一致性与并发 · COR-004/008/009/020/021/022 · ROB-009/018)
+      - name: 审计第二批回归 (数据一致性与并发 · COR-004/008/020/021/022 · ROB-009/018)
         run: |
           python - <<'PY'
           # docs/audit-2026-08-23-full.md 第 2 批。全部假件, 不联网。
           # 每条都先复现【失败模式】再证明修好 —— 只断言"现在是对的"挡不住回退。
           import os, ast, inspect
-          os.environ.setdefault("AW_DISABLE_ST_CACHE", "1")
           import db, validator
           import generator as G
 
@@ -1030,12 +1026,6 @@ jobs:
           assert "row_number() OVER" in open("migrations/003_versions_unique_num.sql", encoding="utf-8").read()
           print("  ✓ COR-004 撞号→重读 max 重试(3→4); 非唯一冲突原样上抛; 两份 SQL 都有唯一索引")
 
-          # ══ COR-009: 缓存失效必须在 INSERT 之后 ════════════════════════════
-          _s = inspect.getsource(db.bulk_create_initial_versions)
-          assert _s.index("insert(payload).execute()") < _s.index("list_items.clear()"), \
-              "clear() 跑到 insert 前面 —— 并发读会把缓存回填成写入前的旧快照"
-          print("  ✓ COR-009 list_items.clear() 在 INSERT 之后")
-
           # ══ ROB-018: UPDATE 0 行不再当成功 ═════════════════════════════════
           class _ZQ:
               def __init__(s, out): s.out = out
@@ -1124,14 +1114,13 @@ jobs:
               G.get_engine = _orig_ge
           print("  ✓ COR-022 engines 去重保序; 单引擎路径不变; 空 engines 不炸")
 
-          print("\n审计第二批回归: 8/8 通过")
+          print("\n审计第二批回归: 7/7 通过")
           PY
 
-      - name: 审计第三批回归 + codex review (性能与成本 · SUP-001~008 / ROB-004/011/013)
+      - name: 审计第三批回归 + codex review (性能与成本 · SUP-001~008 / ROB-004/011)
         run: |
           python - <<'PY'
           import ast, inspect, os, random, textwrap, threading, time
-          os.environ.setdefault("AW_DISABLE_ST_CACHE", "1")
           os.environ.setdefault("SUPABASE_URL", "https://x.supabase.co")
           os.environ.setdefault("SUPABASE_ANON_KEY", "anon")
           os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "svc")
@@ -1679,70 +1668,6 @@ jobs:
 
 
           # ══════════════════════════════════════════════════════════════════
-          # SUP-007 / ROB-013 · 无界缓存 / 全局清空 / FD 泄漏
-          # ══════════════════════════════════════════════════════════════════
-          def t_sup007():
-              src = inspect.getsource(db)
-              assert "_CLIENT_CACHE_TTL" in src and "_CLIENT_CACHE_MAX" in src
-              assert db._CLIENT_CACHE_TTL > 3600, \
-                  "ttl 必须大于 access_token 的有效期(约 1h), 否则活跃会话会被反复踢掉重建"
-              assert 0 < db._CLIENT_CACHE_MAX <= 512, db._CLIENT_CACHE_MAX
-              # 装饰器真的把上限传下去了(而不是只定义了常量没用上)
-              dec = [n for n in ast.walk(ast.parse(textwrap.dedent(
-                  inspect.getsource(db._make_client_cached))))
-                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                  and n.func.id == "_cache_resource"]
-              assert dec, "拿不到 _make_client_cached 的装饰器"
-              kw = {k.arg for k in dec[0].keywords}
-              assert {"ttl", "max_entries"} <= kw, f"缓存还是无上限无过期: {kw}"
-
-
-          def t_rob013_close():
-              closed = []
-
-              class _Sub:
-                  def __init__(self, tag):
-                      self.tag = tag
-
-                  def close(self):
-                      closed.append(self.tag)
-
-              class _Lazy:
-                  """惰性子客户端: 被【属性访问】就现建一个 —— 关连接时绝不能触发它。"""
-                  def __init__(self):
-                      self.built = 0
-                      self.auth = _Sub("auth")
-                      self._postgrest = _Sub("postgrest")
-                      self._storage = None          # 还没建过
-                      self._functions = None
-
-                  @property
-                  def storage(self):
-                      self.built += 1
-                      return _Sub("storage")
-
-                  @property
-                  def postgrest(self):
-                      self.built += 1
-                      return self._postgrest
-
-              c = _Lazy()
-              db.close_client(c)
-              assert "auth" in closed and "postgrest" in closed, closed
-              assert c.built == 0, "close_client 访问了属性, 把还没建的子客户端现建了出来"
-              assert "storage" not in closed, closed
-
-              # 一个子客户端关不掉, 不能拦住其余的
-              class _Bad(_Lazy):
-                  def __init__(self):
-                      super().__init__()
-                      self.auth = type("X", (), {"close": lambda s: (_ for _ in ()).throw(OSError("boom"))})()
-              closed.clear()
-              db.close_client(_Bad())
-              assert closed == ["postgrest"], closed
-
-
-          # ══════════════════════════════════════════════════════════════════
           # SUP-008 · 锁池上限, 且绝不淘汰正在被持有的锁
           # ══════════════════════════════════════════════════════════════════
           def t_sup008():
@@ -2086,8 +2011,6 @@ jobs:
               ("SUP-004 list_projects 查询次数与项目数无关; 不再为计数拉向量", t_sup004),
               ("SUP-004 批量计数判据与 shared_memories 一致(静音/note/空内容)", t_sup004_muted_and_type),
               ("SUP-005 两遍软规则过滤只发一次 embedding(旧路径两次)", t_sup005),
-              ("SUP-007 client 缓存带 ttl/上限", t_sup007),
-              ("ROB-013 一次性 auth client 用完就关, 且不触发惰性子客户端构造", t_rob013_close),
               ("SUP-008 锁池有上限, 但正在被持有的锁绝不淘汰(换锁=互斥失效)", t_sup008),
               ("SUP-001 ttl=1h 打进四个断点与历史断点; cache_control 只有一处构造", t_sup001),
               ("SUP-001 中转站拒 ttl → 当场降级重试; 普通 400 照旧上抛", t_sup001_fallback),
@@ -2098,7 +2021,7 @@ jobs:
           print()
           if FAIL:
               raise SystemExit("审计第三批回归 FAILED:\n  - " + "\n  - ".join(FAIL))
-          print("审计第三批回归 + codex review: 22/22 通过")
+          print("审计第三批回归 + codex review: 20/20 通过")
           PY
       - name: deskcore app 真的能起 + /health 不炸 + MCP 能握手 (round-6/7 P1)
         run: |

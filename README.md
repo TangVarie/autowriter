@@ -8,7 +8,7 @@ BYWOOD（芭梧文化传媒）小红书种草文案的生成与写作台系统�
 **tv-sync cron**（`python -m deskcore.cli tv-sync --all --write-tv`）；写手的客户端是 DSH 桌面插件（`clients/dsh-plugin*`）。
 
 > 能力外置之后推理归调用方模型，deskcore 只做轻量数据操作。老的 Streamlit 网页工作台 2026-10-16 停服（TV W-14），
-> 它和从没部署过的后台 worker 的代码 2026-12-22 删了（TV D-待定，W-74）；库里的数据一行没动。要看老代码：
+> 它和从没部署过的后台 worker 的代码 2026-12-22 删了（TV D-待定，W-74），根目录其余模块也不再 import Streamlit；库里的数据一行没动。要看老代码：
 > `git show 8cf59f2:app.py`（`auth.py`、`generation_service.py`、`worker.py` 同样）。
 > 早先写手经 WorkBuddy 调写作台，12-02 起调用都来自 DSH（TV W-60）。
 

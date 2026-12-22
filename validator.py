@@ -1125,7 +1125,7 @@ def _spec_from_structured(rule: dict) -> Optional[dict]:
     if isinstance(payload, dict) and _DESK_KEYS & set(payload):
         return _spec_from_desk(kind, payload)
     if kind in ("forbidden_word", "required_phrase"):
-        # 老形状 {"target": X}(AW 的 Streamlit 界面还在这么写): 照写作台的口径查, 两边结论一样(codex review on aw#115)。写作台
+        # 老形状 {"target": X}(老网页界面写的, 库里还有这样的行): 照写作台的口径查, 两边结论一样(codex review on aw#115)。写作台
         # (rulecheck._from_legacy)把它读成 {"words": [X]} / {"any": [X]}: 标题、正文分开看, 不分大小写, 英文字母数字那头按词边界
         # (contains_term)。原来这里是在"标题\n正文"里分大小写找子串, "made" 算出现了 "ad"、"an ad" 又不算出现了 "AD"。
         # 只剩一处不一样: 超过 40 字的 X 写作台不收(rulecheck.MAX_TERM_CHARS, 跳过这条), 这里照查。

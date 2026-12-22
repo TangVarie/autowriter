@@ -31,7 +31,7 @@ logger = logging.getLogger("dedup")
 # 审计 SUP-003: 逐元素纯 Python 的余弦在这里是主要成本。
 # 队列去重池上限 2000 条 × 768 维, 每批 10 条新标题 = 1536 万次乘加 + 同量级的
 # 属性查找与 zip 迭代, 每批多出 10-20 秒 CPU —— 而且是在 worker 线程里占着
-# GIL, 主线程的 Streamlit 渲染一起被拖慢。矩阵乘把同样的算术交给 BLAS。
+# GIL, 别的线程一起被拖慢。矩阵乘把同样的算术交给 BLAS。
 #
 # numpy 是 streamlit 的传递依赖(requirements.lock 里 numpy==2.4.6), 但本模块
 # 是【查重硬闸】的一部分, 不能因为某个部署只装了 requirements.txt 就整个失效
@@ -51,14 +51,14 @@ def numpy_available() -> bool:
 # Cosine similarity above this between two titles ⇒ same angle (hard repeat).
 # Tuned conservatively so paraphrases trip it but legitimate angle variants
 # (same topic, different framing) survive.
-# ⚠️ 只作用于已停服的 Streamlit/worker 路径(find_near_duplicates / cross_batch_pairs), 线上写作台不读;
+# ⚠️ 只作用于老界面留下的那套代码(find_near_duplicates / cross_batch_pairs), 线上写作台不读;
 #    写作台查重的阈值见 deskcore/fingerprint.py(TITLE_SIM_HARD / TITLE_SIM_WARN)。
 HARD_DUPLICATE_THRESHOLD: float = 0.92
 
 # Threshold for the softer warning shown in the dedup-block prompt.  Hits in
 # this band aren't auto-dropped; the model is told they're "high-risk angles
 # already heavily covered" so it should pick something distinctly different.
-# ⚠️ 现在没有代码读它(原先给已停服的 Streamlit/worker 路径用); 写作台阈值见 deskcore/fingerprint.py。
+# ⚠️ 现在没有代码读它(原先给老界面留下的那套代码用); 写作台阈值见 deskcore/fingerprint.py。
 RISK_THRESHOLD: float = 0.85
 
 EMBEDDING_DIM: int = 768

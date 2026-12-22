@@ -197,7 +197,7 @@ def normalize_check(check) -> tuple[str, dict | None]:
     """``record_rule`` 的 ``check`` 参数 → (rule_kind, rule_payload)。写错就抛 CheckError。
 
     ``{"kind": "free_text"}`` 是"这条不用代码查": 记过 check 又发现记错了, 用它撤掉。存成 ``rule_kind = free_text`` 加
-    :data:`WITHDRAWN` 这个标记(codex review on aw#115): AW 的 Streamlit 录规则界面也写 ``free_text``, 意思却是"自由文本、
+    :data:`WITHDRAWN` 这个标记(codex review on aw#115): 老网页界面录规则时也写 ``free_text``, 意思却是"自由文本、
     让 validator 从原文里抽" —— 光凭 kind 分不出"撤掉了", AW 生成链路(validator.check_hard_rules)会照原文把检查又抽回来。
     """
     if not isinstance(check, dict):

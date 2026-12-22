@@ -9,9 +9,9 @@
 
 ## 新功能只做在 `deskcore/`
 
-- 老的 Streamlit 网页工作台和后台 worker 12-22 删了（TV D-待定）：根目录不再有 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`Procfile`。别加回来，`tests/test_retired_web_ui.py` 会红。
+- 老的 Streamlit 网页工作台和后台 worker 12-22 删了（TV D-待定）：根目录不再有 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`。别加回来，`tests/test_retired_web_ui.py` 会红。
 - 新功能、界面、提示文案、报错处理一律做在 `deskcore/`。12-15 D-228 在老 `app.py` 上做了一轮 toast / 撤销条，线上一行没生效。
-- `ui_feedback.py` 还在：`memory.py` 顶层 import 它，写作台进程会加载，但不调用它的函数。
+- 仓里没有代码再 import Streamlit，读库也没有缓存层了（`tests/test_root_modules_without_streamlit.py` 守着）。
 - 根目录其余模块（`db`、`memory`、`generator`、`validator`、`config`、`projects`……）写作台还在 import，不是死代码，改了会影响线上。
 - 注释和老文档里带行号的 `app.py:520` 指的是删掉的那份，要看用 `git show 8cf59f2:app.py`。
 - 再要删退役代码，先在 TV `DECISIONS.md` 记一条 D 号（版本说明 §7 第 4 条），一次删一块。

@@ -63,7 +63,7 @@
 
 ```
 deskcore/
-├── __init__.py     先设 AW_DISABLE_ST_CACHE=1 再 import db(R-042), 见下面第三条纪律
+├── __init__.py     包说明; 只多设一个给 /health 回显的老变量
 ├── core.py         逻辑层, 不 import FastAPI/MCP —— 简报/发牌/查重/学习
 ├── store.py        db.py 里【没有的】查询形状(共享层规则/带向量的正负例/四张新表)
 ├── fingerprint.py  指纹与判定, 【只用标准库】
@@ -149,10 +149,6 @@ n-gram bottom-k 截断的内容稳定性、正例多样性上限、`angle_key` �
 `project_id` 去试下一个工具。REST 层的状态码口径是「这是谁的错」：
 **401** = key 没过，**403** = key 过了但项目不是你的，**404** = 工具名不存在、或项目查无此 ID
 （`core.ProjectNotFound`，与 403 同理刻意不返 500），**500** = 服务端真的坏了。
-
-**别在 `deskcore/__init__` 之前 import db。** 它要先设 `AW_DISABLE_ST_CACHE=1`
-（R-042），否则 headless 进程会拿
-`st.cache_data` 的 30-60s 旧数据。
 
 **读 embedding 必须过 `db._parse_pgvector`。** PostgREST 把 `vector(768)` 序列化成
 字符串，不归一的话 `cosine_similarity` 静默返回 0.0 —— 查重变哑弹且不报错（R-034）。

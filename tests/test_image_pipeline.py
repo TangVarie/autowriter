@@ -84,10 +84,8 @@ def test_garbage_bytes_raise_instead_of_returning_something():
     """不是图片的字节必须**抛**，不能悄悄返回一份"结果"。
 
     ⚠️ 这里刻意只断言"会抛"，不断言异常类型: Pillow 抛的是
-    ``UnidentifiedImageError``(OSError 的子类)，而唯一的调用点
-    ``render_image_uploader`` 是 ``except Exception`` + 一条用户可见的
-    warning——已经兜住了。硬要求 ValueError 是我一开始写窄了，那会把一条
-    正常工作的路径判成 bug。真正不能接受的是"返回了", 那才会让一段垃圾
+    ``UnidentifiedImageError``(OSError 的子类)，硬要求 ValueError 就写窄了。
+    真正不能接受的是"返回了", 那才会让一段垃圾
     字节当成图片发给模型。
     """
     with pytest.raises(Exception):

@@ -87,7 +87,6 @@ class _FakeClient:
 
 @pytest.fixture()
 def client(monkeypatch):
-    # list_items.clear() 在真实 db 里是 streamlit 的缓存 shim, 这里不关心。
     monkeypatch.setattr(DB.list_items, "clear", lambda: None, raising=False)
     return _FakeClient()
 
