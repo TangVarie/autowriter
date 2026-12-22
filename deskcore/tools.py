@@ -1258,10 +1258,12 @@ def score_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", ta
     # 故意不包 _safe: 这是【写】操作。_safe 会把异常变成一个看起来成功、只带 error 字段的结果, 而存档失败若被当成
     # 成功, 稿子静默缺席指纹库, 查重的历史出现空洞, 同样的稿子以后能再过一次闸。
     # 正文 / 标题放错了字段的先对上(_draft_fields): 存进 versions 的正文就是对上的那份, 之后 check_rules 查的也是它。
-    drafts = _drafts_by_id(_draft_fields(drafts, "score_drafts", project_id), project_id, _user_id, _team_id)
-    return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
-                              flywheel_arm=flywheel_arm or None, tactic=tactic or "",
-                              skill_versions=_skill_versions_now())
+    given = _draft_fields(drafts, "score_drafts", project_id)
+    drafts = _drafts_by_id(given, project_id, _user_id, _team_id)
+    out = core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
+                             flywheel_arm=flywheel_arm or None, tactic=tactic or "",
+                             skill_versions=_skill_versions_now())
+    return core.saved_by_id(out, given, drafts)
 
 
 def check_rules(project_id: str, version_ids: list[str], tactic: str = "",
@@ -1321,10 +1323,12 @@ def commit_drafts(project_id: str, drafts: list[dict], flywheel_arm: str = "", t
                   _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """旧名, 和 ``score_drafts`` 完全一样(存档 + 参考分)。别在新对话里调它, 参数、返回值、怎么读分数都看 score_drafts 的说明。"""
     # 同 score_drafts: 写操作, 不包 _safe; 放错字段的一样先对上。
-    drafts = _drafts_by_id(_draft_fields(drafts, "commit_drafts", project_id), project_id, _user_id, _team_id)
-    return core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
-                              flywheel_arm=flywheel_arm or None, tactic=tactic or "",
-                              skill_versions=_skill_versions_now())
+    given = _draft_fields(drafts, "commit_drafts", project_id)
+    drafts = _drafts_by_id(given, project_id, _user_id, _team_id)
+    out = core.commit_drafts(core.sb(), project_id, drafts, user_id=_user_id, team_id=_team_id,
+                             flywheel_arm=flywheel_arm or None, tactic=tactic or "",
+                             skill_versions=_skill_versions_now())
+    return core.saved_by_id(out, given, drafts)
 
 
 INGEST_MAX_PER_CALL = 50

@@ -3660,7 +3660,7 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **回归。** `tests/test_check_drafts_revision.py`（原来那些例子在三条路上各跑一遍，跑过 031 的那条路一行历史都不许拉）、`tests/test_dedup_exclude_versions.py`、`tests/test_baseline_parity.py`、`tests/test_migration_doctor.py`、`tests/sql_parity_check.py`。
 
-### 3.64 协议升版：说明压短、说法改准；查重时先报能直接算的问题；存档可以只给 id（2026-12-22，D-待定）
+### 3.64 协议升版：说明压短、说法改准；查重时先报能直接算的问题；存档可以只给 id（2026-12-22，D-267）
 
 **为什么。** 三件事一起做，写手只碰上一次重启：
 
@@ -3686,18 +3686,21 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 - 判定、篇数、写库都不变，不算 reject；出错只少这一块，查重照常。
 - 只查这一步就说得准的：项目里带 check 的规则（禁词、必须带的话、字数、固定写法），和 `poststyle` 的重复说法 / 混进正文的标记。带方向的规则、要看话题或评论的「必须带」不提前报（那两样存档时才齐），规则编出来的代码检查归 `check_rules`，这里不碰。
+- 对 W-62 的影响：人手设过 check 的规则，编出来也可能有交给 Jev 的题（12-22 数过 7 条硬规则）。查重时先报、存之前改掉了，`check_rules` 那道题就不再判不过，「每次必须改条数」会略少（近 30 天这类命中 5 次）。从部署那天起、两组一样，不影响两组相比；周报看这个数的绝对值时记着这一天。
+- 有交付模板的项目，正文里混进【标题】【正文】标记，查重这一步也报（存档时这两个由 `delivery.problems` 报）。
 - 近 30 天 265 次存档里，存完才报出来的：带 check 的规则 5 次，写法 30 次（43 篇）。每次多一轮「改 → 再查 → 再存」。版式问题 11 次多半是话题、评论条数，这两样写手通常到存档才传，没有提前。
-- `DESKCORE_CHECK_EARLY_HINTS=0` 关掉，回包和原来一个字不差。
+- `DESKCORE_CHECK_EARLY_HINTS=0` 关掉：`rule_checks` / `draft_checks` 和 `next_step` 里那几句都没有了。查重每一行的 `draft_id` 照带，它没有单独的开关，要去掉只能 revert。
 
 **存档可以只给 `draft_id`（老用法不变）。** 查重判 pass / warn 的每一行带 `draft_id`（就是 `draft_snapshots` 那一行的 id）。`score_drafts` / `commit_drafts` 的那一篇可以只传 `{"draft_id": …, "title": …}`，标题、正文、`angle_key` 从那一行取；别的字段照旧自己传。
 
-- 存档那道闸照样全跑。id 查不到、是别人的、标题对不上、后来又查过更新的一版的，整次不收、一篇都没存，报错说清是第几篇、怎么改。
+- 存档那道闸照样全跑。id 查不到、是别人的、标题对不上、同一个标题或同一张角度牌后来又查过不一样的一稿的，整次不收、一篇都没存，报错说清是第几篇、怎么改。
+- 只给 id 存进去的那几篇，回包多一栏 `saved_text`（标题、正文开头 20 字、字数）和 `next_step` 里一句：存的是查重时那一稿，查重后又动过字的要再查一次再存。没用 id 的批次，回包不变。
 - 近 30 天平均一场写作查重 5.4 次、存档 3.6 次 14.6 篇、一篇约 270 字：存档时把正文再打一遍，一场约 4,100 字。
 - 没做「开项目和抽角度合一步」：132 次开项目里只有 61 次接着抽牌，两次之间中位数不到 10 秒；合进去会让本来就长的简报再多约 5,900 字，DSH 裁大回包时有把硬约束裁掉的风险，只是来看看的对话还会白抽一批牌。
 
 **没改：存档后「有没有规则可查」。** `core._has_compiled_rules_for` 只看本项目的规则、不看团队通用的。改了会让一个只有通用规则的项目多出一份随存档带回的 `check_rules` 结果，动到 W-62 次要指标「每次必须改条数」的行数，2027-02-08 之后再说。
 
-**怎么撤。** 只关提前提醒：`DESKCORE_CHECK_EARLY_HINTS=0`。整个撤：`git revert` 这一次合并、重新部署，协议号回到 `00ff79b30fcc`；DSH 插件每 30 分钟重取一次协议，新开的对话立刻就是旧的那份。没有迁移，库里不用动。
+**怎么撤。** 只关提前提醒：`DESKCORE_CHECK_EARLY_HINTS=0`（`draft_id` 关不掉）。整个撤：`git revert` 这一次合并、重新部署，协议号回到 `00ff79b30fcc`；DSH 插件每 30 分钟重取一次协议，新开的对话立刻就是旧的那份。没有迁移，库里不用动。
 
 **回归。** `tests/test_check_early_and_draft_id.py`、`tests/test_protocol_tool.py`、`tests/test_protocol_release_cleanup.py`、`tests/test_archive_pending.py`；快照 `tests/golden/mcp_surface_v1.json`。别的用例要钉「没动协议」时从 `tests/test_mcp_surface_v1.py` 的 `PINNED_PROTOCOL_VERSION` 拿，不再各抄一份版本号。
 

@@ -18,7 +18,7 @@ import logging
 import pytest
 
 import config
-from deskcore import core, rulecheck, store, tools
+from deskcore import calllog, core, rulecheck, store, tools
 from tests.fakes import mask_draft_ids
 from tests.test_delivery import BLOCKS, ME, PROJ, _params_with, desk_client, distinct_drafts
 from tests.test_delivery_revision import _embed
@@ -27,6 +27,7 @@ from tests.test_score_drafts_batch_checks import P, _drafts
 from tests.test_writer_facing_text import _assert_writer_safe
 
 OTHER = "99999999-9999-9999-9999-999999999999"
+WRITER = "88888888-8888-8888-8888-888888888888"
 
 
 @pytest.fixture(autouse=True)
@@ -167,6 +168,26 @@ def test_with_a_template_the_checked_text_is_the_delivered_one(monkeypatch):
     assert "rule_checks" not in out and "rule_checks" not in core.commit_drafts(c, PROJ, [draft], user_id=ME)
 
 
+def test_a_marker_left_in_the_body_is_reported_even_with_a_template(monkeypatch):
+    """有模板的项目, 【标题】【正文】存档时由 delivery.problems 报; 查重这一步没拼 delivery, 得在 draft_checks 里报。"""
+    c = _use(monkeypatch, desk_client(default_params=_params_with(BLOCKS)))
+    d = _drafts(1)[0]
+    draft = {**d, "body": "【正文】" + d["body"]}
+    out = tools.check_drafts(PROJ, [draft], _user_id=ME)
+    assert [(r["index"], r["kind"]) for r in out["draft_checks"]] == [(0, "label")] and "【正文】" in out["draft_checks"][0]["what"]
+    saved = core.commit_drafts(c, PROJ, [draft], user_id=ME)
+    assert "draft_checks" not in saved and "【正文】" in json.dumps(saved["delivery"]["problems"], ensure_ascii=False), "存档那步不说两遍"
+
+
+def test_team_rules_count_when_the_writer_is_not_the_team(monkeypatch):
+    c = _use(monkeypatch, desk_client(memories=[
+        _rule(1, "forbidden_word", {"words": ["示例禁词"]}, scope="global", project_id=None, user_id=ME)]))
+    d = _drafts(1)[0]
+    out = tools.check_drafts(PROJ, [{**d, "body": d["body"] + "示例禁词"}], _user_id=WRITER, _team_id=ME)
+    assert [h["rule_id"] for h in out["rule_checks"]] == ["m-1"]
+    assert c.rows["draft_snapshots"][0]["user_id"] == WRITER
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 2 · 只给 draft_id
 # ══════════════════════════════════════════════════════════════════════
@@ -250,7 +271,7 @@ def test_an_older_version_of_a_rewritten_draft_is_refused(monkeypatch, later):
     v2 = {**drafts[0], "title": later["title"] or drafts[0]["title"], "body": distinct_drafts(1, seed=8)[0]["body"]}
     new = tools.check_drafts(PROJ, [v2], _user_id=ME)["results"][0]["draft_id"]
     _stamp(c)
-    _refused(monkeypatch, c, [{"draft_id": ids[1]}, {"draft_id": ids[0]}], "index 是 1", "旧的一版")
+    _refused(monkeypatch, c, [{"draft_id": ids[1]}, {"draft_id": ids[0]}], "index 是 1", "又查过不一样的一稿")
     assert tools.score_drafts(PROJ, [{"draft_id": new}, {"draft_id": ids[1]}], _user_id=ME)["written"] == 2
     assert c.rows["versions"][0]["body"] == v2["body"]
 
@@ -281,3 +302,62 @@ def test_only_the_owner_can_use_it(monkeypatch):
     c, drafts, ids = _checked(monkeypatch)
     with pytest.raises(PermissionError):
         tools.score_drafts(PROJ, [{"draft_id": ids[0]}], _user_id=OTHER)
+
+
+def test_someone_elses_later_check_does_not_retire_my_id(monkeypatch):
+    c = _use(monkeypatch, desk_client())
+    mine = distinct_drafts(1)[0]
+    my_id = tools.check_drafts(PROJ, [mine], _user_id=WRITER, _team_id=ME)["results"][0]["draft_id"]
+    tools.check_drafts(PROJ, [{**distinct_drafts(1, seed=8)[0], "title": mine["title"]}], _user_id=ME, _team_id=ME)
+    _stamp(c)
+    out = tools.score_drafts(PROJ, [{"draft_id": my_id}], _user_id=WRITER, _team_id=ME)
+    assert out["written"] == 1 and c.rows["versions"][0]["body"] == mine["body"]
+
+
+def test_two_untitled_drafts_are_not_taken_for_one(monkeypatch):
+    c = _use(monkeypatch, desk_client())
+    a, b = ({**d, "title": ""} for d in distinct_drafts(2))
+    first = tools.check_drafts(PROJ, [a], _user_id=ME)["results"][0].get("draft_id")
+    tools.check_drafts(PROJ, [b], _user_id=ME)
+    _stamp(c)
+    assert core.fill_drafts_by_id(c, PROJ, [{"draft_id": first}], user_id=ME)[0]["body"] == a["body"]
+
+
+@pytest.mark.parametrize("tool", [tools.score_drafts, tools.commit_drafts])
+def test_the_reply_says_which_text_was_saved(monkeypatch, tool):
+    c, drafts, ids = _checked(monkeypatch)
+    out = tool(PROJ, [{"draft_id": ids[0]}, drafts[1]], _user_id=ME)
+    assert out["saved_text"] == [{"index": 0, "title": drafts[0]["title"], "opening": drafts[0]["body"][:20],
+                                  "chars": len(drafts[0]["body"])}], "传了全文的那篇不用核对"
+    assert core.SAVED_BY_ID_NEXT_STEP in out["next_step"]
+    _assert_writer_safe(out, "按 id 存档的回包")
+    old = tool(PROJ, distinct_drafts(1, seed=7), _user_id=ME)
+    assert "saved_text" not in old and core.SAVED_BY_ID_NEXT_STEP not in (old.get("next_step") or "")
+
+
+def test_a_draft_refused_at_the_save_is_not_listed_as_saved(monkeypatch):
+    c, drafts, ids = _checked(monkeypatch)
+    core.commit_drafts(c, PROJ, [{**drafts[0], "angle_key": None}], user_id=ME)     # 别处先存了同一篇
+    out = tools.score_drafts(PROJ, [{"draft_id": i} for i in ids], _user_id=ME)
+    assert out["written"] == 1 and [r["index"] for r in out["saved_text"]] == [1]
+
+
+def test_the_two_counts_reach_the_call_log():
+    """上线后靠这两个数看用没用上: 提前报了几条、几篇是只给 id 存的。"""
+    base = {"channel": "rest", "user_id": None, "outcome": "ok", "elapsed_ms": 1, "called_at": None}
+    early = {"must": 1, "suggest": 2, "style": 3, "ms": 4}
+    row = calllog.build({**base, "tool": "check_drafts", "args": {"project_id": PROJ, "drafts": [{"title": "示例"}]},
+                         "sink": {"early": early}, "result": {"summary": {"total": 1, "pass": 1}, "results": []}})
+    assert row["meta"]["check"]["early"] == early
+    row = calllog.build({**base, "tool": "score_drafts", "sink": {}, "result": {"written": 3},
+                         "args": {"project_id": PROJ, "drafts": [{"draft_id": "a"}, {"draft_id": "b", "body": "示例"}, {"body": "示例"}]}})
+    assert row["meta"]["by_id"] == 1
+
+
+def test_the_early_count_is_noted_by_the_tool(monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(calllog, "note", lambda **kw: seen.update(kw))
+    _use(monkeypatch, desk_client(memories=[_rule(1, "forbidden_word", {"words": ["示例禁词"]})]))
+    d = _drafts(1)[0]
+    tools.check_drafts(PROJ, [{**d, "body": d["body"] + "示例禁词"}], _user_id=ME)
+    assert {k: seen["early"][k] for k in ("must", "suggest", "style")} == {"must": 1, "suggest": 0, "style": 0}

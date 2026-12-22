@@ -100,7 +100,7 @@ ARCHIVE_PENDING_DAYS = 1
 # 原来这里说「要先过 check_drafts 的话」, 读起来是可以跳过; 它在离交付最近的回包里, 协议和它说法不同时模型照它做。
 # 同一次复审: cards 是整个团队的(共用一个身份), 和协议「5. score_drafts」那段一样说清只管这一场自己用的牌 —— 不然存完自己的
 # 还剩几张, 模型会当存档没成(W-31 那种误会)。
-# 2026-12-22(§3.64, D-待定): 写手现在各有各的钥匙(D-208), 这笔账只数调用者这个身份抽的牌, 不再是整个团队的 —— 话跟着改:
+# 2026-12-22(§3.64, D-267): 写手现在各有各的钥匙(D-208), 这笔账只数调用者这个身份抽的牌, 不再是整个团队的 —— 话跟着改:
 # 数的是这位写手的, 这一场存完还在的是他别的对话里的。几个人还共用一把钥匙的团队, 这句的做法也一样(只管这一场自己用的)。
 ARCHIVE_PENDING_NEXT_STEP = (
     "查重通过的稿子, 交给用户之前就在同一轮里调 score_drafts 存档(每篇带 angle_key, 不等用户表态); "
@@ -2774,18 +2774,39 @@ def fill_drafts_by_id(client, project_id: str, drafts, *, user_id: str | None, t
     later = store.draft_snapshots_after(client, project_id, user_id, since) if since else []
 
     def outdated(row: dict) -> bool:
+        # 只凭标题或角度一样认「同一篇」: 两篇本来就不同的也可能中(所以报错不下结论); 两边都没标题的不算一样
         return any(str(r.get("checked_at") or "") > str(row["checked_at"])
-                   and (r.get("title") == row.get("title") or (row.get("angle_key") and r.get("angle_key") == row["angle_key"]))
+                   and ((row.get("title") and r.get("title") == row["title"])
+                        or (row.get("angle_key") and r.get("angle_key") == row["angle_key"]))
                    and (r.get("title"), r.get("body")) != (row.get("title"), row.get("body")) for r in later)
 
     refuse([i for i, v in want.items() if outdated(rows[v])],
-           "draft_id 是旧的一版, 这一篇后来又改过: 用最近一次 check_drafts 回的 draft_id, 或者把标题和正文传全")
+           "同一个标题或同一张角度牌后来又查过不一样的一稿, 分不清要存的是哪一稿: 改过的用最近一次 check_drafts 回的 draft_id; "
+           "就是要存这一稿的, 把标题和正文传全")
     out = list(drafts)
     for i, v in want.items():
         row, d = rows[v], drafts[i]
         out[i] = {**d, "title": row.get("title") or "", "body": row.get("body") or "",
                   **({} if str(d.get("angle_key") or "").strip() or not row.get("angle_key")
                      else {"angle_key": row["angle_key"]})}
+    return out
+
+
+SAVED_BY_ID_NEXT_STEP = ("saved_text 里的几篇只给了 draft_id, 存的就是查重时那一稿: 交给用户的标题和正文要和它一字不差; 查重之后又动过字的, "
+                         "带上它的 version_id 当 replaces_version_id, 先过 check_drafts 再存一次。")
+
+
+def saved_by_id(out: dict, given, saved) -> dict:
+    """只给 draft_id 存进去的那几篇, 回包里带一小段核对用的字(标题、正文开头、字数): 存的是查重那一稿, 之后又顺手改过的话这里看得
+    出来 —— 没有交付模板的项目, 回包里别处看不到存进去的是什么。没人用 draft_id、或者一篇都没存进去时, 回包一个字不变。"""
+    if not (isinstance(out, dict) and out.get("written") and isinstance(given, list) and isinstance(saved, list)):
+        return out
+    refused = {r.get("index") for r in out.get("rejected") or [] if isinstance(r, dict)}
+    rows = [{"index": i, "title": s.get("title") or "", "opening": str(s.get("body") or "")[:20], "chars": len(str(s.get("body") or ""))}
+            for i, (g, s) in enumerate(zip(given, saved)) if s is not g and i not in refused]
+    if rows:
+        out["saved_text"] = rows
+        out["next_step"] = " ".join(x for x in (out.get("next_step"), SAVED_BY_ID_NEXT_STEP) if x)
     return out
 
 
@@ -2796,8 +2817,11 @@ def fill_drafts_by_id(client, project_id: str, drafts, *, user_id: str | None, t
 #
 # 有三种这一步拿不准, 不提前报, 留给存档: ① 只管产品向 / 流量向的规则(查重不知道这场的 tactic 和卡上的贴型); ② 要看话题 /
 # 评论的「必须带」(那两样多半存档时才传); ③ 规则编出来的代码检查(归 check_rules —— 提前报会让它的「必须改」条数变少, 那是
-# 对照实验在看的数, 不动)。
-EARLY_CHECKS_ENV = "DESKCORE_CHECK_EARLY_HINTS"     # 默认开; 设成 0 / off 就不带, 回包和原来一字不差
+# 对照实验在看的数)。
+# 挡不干净的一小块: 人手设过 check 的规则, 编出来也可能有交给 Jev 的题(12-22 数过 7 条硬规则)。这里先报、写手存之前改掉了, check_rules
+# 那道题就不再判不过, 「必须改」会略少一点(近 30 天这类命中 5 次)。两组同一天起、一样地少, 不影响两组相比; 周报看这个数的绝对值时
+# 记着部署那一天。
+EARLY_CHECKS_ENV = "DESKCORE_CHECK_EARLY_HINTS"     # 默认开; 设成 0 / off 就不提前报(查重行上的 draft_id 照带, 它没有开关)
 EARLY_CHECKS_NEXT_STEP = ("index 是 {idx} 的 {n} 篇有代码当场查出来的问题(rule_checks 里标「必须改」的、draft_checks 里的): 现在就改, "
                           "改完这几篇再过一次 check_drafts, 再和其余的一起交给 score_drafts —— 不改的话存完档照样会报。改过一轮"
                           "还查出来的, 照常往下走, 交付时照实说一句。")
@@ -2852,7 +2876,7 @@ def early_checks(client, project_id: str, drafts: list[dict], gate: dict, *, use
         if keep:
             scratch: dict = {"delivery": True} if tpl is not None else {}
             _draft_checks(client, project, project_id, user_id, [drafts[i] for i in keep], keep, scratch, tpl=tpl,
-                          revised=revised, team_id=team_id)
+                          revised=revised, team_id=team_id, marks_reported=False)
             # 改稿那几篇的写法问题不在这里叫改: 存档那一步也只照实说一句(改一轮就够, 见 _draft_checks_steps)
             rows = [r for r in scratch.get("draft_checks") or [] if r["index"] not in revised]
             if rows:
@@ -7354,13 +7378,15 @@ def _rule_texts(client, project_id: str, user_id, *, team_id: str | None = None)
 
 
 def _draft_checks(client, project: dict, project_id: str, user_id, picked: list[dict], indices: list[int],
-                  out: dict, *, tpl: dict | None, revised: set[int], team_id: str | None = None) -> dict:
+                  out: dict, *, tpl: dict | None, revised: set[int], team_id: str | None = None,
+                  marks_reported: bool = True) -> dict:
     """一批笔记的写法检查(2026-11-10, deskcore/poststyle.py): 只看存进去了的那几篇(``picked``, 调用方的位置是 ``indices``)。
 
     · ``out["draft_checks"]``(有才带): 每条 ``{index, kind, what}``。``kind`` 是 ``repeat``(同一批里重复的说法, 第 need 篇起)
       或版式残留(poststyle.DEBRIS_KINDS)。有交付模板、拼成了 delivery 的, 【标题】【正文】不再报(delivery.problems 报过了),
       评论段、【话题】的说法跟着模板拼不拼评论、管不管话题走;
     · ``out["batch_hints"]``(有才带): 一半以上、至少 5 篇开头一样 —— 只提示, 不进 draft_checks。
+    ``marks_reported=False``(查重那一步, early_checks): 还没拼 delivery, 没人报过【标题】【正文】, 有模板也照报。
     重复说法: 这次改过重存的那几篇(``revised``)先算进前面不算的那几篇, 要改的落到新稿上。查出来了才读项目规则原文做豁免;
     读失败这一次不报重复说法(把规则要求的话术当重复叫人改, 比漏报一句更糟), 原因进 meta。回给 batch_metrics.meta 的那一块:
     只有数, 没有稿子里的字(format 是每样几篇, once 是改过重存还查出来的几篇)。"""
@@ -7368,7 +7394,7 @@ def _draft_checks(client, project: dict, project_id: str, user_id, picked: list[
     aliases = _brand_aliases(project)
     labels = [str(i) for i in indices]
     has_tpl = "delivery" in out and tpl is not None
-    skip = set((tpl or {}).get("markers", {}).values()) if has_tpl else set()
+    skip = set((tpl or {}).get("markers", {}).values()) if has_tpl and marks_reported else set()
     # 模板拼不拼评论、管不管话题: 不拼评论的不能叫写手把评论挪进 comments(挪过去就从交付稿里没了); 不管话题的, 话题行
     # 本来就照项目规则写在正文里, 【话题】不报
     form = ({"takes_comments": tpl.get("comments") is not None, "takes_tags": delivery.wants_tags(tpl)} if has_tpl else {})
