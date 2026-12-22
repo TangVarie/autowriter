@@ -75,6 +75,18 @@ export function install(ctx, { fetchImpl, refreshMs = REFRESH_MS, presetId = PRE
     return state
   }
 
+  /**
+   * 读一个没在 inject 里声明的服务（agentPresets、agents）。先用 ctx.get：DSH 0.3.0 直接读
+   * ctx.agentPresets 会抛（没声明 inject），认不出这是写作台对话，就会挂成「请走写作台」那句指路。
+   */
+  const service = (name) => {
+    try {
+      return ctx.get?.(name) ?? ctx[name] ?? undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const warn = message => { ctx.logger?.warn?.(`bywood-writing-desk: ${message}`) }
 
   const resolveRef = async (ref) => {
@@ -89,7 +101,7 @@ export function install(ctx, { fetchImpl, refreshMs = REFRESH_MS, presetId = PRE
   /** 这个对话的预设是不是写作台。读不到绑定就返回 undefined。 */
   const presetOf = (agent) => {
     try {
-      return ctx.agentPresets?.presetForSession?.(agent.session) ?? null
+      return service('agentPresets')?.presetForSession?.(agent.session) ?? null
     } catch {
       return null
     }
@@ -105,7 +117,9 @@ export function install(ctx, { fetchImpl, refreshMs = REFRESH_MS, presetId = PRE
   const toolsVisibleTo = (agent) => {
     if (!agent) return false
     try {
-      const definitions = ctx.tools?.definitions?.(agent) ?? []
+      // DSH 0.2.x 是 definitions(scope)，0.3.0 起改叫 getAll(scope)；两个都带 name。
+      const tools = ctx.tools
+      const definitions = tools?.definitions?.(agent) ?? tools?.getAll?.(agent) ?? []
       for (const definition of definitions) {
         if (typeof definition?.name === 'string' && definition.name.startsWith(TOOL_PREFIX)) return true
       }
@@ -121,7 +135,7 @@ export function install(ctx, { fetchImpl, refreshMs = REFRESH_MS, presetId = PRE
   const anyDeskAgent = () => {
     let agents = []
     try {
-      agents = ctx.agents?.list?.() ?? []
+      agents = service('agents')?.list?.() ?? []
     } catch {
       agents = []
     }

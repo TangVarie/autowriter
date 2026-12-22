@@ -384,3 +384,28 @@ test('写作台对话的那一段只看这个对话自己的工具，别的写�
   assert.match(section.text(), /protocol_version: v1/)
   f.dispose()
 })
+
+/** 换成 DSH 0.3.0 的样子：definitions 改名 getAll；没在 inject 里声明的服务只能用 ctx.get 拿，直接读会抛。 */
+function likeDsh030(f) {
+  const { definitions } = f.ctx.tools
+  f.ctx.tools = { getAll: definitions, include() {} }
+  const undeclared = { agentPresets: f.ctx.agentPresets, agents: f.ctx.agents }
+  for (const name of Object.keys(undeclared)) {
+    Object.defineProperty(f.ctx, name, { get() { throw new Error(`cannot get property "${name}" without inject`) } })
+  }
+  f.ctx.get = name => undeclared[name]
+  return f
+}
+
+test('DSH 0.3.0：写作台对话认得出，工具挂上就是完整协议，/desk-status 说连着', async () => {
+  const f = likeDsh030(fakeCtx({ creds: CREDS }))
+  const desk = f.fakeAgent('s-desk-030', { preset: PRESET_ID })
+  install(f.ctx, f.deps)
+  await settle()
+  await f.emit('agent/created', { agent: desk })
+  assert.equal(f.record.sections[0].section.name, 'bywood-writing-desk', '工具还没挂上也不能挂成「去写作台写」那句指路')
+  f.toolUsers.add(desk)
+  assert.match(f.record.sections[0].section.text(), /# 协议正文/)
+  assert.equal((await f.record.commands.get('desk-status').handler({ agent: desk })).kind, 'success')
+  f.dispose()
+})
