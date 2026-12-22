@@ -343,7 +343,7 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 
 - **安全降级**：先于或后于部署都行。函数不在时 `GET /ops/flow` 回 503 `not_ready`，首页的工作流图写「看不到」；写手用的功能一样不少。
 - **执行**：负责人确认后在 SQL Editor（身份 `postgres`）或 MCP `apply_migration` 整份跑合进默认分支的那一版 `migrations/032_flow_signals.sql`，跑一次。不锁表，不影响正在写的人。
-- **只读核**：跑文件头那两句。第一句应当两行，`proconfig` 里 `search_path` 是空的，`service_role` 是 `t`、`anon` 是 `f`，`flow_snapshot` 的属主是 `postgres`；第二句列出哪一段是 `err`，应当一行都没有。再跑 `select rolbypassrls from pg_roles where rolname = 'service_role';`，应是 `t`（Supabase 默认就是）：是 `f` 的话写作台那些开了 RLS 的表读出来全是 0，不报错。再看两部分各要多久：`explain analyze select autowriter.flow_signals('desk');`、`… ('tv')`，**超过 3 秒就告诉工程**（写作台连库 6 秒就断；本地几万行的假数据上是 2.4 秒和 0.8 秒）。`doctor` 里「flow_signals」是 applied。
+- **只读核**：跑文件头那两句。第一句应当两行，`proconfig` 里 `search_path` 是空的，`service_role` 是 `t`、`anon` 是 `f`，`flow_snapshot` 的属主是 `postgres`；第二句列出哪一段是 `err`，应当一行都没有。再跑 `select rolbypassrls from pg_roles where rolname = 'service_role';`，应是 `t`（Supabase 默认就是）：是 `f` 的话写作台那些开了 RLS 的表读出来全是 0，不报错。再看两部分各要多久：`explain analyze select autowriter.flow_signals('desk');`、`… ('tv')`，**超过 3 秒就告诉工程**（写作台连库 6 秒就断；本地几万行的假数据上是 0.3 秒和 0.7 秒）。`doctor` 里「flow_signals」是 applied。
 - **回滚**：`drop function if exists autowriter.flow_signals(text); drop function if exists autowriter.flow_snapshot();`，那个路由退回 503，不用重新部署。
 
 #### `GET /ops/flow` 看不到数时怎么查
@@ -363,7 +363,7 @@ curl -s -H "Authorization: Bearer $OPS" https://<写作台域名>/ops/flow | pyt
 | 200，`errors` 里 `{"desk": "timeout"}` | 那一部分太慢，或刚重启还没读完 | 等一分钟再看；一直这样就照上面量一次要多久 |
 | 200，某一段是 `{"err": "42P01"}` | 那张表不在（`42703` 是缺列，`42501` 是没权限） | 只有那一段没数。`snapshot` 是 `42501`：`032` 不是用 `postgres` 跑的，换 `postgres` 重跑一遍 |
 
-`desk` 每 3 分钟、`tv` 每 15 分钟换一次数，看 `at` 是几点读的。写作台重启后 `proc.last_plugin_at` 是空的，写手插件每 30 分钟来一次，等它来。
+`desk` 170 秒、`tv` 15 分钟换一次数，面板来问才换，看 `at` 是几点读的。写作台重启后 `proc.last_plugin_at` 是空的，写手插件每 30 分钟来一次，等它来。
 
 ### 1.27 `031_dedup_exclude_versions` —— 改稿查重排除旧版在库里比（2026-12-22，`docs/deskcore.md` §3.63，**生产库还没跑，等负责人确认**）
 
