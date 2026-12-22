@@ -46,6 +46,7 @@ import librarian_client as lib
 from deskcore import calllog, core, priors, readernums, store, tools
 from tests.fakes import FakeClient
 from tests.test_flywheel_arm import ME, PID, _commit_out
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_open_project_borrow_budget import _DeadPool
 
 # 北京 2026-12-07 是单号(give), 12-08 是双号(withhold)
@@ -1378,7 +1379,7 @@ def test_every_new_handler_logs_the_exception_type_only(monkeypatch, caplog, han
 
 
 def test_the_protocol_and_the_call_log_shape_are_untouched():
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
     assert calllog.VERSION == 1, "TV 的用上率读数认 v=1"
 
 

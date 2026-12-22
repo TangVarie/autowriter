@@ -28,6 +28,7 @@ import pytest
 
 from deskcore import core, delivery, store, tools
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_writer_facing_text import FORBIDDEN
 
 ME = "11111111-1111-1111-1111-111111111111"
@@ -887,9 +888,10 @@ def test_every_reply_is_writer_safe():
         assert not any(w in json.dumps(out, ensure_ascii=False) for w in ("default_params", "delivery_tags_log", "JSON"))
 
 
-def test_the_protocol_is_unchanged_so_writers_reimport_nothing():
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
-    assert "set_delivery_tags" not in tools.PROTOCOL_PATH.read_text(encoding="utf-8")
+def test_the_protocol_says_when_to_call_it_and_the_skill_is_in_sync():
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
+    # 2026-12-22(§3.64): 协议第 6 条和「规则更新类请求」那张表里写了它, 不再只靠工具说明
+    assert "交付稿每篇几个话题、固定带哪几个话题 → `set_delivery_tags`" in tools.PROTOCOL_PATH.read_text(encoding="utf-8")
     state = tools.skill_sync_state()
     assert state.get("in_sync", state.get("ok")) is True, state
 

@@ -34,6 +34,7 @@ import pytest
 
 from deskcore import calllog, cli, exposurereport as er, store, tools, tvlink
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 
 CN = timezone(timedelta(hours=8))
 MARK = "READERMARK甲"
@@ -1263,7 +1264,7 @@ def test_cli_refuses_a_bad_stage_list(tmp_path, capsys, content):
 
 
 def test_the_protocol_and_the_call_log_version_are_untouched():
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
     assert calllog.VERSION == 1
 
 

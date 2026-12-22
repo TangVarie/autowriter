@@ -41,6 +41,7 @@ from tests.test_comment_set_score import COL, _client as _set_client, _judge, _v
 from tests.test_deskcore_commit_judge import PROJ
 from tests.test_deskcore_judge_tools import wired  # noqa: F401 — fixture
 from tests.test_deskcore_score_and_comments import LINK, ME, NOTE
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 
 T_GIVE = datetime(2026, 12, 7, 2, tzinfo=timezone.utc)          # 北京 12-07 10:00, 单号
 T_WITHHOLD = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)      # 北京 12-08 10:00, 双号
@@ -657,7 +658,7 @@ def test_5_no_comments_for_reply_names_the_experiment(monkeypatch, when, holdout
 
 
 def test_the_protocol_and_the_call_log_version_are_untouched():
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
     assert calllog.VERSION == 1 and readernums.SHAPE_REV == 1
 
 

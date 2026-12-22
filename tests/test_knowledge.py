@@ -32,6 +32,7 @@ import config
 import dedup
 from deskcore import calllog, cli, core, knowledge, readernums, store, tools as T
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_writer_facing_text import _assert_writer_safe
 
 REPO = Path(__file__).resolve().parents[1]
@@ -773,7 +774,7 @@ def test_the_tool_is_registered_and_documented():
 
 
 def test_protocol_version_does_not_move():
-    assert T.protocol_text()[1] == "00ff79b30fcc"
+    assert T.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 # ══════════════════════════════════════════════════════════════════════

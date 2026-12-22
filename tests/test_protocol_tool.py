@@ -19,6 +19,7 @@ skills/bywood-writing-desk/SKILL.md 缩成一根引线。
 
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 
@@ -58,13 +59,14 @@ def test_empty_protocol_raises_instead_of_returning_success(tmp_path, monkeypatc
 
 
 # 协议冻结期间加的工具(协议版本不动, 写手不用重导 skill): 协议里没有它的名字, 落点在别的工具的回包和它自己的说明里。
+# 2026-12-22(§3.64): 协议升了一版, 下面五个都写进了协议, 这张表现在是空的。下次冻结期里再加工具时照旧记在这里。
 # 加进这张表的条件钉在 test_tools_outside_the_protocol_have_a_landing_point 里, 不是「懒得写协议」的口子。
 #   set_comment_mix(2026-11-11): comments_for 的 comment_set 第一句、next_step 和 score_comments 的 set_next_step 都点它的名。
 #   set_delivery_tags(2026-11-28): 用户说「以后话题…」时模型先想到的 record_rule, 和列规则台账的 my_rules, 两个说明都点它的名。
 #   export_to_feishu(2026-12-02): 稿子存完档那一刻模型手里的 score_drafts 的说明点它的名(用户明说要导出才调)。
 #   project_context(2026-12-01, §3.47): 新项目建好时 create_project 回包里的 context_next(和 create_project 自己的说明)、简报里
 #     stable 那一条(open_project 的说明: 用户问写作台知道什么时调它)、用户贴来一整份 brief 时模型先想到的 record_rule 的说明。
-OUTSIDE_PROTOCOL = {"set_comment_mix", "set_delivery_tags", "export_to_feishu", "project_context", "domain_knowledge"}
+OUTSIDE_PROTOCOL: set[str] = set()
 
 
 def test_protocol_mentions_every_tool():
@@ -76,7 +78,7 @@ def test_protocol_mentions_every_tool():
 
 
 def test_tools_outside_the_protocol_have_a_landing_point():
-    """协议里没写的工具, 模型得从别处知道什么时候调: 说明里自己写清「什么时候调 / 什么时候不调」, 而且用到它的那一刻
+    """冻结期里加的五个工具: 协议里现在有了, 但手上还是旧协议的写手只能从别处知道什么时候调: 说明里自己写清「什么时候调 / 什么时候不调」, 而且用到它的那一刻
     模型看得到的话里点了它的名 —— 改配比: 每次写评论都会拿到的那几句(comments_for 的 comment_set 第一句和 next_step、
     score_comments 的 set_next_step); 改话题: 用户说「以后…」时协议叫它调的 record_rule, 和列规则的 my_rules;
     导出到飞书: 稿子存完档那一刻模型手里的 score_drafts 的说明。"""
@@ -90,7 +92,7 @@ def test_tools_outside_the_protocol_have_a_landing_point():
                   # 行业知识库(§3.60): 订了包的项目 open_project 回包里的 knowledge.note、comments_for 的 domain_knowledge.note
                   "domain_knowledge": (T.open_project.__doc__, T.comments_for.__doc__, knowledge.BRIEF_NOTE,
                                        knowledge.COMMENT_NOTE)}
-    assert set(handed_out) == OUTSIDE_PROTOCOL
+    assert OUTSIDE_PROTOCOL <= set(handed_out), "协议里没写的工具, 这里要有落点"
     for name, texts in handed_out.items():
         doc = T.TOOLS[name][0].__doc__
         assert "什么时候调" in doc and "什么时候不调" in doc and "返回" in doc, name
@@ -328,3 +330,65 @@ def test_a_stale_client_also_receives_the_header_rules():
     assert "skill_header" in out and "不要问运营" in out["skill_header"]
     assert not out["skill_header"].startswith("---"), "frontmatter 不是规矩, 不发"
     assert "skill_header" not in T.get_protocol(local_version=T.protocol_text()[1])
+
+
+# ── 2026-12-22(§3.64): 说明压短了一截, 这几条防它悄悄长回去、防说法再过时 ─────────────────────────────
+
+# 写手的模型每个新对话都固定带着协议和全部工具说明。压短之前是 21615 / 51081 个字, 压完 19000 / 40500 上下。
+# 要加新规矩就先看有没有能删的; 真放不下再抬这两个数, 顺手在 docs/deskcore.md 写一句为什么。
+PROTOCOL_MAX, TOOL_DOCS_MAX = 20_000, 43_000
+
+
+def test_what_every_conversation_carries_stays_short():
+    body = T.PROTOCOL_PATH.read_text(encoding="utf-8")
+    docs = {name: inspect.cleandoc(fn.__doc__ or "") for name, (fn, _who) in T.TOOLS.items()}
+    assert len(body) <= PROTOCOL_MAX, f"协议 {len(body)} 字"
+    total = sum(map(len, docs.values()))
+    assert total <= TOOL_DOCS_MAX, (total, sorted(((len(d), n) for n, d in docs.items()), reverse=True)[:5])
+
+
+def test_no_doc_says_the_whole_team_shares_one_identity():
+    """D-208 起写手一人一把钥匙, 规则和笔记分团队的和个人的。原来几处还写「团队共用一个身份」, 模型会把个人的说成大家的。"""
+    texts = {"协议": T.PROTOCOL_PATH.read_text(encoding="utf-8"),
+             **{name: fn.__doc__ or "" for name, (fn, _who) in T.TOOLS.items()}}
+    for name, text in texts.items():
+        for old in ("共用一个身份", "共用写作台的一个身份", "不分是哪位写手"):
+            assert old not in text, (name, old)
+    assert "规则和调校笔记有团队共用的，也有只管他一个人的" in texts["协议"]
+
+
+@pytest.mark.parametrize("tool, when", [
+    ("export_to_feishu", "用户明说要把定下来的稿子导出、放进飞书排期表"),
+    ("project_context", "用户贴来这个项目的 brief、产品资料、策略方向"),
+    ("domain_knowledge", "写到具体的专业知识"),
+    ("set_comment_mix", "一组评论里提品牌、中性、一句话短评各占几成"),
+    ("set_delivery_tags", "交付稿每篇几个话题"),
+])
+def test_the_protocol_says_when_to_call_the_five_newer_tools(tool, when):
+    """原来只有工具自己的说明里写着, 协议里连名字都没有; 还有一处叫写手自己把稿子贴进飞书。"""
+    body = T.PROTOCOL_PATH.read_text(encoding="utf-8")
+    near = [ln for ln in body.splitlines() if f"`{tool}`" in ln and when in ln]
+    assert near, (tool, when)
+
+
+def test_a_failed_write_that_does_not_raise_is_named():
+    """「写类工具报错 = 没写进去」那一段: 出错不抛、只在回包里说的那几个要点名, 不然模型以为没报错就是成了。"""
+    text = T.PROTOCOL_PATH.read_text(encoding="utf-8")
+    part = text[text.index("### 写类工具报错"):text.index("### 三、")]
+    for must in ("`export_to_feishu` 没导成照它的 `next_step` 办", "`not_stored`", "`fingerprint_error`"):
+        assert must in part, must
+
+
+def test_early_hints_are_never_called_a_reject():
+    """aw-30: 查重时先报的那几样只是提醒。说明写成硬拦, 模型就会为一句「建议改」把整篇重写。"""
+    doc = " ".join((T.check_drafts.__doc__ or "").split())
+    assert "**不改判定、不算 reject**" in doc and "没带不等于规则都守住了" in doc
+    body = T.PROTOCOL_PATH.read_text(encoding="utf-8")
+    assert "它不改判定、也不是 reject" in body
+
+
+def test_draft_id_is_optional_in_the_docs():
+    """aw-16: 只传 draft_id 是省事的办法, 不是新规矩: 一直传全文的老写法照旧能存。"""
+    for doc in (T.check_drafts.__doc__, T.score_drafts.__doc__):
+        assert "``draft_id``" in doc and "可以只传" in " ".join(doc.split())
+    assert "动过的" in T.score_drafts.__doc__ and "传全文" in T.score_drafts.__doc__

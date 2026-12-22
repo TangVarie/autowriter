@@ -100,12 +100,14 @@ ARCHIVE_PENDING_DAYS = 1
 # 原来这里说「要先过 check_drafts 的话」, 读起来是可以跳过; 它在离交付最近的回包里, 协议和它说法不同时模型照它做。
 # 同一次复审: cards 是整个团队的(共用一个身份), 和协议「5. score_drafts」那段一样说清只管这一场自己用的牌 —— 不然存完自己的
 # 还剩几张, 模型会当存档没成(W-31 那种误会)。
+# 2026-12-22(§3.64, D-待定): 写手现在各有各的钥匙(D-208), 这笔账只数调用者这个身份抽的牌, 不再是整个团队的 —— 话跟着改:
+# 数的是这位写手的, 这一场存完还在的是他别的对话里的。几个人还共用一把钥匙的团队, 这句的做法也一样(只管这一场自己用的)。
 ARCHIVE_PENDING_NEXT_STEP = (
     "查重通过的稿子, 交给用户之前就在同一轮里调 score_drafts 存档(每篇带 angle_key, 不等用户表态); "
     "按反馈改的是已经存过的那篇, 就让那篇带上 replaces_version_id 先过 check_drafts(不会拿它和自己的旧版比), "
     "再带同一个 replaces_version_id 调 score_drafts(它会先摘掉旧版再存); 整篇推翻、换角度重写的当新稿, 先过 check_drafts "
-    "再存; cards 数的是整个团队这一天在这个项目上没存的牌(大家共用一个身份), 只管这一场自己用的那几张, 存完它还在就是"
-    "别人手上的, 不用管; 这一场的都存完再给用户看"
+    "再存; cards 数的是这位写手这一天在这个项目上没存的牌, 只管这一场自己用的那几张, 存完它还在就是"
+    "别的对话里的, 不用管; 这一场的都存完再给用户看"
     "(存档是你这边的事, 别跟用户提「存档」、也别让用户做什么: 用户写完贴进飞书就行, 查重时带了 angle_key 的稿子"
     "发出去以后写作台会自己从飞书对回来)。")
 # 认不出调用者 / 项目不归这个身份时念给写手的话(2026-10-30 复审, 和 protocol.md「例外：403」那段同一个口径): 找负责人, 不重试,
@@ -10481,8 +10483,8 @@ def archive_pending(client, project_id: str, *, user_id: str | None) -> dict | N
     oldest_drawn_at 就早于这次发牌。同一次发牌的牌 drawn_at 都一样。
 
     复用简报 angle_debt 那一条查询(store.angle_debt, 只取最早的一行 + 精确计数): 每次调用只多一次查询, 走
-    (project_id, drawn_at) 那个索引。只数 drawn_by = 调用者这个身份的行, 别的身份、别的项目的牌都不算 —— 但团队共用一个
-    身份, 所以数到的是整个团队这一天在这个项目上没存的牌, 不只是这一场抽的(2026-10-30 复审)。因此只挂在这一场确实在用牌的
+    (project_id, drawn_at) 那个索引。只数 drawn_by = 调用者这个身份的行, 别的身份、别的项目的牌都不算 —— 但同一位
+    写手这一天可能开了几场, 数到的不只是这一场抽的(几个人共用一把钥匙时更是)。因此只挂在这一场确实在用牌的
     回包上: 不过归属闸, 只被已过闸的 draw_angles、带 angle_key 的 check_drafts 在它们成功之后调(tools._archive_pending)。
     查询失败时 store.angle_debt 自己留痕、回 0, 这里就回 None; 工具层再兜一层, 怎么都不会把工具结果弄坏。
 
@@ -10561,8 +10563,8 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
 
     「牌其实写完存了、不用为它们再写」只对 unknown / used 说: 那两种是这个项目的牌写了却带错了 key。别的项目的牌、
     台账里没有这一行的, 这个项目挂着的牌跟那几篇无关。「不要自己编号、缩写或改写」只对形状不对的(unknown)说。
-    记的是 (项目, 身份), 团队共用一个身份, 所以那几篇可能是队友的对话存的(2026-10-30 复审): 只给模型看, 不叫它问用户
-    —— 这一场存的那几篇, score_drafts 当时的 angle_key_warning 已经说过; 别人存的, 这一场的写手管不着。"""
+    记的是 (项目, 身份), 不分是哪一场, 所以那几篇可能是这位写手别的对话存的: 只给模型看, 不叫它问用户
+    —— 这一场存的那几篇, score_drafts 当时的 angle_key_warning 已经说过。"""
     unknown, used = n.get(store.ANGLE_KEY_UNKNOWN, 0), n.get(store.ANGLE_KEY_USED, 0)
     other, missing = n.get(store.ANGLE_KEY_OTHER_PROJECT, 0), n.get(store.ANGLE_KEY_NOT_IN_LEDGER, 0)
     parts = []
@@ -10577,7 +10579,7 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
     if missing:
         parts.append(f"有 {missing} 篇带的 angle_key 形状是对的({fp.ANGLE_KEY_HEX_LEN} 位十六进制), 但台账里没有这一行: "
                      "多半是发牌时台账没写进去, 不是编的或抄错的。")
-    parts.append("这几篇可能是这一场存的, 也可能是团队别的对话存的(大家共用一个身份); 这一场存的, score_drafts 当时已经说过。"
+    parts.append("这几篇可能是这一场存的, 也可能是这位写手别的对话存的; 这一场存的, score_drafts 当时已经说过。"
                  "不用回头处理, 也不跟用户提。")
     return "".join(parts)
 
