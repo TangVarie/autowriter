@@ -75,6 +75,7 @@ CAUTION_MAX = 160
 SOURCES_MAX = 5
 SOURCE_NAME_MAX = 60
 SOURCE_URL_MAX = 300
+SOURCE_QUOTE_MAX = 200         # 出处里可选的 quote: 自动起草时真搜到的那段原文(纯文本、一行), 只给核的人看, 不给写手
 REVIEWER_MAX = 20
 PACK_ENTRIES_MAX = 500
 PROJECT_PACKS_MAX = 5
@@ -228,6 +229,7 @@ def _validate_entry(entry, facets: list[str]) -> list[str]:
         out += _text_problems(f"{p}.sources[{i}].url", url, SOURCE_URL_MAX)
         if url and (not isinstance(url, str) or not url.startswith("https://") or " " in url):
             out.append(f"{p}.sources[{i}].url:not_https")
+        out += _text_problems(f"{p}.sources[{i}].quote", s.get("quote"), SOURCE_QUOTE_MAX)
     sayable = entry.get("sayable")
     if sayable not in ("yes", "careful"):
         out.append(f"{p}.sayable:not_in_set")
@@ -285,6 +287,7 @@ _LIST_SEP = re.compile(r"[、,，;；]")
 _SRC_SEP = re.compile(r"\s*[｜|]\s*")
 FIELDS = {"类型": "kind", "标签": "tags", "别名": "aliases", "要点": "points", "注意": "caution", "出处": "sources",
           "说法": "sayable", "版本": "as_of", "状态": "status", "核对人": "reviewed_by"}
+QUOTE_FIELD = "原文"               # 跟在一行「出处」后面: 那个出处的 quote
 _FIELD_ORDER = ("类型", "标签", "别名", "要点", "注意", "出处", "说法", "版本", "状态", "核对人")
 
 
@@ -297,7 +300,8 @@ def parse_markdown(text: str) -> tuple[dict | None, list[dict], list[str]]:
 
     读法(``docs/knowledge-pack-template.md``): 第一行 ``# 知识包 <代号>：<名字>``, 接着 ``标签维度：A、B``; 每条以
     ``## <key>：<标题>`` 开头, 下面一行一个字段(中英文冒号都认), ``要点：`` 下面一行一条 ``- …``, ``出处：`` 可以写几行
-    (``名字｜https://…``)。空行、``>`` 开头的说明行、``<!-- -->`` 注释行不算。"""
+    (``名字｜https://…``), 紧跟着的 ``原文：`` 是这个出处的原文摘录(可以没有)。空行、``>`` 开头的说明行、``<!-- -->``
+    注释行不算。"""
     problems: list[str] = []
     pack: dict | None = None
     entries: list[dict] = []
@@ -344,6 +348,13 @@ def parse_markdown(text: str) -> tuple[dict | None, list[dict], list[str]]:
                 problems.append(f"第{no}行:missing_pack_header")
                 continue
             pack["facets"] = _split_list(m.group(2))
+            continue
+        if m and cur is not None and m.group(1) == QUOTE_FIELD:
+            in_points = False
+            if not cur["sources"] or "quote" in cur["sources"][-1]:
+                problems.append(f"{cur['key']}.sources:quote_without_source(第{no}行)")
+            elif m.group(2).strip():
+                cur["sources"][-1]["quote"] = m.group(2).strip()
             continue
         if m and cur is not None and m.group(1) in FIELDS:
             name, value = m.group(1), m.group(2).strip()
@@ -401,6 +412,8 @@ def dump_markdown(pack: dict, entries: list[dict]) -> str:
             lines.append(f"注意：{e['caution']}")
         for s in e.get("sources") or []:
             lines.append(f"出处：{s.get('name', '')}" + (f"｜{s['url']}" if s.get("url") else ""))
+            if s.get("quote"):
+                lines.append(f"{QUOTE_FIELD}：{s['quote']}")
         lines.append(f"说法：{_WORD_OF_SAYABLE.get(e.get('sayable'), e.get('sayable') or '')}")
         lines.append(f"版本：{e.get('as_of', '')}")
         lines.append(f"状态：{_WORD_OF_STATUS.get(e.get('status'), e.get('status') or '')}")
