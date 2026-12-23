@@ -27,6 +27,19 @@
       },
       "versions": [
         {
+          "version": "1.1.0",
+          "publishTimestamp": 1797995470,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/TangVarie/autowriter",
+            "commit": "61d861ad88516f61f6aaca20469089e05438420f",
+            "path": "clients/dsh-plugin"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.2 <0.4.0-0"
+          }
+        },
+        {
           "version": "1.0.1",
           "publishTimestamp": 1794817070,
           "source": {
