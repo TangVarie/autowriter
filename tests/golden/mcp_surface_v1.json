@@ -1,5 +1,5 @@
 {
- "protocol_version": "d55e604f2184",
+ "protocol_version": "796714054a6e",
  "tools": {
   "ack_edit_digest": {
    "description_sha256": "ad416e350addcec91e0ec24beec2567e4ccbce2c2b8a95eaa597370dcf6f5556",
@@ -536,7 +536,7 @@
    ]
   },
   "open_project": {
-   "description_sha256": "d39a7e1bc72232899dcd2862ae514830af752f70db9554f0ed721f815f6c1d56",
+   "description_sha256": "98d9fde7e33a23e509f968d9e0077b70590cfaa8abbc4a0ebc5da2d7b6858b45",
    "needs_user": true,
    "params": [
     {

@@ -3554,15 +3554,32 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 |---|---|---|---|
 | `comments_for` 回包的 `domain_knowledge` | 开关开、项目订了包、帖子标题 + 正文对得上核过的条目 | `{packs, entries, note}`，每条 `{key, title, kind, tags, points, caution?, careful?, as_of}` | 整块 ≤ 1800 字（indent=2 量）、≤ 4 条 |
 | `open_project` 回包的 `knowledge` | 开关开、项目订了包、包里有核过的条目 | `{packs: ["包名(N条)"], note}`：写到专业知识之前先查 | 一句 |
+| `open_project` 回包的 `knowledge_gap`（12-23） | 开关开，而且项目没订包、订的包里没有能用的、或者还有待核的 | `{status, message, action}`：开场念给写手的一句，见下面 | 一句 |
 | 新工具 `domain_knowledge(project_id, query, keys)` | 写手模型按需调 | `status`：ok / index / no_match / not_subscribed / off / unavailable；`entries` ≤ 8 条、≤ 5200 字；`index` 目录 ≤ 2400 字 | — |
 
 几个包同时对上时轮流取（一个包不会把别的挤没）；同分按类型排（分寸、误区在前）再按 key，结果是确定的。放不下时先少放后面的要点、再去掉 `caution`。出处和核对人不给写手模型。
 
+**用不上时开场说一句：`knowledge_gap`（2026-12-23）。** 12-23 只读查过：线上只有一个包，47 条全是待核，88 个项目一个都没订，写手完全用不上，而且没有任何地方说这件事。负责人：「要给运营面板弹窗，也要给写作台出提醒」。写作台这一头是 `knowledge.gap_notice`（面板弹窗在 linkcheck）：
+
+| `status` | 什么时候 | `message` |
+|---|---|---|
+| `unreviewed` | 订的包里一条能用的都没有、有待核的 | 行业知识：「包名」47 条还没人核，这个项目现在用不上。运营在面板「行业知识」里核过就能用。 |
+| `unreviewed` | 有能用的，也有待核的（这时 `knowledge` 照旧在，两个键一起） | 行业知识：「包名」还有 12 条没人核，现在只用核过的 35 条。 |
+| `none` | 没订包 | 行业知识：这个项目一条都没有，现在用不上。要用，请运营在面板「行业知识」里给它订上。 |
+| `none` | 订的包不存在、是空的、只剩退役的或校验不合格的 | 行业知识：这个项目订的包里没有能用的，现在用不上。要用，请运营在面板「行业知识」里补上。 |
+
+- 都核过了没有这个键。几个包都有待核的合成一句：两个都点名，三个起写「甲」等 3 个包。
+- 条数按写手看不看得到算：核过、可是读回来校验不合格的不算能用，也不说成没人核（面板上那条会标出毛病）。
+- **没读到就不说**：项目行、`default_params`、知识库哪一样没读到，都没有这个键，日志一行、只有异常类型。`project_packs` 把「`default_params` 坏了」也当没订，这里分开看（`_packs_if_readable`）。
+- `action` 让模型把 `message` 放进开场、`edit_digest` 之后，同一个对话只放一次，然后照常写。没有能用的：专业知识只用用户给的资料，别编；有能用的：先查 `domain_knowledge`。
+- 在回包里和 `edit_digest` / `skill_update` 一样排在尾巴上（封面那两栏之前、`knowledge` 之后），不把 `p0` 往后挤；背景卡量长度时算上它。
+- **协议 `d55e604f2184` → `796714054a6e`**：「开场」多第 5 项。服务端先说得清（工具说明和 `action`），手上还是旧协议的写手也听得到；DSH 插件自己会取新的，还在用 WorkBuddy 的重导一次 skill。
+
 **出处的原文摘录 `quote`（2026-12-22，三个仓的约定）。** `body.sources` 每一项可以多一个键 `quote`：自动起草时真搜到的那段原话，纯文本、一行、≤ 200 字，没有就不带这个键。给核的人看，不用逐个点开网页；**三个出口都不给写手**。校验认它（超长、带控制字符、像在下指令的不收）；Markdown 模板里写成紧跟在那一行「出处」下面的「原文：…」，导出再导入一字不差；`GET /ops/knowledge` 原样带出去。面板存回来时出处那一格是一行一个「名字 | 链接」、写不下原文，写作台照库里同一个出处的补上（有链接的认链接，没链接的认名字；链接换了就不留；表单明写 `quote` 为空就去掉）。没有 `quote` 的旧条目内容指纹一个字不变，不会白升一版。先部署写作台、再部署三省六部：旧写作台收得下带 `quote` 的条目（多出来的键它不看，写手也看不到），但在面板上改一次就把原文丢了。
 
-**不碰的。** 开关关着时三个出口一个字都不变、**不读库**（`open_project` 连项目行都不多读）；开着而项目没订包时也一个字不变、不读知识库。读挂了只少这一块（日志只有异常类型），评论、简报照常。`comments_for` 的 `domain_knowledge` 加在 `project_card` 之后、读者数那一句之前，`next_step` 一个字不碰；单号双号都给（算项目的配置，同背景卡的先例，不是 W-62 要比的那一臂）。Jev、判分、馆员 brief 都没动。**协议冻结不动**（`00ff79b30fcc`）：新工具算协议外（`tests/test_protocol_tool.py` 的 `OUTSIDE_PROTOCOL`），落点在 `open_project` 的 `knowledge`、`comments_for` 的 `domain_knowledge` 和两句 note；工具说明部署即生效，写手不用重导 skill。MCP 工具面快照多一个工具、两个说明换了（`tests/golden/mcp_surface_v1.json`）。
+**不碰的。** 开关关着时三个出口一个字都不变、**不读库**（`open_project` 连项目行都不多读）；开着而项目没订包时不读知识库，`comments_for` 一个字不变，`open_project` 只多 `knowledge_gap` 那一句（12-23 起；原来也是一个字不变）。读挂了只少这一块（日志只有异常类型），评论、简报照常。`comments_for` 的 `domain_knowledge` 加在 `project_card` 之后、读者数那一句之前，`next_step` 一个字不碰；单号双号都给（算项目的配置，同背景卡的先例，不是 W-62 要比的那一臂）。Jev、判分、馆员 brief 都没动。**上线时协议冻结没动**（`00ff79b30fcc`；12-22 起写进了协议，见 §3.64）：新工具算协议外（`tests/test_protocol_tool.py` 的 `OUTSIDE_PROTOCOL`），落点在 `open_project` 的 `knowledge`、`comments_for` 的 `domain_knowledge` 和两句 note；工具说明部署即生效，写手不用重导 skill。MCP 工具面快照多一个工具、两个说明换了（`tests/golden/mcp_surface_v1.json`）。
 
-**备忘。** 每个包核过的条目和索引记 60 秒（`MEMO_TTL_SEC`）；面板上改的每一下都在写作台进程里**当场**清掉（写作台是一个进程，写手下一次评论 / 查询就读新的）；订阅改的是项目行，评论和查询每次现读项目行，也是下一次就生效。CLI 在另一个进程里改的最多 60 秒后用上。读回来的条目再校验一遍，库里被改坏的（比如夹带元指令）不给。
+**备忘。** 每个包核过的条目、索引和待核的条数一次读回来，记 60 秒（`MEMO_TTL_SEC`；包不存在也记）；面板上改的每一下都在写作台进程里**当场**清掉（写作台是一个进程，写手下一次评论 / 查询就读新的）；订阅改的是项目行，评论和查询每次现读项目行，也是下一次就生效。CLI 在另一个进程里改的最多 60 秒后用上。读回来的条目再校验一遍，库里被改坏的（比如夹带元指令）不给。
 
 **运维命令**（批量用；日常在面板上改。`deskcore/cli.py`，条目文件同背景卡资料的纪律：**不许在任何 git 工作树里**）：
 
@@ -3577,7 +3594,7 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **怎么撤。** `DESKCORE_KNOWLEDGE` 设回 0 部署一次；或 revert 合并提交（表和条目留着不碍事，`029` 不用回滚；回滚 SQL 在 `029` 文件头）。
 
-**回归。** `tests/test_knowledge.py`（校验、模板读写一字不差、说明文档里的例子本身合格、匹配、预算、导入幂等和留名、三个出口的开关 / 没订 / 读挂了、`comments_for` 两天都给且别的键一个字不变、`open_project`、工具的归属校验、CLI、新文件里没有 UUID 样子的串）；`tests/test_knowledge_ops.py`（面板改：要留名、核对人是填名字的人、存成已核 / 待核 / 退役当场生效、版本号撞了 409 且说是谁、条件更新前后脚只成一个、没改不写、问题说中文且一个字不写、核过前要合格、包满了、删标签维度、按代号订阅只改那一个键、看的回包、缺表 503、版本表写挂了不挡、日志里没有名字和内容、两个路由的鉴权 / 64 KB / 拒法）；`tests/sql_parity_check.py` 抽查三张表并钉住 CHECK / 唯一 / 级联 / 授权（`_check_knowledge`，20 种写法）。
+**回归。** `tests/test_knowledge.py`（校验、模板读写一字不差、说明文档里的例子本身合格、匹配、预算、导入幂等和留名、三个出口的开关 / 没订 / 读挂了、`comments_for` 两天都给且别的键一个字不变、`open_project`、`knowledge_gap` 的每一种情况和「没读到就不说」、工具的归属校验、CLI、新文件里没有 UUID 样子的串）；`tests/test_knowledge_ops.py`（面板改：要留名、核对人是填名字的人、存成已核 / 待核 / 退役当场生效、版本号撞了 409 且说是谁、条件更新前后脚只成一个、没改不写、问题说中文且一个字不写、核过前要合格、包满了、删标签维度、按代号订阅只改那一个键、看的回包、缺表 503、版本表写挂了不挡、日志里没有名字和内容、两个路由的鉴权 / 64 KB / 拒法）；`tests/sql_parity_check.py` 抽查三张表并钉住 CHECK / 唯一 / 级联 / 授权（`_check_knowledge`，20 种写法）。
 
 ### 3.61 自动起草知识包（D-238 续，2026-12-18）
 
@@ -3853,7 +3870,7 @@ env：
 | `DESKCORE_RULES_PAGE_EDIT` | 可选 | 默认开。规定页上的停用 / 恢复（§3.50）和「最近改过的」、撤销（§3.51）。`0` / `false` / `no` / `off`（不分大小写）关：之后只发只读的链接，已经发出去的能改的链接照样打得开、但没有按钮，点了说「这个链接现在不能改规则」 |
 | `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET /ops/context`、`POST /ops/context`、`GET /ops/codes`、`POST /ops/extract`、`GET` / `POST /ops/knowledge`（§3.60）、`GET /ops/flow`（§3.65）用的钥匙（§3.55）：随机 ≥ 32 个字符，和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。没设、或去掉首尾空白后不到 32 个字符 = 这几个路由 404，和没有这个功能一样；`/health` 的 `config.ops_context.configured` 只报配好了没有 |
 | `DESKCORE_CHECK_EARLY_HINTS` | 可选 | 默认开。`0` / `false` / `no` / `off` 关掉「查重时先报」（§3.64）：`check_drafts` 不再带 `rule_checks` / `draft_checks`，这些问题照旧存档时才报 |
-| `DESKCORE_KNOWLEDGE` | 可选 | 默认关。行业知识库的三个出口（§3.60）：`comments_for` 的 `domain_knowledge`、`open_project` 的 `knowledge`、`domain_knowledge` 工具。`1` / `true` / `on` / `yes` 开；关着时三个出口一个字不变、不读库，工具回 `status=off`。开之前先跑 `029`；条目、核过、订阅都由团队在运营面板「行业知识」页上做（关着时面板照样能改）；`/health` 的 `config.knowledge.on` 只报开关 |
+| `DESKCORE_KNOWLEDGE` | 可选 | 默认关。行业知识库的三个出口（§3.60）：`comments_for` 的 `domain_knowledge`、`open_project` 的 `knowledge` 和 `knowledge_gap`、`domain_knowledge` 工具。`1` / `true` / `on` / `yes` 开；关着时三个出口一个字不变、不读库，工具回 `status=off`。开之前先跑 `029`；条目、核过、订阅都由团队在运营面板「行业知识」页上做（关着时面板照样能改）；`/health` 的 `config.knowledge.on` 只报开关 |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 飞书群机器人的 webhook 地址。写手新建项目时往这里发一条，提醒负责人接判定服务（§3.35）。不设就不发，建项目的返回里改成请写手转告。机器人的关键词填「写作台」，不要开签名校验 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，`export_to_feishu` 往飞书表里建行用（§3.45）。两个都配了才算接上；不配时这个工具回「找负责人配置」，别的功能不受影响。应用要开多维表格的权限，并在每张目标表里加成可编辑的协作者 |
 | `DESKCORE_PUBLIC_URL` | 可选 | 页面链接的前半截，`https://主机`（本机才许 http）。不设就用 Railway 给的 `RAILWAY_PUBLIC_DOMAIN`，再没有就用写手那次请求自己的地址。换了自定义域名、或者前面另有一层转发时才需要配 |

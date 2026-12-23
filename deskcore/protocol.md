@@ -70,7 +70,8 @@
 1. 复述 `project_name`，确认本轮写的是哪个项目；
 2. 有 `skill_update`（哪个工具返回的都算，同一条只放一次）：把它的 `message` 原样放这里，三行都要；有 `writer_notice` 的，它的 `message` 也原样放这里，同一条只放一次；
 3. 有 `project_now`：把它的 `message` 原样放这里；
-4. 有 `edit_digest`：把它的 `message` 原样放这里。
+4. 有 `edit_digest`：把它的 `message` 原样放这里；
+5. 有 `knowledge_gap`：把它的 `message` 原样放这里。
 
 开场里不再加别的通知；说完开场就做用户要的事（后面各条要你说的话照常说）。
 

@@ -35,8 +35,8 @@ description: 帆谷/BYWOOD 小红书种草内容的【写作台协议】，给�
 
 09-10 曾把正文搬到服务端、本文件只留一根引线，让 `get_protocol` 每次下发。09-11 起定稿入库率从 110% 掉到 22%：34 KB 的正文作为对话开头的一次工具返回值，在写完十几篇稿子之后已经离得太远或被平台压缩掉，模型不记得还要查重和入库，写出去的稿子没有指纹，下一批再撞上它们时查重根本看不见。技能文件进系统提示，没有这个问题。版本校验保留了"改了没人知道"这个问题的解法：不一致时新正文照样下来。
 
-<!-- protocol_version: d55e604f2184 -->
-protocol_version: d55e604f2184
+<!-- protocol_version: 796714054a6e -->
+protocol_version: 796714054a6e
 
 # 写作台协议
 
@@ -110,7 +110,8 @@ protocol_version: d55e604f2184
 1. 复述 `project_name`，确认本轮写的是哪个项目；
 2. 有 `skill_update`（哪个工具返回的都算，同一条只放一次）：把它的 `message` 原样放这里，三行都要；有 `writer_notice` 的，它的 `message` 也原样放这里，同一条只放一次；
 3. 有 `project_now`：把它的 `message` 原样放这里；
-4. 有 `edit_digest`：把它的 `message` 原样放这里。
+4. 有 `edit_digest`：把它的 `message` 原样放这里；
+5. 有 `knowledge_gap`：把它的 `message` 原样放这里。
 
 开场里不再加别的通知；说完开场就做用户要的事（后面各条要你说的话照常说）。
 
