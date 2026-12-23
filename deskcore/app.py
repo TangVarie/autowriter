@@ -50,6 +50,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
 import contextvars
@@ -1491,14 +1492,43 @@ async def ops_context_upload(request: Request):
     return JSONResponse(result)
 
 
-async def _ops_card(code: str, reads: "opsdoc.CommonReads | None" = None) -> tuple[int, dict]:
+async def _ops_card(code: str, reads: "opsdoc.CommonReads | None" = None,
+                    limiter: anyio.CapacityLimiter = _OPS_LIMITER) -> tuple[int, dict]:
     """问一个代号(已经校验过的): ``(状态码, 回包)``。单个问和一次问几个里的每一项都走这里, 两边逐字一样。"""
     try:
         return 200, await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), code, reads=reads),
-                                                   limiter=_OPS_LIMITER)
+                                                   limiter=limiter)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ops context: card read failed (%s)", _exc_label(exc))
         return 503, {"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}
+
+
+_ops_left_behind: set = set()       # 到点没等的那几次读: 留着引用, 不然可能读到一半被回收
+
+
+async def _ops_card_by(deadline: float, code: str, reads: "opsdoc.CommonReads") -> tuple[int, dict] | None:
+    """``_ops_card``, 最多等到 ``deadline``, 排队也算在里面; 到点回 None。已经在读的那一次停不下来, 它读完之前额度照占着,
+    不然到点一次就多放一个进来。"""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+    ticket = object()
+    with anyio.move_on_after(left) as waited:
+        await _OPS_LIMITER.acquire_on_behalf_of(ticket)
+    if waited.cancelled_caught:
+        return None
+
+    async def _read() -> tuple[int, dict]:
+        try:
+            return await _ops_card(code, reads, anyio.CapacityLimiter(1))
+        finally:
+            _OPS_LIMITER.release_on_behalf_of(ticket)
+
+    task = asyncio.create_task(_read())
+    _ops_left_behind.add(task)
+    task.add_done_callback(_ops_left_behind.discard)
+    done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
+    return task.result() if done else None
 
 
 @app.get(_OPS_PATH)
@@ -1518,11 +1548,11 @@ async def ops_context_cards(request: Request, code: str = "", codes: str | None 
             return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request", "message": opsdoc.BAD_CODES_MSG}))
         deadline, reads, items = time.monotonic() + _OPS_BATCH_BUDGET_SEC, opsdoc.CommonReads(), {}
         for one in asked:
-            if time.monotonic() >= deadline:
+            got = await _ops_card_by(deadline, one, reads)
+            if got is None:
                 logger.warning("ops context: batch ran out of time (%d of %d codes read)", len(items), len(asked))
                 return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
-            status, body = await _ops_card(one, reads)
-            items[one] = {"http": status, "body": body}
+            items[one] = {"http": got[0], "body": got[1]}
         return JSONResponse({"ok": True, "items": items})
     norm = opsdoc.normalize_code(code)
     if norm is None:

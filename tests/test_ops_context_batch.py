@@ -158,6 +158,65 @@ def test_a_batch_that_takes_too_long_is_a_503_for_the_whole_answer(desk, monkeyp
     assert A._OPS_BATCH_BUDGET_SEC <= 5.0, "面板那头 5 秒就不等了"
 
 
+def _in_the_loop(monkeypatch, total, ask):
+    """在同一个事件循环里开着写作台, 跑 ``ask(client, limiter)``: 要看回包之后额度还占没占着, 请求和看的人得在一处。"""
+    import httpx
+
+    import deskcore.app as A
+    monkeypatch.setattr(A, "_OPS_BATCH_BUDGET_SEC", 0.3)
+
+    async def main():
+        limiter = anyio.CapacityLimiter(total)
+        monkeypatch.setattr(A, "_OPS_LIMITER", limiter)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=A.app), base_url="http://desk.example") as tc:
+            with anyio.fail_after(8):
+                await ask(tc, limiter)
+
+    anyio.run(main)
+
+
+def test_one_slow_read_does_not_hold_the_answer_and_keeps_its_slot(desk, monkeypatch):
+    """一个代号自己就读过了点: 到点就回 503, 不等它; 它还在读, 额度就还占着, 读完才还。"""
+    import deskcore.app as A
+    let_go, seen, real = threading.Event(), [], opsdoc.card_view
+
+    def stuck(sb, code, *a, **kw):
+        seen.append(code)
+        let_go.wait(10)
+        return real(sb, code, *a, **kw)
+
+    monkeypatch.setattr(opsdoc, "card_view", stuck)
+
+    async def ask(tc, limiter):
+        try:
+            r = await tc.get("/ops/context?codes=DEMO,DEMO2", headers=OPS)
+            assert r.status_code == 503 and r.json() == BAD
+            assert limiter.borrowed_tokens == 1, "还在读的那一次照占一个额度"
+        finally:
+            let_go.set()
+        while limiter.borrowed_tokens or A._ops_left_behind:
+            await anyio.sleep(0.01)
+        assert seen == ["DEMO"]
+
+    _in_the_loop(monkeypatch, 2, ask)
+
+
+def test_waiting_for_a_slot_counts_too(desk, monkeypatch):
+    """额度都给别人占着: 排队排过了点也是 503, 而且一个都没去读, 之后也不会再冒出来读。"""
+    seen = []
+    monkeypatch.setattr(opsdoc, "card_view", lambda sb, code, *a, **kw: seen.append(code))
+
+    async def ask(tc, limiter):
+        await limiter.acquire_on_behalf_of("别人")
+        r = await tc.get("/ops/context?codes=DEMO,DEMO2", headers=OPS)
+        assert r.status_code == 503 and r.json() == BAD
+        limiter.release_on_behalf_of("别人")
+        await anyio.sleep(0.1)
+        assert seen == [] and limiter.borrowed_tokens == 0
+
+    _in_the_loop(monkeypatch, 1, ask)
+
+
 def test_a_batch_holds_one_slot_at_a_time_and_lets_others_in_between(desk, monkeypatch):
     """额度只有一个的时候也插得进来: 整批读完第一个代号就还一次, 后来的那个请求排在第二个代号前面。"""
     import httpx

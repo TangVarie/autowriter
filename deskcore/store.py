@@ -4884,10 +4884,13 @@ def draft_snapshots_by_id(sb, project_id: str, user_id: str | None, ids: list[st
 
 
 def draft_snapshots_after(sb, project_id: str, user_id: str | None, since: str) -> list[dict]:
-    """这位写手在本项目 ``since`` 之后记下的底稿(新的在前, 最多 500 行)。fill_drafts_by_id 拿它看某一稿后来有没有又改过。"""
-    return (sb.table("draft_snapshots").select("id, title, body, angle_key, checked_at")
-            .eq("project_id", project_id).eq("user_id", user_id).gt("checked_at", since)
-            .order("checked_at", desc=True).limit(500).execute()).data or []
+    """这位写手在本项目 ``since`` 之后记下的底稿(新的在前), 翻页拉全。fill_drafts_by_id 拿它看某一稿后来有没有又改过:
+    截掉一截的话, 后来改过的那一稿正好在截掉的里面, 就会把写手已经不要的旧稿当成最新的存进去。"""
+    def _build(off, lim):
+        return (sb.table("draft_snapshots").select("id, title, body, angle_key, checked_at")
+                .eq("project_id", project_id).eq("user_id", user_id).gt("checked_at", since)
+                .order("checked_at", desc=True).order("id").range(off, off + lim - 1))
+    return _paged(_build)
 
 
 def snapshot_states(sb, ids: list[str]) -> dict[str, str | None]:

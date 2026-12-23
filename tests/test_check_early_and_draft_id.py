@@ -291,6 +291,18 @@ def test_rechecking_the_same_text_does_not_retire_the_first_id(monkeypatch):
     assert tools.score_drafts(PROJ, [{"draft_id": i} for i in ids], _user_id=ME)["written"] == 2
 
 
+def test_a_revision_buried_under_hundreds_of_later_checks_still_counts(monkeypatch):
+    """改过的那一稿后面又查了几百篇别的: 旧的 draft_id 照样存不进去(原来只看最近 500 行, 正好把改过的那一稿截掉)。"""
+    c, drafts, ids = _checked(monkeypatch, n=1)
+    tools.check_drafts(PROJ, [{**distinct_drafts(1, seed=5)[0], "title": drafts[0]["title"]}], _user_id=ME)
+    _stamp(c)
+    last = c.rows["draft_snapshots"][-1]
+    c.rows["draft_snapshots"] += [{**last, "id": f"dddddddd-0000-0000-0000-{i:012d}", "title": f"别的稿子 {i}", "angle_key": f"别的角度 {i}",
+                                   "checked_at": f"2099-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00"} for i in range(1200)]
+    with pytest.raises(core.DraftIdError, match="分不清要存的是哪一稿"):
+        core.fill_drafts_by_id(c, PROJ, [{"draft_id": ids[0]}], user_id=ME)
+
+
 def test_the_save_still_runs_the_full_gate(monkeypatch):
     c, drafts, ids = _checked(monkeypatch, n=1)
     core.commit_drafts(c, PROJ, [{**drafts[0], "angle_key": None}], user_id=ME)     # 别处先存了同一篇
