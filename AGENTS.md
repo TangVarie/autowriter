@@ -7,13 +7,14 @@
 - Railway 上只有两个服务（抄本 `docs/railway-service-settings.json`）：写作台 `uvicorn deskcore.app:app`，每日 cron `python -m deskcore.cli tv-sync --all --write-tv`。
 - 写手用的「写作台」就是 `deskcore/`（FastAPI + MCP），写手端是 WorkBuddy / DSH 桌面插件，不是网页界面。
 
-## 别在退役的文件上加功能
+## 新功能只做在 `deskcore/`
 
-- 根目录 Streamlit 时代的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py` 线上不跑。`Procfile` 里的 `web` / `worker` 两行也是老的，Railway 用自己的启动命令。
-- 新功能、界面、提示文案、报错处理一律做在 `deskcore/`。12-15 D-228 在 `app.py` 上做了一轮 toast / 撤销条，线上一行没生效。
-- `ui_feedback.py` 会被 `memory.py` 顶层 import，所以写作台进程会加载它，但写作台的代码路径不调用它的函数。
+- 老的 Streamlit 网页工作台和后台 worker 12-22 删了（TV D-262）：根目录不再有 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`。别加回来，`tests/test_retired_web_ui.py` 会红。
+- 新功能、界面、提示文案、报错处理一律做在 `deskcore/`。12-15 D-228 在老 `app.py` 上做了一轮 toast / 撤销条，线上一行没生效。
+- 仓里没有代码再 import Streamlit，读库也没有缓存层了（`tests/test_root_modules_without_streamlit.py` 守着）。
 - 根目录其余模块（`db`、`memory`、`generator`、`validator`、`config`、`projects`……）写作台还在 import，不是死代码，改了会影响线上。
-- 要删退役文件，先在 TV `DECISIONS.md` 记一条 D 号（版本说明 §7 第 4 条），一次删一块。
+- 注释和老文档里带行号的 `app.py:520` 指的是删掉的那份，要看用 `git show 8cf59f2:app.py`。
+- 再要删退役代码，先在 TV `DECISIONS.md` 记一条 D 号（版本说明 §7 第 4 条），一次删一块。
 
 ## 冻结期
 

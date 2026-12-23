@@ -284,9 +284,10 @@ def _forms(text: str) -> dict[str, dict]:
                 out[attrs.get("value")] = cur
     for f in out.values():
         f.pop("_attrs", None)
-    labels = re.findall(r'name="memory_id" value="([^"]+)".*?<button type="submit">([^<]+)</button>', text)
-    for mid, label in labels:
-        out[mid]["button"] = label
+    labels = re.findall(r'name="memory_id" value="([^"]+)".*?<button type="submit" aria-label="([^"]+)">([^<]+)</button>', text)
+    for mid, name, label in labels:
+        assert name.startswith(label + "："), "读屏的名字先念按钮上的字, 再念是哪一条"
+        out[mid]["button"], out[mid]["name"] = label, name
     return out
 
 
@@ -480,16 +481,21 @@ def test_a_writer_gets_buttons_only_on_their_own_rules_of_this_project(http, db)
     forms = _forms(r.text)
     assert set(forms) == {R_B, R_B_MUTED, R_B_DIR}, "团队规则只读; 所有项目通用的、试用的没有按钮"
     assert forms[R_B] == {"op": "mute", "memory_id": R_B, "seen_status": "confirmed", "seen_muted_until": "",
-                          "button": "停用 90 天"}
+                          "button": "停用 90 天", "name": "停用 90 天：写手乙的个人规则"}
     assert forms[R_B_MUTED] == {"op": "unmute", "memory_id": R_B_MUTED, "seen_status": "confirmed",
-                                "seen_muted_until": FAR, "button": "恢复"}
+                                "seen_muted_until": FAR, "button": "恢复", "name": "恢复：写手乙停着的个人规则"}
     assert forms[R_B_DIR]["op"] == "mute"
     words = r.text
     assert "写手甲的私密个人规则" not in words and "别的项目的规则" not in words
     assert viewpage.TEAM_RULE_READONLY_NOTE in words and viewpage.GLOBAL_RULE_NOTE in words
-    for s in viewpage.EDIT_SUB + (viewpage.EDIT_FOOT, viewpage.EDIT_UNMUTE_HINT, viewpage.EDIT_ALSO_CHAT):
-        assert s in words, s
-    assert "只能看, 不能在这里改" not in words
+    # 12-22(TV D-277): 页头只留「别转给别人」那一句; 开关怎么用在页尾说一次, 点了会怎样在点开那一条之后
+    assert words.count(viewpage.EDIT_KEEP) == 1 == words.count(viewpage.EDIT_FOOT) and viewpage.EDIT_UNMUTE_HINT in words
+    assert f'<p class="keep">{viewpage.EDIT_KEEP}</p>' in words and "别转给别人" in viewpage.EDIT_KEEP
+    assert viewpage.VIEW_FOOT not in words
+    # 有的行能点、有的不能: 不能点的那几行右边是一把锁, 为什么在它的名字里
+    locks = re.findall(r'<span class="lock" role="img" aria-label="([^"]+)" title="([^"]+)"></span></article>', words)
+    assert {a for a, b in locks if a == b} == {viewpage.TEAM_RULE_READONLY_NOTE, viewpage.GLOBAL_RULE_NOTE} | (
+        {viewpage.PERSONAL_GLOBAL_NOTE} if viewpage.PERSONAL_GLOBAL_NOTE in words else set())
     until = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))) + timedelta(days=90)
     assert viewpage.EDIT_MUTE_HINT.format(month=until.month, day=until.day) in words or \
         viewpage.EDIT_MUTE_HINT.format(month=(until - timedelta(days=1)).month, day=(until - timedelta(days=1)).day) in words
@@ -616,7 +622,8 @@ def test_with_the_switch_off_a_v4_link_is_read_only(http, db, monkeypatch):
     monkeypatch.setenv("DESKCORE_RULES_PAGE_EDIT", "off")
     r = http.get(f"/v/{_v4()}?r=muted")
     assert r.status_code == 200 and "form-action 'none'" in r.headers["content-security-policy"]
-    assert "<form" not in r.text and 'class="result"' not in r.text and "只能看, 不能在这里改" in r.text
+    assert "<form" not in r.text and 'class="result"' not in r.text and viewpage.VIEW_FOOT in r.text
+    assert viewpage.EDIT_KEEP not in r.text and 'class="lock"' not in r.text, "谁都不能点的页面不用一行一把锁"
     p = _post(http, _v4(), op="mute", memory_id=R_B, seen_status="confirmed")
     assert p.status_code == 303 and p.headers["location"].endswith("?r=off")
     assert not _set_state_calls(db) and not [c for c in db.calls if c["table"] == "rule_edits"]
@@ -780,10 +787,8 @@ def test_every_result_code_is_a_message_and_only_these(db):
                                           "rate", "busy", "off", "undone", "changed_again", "outside_log",
                                           "already_undone", "moved", "unsupported",
                                           "card_saved", "card_stale", "card_invalid", "card_audit"}
-    assert viewpage.EDIT_RESULTS["muted"] == ("停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, "
-                                              "点这条下面的「恢复」, 也可以在下面「最近改过的」里撤销。")
-    assert viewpage.EDIT_RESULTS["unmuted"] == ("恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」, "
-                                                "也可以在下面「最近改过的」里撤销。")
+    assert viewpage.EDIT_RESULTS["muted"] == "停好了, 到期之前写稿、写评论都不带这条。点错了, 在下面「最近改过的」里撤销。"
+    assert viewpage.EDIT_RESULTS["unmuted"] == "恢复好了, 下一批起照常用。点错了, 在下面「最近改过的」里撤销。"
 
 
 def test_a_missing_function_is_off_and_a_noop_is_noop(http, db):
@@ -930,10 +935,30 @@ def test_chat_set_rule_state_kicks_a_compile_on_unmute_too():
 
 # ── 10. 写手看得到的字 ───────────────────────────────────────────────────────────────────────────
 
+def test_the_model_is_told_about_the_page_as_it_looks_now(http, db):
+    """写作台在对话里教人用规定页的两处(my_rules 的说明、回包里的 page_next_step), 说法要和页面上看到的一样: 每条右边一个开关,
+    复制回对话的那一句点开那条规则才有(12-22 重排), 而且只有没开关、自己又改得了的才有。照旧页面教, 写手在页面上找不到。"""
+    assert "右边的开关" in viewpage.EDIT_FOOT and "点开它" in viewpage.VIEW_FOOT
+    for text in (" ".join(tools.my_rules.__doc__.split()), core.RULES_PAGE_NEXT_STEP):
+        assert "点一下右边的开关就改好了(关掉是停用 90 天)" in text
+        for old in ("点「停用 90 天」", "或「恢复」", "下面有一句"):
+            assert old not in text, old
+    said = "没有开关、用户又改得了的本项目规则(比如试用的), 点开有一句给用户复制回来的话(比如「让这条规则生效("
+    assert said in core.RULES_PAGE_NEXT_STEP and "用户改不了的团队规则、所有项目通用的规则页面上没有这一句" in core.RULES_PAGE_NEXT_STEP
+    arts = re.findall(r"<article.*?</article>", http.get(f"/v/{_v4()}").text, re.S)
+    rows = {k: x for x in arts for k in ("写手乙的个人规则", "写手乙试用的个人规则", "团队规则一条", "团队所有项目通用的规则") if f">{k}<" in x}
+    assert len(rows) == 4, sorted(rows)
+    assert {k for k, x in rows.items() if "<button" in x} == {"写手乙的个人规则"}
+    assert {k for k, x in rows.items() if "复制回写作台的对话里" in x} == {"写手乙试用的个人规则"}
+    assert "让这条规则生效(" in rows["写手乙试用的个人规则"]
+    assert viewpage.TEAM_RULE_READONLY_NOTE in rows["团队规则一条"] and viewpage.GLOBAL_RULE_NOTE in rows["团队所有项目通用的规则"]
+
+
 def test_every_new_writer_facing_string_passes_the_forbidden_list():
-    page = (list(viewpage.EDIT_RESULTS.values()) + list(viewpage.EDIT_SUB)
-            + [viewpage.EDIT_MUTE_LABEL, viewpage.EDIT_UNMUTE_LABEL, viewpage.EDIT_MUTE_HINT, viewpage.EDIT_UNMUTE_HINT,
-               viewpage.EDIT_ALSO_CHAT, viewpage.EDIT_FOOT, viewpage.RULES_EDIT_NOTE, core.RULES_PAGE_NEXT_STEP,
+    page = (list(viewpage.EDIT_RESULTS.values())
+            + [viewpage.EDIT_KEEP, viewpage.VIEW_FOOT, viewpage.CARD_HINT, viewpage.TAGS_HINT, viewpage.GOV_NOTE, viewpage.GOV_UNKNOWN,
+               viewpage.USE_UNREAD_NOTE, viewpage.EDIT_MUTE_LABEL, viewpage.EDIT_UNMUTE_LABEL, viewpage.EDIT_MUTE_HINT, viewpage.EDIT_UNMUTE_HINT,
+               viewpage.EDIT_FOOT, viewpage.RULES_EDIT_NOTE, viewpage.WEEKLY_CARD_NOT_HERE, core.RULES_PAGE_NEXT_STEP,
                core.RULE_EDITS_IMPACT])
     for t in page + [tools.my_rules.__doc__]:
         bad = [f for f in FORBIDDEN if f in t]
@@ -1057,9 +1082,14 @@ def _undo_calls(db) -> list[dict]:
     return [a for n, a in db.rpc_calls if n == "deskcore_rule_undo"]
 
 
-def _recent_text(r: dict) -> str:
+def _recent_cells(r: dict) -> tuple[str, ...]:
+    """「最近改过的」一行的几格(12-22, TV D-277): 几时、谁、改了什么、哪条规则、那一行的 title(在哪改的、编号)。"""
     import html as _html
-    return _html.unescape(re.sub(r"<[^>]+>", "", viewpage._recent_row(r)))
+    got = re.fullmatch(r'<li title="([^"]*)"><time[^>]*>([^<]*)</time><span class="who">([^<]*)</span>'
+                       r'<span class="what">([^<]*)</span><span class="of">([^<]*)</span>(?:<form.*</form>)?</li>',
+                       viewpage._recent_row(r))
+    title, *cells = (_html.unescape(x) for x in got.groups())
+    return (*cells, title)
 
 
 # ── 13. 读法: 一次读, 只取 JSON 路径上的几样 ──────────────────────────────────────────────────────
@@ -1146,7 +1176,9 @@ def test_the_list_is_newest_first_at_most_20_and_only_rules_on_this_page(http, d
     assert [r["can_undo"] for r in rec["rows"]] == [True] + [False] * 19, "只有这条规则最新的那一次能撤"
     page = http.get(f"/v/{_v4()}").text
     assert "示例写手甲" not in page and "写手甲的私密个人规则" not in page and _rid(99)[:8] not in page
-    assert page.count("<li>12 月 10 日 10:30 · 示例写手乙 · 页面 · 「写手乙的个人规则」(编号 00000003) · 停用到 3 月 5 日") == 20
+    assert page.count('<li title="在页面上改的 · 编号 00000003"><time title="2026 年 12 月 10 日 10:30">12-10 10:30</time>'
+                      '<span class="who">示例写手乙</span><span class="what">停用到 3 月 5 日</span>'
+                      '<span class="of">写手乙的个人规则</span>') == 20
     (form,) = _undo_forms(page)
     assert form["edit_id"] == "25"
 
@@ -1157,7 +1189,7 @@ def test_the_head_is_the_first_30_characters_with_whitespace_collapsed(db, http)
     (row,) = _recent(db)["rows"]
     want = ("第一行 有 空格 第二行" + "长" * 40)[:30]
     assert row["head"] == want and len(row["head"]) == 30 and row["more"] is True
-    assert f"「{want}…」(编号 {R_B[:8]})" in http.get(f"/v/{_v4()}").text
+    assert f'<span class="of">{want}…</span>' in http.get(f"/v/{_v4()}").text
 
 
 def _what(**kw) -> list[str]:
@@ -1197,21 +1229,24 @@ def _row(**kw) -> dict:
 
 
 def test_each_change_is_worded_and_mute_days_are_beijing_days():
-    lead = f"12 月 10 日 10:30 · {NAME_B} · 页面 · 「写手乙的个人规则」(编号 {R_B[:8]}) · "
-    assert _recent_text(_row()) == lead + "停用到 3 月 5 日"
+    def said(**kw):
+        when, by, what, of, title = _recent_cells(_row(**kw))
+        assert (when, by, of, title) == ("12-10 10:30", NAME_B, "写手乙的个人规则", f"在页面上改的 · 编号 {R_B[:8]}")
+        return what
+    assert said() == "停用到 3 月 5 日"
     for codes, want in ((["remute"], "停用改到 3 月 5 日"), (["unmute"], "恢复"), (["promote"], "改成生效"),
                         (["demote"], "降回试用"), (["severity"], "改了软硬"), (["direction"], "改了方向"),
                         (["other"], "改了"), ([], "改了"), (["unmute", "promote", "direction"], "恢复、改成生效、改了方向"),
                         (["create"], "新记"), (["merge"], "合并"), (["text"], "改字"), (["delete"], "删除"),
                         (["restore"], "找回"), (["whatever"], "改了")):
-        assert _recent_text(_row(what=codes)) == lead + want, codes
-    assert _recent_text(_row(undo_row=True, what=["unmute"])) == lead + "撤销 · 恢复"
-    assert _recent_text(_row(what=["mute"], mute_to="不是时间")) == lead + "停用"
-    assert _recent_text(_row(what=["remute"], mute_to=None)) == lead + "改了停用的日子"
-    chat = _recent_text(_row(via="chat", more=True, by="", when="不是时间"))
-    assert chat == f"时间不详 · 不详 · 对话 · 「写手乙的个人规则…」(编号 {R_B[:8]}) · 停用到 3 月 5 日"
+        assert said(what=codes) == want, codes
+    assert said(undo_row=True, what=["unmute"]) == "撤销 · 恢复"
+    assert said(what=["mute"], mute_to="不是时间") == "停用"
+    assert said(what=["remute"], mute_to=None) == "改了停用的日子"
+    assert _recent_cells(_row(via="chat", more=True, by="", when="不是时间")) == (
+        "时间不详", "不详", "停用到 3 月 5 日", "写手乙的个人规则…", f"在对话里改的 · 编号 {R_B[:8]}")
     # 北京时间跨日: UTC 16:30 是北京第二天 00:30
-    assert _recent_text(_row(when="2026-12-10T16:30:00Z")).startswith("12 月 11 日 00:30 · ")
+    assert _recent_cells(_row(when="2026-12-10T16:30:00Z"))[0] == "12-11 00:30"
 
 
 def test_an_undo_row_is_prefixed_and_carries_no_button(http, db):
@@ -1221,7 +1256,7 @@ def test_an_undo_row_is_prefixed_and_carries_no_button(http, db):
     assert [(r["edit_id"], r["undo_row"], r["what"], r["can_undo"]) for r in rows] == \
         [(2, True, ["unmute"], False), (1, False, ["mute"], False)]
     page = http.get(f"/v/{_v4()}").text
-    assert f"(编号 {R_B[:8]}) · 撤销 · 恢复</li>" in page and not _undo_forms(page)
+    assert '<span class="what">撤销 · 恢复</span><span class="of">写手乙的个人规则</span></li>' in page and not _undo_forms(page)
 
 
 # ── 15. 撤销按钮的六个条件(每一个单独不满足都没有按钮) ───────────────────────────────────────────
@@ -1285,7 +1320,7 @@ def test_a_failed_read_shows_the_page_with_the_unread_line_and_no_buttons(http, 
     with caplog.at_level(logging.DEBUG):
         r = http.get(f"/v/{_v4()}")
     assert r.status_code == 200 and viewpage.RECENT_UNREAD in r.text and viewpage.RECENT_TITLE in r.text
-    assert not _undo_forms(r.text) and viewpage.RECENT_EMPTY not in r.text
+    assert not _undo_forms(r.text)
     assert set(_forms(r.text)) == {R_B, R_B_MUTED, R_B_DIR}, "停用 / 恢复的按钮照旧"
     lines = [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()]
     code = getattr(err, "code", None)
@@ -1360,9 +1395,9 @@ def test_the_recent_budget_is_two_seconds_and_inside_the_page_clock():
     assert core.RULES_PAGE_RECENT_BUDGET_SEC < core.RULES_PAGE_USE_BUDGET_SEC < A._VIEW_TIMEOUT
 
 
-def test_an_empty_list_says_so(http, db):
+def test_an_empty_list_takes_no_room_and_does_not_look_unread(http, db):
     r = http.get(f"/v/{_v4()}")
-    assert viewpage.RECENT_EMPTY in r.text and viewpage.RECENT_UNREAD not in r.text and not _undo_forms(r.text)
+    assert f"<h2>{viewpage.RECENT_TITLE}</h2>" not in r.text and viewpage.RECENT_UNREAD not in r.text and not _undo_forms(r.text)
     assert _recent(db) == {"unread": False, "rows": []}
 
 
@@ -1389,6 +1424,7 @@ def test_v2_v3_and_a_switched_off_v4_never_read_the_edit_log(http, db, monkeypat
 # 2026-12-13(WD-3)有意改过一次: 页头下面只留一句, 状态和「用没用上」的两段长说明收进默认关着的 <details>, 软规则的
 # 小字改成指向那个框(见 tests/test_rules_page_use.py 的
 # test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details)
+# 2026-12-22(TV D-277)有意改过一次: 整页重排(一条规则一行、说明收进页尾一处)。
 _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "rules": [
     {"content": "团队规则一条", "state": "生效中", "severity": "soft", "scope": "project", "layer": "team",
      "direction": "通用", "created_at": "2026-11-01T03:00:00+00:00", "muted_until": None, "said": "原话一句",
@@ -1405,16 +1441,16 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "d6119bc4296a79fbdf10c69900221cd2d26ec28dad1938ab363fdbe80abcf39b"
+_V3_SHA256 = "0e93f2c2c665779c8f63ce2da22aa019d0eb5897ac71edb3ef3aa11703fa9dfa"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     import hashlib
-    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001")
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 10380
+    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)      # 不看钟: 链接快到期那天才多一格
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 17301
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
-    assert viewpage.render_rules(with_recent, "fixed-nonce-0001") == out
+    assert viewpage.render_rules(with_recent, "fixed-nonce-0001", now=0) == out
     assert viewpage._RULES_EDIT_CSS not in out
 
 
@@ -1594,9 +1630,9 @@ def test_every_new_result_code_shows_its_line_on_v4(http, db):
         assert f'<p class="{_result_class(code)}" role="status">{viewpage.EDIT_RESULTS[code]}</p>' in r.text, code
     assert viewpage.EDIT_RESULTS["undone"] == "撤销好了, 这条规则回到了那次改动之前的样子。"
     assert viewpage.EDIT_RESULTS["changed_again"] == \
-        "撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。"
+        "撤销不了: 那次之后这条规则又被改过。要改, 直接点这条规则右边的开关。"
     assert viewpage.EDIT_RESULTS["outside_log"] == ("撤销不了: 那次之后这条规则被改过, 那次改动没记在这里。"
-                                                    "要改, 直接在这条规则下面点停用或恢复。")
+                                                    "要改, 直接点这条规则右边的开关。")
     assert viewpage.EDIT_RESULTS["already_undone"] == "这一次已经撤销过了, 不用再点。"
     assert viewpage.EDIT_RESULTS["moved"] == \
         "撤销不了: 这条规则后来换了归属(比如从团队规则变成了个人规则)。要改, 在写作台的对话里说。"
@@ -1716,14 +1752,14 @@ def test_the_recent_block_sits_after_soft_rules_and_its_forms_are_inert(http, db
     db.rows["rule_edits"] = [_mute_edit(1)]
     _set_rule(db, R_B, muted_until=LATER)
     page = http.get(f"/v/{_v4()}").text
-    assert page.index("<h2>软规则") < page.index("<h2>最近改过的</h2>") < page.index("<h2>交付稿的话题</h2>")
-    assert viewpage.RECENT_HINT in page
+    assert page.index("<h2>软规则") < page.index("<h2>最近改过的</h2>") < page.index("<h2>项目总要求")
+    assert page.index("<details class=\"more\">") < page.index(viewpage.RECENT_HINT), "怎么撤的那句在页尾"
     (form,) = _undo_forms(page)
     assert form["_attrs"] == {"method": "post", "class": "act"}, "没有 action, 交回这一页"
     assert [(i["type"], i["name"]) for i in form["_inputs"]] == [("hidden", "op"), ("hidden", "edit_id")]
     assert {i["name"] for i in form["_inputs"]} == UNDO_FIELDS and form["edit_id"] == "1"
-    assert '<button type="submit">撤销</button>' in page
-    assert ".log .act{" in page, "按钮跟在那一行后面"
+    assert '<button type="submit" aria-label="撤销：停用到 3 月 5 日，写手乙的个人规则">撤销</button>' in page
+    assert ".log .act{" in page and re.search(r'<li title="[^"]*">(?:(?!</li>).)*</form></li>', page), "按钮跟在那一行后面"
     doc = _Doc(page)
     assert not doc.named("script") and not doc.named("a") and not doc.named("img")
     # 页脚照旧
@@ -1738,8 +1774,8 @@ def test_names_and_rule_heads_in_the_list_are_escaped(http, db):
         assert e not in page, e
     doc = _Doc(page)
     assert not doc.named("script") and not doc.named("a") and not doc.named("img")
-    items = [t for tag, t in doc.text if tag == "li"]
-    assert any(EVIL[0] in t and EVIL[1][:30] in t for t in items), items
+    items = [t for tag, t in doc.text if tag == "span"]
+    assert EVIL[0] in items and any(t.startswith(EVIL[1][:30]) for t in items), items
     out = viewpage._recent_block({"unread": False, "rows": [_row(by=EVIL[3], head=EVIL[2], mid8=EVIL[0],
                                                                   edit_id=3, can_undo=True)]})
     assert EVIL[2] not in out and EVIL[0] not in out and "' onfocus='z" not in out
@@ -1751,7 +1787,7 @@ def test_names_and_rule_heads_in_the_list_are_escaped(http, db):
 def test_every_new_writer_facing_string_passes_the_wording_checks():
     new = ([viewpage.EDIT_RESULTS[k] for k in ("muted", "unmuted", "undone", "changed_again", "outside_log",
                                                 "already_undone", "moved", "unsupported")]
-           + [viewpage.RECENT_TITLE, viewpage.RECENT_HINT, viewpage.RECENT_UNREAD, viewpage.RECENT_EMPTY,
+           + [viewpage.RECENT_TITLE, viewpage.RECENT_HINT, viewpage.RECENT_UNREAD,
               viewpage.RECENT_UNDO_LABEL, viewpage.RECENT_UNDO_PREFIX, core.RULE_EDITS_IMPACT]
            + list(viewpage.RECENT_VIA.values()) + list(viewpage.RECENT_WHAT.values())
            + list(viewpage.RECENT_WHAT_NO_DAY.values()))
@@ -1803,6 +1839,19 @@ def _my_card_page(db):
     return core.rules_page_data(db, PROJ, 2000000000, viewer_user_id=WRITER_B, editor=_editor())["card"]
 
 
+def test_where_this_weeks_direction_is_depends_on_whether_the_card_is_on_the_page(http, db, writer_card, monkeypatch):
+    """方向写在背景卡里时: 页面上有卡的那种链接说「见本页「我的背景卡」」, 看不到卡的(只读链接、开关关着、这次没读到卡)不说。"""
+    assert "见本页「我的背景卡」" in viewpage.WEEKLY_IN_CARD and "本页" not in viewpage.WEEKLY_CARD_NOT_HERE
+    with_card = http.get(f"/v/{_v4()}").text
+    assert "<h2>我的背景卡</h2>" in with_card and "本周方向：" + viewpage.WEEKLY_IN_CARD in with_card
+    monkeypatch.setattr(core, "_rules_page_writer_card", lambda *a, **kw: {"unavailable": True})
+    unread = http.get(f"/v/{_v4()}").text
+    read_only = http.get(f"/v/{_v3()}").text
+    monkeypatch.setenv("DESKCORE_RULES_PAGE_EDIT", "off")
+    for page in (unread, read_only, http.get(f"/v/{_v4()}").text):
+        assert "本周方向：" + viewpage.WEEKLY_CARD_NOT_HERE in page and "见本页" not in page
+
+
 def _card_post(http, db, op, label=None, text="", key=None):
     page = _my_card_page(db)
     if label:
@@ -1813,8 +1862,14 @@ def _card_post(http, db, op, label=None, text="", key=None):
 def test_writer_card_personal_through_all_views(http, db, writer_card):
     orig = writer_card["card"]["direction"]
     old = _my_card_page(db)
-    assert "背景卡（只对你）" in http.get(f"/v/{_v4()}").text
-    assert "背景卡（只对你）" not in http.get(f"/v/{_v3()}").text
+    shown = http.get(f"/v/{_v4()}").text
+    assert "<h2>我的背景卡</h2>" in shown
+    # 第几版写手用不上, 不在标题旁边, 在页尾那一处说明里; 编辑框的名字是它改的那一样, 不是一溜「改字」
+    block, notes = shown.split("<h2>我的背景卡</h2>", 1)[1].split("<details class=\"more\">", 1)
+    assert "版" not in block.split("<div class=\"pane\">", 1)[0] and f"团队的原卡现在是第 {writer_card['version']} 版。" in notes
+    names = re.findall(r'<(?:textarea|select) name="text"[^>]*aria-label="([^"]*)"', block)
+    assert names == [row["label"] for row in old["rows"] if not row["off"]] + ["加一行"]
+    assert "我的背景卡" not in http.get(f"/v/{_v3()}").text
     assert _card_post(http, db, "card_change", "策略方向", "从个人经历开始") == "card_saved"
     r = _post(http, _v4(), op="card_add", stamp=old["stamp"], text="过期提交")
     assert r.headers["location"].endswith("r=card_stale")
@@ -1849,8 +1904,11 @@ def test_writer_card_red_lines_numbers_limits_and_rate(http, db, writer_card):
     assert _card_post(http, db, "card_change", "红线", "写准备步骤") == "card_saved"
     assert "写准备步骤" in core._ctx_comment_block(db, PROJ, user_id=WRITER_B)["red_lines"][0]
     assert _card_post(http, db, "card_add", text="甲"*61) == "card_invalid"
+    assert viewpage.CARD_FULL not in http.get(f"/v/{_v4()}").text
     for word in "甲乙丙丁戊":
         assert _card_post(http, db, "card_add", text=word) == "card_saved"
+    full = http.get(f"/v/{_v4()}").text
+    assert viewpage.CARD_FULL in full and 'value="card_add"' not in full, "加的地方不见了, 要说一句为什么"
     assert _card_post(http, db, "card_add", text="己") == "card_invalid"
     key = _my_card_page(db)["extras"][0][0]
     assert _card_post(http, db, "card_delete", key=key) == "card_saved"
@@ -1902,7 +1960,7 @@ def test_writer_card_compact_and_hidden_facts_never_drop_red_lines(http, db, wri
     assert len(fitted["stable"]) <= 9500
 
 
-def test_compact_keeps_red_lines_when_a_long_sixth_fact_moves_up(http, db, writer_card):
+def test_compact_keeps_red_lines_and_facts_when_a_fact_is_hidden(http, db, writer_card):
     from deskcore import context
     card = writer_card["card"]
     for i in (1, 2):
@@ -1913,10 +1971,23 @@ def test_compact_keeps_red_lines_when_a_long_sixth_fact_moves_up(http, db, write
     assert _card_post(http, db, "card_off", "事实") == "card_saved"
     compact, _ = core._ctx_brief_block(db, {"id": PROJ}, 10, user_id=WRITER_B)
     assert compact and len(compact) <= context.CAPS[context.COMPACT]
-    assert "一对一课程共12节" not in compact and "丙" * 80 in compact and "丁" * 80 not in compact
+    assert "一对一课程共12节" not in compact and all(w * 80 in compact for w in "甲丙丁"), "藏一条短的, 别的照样都在"
     assert all(line["rule"] in compact for line in card["red_lines"])
     full, _ = core._ctx_brief_block(db, {"id": PROJ}, 0, user_id=WRITER_B)
     assert "丁" * 80 in full
+
+
+def test_a_card_with_my_own_lines_still_fills_only_to_the_usual_length(http, db, writer_card):
+    """写手自己补了一句的卡走另一条拼法: 精简版照样装到 FILL(900 字)为止, 不会一路装到硬上限 1300。"""
+    from deskcore import context
+    card = writer_card["card"]
+    for i, word in enumerate("甲乙丙丁戊己庚辛壬", start=4):
+        card["facts"].append(dict(id=f"F{i}", text=word * 80, quote="所有新学员可以免费试听一次", sayable="careful"))
+    assert not context.validate(card)
+    assert _card_post(http, db, "card_add", text="写一写日常") == "card_saved"
+    compact, _ = core._ctx_brief_block(db, {"id": PROJ}, 10, user_id=WRITER_B)
+    assert context.FILL[context.COMPACT] - 100 < len(compact) <= context.FILL[context.COMPACT]
+    assert "写一写日常" in compact and all(line["rule"] in compact for line in card["red_lines"])
 
 
 def test_expired_rules_deadline_skips_writer_card(db, writer_card, monkeypatch):

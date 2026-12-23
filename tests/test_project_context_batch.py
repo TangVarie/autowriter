@@ -192,6 +192,32 @@ def test_a_batch_merges_into_the_pending_version_after_the_other_parts():
     assert ("eq", "materials_sha", old_sha) in upd["filters"], "并进去是比较并替换"
 
 
+def test_a_panel_file_is_ready_to_build_at_once_but_pasted_parts_still_wait():
+    """面板传的文件一次就是一整份: 不再白等 90 秒(2026-12-22)。那一版里还攒着对话 / CLI 刚贴的段、或者后来又贴进来一段,
+    照旧等 90 秒凑齐; 从上一版带过来的段不算「刚贴的」。"""
+    wait = timedelta(seconds=store.CONTEXT_DEBOUNCE_SEC)
+    c = _client()
+    store.insert_context_batch(c, PID, [P, Q], source="ops", now=T0)
+    assert _rows(c)[0]["claimable_at"] == T0.isoformat(), "只有面板传的这一份: 马上能整理"
+    t1 = T0 + timedelta(seconds=20)
+    store.insert_context_part(c, PID, R, now=t1)                  # 还没轮到整理, 对话里又贴了一段
+    assert _rows(c)[0]["claimable_at"] == (t1 + wait).isoformat(), "多段粘贴照旧等"
+    t2 = T0 + timedelta(seconds=30)
+    store.insert_context_batch(c, PID, [A], source="ops", now=t2)
+    assert len(_rows(c)) == 1 and _rows(c)[0]["claimable_at"] == (t2 + wait).isoformat(), "里面有刚贴的段: 照旧等"
+
+    c = _client()
+    store.insert_context_part(c, PID, P, now=T0)
+    _rows(c)[0]["status"] = "ready"
+    store.insert_context_batch(c, PID, [Q], source="ops", now=t1)
+    new = _rows(c)[-1]
+    assert [p["carried"] for p in new["parts"]] == [True, False] and new["claimable_at"] == t1.isoformat(), \
+        "上一版带过来的贴的段不算刚贴的"
+    c = _client()
+    store.insert_context_batch(c, PID, [P], source="cli", now=T0)
+    assert _rows(c)[0]["claimable_at"] == (T0 + wait).isoformat(), "只有面板的文件才不等"
+
+
 def test_a_part_already_pending_is_replaced_by_this_batch_and_moved_back():
     c = _client()
     store.insert_context_part(c, PID, Q, now=T0)

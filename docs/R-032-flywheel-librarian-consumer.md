@@ -28,7 +28,9 @@ brief 向 TV 馆员服务 `POST /librarian` 借阅匹配的"真实爆款经验",
 
 ### ⚠️ 配在哪个 service(重要部署细节)
 
-当前 autowriter 的**生成逻辑跑在 Streamlit app 进程内的后台 daemon 线程**里
+> 这一节写的是老 Streamlit 界面那条路，2026-12-22 连代码一起删了；写作台自己怎么配见 `docs/deskcore-runbook.md`。
+
+当时 autowriter 的**生成逻辑跑在 Streamlit app 进程内的后台 daemon 线程**里
 (`app.py` 的 `_queue_worker_impl` / `_quick_gen_worker`),**不是** `worker.py`
 ——后者(R-018)目前只有 `noop` handler,生成还没搬过去。
 

@@ -273,7 +273,7 @@ def _human_writes(tree: ast.AST, label: str) -> list[str]:
 
 
 def test_no_code_in_deskcore_writes_human_as_decision_source():
-    """'human' 从此只属于 Streamlit 里真的点了按钮的那条路(app.py)。deskcore 里
+    """'human' 原来只属于老网页界面里真的点了按钮的那条路; 界面删了以后没有代码写它, 只剩老数据。deskcore 里
     任何工具都是模型在调, 没有一条路上有人点过按钮。"""
     offenders: list[str] = []
     for path in sorted((REPO / "deskcore").rglob("*.py")):

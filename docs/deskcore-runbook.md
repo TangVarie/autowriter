@@ -226,7 +226,23 @@ Variable Reference 引 deskcore 主服务的三个：`SUPABASE_URL` / `SUPABASE_
 **没有补录目标的 TV 项目**（RIO ×5 这类只判不入库，D-119）：对不上的留 `unmatched`；上次就是同样的
 `unmatched`（没版本、没备注）的不再每晚重写一遍（W-10，2026-10-23；RIO 782 行原来每晚只刷一次
 `updated_at`），报表里记成「其中 N 条上次就是 unmatched，没重写」。每晚照样重新对一次，写作台后来存了
-对得上的版本照样会写。所以 `tv_note_links` 的 `max(updated_at)` 不能当 tv-sync 跑没跑的证据，看 cron 日志。
+对得上的版本照样会写。所以 `tv_note_links` 的 `max(updated_at)` 不能当 tv-sync 跑没跑的证据，看下面这一行。
+
+**每晚跑没跑、成没成（2026-12-22 起库里有一行，不用跑迁移）。** 原来只在 cron 日志里，Railway 只留 7 天。现在 `tv-sync --all`
+（不带 `--dry-run`）开跑先往 `autowriter.batch_metrics` 记一行 `running`，跑完把同一行改成结局：
+
+```sql
+select (created_at at time zone 'Asia/Shanghai')::timestamp(0) as started, meta->>'status' as status, meta->>'elapsed_s' as secs,
+       meta->'crashed' as crashed, meta->'warned' as warned, meta->>'error' as error
+  from autowriter.batch_metrics where meta->>'mode' = 'tv_sync_run' and meta->>'railway' = 'true'
+ order by created_at desc limit 14;
+```
+
+- 那晚没有行 = 没跑起来（或者连不上库）；一直是 `running` = 跑到一半被杀了。
+- `ok` 全成；`partial` 有项目炸了（`crashed`，带异常类型）或有一步没做成（`warned` 是哪几个项目；两样都空就是最后删过期底稿
+  或补标题向量那一步）；`failed` 一个项目都没对成，或者没跑完就抛了（`error`）。细节还在当晚的 cron 日志里。
+- `railway = false` 是人在别处手动跑的。只跑一个项目、预演、`--rescore-misses` 不记。
+
 **对不上的帖也有分数（2026-11-11，`docs/deskcore.md` §3.28）**：`unmatched` / `ingested` 行的 `score` 记这篇帖的
 四字串有多少在写作台最像的那一稿里（存过档的版本和只查过重的底稿都算），只是读数，判定和补录不变，不用跑迁移。
 不到 0.15 是在别处写的，0.30 以上是拿写作台的稿子改的，NULL 是没算过（这次上线之前补录的行不回头补）或没得比
@@ -320,6 +336,43 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `dashboard_views_v1.sql`），理由写在迁移文件头。验收：`doctor` 里「视图 v_angle_outcomes」applied；
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
+
+### 1.28 `032_flow_signals` —— 首页工作流图要的数（2026-12-22，TV D-274，`docs/deskcore.md` §3.65，**生产库还没跑，等负责人确认**）
+
+加两个只读函数 `autowriter.flow_signals(text)`、`autowriter.flow_snapshot()`，只授 `service_role`；不建表、不建索引、不碰数据。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
+
+- **安全降级**：先于或后于部署都行。函数不在时 `GET /ops/flow` 回 503 `not_ready`，首页的工作流图写「看不到」；写手用的功能一样不少。
+- **执行**：负责人确认后在 SQL Editor（身份 `postgres`）或 MCP `apply_migration` 整份跑合进默认分支的那一版 `migrations/032_flow_signals.sql`，跑一次。不锁表，不影响正在写的人。
+- **只读核**：跑文件头那两句。第一句应当两行，`proconfig` 里 `search_path` 是空的，`service_role` 是 `t`、`anon` 是 `f`，`flow_snapshot` 的属主是 `postgres`；第二句列出哪一段是 `err`，应当一行都没有。再跑 `select rolbypassrls from pg_roles where rolname = 'service_role';`，应是 `t`（Supabase 默认就是）：是 `f` 的话写作台那些开了 RLS 的表读出来全是 0，不报错。再看两部分各要多久：`explain analyze select autowriter.flow_signals('desk');`、`… ('tv')`，**超过 3 秒就告诉工程**（写作台连库 6 秒就断；本地几万行的假数据上是 0.3 秒和 0.7 秒）。`doctor` 里「flow_signals」是 applied。
+- **回滚**：`drop function if exists autowriter.flow_signals(text); drop function if exists autowriter.flow_snapshot();`，那个路由退回 503，不用重新部署。
+
+#### `GET /ops/flow` 看不到数时怎么查
+
+钥匙是 `DESKCORE_OPS_TOKEN`（和 `/ops/context` 同一把，§1.20 末尾）。在能拿到钥匙的机器上，先把钥匙放进环境变量 `OPS`，别打在命令里：
+
+```bash
+curl -s -H "Authorization: Bearer $OPS" https://<写作台域名>/ops/flow | python -m json.tool
+```
+
+| 看到 | 是什么 | 怎么办 |
+|---|---|---|
+| 404 | 写作台没设钥匙，或不到 32 个字符 | §1.20 末尾「设钥匙」 |
+| 401 | 两边的钥匙不一样 | §1.20 末尾「换钥匙」 |
+| 503 `not_ready` | `032` 还没跑 | 上面「执行」；跑完最多半分钟自动好 |
+| 503 `unavailable` | 两部分都没读成 | 看服务日志里 `ops flow: desk failed …` 那几行（只有类型和错误码），再看 `/health` 的 `config.supabase` |
+| 200，`errors` 里 `{"desk": "timeout"}` | 那一部分太慢，或刚重启还没读完 | 等一分钟再看；一直这样就照上面量一次要多久 |
+| 200，某一段是 `{"err": "42P01"}` | 那张表不在（`42703` 是缺列，`42501` 是没权限） | 只有那一段没数。`snapshot` 是 `42501`：`032` 不是用 `postgres` 跑的，换 `postgres` 重跑一遍 |
+
+`desk` 170 秒、`tv` 15 分钟换一次数，面板来问才换，看 `at` 是几点读的。写作台重启后 `proc.last_plugin_at` 是空的，写手插件每 30 分钟来一次，等它来。
+
+### 1.27 `031_dedup_exclude_versions` —— 改稿查重排除旧版在库里比（2026-12-22，`docs/deskcore.md` §3.63，**生产库还没跑，等负责人确认**）
+
+加一个只读函数 `autowriter.deskcore_check_drafts_excluding`（改稿查重时点名排除旧版那几行，四字串和标题语义在库里比），只授 `service_role`；不建表、不建索引、不碰数据，原来的两个查重函数一个字没动。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
+
+- **安全降级**：先于或后于部署都行。函数不在时 `check_drafts` 自动走原来那条路（把项目的历史指纹拉回来比），结果一样、只是慢。
+- **执行**：负责人确认后在 SQL Editor（身份 `postgres`）整份跑合进默认分支的那一版 `migrations/031_dedup_exclude_versions.sql`，跑一次。不锁表，不影响正在写的人。
+- **只读核**：跑文件头那句（一行：`proconfig` 里有 `enable_seqscan=off`，`service_role` 是 `t`，`anon` 是 `f`）；`doctor` 里「deskcore_check_drafts_excluding」是 applied。之后有人改稿查重时，写作台日志那一行「排除了这一次被替换的旧版重比」结尾是「库里比」（没跑时是「拉回来比」）。
+- **回滚**：`drop function if exists autowriter.deskcore_check_drafts_excluding(uuid, jsonb, integer);`，写作台下一次调用就退回原来那条路，不用重新部署。
 
 ### 1.26 `030_knowledge_drafts` —— 自动起草知识包的单子（2026-12-18，D-238 续，`docs/deskcore.md` §3.61，**生产库还没跑，等负责人确认**）
 
@@ -462,7 +515,7 @@ python -m deskcore.cli context-retire --project <uuid> --version N   # 这一版
 
 #### 运营面板接写作台（2026-12-11，`docs/deskcore.md` §3.55）
 
-运营在监控服务的运营面板上传方向 / 知识文件（原文件存在那边的飞书附件），监控服务服务对服务打写作台的 `POST /ops/context`：写作台抽字，存进代号对上的每个在写的写作台项目的背景卡资料，三省六部整理成卡；面板打开时打 `GET /ops/context?code=…` 看每个项目现在的卡和最近几版。面板给项目定「写作台代号」时打 `GET /ops/codes` 看写作台认得哪些代号；面板的 AI 要读方向文件时打 `POST /ops/extract` 只抽字（不碰库、不存）。三个面板（监控、运营、策略）各管各的，写作台只认这四个路由。
+运营在监控服务的运营面板上传方向 / 知识文件（原文件存在那边的飞书附件），监控服务服务对服务打写作台的 `POST /ops/context`：写作台抽字，存进代号对上的每个在写的写作台项目的背景卡资料，三省六部整理成卡；面板打开时打 `GET /ops/context?code=…`（12-22 起 `?codes=A,B` 一次问几个） 看每个项目现在的卡和最近几版。面板给项目定「写作台代号」时打 `GET /ops/codes` 看写作台认得哪些代号；面板的 AI 要读方向文件时打 `POST /ops/extract` 只抽字（不碰库、不存）。三个面板（监控、运营、策略）各管各的，写作台只认这四个路由。
 
 - **设钥匙。** `DESKCORE_OPS_TOKEN` 设在写作台 web 服务（autowriter）上：随机 ≥ 32 个字符（例如 `python -c "import secrets; print(secrets.token_urlsafe(32))"`，出来 43 个字符），和监控服务那边的 `OPS_DESK_TOKEN` 是同一串。只配在这两个服务的变量里，不贴进聊天、文档、仓库。设好重新部署，`/health` 的 `config.ops_context.configured` 变成 `true`（只报配没配，不报值和长度）。不需要别的变量，也不用跑 SQL（用的是 §1.20 那张表）。
 - **换钥匙。** 生成一串新的：先改写作台的 `DESKCORE_OPS_TOKEN` 部署，再改监控服务的 `OPS_DESK_TOKEN` 部署。两边换完之前那几分钟，运营面板上传、看卡会被 401（面板上会说钥匙不对），换完就好。钥匙漏了就立刻换。
@@ -1273,7 +1326,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 
 ### 第 1 步 · 部署 deskcore service ✅ **已完成（2026-08-26，Railway）**
 
-新建一个 Railway service（与 `worker.py` 同级的独立 service），当时 config 指
+新建一个独立的 Railway service，当时 config 指
 `deskcore/railway.json`；2026-12-10 起设置只在 Railway 服务设置里（S-27），抄本 `docs/railway-service-settings.json`。
 
 | env | 必需 | 说明 |
@@ -1288,7 +1341,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 | `DESKCORE_VIEW_PAGE` / `DESKCORE_VIEW_SECRET` / `DESKCORE_PUBLIC_URL` | 可选 | 管「排好版的页面」（`GET /v/{令牌}`，2026-11-12，`docs/deskcore.md` §3.29）。**都不配也能用**：签名的钥匙从 service_role 派生，地址用 Railway 给的公网域名（没有就用写手那次请求自己的 https 地址）。`DESKCORE_VIEW_PAGE=0` 整个关掉；`DESKCORE_VIEW_SECRET`（≥16 个字符）让链接不跟着 service_role 的轮换失效；`DESKCORE_PUBLIC_URL`（`https://主机`）只在换了自定义域名时需要。配了但用不了的不会退回默认，功能直接关着，`/health` 的 `view_page.reason` 说是哪一个。另有 `DESKCORE_PLAIN_LAYOUT=0`：不给没有交付模板的项目那句默认的排法（默认给） |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 写手新建项目时提醒负责人接判定服务（2026-11-16，`docs/deskcore.md` §3.35）。在要收提醒的飞书群里加一个「自定义机器人」，安全设置选「自定义关键词」填 `写作台`（不要选签名校验），把它给的 webhook 地址配到这里，重新部署。不配不发，写手会被请去转告负责人。收到提醒后照消息里的命令 `tv-map add`；想看还有哪些在写的项目没接，跑 `python -m deskcore.cli tv-map list`，对照表后面那一段就是 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，写手说「导出到飞书」时服务端往飞书表里建行用（2026-12-02，`docs/deskcore.md` §3.45）。两个都配才算接上，配完重新部署，`/health` 的 `config.feishu_export.configured` 变成 true；不配时那个工具回「找负责人配置」，别的不受影响。每个项目导到哪张表另用 `python -m deskcore.cli export-target` 设 |
-| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET` / `POST /ops/context`、`GET /ops/codes`、`POST /ops/extract` 用（2026-12-11，`docs/deskcore.md` §3.55）。随机 ≥ 32 个字符，和监控服务的 `OPS_DESK_TOKEN` 是同一串；不设或太短 = 那四个路由 404，别的不受影响。怎么设、换、关和上线顺序见 §1.20 末尾「运营面板接写作台」 |
+| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET` / `POST /ops/context`、`GET /ops/codes`、`POST /ops/extract`、`GET` / `POST /ops/knowledge`、`GET /ops/flow` 用（2026-12-11，`docs/deskcore.md` §3.55）。随机 ≥ 32 个字符，和监控服务的 `OPS_DESK_TOKEN` 是同一串；不设或太短 = 那几个路由 404，别的不受影响。怎么设、换、关和上线顺序见 §1.20 末尾「运营面板接写作台」 |
 | `DESKCORE_ALLOWED_ORIGINS` | 可选 | 逗号分隔的完整 origin。**不设 = 允许全部，这是安全的**：身份靠显式传的 key、从不靠 cookie，浏览器不会自动附上，所以没有 CSRF 面。配错的表现是客户端 **`fetch failed`**，服务端零痕迹 |
 | `DESKCORE_ALLOW_ANONYMOUS` | ⛔ 仅本地 | 设 `1` 才允许免 key 访问。**生产绝不能设** —— service_role 绕 RLS，匿名 = 全租户数据开放 |
 
@@ -1780,7 +1833,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | # | 事 | 为什么 |
 |---|---|---|
 | 4 | ~~**把真正的硬规则设成 `hard`**~~ | ✅ **2026-09-20 实查：已经在做了**。全库 465 条规则里 hard **53 条**（47 confirmed / 6 candidate），soft 412 条。P0 硬约束层不再是空的，这一条从待办降级为「继续攒」。（`protocol.md` 里那句「现存库里 300 多条全是 soft、一条 hard 都没有」也同步改了——它会让模型把真的配置问题当成正常） |
-| 5 | 老 Streamlit 工作台停服 | ✅ **2026-10-16 已执行**：owner 在 Railway 停掉了 Streamlit 服务；之后 deskcore、Jev、TV、tv-worker 的 `/health` 都正常，没停错服务。决策是"停服但不删仓，Supabase 一行不动"。两套同时开着会让指纹库漏记（Streamlit 写的稿子不走 `commit_drafts`）。✅ **前置已解除（2026-09-20，TV D-072）**：A/B/C 选了 **C** —— `prepublish_evaluations` 标成 legacy-only。那条链路事实上已经断了一个月（Streamlit 末次出稿 08-19、表末条 08-20、`review_drafts` 零调用），而且**那张表本来就没有消费者**（598 行里 `pred_tier_class` / `actual_tier` 一条没填）。**停 Streamlit 不再被这条挡着**；管子不拆、`review_drafts` 不下线，重新点亮的条件见 §3 |
+| 5 | 老 Streamlit 工作台停服 | ✅ **2026-10-16 已执行**：owner 在 Railway 停掉了 Streamlit 服务；之后 deskcore、Jev、TV、tv-worker 的 `/health` 都正常，没停错服务。决策是"停服但不删仓，Supabase 一行不动"；老界面和 worker 的代码 2026-12-22 删了（TV D-262），库照旧没动。两套同时开着会让指纹库漏记（Streamlit 写的稿子不走 `commit_drafts`）。✅ **前置已解除（2026-09-20，TV D-072）**：A/B/C 选了 **C** —— `prepublish_evaluations` 标成 legacy-only。那条链路事实上已经断了一个月（Streamlit 末次出稿 08-19、表末条 08-20、`review_drafts` 零调用），而且**那张表本来就没有消费者**（598 行里 `pred_tier_class` / `actual_tier` 一条没填）。**停 Streamlit 不再被这条挡着**；管子不拆、`review_drafts` 不下线，重新点亮的条件见 §3 |
 | 6 | 观察 `borrow_lessons` 选卡质量 | TV 书架规模下的选卡准确率**从来没人测过**。不行就在 `librarian/core.py` 那个 `CANDIDATE_CAP`（TV D-089 起 50→24，D-088 起已有按项目的冷路径预筛）的口子再加 embedding 预筛 |
 | 7 | 让 `check_drafts` 的降级信号被人看见 | `semantic_degraded` / `empty_history_warning` 这两个字段没人盯的话，表现就是"查重跑了、全 pass、看着一切正常" |
 | 7b | ~~**推 TV 那边读 `decision_source`**~~ | ✅ **TV 已接**（`scripts/sync_autowriter_decisions_to_prepublish.py` 按 human / rule_based / unverified 分流，只有 `decision_source` 恰好等于 `human` 才算人工）。⚠️ **但这条管子现在零流量**，见下面 7d |
@@ -1799,7 +1852,7 @@ TV 自己那份建库脚本 `autowriter-migrations/007_fresh_install_autowriter_
 | ~~8~~ | ~~查重搬到 pgvector 服务端~~ ✅ 已经在库里比全量 | 查重下推（`004`，生产库已跑）在库里比全部历史，没有 4,000 条的上限。4,000 条（`store.fingerprints` 的 `limit`）只剩两处：`004` 不在时退回的 Python 逐对比对，和改稿那几篇去掉旧版之后的重比，超过就只比最近的这些、返回里带 `history_truncated_warning`。2026-11-04 只读：单项目指纹最多 937 条 |
 | 9 | commit 的原子重查覆盖语义信号 | 现在锁内只查确定性信号（开头精确 + 四字串 Jaccard），标题语义相似度没查——竞态窗口里"换个说法的同角度稿"仍可能两条都进。等 backfill 把历史向量补齐之后再做 |
 | 10 | "把我的调校笔记提升为项目基线" | 同一项目两人各自驯化会让风格分叉。指纹库共享、笔记不共享。跑一段时间看分叉严重程度 |
-| 11 | 拆 `db.py` / `memory.py` / `app.py` | TV R-020，触发式延后。真在这些文件里频繁改动时才做 |
+| 11 | 拆 `db.py` / `memory.py`（`app.py` 2026-12-22 删了） | TV R-020，触发式延后。真在这些文件里频繁改动时才做 |
 | 12 | 给 native 正例补 essence 标注 | 运营手标的正例没有 `external_source_id`，join 不到 `truth_vault.notes`，TV 的饱和度监控对它们只能报"无法评估" |
 | 13 | `projects` 加 `UNIQUE (owner_id, lower(btrim(name)))` | `create_project` 的撞名保护是**应用层 check-then-insert**，两次并发调用会各自查空、各自建成。判据（大小写与首尾空格都不算差异）已经和这个索引对齐，加索引就是把它下推给数据库——与 `docs/deskcore.md` §2.3-D「并发正确性交给数据库」同一口径。**做之前要先处理存量可能已有的重名行**，所以单独一次迁移。现网并发建项目的概率极低，不阻塞 |
 | 14 | `store.recent_angle_keys` 也走 `_paged` | 它读 `angle_ledger` 仍是裸 `.execute()`，同 COR-005/006/008 那一族的静默截断。台账被钳短的后果是**已经用过的角度组合会被当成没用过再抽一次**，跨批次去重悄悄退化。现网台账还很小，等它长起来之前做掉 |
@@ -2067,7 +2120,7 @@ httpx 默认）。跨源时这一跳是独立的失败路径：预检是针对 `
 
 > 这六个我这边都建不了——不是没努力，是 deskcore 这套工具里压根没有「新建项目」这个动作。
 
-它没说错。建项目的代码只在 `projects.py`（Streamlit 页面）里，MCP 这侧一个入口都没有；而 skill 又强制「动笔前必须先 `open_project`」。**想建建不了，想跳过又不让跳。**
+它没说错。建项目的代码当时只在 `projects.py`（老 Streamlit 页面，2026-12-22 删了）里，MCP 这侧一个入口都没有；而 skill 又强制「动笔前必须先 `open_project`」。**想建建不了，想跳过又不让跳。**
 
 这个缺口的性质值得记一笔：它不是 bug，是**整条路径从没被走过**。上线检查表里每一项都绿——迁移跑完了、`/health` 全绿、12 个工具都在、端到端验过一轮——因为那轮验证用的是**已经存在的项目**。「新项目怎么来」这一步在任何一份文档、任何一条 CI 断言里都不存在，于是它既没被实现也没被发现，直到有人真要开新品。
 
@@ -2091,7 +2144,7 @@ httpx 默认）。跨源时这一跳是独立的失败路径：预检是针对 `
 | round-7 回归 | 空开头 / key map / 翻页 / 角度洗牌 |
 | round-8 回归 | 蒸馏搬给调用方模型的两步闭环 |
 | app 真的能起 | `/health` 不炸 + MCP 能握手 + 越权拒绝真的返 403 |
-| 真实 import 图 | 抓依赖 API 漂移（不 import `app.py`，它会跑 streamlit 脚本） |
+| 真实 import 图 | 抓依赖 API 漂移 |
 | supabase schema-aware client 契约 | TV 通道 2 sync 依赖 |
 | `list_items_for_batches` 必须分页 | 假件带 `server_cap`，模拟 PostgREST 把请求钳短 |
 
@@ -2116,8 +2169,8 @@ httpx 默认）。跨源时这一跳是独立的失败路径：预检是针对 `
    `check_drafts` 更不能包 —— 查重出错必须抛，理由见 §5.1。
 
    判据一句话：**失败之后调用方还会不会当作成功继续往下走。会 → 不能包。**
-2. **别在 `deskcore/__init__` 之前 import `db`。** 它要先设 `AW_DISABLE_ST_CACHE=1`
-   （R-042，同 `worker.py 顶部`），否则 headless 进程会拿 `st.cache_data` 的 30-60s 旧数据。
+2. ~~别在 `deskcore/__init__` 之前 import `db`~~：2026-12-22 起不用管了。`db.py` 那层 Streamlit 缓存随老界面删了，
+   每次都真读库；`AW_DISABLE_ST_CACHE` 只剩 `/health` 回显。
 3. **读 embedding 必须过 `db._parse_pgvector`。** 不归一则 `cosine_similarity` 静默返回
    `0.0`——查重变哑弹且不报错（R-034）。`store.py` 已在读取边界统一处理。
 
@@ -2154,7 +2207,7 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 1. 改 `deskcore/protocol.md` 和 / 或 `skills/bywood-writing-desk/SKILL.md` 标记行以上的头。
 2. `python -m deskcore.cli sync-skill`，再 `python -m deskcore.cli sync-skill --check`：两边要是同一个新版本号。
 3. 这一版对写手来说有值得说的变化：在 `deskcore/skillcheck.py` 的 `WHATS_NEW` 里加一行 `"新版本号": "一句大白话"`（它在升级提醒的第一行里）。不加也行，提醒就只说有新版。
-4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 是 Python 3.11：本机是更新的 Python 时，另用 3.11 跑一次 `python -m compileall -q app.py *.py deskcore/`（3.12 才认的写法本机测不出来）。
+4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 是 Python 3.11：本机是更新的 Python 时，另用 3.11 跑一次 `python -m compileall -q *.py deskcore/`（3.12 才认的写法本机测不出来）。
 
 **合并后（owner 做，按这个顺序）**
 

@@ -3,9 +3,18 @@
 # 上限锁到下一个 major(与 R-017 同理念: 防 fresh install 拉到 breaking major)。
 fastapi>=0.110,<1.0
 uvicorn[standard]>=0.29,<1.0
-# S-23(2026-12): httptools 是 uvicorn[standard] 要的。原来锁文件里「via streamlit」顺带钉着, streamlit 1.66.1 不再要它, 它就从
-# 锁里掉了; 不在这里钉的话每次部署按 uvicorn 的下限现解。钉在线上一直在用的这一版(12-01 两个服务的构建日志都是 0.8.0)。
+# 下面这几个是 fastapi / uvicorn / mcp 要的。原来锁文件里「via streamlit」顺带钉着; httptools 在 streamlit 1.66.1 不再要它时
+# 先掉了出来(S-23, 2026-12), 其余 8 个在 2026-12-22 老网页界面和 streamlit 一起删掉时掉出来(TV D-264)。不在这里钉的话
+# 每次部署都现解最新的; 版本就是删之前锁里的那一版, 一个没动。
 httptools==0.8.0
+uvicorn==0.48.0
+starlette==1.6.0
+python-multipart==0.0.32
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+referencing==0.37.0
+rpds-py==0.30.0
+attrs==26.1.0
 mcp==1.30.0
 # 2026-12-12: 运营面板传上来的 PDF 抽字用(deskcore/opsdoc.py, docs/deskcore.md §3.55)。纯 Python(3.11 起不带别的依赖); 不进主
 # requirements.txt / requirements.lock(锁文件是 uv 从主 requirements.txt 生成的), 只在这里钉。

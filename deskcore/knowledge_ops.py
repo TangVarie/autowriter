@@ -31,6 +31,7 @@ import json
 import logging
 import re
 import secrets
+import time
 import unicodedata
 
 from . import context as _ctx, core, delivery, knowledge as K, knowledge_drafts as KD, opsdoc, store
@@ -80,6 +81,8 @@ SUBSCRIBE_SAME = "没有改动：{code} 的项目本来就{state}"
 SUBSCRIBE_NONE = "{code} 的项目一个都没改"
 SUBSCRIBE_FULL_TAIL = "；{k} 个项目已经订满 {max} 个包，没订上"
 SUBSCRIBE_UNREADABLE_TAIL = "；{k} 个项目的设置读不出来，没改（截图发 owner）"
+SUBSCRIBE_BUSY_TAIL = "；{k} 个项目正在存稿或同步，这次没改上：过一会儿再点一次"
+SUBSCRIBE_LOCK_BUDGET_SEC = 6      # 一次订 / 退里等锁一共最多这么久(core.params_write_lock): 面板那头 10 秒就不等了
 UNKNOWN_ACTION = "不认识的操作"
 DRAFTS_NOT_READY_MSG = "写作台的自动起草表还没建（migrations/030），截图发 owner；手动加条目照常能用"
 DRAFT_BAD_SCOPE = f"「要覆盖什么」要写 1～{KD.SCOPE_MAX} 个字（一句话说清这个包要覆盖哪些问题），不能有换行或看不见的字符"
@@ -98,7 +101,7 @@ _DRAFT_STATE_WORDS = {"pending": "排队", "running": "起草"}
 _FIELD_WORDS = {"title": "标题", "kind": "类型", "tags": "标签", "aliases": "别名", "points": "要点", "caution": "注意",
                 "sources": "出处", "sayable": "说法", "as_of": "版本", "status": "状态", "reviewed_by": "核对人",
                 "pack": "包代号", "facets": "标签维度", "entry": "这一条", "key": "编号"}
-_SUB_WORDS = {"name": "的名字", "url": "的链接"}
+_SUB_WORDS = {"name": "的名字", "url": "的链接", "quote": "的原文摘录"}
 _CODE_WORDS = {
     "missing": "没填",
     "not_text": "格式不对",
@@ -211,7 +214,7 @@ def _lines(value) -> list:
 
 
 def _sources(value) -> list:
-    """出处: ``[{name, url}]`` 原样; 一段字一行一个, 「名字 | https://…」(链接可以不写)。"""
+    """出处: ``[{name, url, quote?}]`` 原样(quote 空着就不带这个键); 一段字一行一个, 「名字 | https://…」(链接可以不写)。"""
     if isinstance(value, str):
         out = []
         for ln in value.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -223,8 +226,32 @@ def _sources(value) -> list:
         return out
     if not isinstance(value, list):
         return value
-    return [{"name": _line(s.get("name")), "url": _line(s.get("url") or "")} if isinstance(s, dict) else s
+    return [{"name": _line(s.get("name")), "url": _line(s.get("url") or ""),
+             **({"quote": _line(s["quote"])} if s.get("quote") else {})} if isinstance(s, dict) else s
             for s in value]
+
+
+def _same_source(s) -> str:
+    """认是不是同一个出处: 有链接的认链接, 没链接的认名字; 形状不对的回空串(谁也对不上, 留给 validate_entry 说)。"""
+    value = (s.get("url") or s.get("name")) if isinstance(s, dict) else ""
+    return value if isinstance(value, str) else ""
+
+
+def _keep_quotes(form_sources, sources: list, old: dict | None) -> list:
+    """表单里没提原文摘录的出处(面板那一格是一行一个「名字 | 链接」, 写不下它), 照库里同一个出处的补回来(``_same_source``;
+    链接改了就不是那一页的原文了, 不补)。表单里明写了 ``quote``(哪怕是空的)就照表单的。"""
+    if old is None or not isinstance(sources, list):
+        return sources
+    kept = {_same_source(s): s["quote"] for s in K._row_to_entry(old)["sources"]
+            if isinstance(s, dict) and s.get("quote")}
+    said = [isinstance(s, dict) and "quote" in s for s in form_sources] if isinstance(form_sources, list) else []
+    out = []
+    for i, s in enumerate(sources):
+        quote = kept.get(_same_source(s)) if _same_source(s) else None
+        if quote and not (i < len(said) and said[i]):
+            s = {**s, "quote": quote}
+        out.append(s)
+    return out
 
 
 def entry_from_form(form: dict, key: str) -> dict:
@@ -468,7 +495,9 @@ def save_entry(sb, form: dict) -> dict:
         raise _bad(BAD_REVISION)
     fields = form.get("entry") if isinstance(form.get("entry"), dict) else {}
     publish = form.get("publish") is True
+    old = None if new else _one_row(sb, pack, key)
     entry = entry_from_form(fields, key or _new_key())
+    entry["sources"] = _keep_quotes(fields.get("sources"), entry["sources"], old)
     entry["status"] = "reviewed" if publish else "draft"
     entry["reviewed_by"] = editor if publish else ""
     problems = K.validate_entry(entry, facets)
@@ -490,7 +519,6 @@ def save_entry(sb, form: dict) -> dict:
         written = written[0]
         was = None
     else:
-        old = _one_row(sb, pack, key)
         _check_base(old, base)
         was = old.get("status")
         if old.get("sha") == sha:
@@ -579,9 +607,28 @@ def save_pack(sb, form: dict) -> dict:
     return {"ok": True, "message": PACK_SAVED, "pack": pid}
 
 
+def _subscription(row: dict, pack: str, on: bool) -> tuple[str, str]:
+    """这个项目订上 / 退掉这个包要不要写: ``("changed", 写回去的 default_params)``; 不用写的是 ``same`` / ``full`` /
+    ``unreadable``, 第二项是空串。"""
+    try:
+        params = delivery.parse_params(row.get("default_params"))
+    except Exception:                                   # noqa: BLE001 — 读不出来的不碰
+        return "unreadable", ""
+    packs = K.project_packs(row)
+    if on == (pack in packs):
+        return "same", ""
+    if on and len(packs) >= K.PROJECT_PACKS_MAX:
+        return "full", ""
+    packs = packs + [pack] if on else [p for p in packs if p != pack]
+    return "changed", json.dumps(K.with_packs(params, packs), ensure_ascii=False)
+
+
 def subscribe(sb, form: dict) -> dict:
     """``{code, pack, on}``: 代号对上的每个写作台项目(没归档的, 不看近 30 天写没写)订上 / 退掉这个包; 改的是
-    ``projects.default_params.knowledge_packs``, 别的键原样。设置读不出来的项目不碰、说一句。"""
+    ``projects.default_params.knowledge_packs``, 别的键原样。设置读不出来的项目不碰、说一句。
+
+    要写的项目先拿 ``core.params_write_lock``、重新读一次那一行再改(同一列别的键写手和负责人也在改); 正在存稿 / 同步、
+    等不到锁的那几个这次不改, 在 ``message`` 里说有几个, 别的照改。"""
     code = opsdoc.normalize_code(form.get("code"))
     if code is None:
         raise _bad("代号不对：只有大写字母和数字")
@@ -591,33 +638,26 @@ def subscribe(sb, form: dict) -> dict:
     rows = [r for r in store.projects_by_ids(sb, sorted(pids)) if not core.project_archived(r)] if pids else []
     if not rows:
         raise _bad(NO_PROJECTS_FOR_CODE.format(code=code))
-    changed = full = unreadable = 0
+    outcomes = []
+    deadline = time.monotonic() + SUBSCRIBE_LOCK_BUDGET_SEC
     for row in rows:
-        try:
-            params = delivery.parse_params(row.get("default_params"))
-        except Exception:                               # noqa: BLE001 — 读不出来的不碰
-            unreadable += 1
-            continue
-        packs = K.project_packs(row)
-        if on:
-            if head["pack"] in packs:
-                continue
-            if len(packs) >= K.PROJECT_PACKS_MAX:
-                full += 1
-                continue
-            packs = packs + [head["pack"]]
-        else:
-            if head["pack"] not in packs:
-                continue
-            packs = [p for p in packs if p != head["pack"]]
-        store.set_project_default_params(sb, str(row.get("id")),
-                                         json.dumps(K.with_packs(params, packs), ensure_ascii=False))
-        changed += 1
-    logger.info("knowledge subscribe code=%s pack=%s on=%s projects=%d changed=%d full=%d unreadable=%d",
-                code, head["pack"], on, len(rows), changed, full, unreadable)
+        outcome, _ = _subscription(row, head["pack"], on)
+        if outcome == "changed":
+            pid = str(row.get("id"))
+            try:
+                with core.params_write_lock(sb, pid, wait_sec=deadline - time.monotonic()):
+                    outcome, params_json = _subscription(store.project_row(sb, pid) or row, head["pack"], on)
+                    if outcome == "changed":
+                        store.set_project_default_params(sb, pid, params_json)
+            except core.IngestBusy:
+                outcome = "busy"
+        outcomes.append(outcome)
+    changed, full, unreadable, busy = (outcomes.count(x) for x in ("changed", "full", "unreadable", "busy"))
+    logger.info("knowledge subscribe code=%s pack=%s on=%s projects=%d changed=%d full=%d unreadable=%d busy=%d",
+                code, head["pack"], on, len(rows), changed, full, unreadable, busy)
     if changed:
         message = (SUBSCRIBED if on else UNSUBSCRIBED).format(code=code, n=changed, title=head["title"])
-    elif full or unreadable:
+    elif full or unreadable or busy:
         message = SUBSCRIBE_NONE.format(code=code)
     else:
         message = SUBSCRIBE_SAME.format(code=code, state=f"订了「{head['title']}」" if on else f"没订「{head['title']}」")
@@ -625,6 +665,8 @@ def subscribe(sb, form: dict) -> dict:
         message += SUBSCRIBE_FULL_TAIL.format(k=full, max=K.PROJECT_PACKS_MAX)
     if unreadable:
         message += SUBSCRIBE_UNREADABLE_TAIL.format(k=unreadable)
+    if busy:
+        message += SUBSCRIBE_BUSY_TAIL.format(k=busy)
     return {"ok": True, "message": message, "changed": changed}
 
 

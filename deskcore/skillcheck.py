@@ -38,6 +38,7 @@ UPDATE_COMMAND = "更新技能/bywood-writing-desk"
 WHATS_NEW: dict[str, str] = {
     "6f23eba491fd": "和别的 skill 一起用时，写作台现在排第一",   # 2026-11-13 (§3.32)
     "00ff79b30fcc": "给你看的每一版稿子都先查重，仿写时还会查有没有照抄参考稿",   # 2026-11-26 (§3.39)
+    "d55e604f2184": "说明短了一截，查行业知识、导出飞书、存项目资料这几样也写进去了",   # 2026-12-22 (§3.64)
 }
 
 UP_TO_DATE, OUTDATED, UNKNOWN = "up_to_date", "outdated", "unknown"

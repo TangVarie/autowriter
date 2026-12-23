@@ -4,8 +4,8 @@ config 是模块级求值, deskcore.app 间接 import 它: 原来 LIBRARIAN_TIME
 ``float()`` / ``int()`` 解析, Railway 上有人手滑填成 ``60s``、``nan`` 或留个空值, uvicorn 就起不来、整个写作台不可用。
 现在都走 ``config._bounded_number``: 写坏退回默认、越界夹到界内。
 
-另钉根目录那三个花钱开关(合规复检 / 失败位补量 / 反馈归并)默认关: 它们只作用于已停服的 Streamlit/worker 路径,
-线上写作台不读; 哪天重新拉起要 owner 批准后显式设 1。
+另钉根目录那三个花钱开关(合规复检 / 失败位补量 / 反馈归并)默认关: 它们只作用于老界面留下的那套生成代码,
+线上写作台不读; 哪天又要用, 要 owner 批准后显式设 1。
 
 用 runpy 换一套环境变量把 config.py 从头跑一遍, 不动已经 import 的那个 config。
 """

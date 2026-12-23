@@ -1,7 +1,6 @@
 # deskcore · 写作台内核
 
-内容工作台的能力内核，做成 MCP 工具服务。**Streamlit 界面【计划】停用（TV D-041），库里的积累一条不迁。**
-停服**尚未执行**——前置的归档链路取舍见 runbook §3「停 Streamlit 会把 aw → TV 这条链路断掉」与待办 P1 #5，选定之前不要停。
+内容工作台的能力内核，做成 MCP 工具服务。老的 Streamlit 界面 2026-10-16 停服（TV D-041、W-14），代码 2026-12-22 删了（TV D-262）；库里的积累一条不迁。
 
 完整设计见 [`docs/deskcore.md`](../docs/deskcore.md)；**上线手册 / 对接 / 待办 / 已知不一致**见 [`docs/deskcore-runbook.md`](../docs/deskcore-runbook.md)。决策在 truth-vault：`DECISIONS.md` D-041 / `docs/10-sister-repo-followups.md` R-034。
 
@@ -54,8 +53,8 @@
 | 只有 `score_drafts` 在库里留一行；开项目、查重、查规则多久、怎么收场，写评论那一路判了几条、哪一样检查打回几条，只能翻留一周左右的网关日志 | 每次工具调用（REST 和 MCP 都算）回包之后，后台往 `batch_metrics` 写一行只有数的记录（`meta.mode = 'tool_call'`，`deskcore/calllog.py`）：工具、通道、耗时、结局、条数、回包多长，查重的过 / 拒和定的信号，评论每样检查的条数。稿子、评论、规则的字一个都不存；写不进去不影响回包；`DESKCORE_TOOL_CALL_LOG=0` 关掉。存档那一行另记借卡带出去几张卡、skill 版本构成、规则还有几条没编出来。见 `docs/deskcore.md` §3.8 末尾 |
 | 写手要交出来的稿子像一张排好版的页面（一篇一行、评论在旁边），让她的模型每次写 HTML 又太慢 | 页面由服务端拿已经存下的稿子拼（`viewpage.py`），`score_drafts` 的回包带一个签了名、14 天过期的链接 `view.url`；改稿重存后刷新就是最新一版，逐篇可复制成贴进飞书的那一段。模型一个字不用多写；没有交付模板的项目另给一份默认的排法。见 `docs/deskcore.md` §3.29 |
 
-> 另有两条改在**常规生成那条路**（根目录的 `memory.py` / `generation_service.py`），
-> 不经过 deskcore，列在这里只是免得两边打架：未验证的经验卡现在会在提示词里
+> 另有两条当时改在老界面的**常规生成那条路**（根目录的 `memory.py` 和 2026-12-22 删掉的 `generation_service.py`），
+> 不经过 deskcore，列在这里只作背景：未验证的经验卡现在会在提示词里
 > 显形（deskcore 这侧一直是对的——原样回卡字段，协议里解释了 `synthetic`）；
 > 生成时会记下**真进了提示词的那几张卡**的 id。deskcore 这条路记不了后者：
 > 借阅是模型单独调的一次工具，入库时它已经不知道当时借了什么。
@@ -64,7 +63,7 @@
 
 ```
 deskcore/
-├── __init__.py     先设 AW_DISABLE_ST_CACHE=1 再 import db(R-042), 见下面第三条纪律
+├── __init__.py     包说明; 只多设一个给 /health 回显的老变量
 ├── core.py         逻辑层, 不 import FastAPI/MCP —— 简报/发牌/查重/学习
 ├── store.py        db.py 里【没有的】查询形状(共享层规则/带向量的正负例/四张新表)
 ├── fingerprint.py  指纹与判定, 【只用标准库】
@@ -75,7 +74,7 @@ deskcore/
 ├── rulecheck.py    带 check 的规则逐篇代码查(纯函数, 2026-10-20, 见 docs/deskcore.md §3.10)
 ├── rulecompile.py  Jev 编译规则的结果: sha / 发给 Jev 的形状 / 拼题库 / 读答案(纯函数, 2026-10-20, D-121, 见 docs/deskcore.md §3.11)
 ├── structure.py    简报里的 recent_structure: 问哪几题、怎么算扎堆(纯函数, 2026-10-20, 见 docs/deskcore.md §3.1)
-├── context.py      项目背景卡 ctx_card_v1: 校验 / 渲染(full ≤1200, compact ≤500) / 给馆员的那一行(纯函数, 2026-12-01, §3.47)
+├── context.py      项目背景卡 ctx_card_v1: 校验 / 渲染(full 装到 1200, compact 装到 900) / 给馆员的那一行(纯函数, 2026-12-01, §3.47)
 ├── vocab.py        闭集: essence 来自 vendor JSON, surface 引用 generator.py
 ├── identity.py     API key → user_id, 「个人风格私有」的前提
 ├── tools.py        MCP 工具面, docstring 是给模型看的
@@ -86,8 +85,6 @@ deskcore/
 ├── requirements.txt 相对主 lockfile 的增量依赖: fastapi / uvicorn / mcp
                    (Railway 设置不在仓里: 在 Railway 服务设置里改, 抄本 docs/railway-service-settings.json)
 ```
-
-> ⚠️ 这里的 `app.py` 是 deskcore 的 FastAPI 服务，**不是**仓库根目录那个 Streamlit 工作台的 `app.py`。同名，两回事。
 
 **薄是刻意的。** 分层 prompt 用 `memory.build_layered_system_prompt`，DB 客户端用
 `db.get_service_client`，embedding 用 `dedup`，借经验卡用 `librarian_client` ——
@@ -152,10 +149,6 @@ n-gram bottom-k 截断的内容稳定性、正例多样性上限、`angle_key` �
 `project_id` 去试下一个工具。REST 层的状态码口径是「这是谁的错」：
 **401** = key 没过，**403** = key 过了但项目不是你的，**404** = 工具名不存在、或项目查无此 ID
 （`core.ProjectNotFound`，与 403 同理刻意不返 500），**500** = 服务端真的坏了。
-
-**别在 `deskcore/__init__` 之前 import db。** 它要先设 `AW_DISABLE_ST_CACHE=1`
-（R-042，同 `worker.py` 顶部那行 `os.environ.setdefault`），否则 headless 进程会拿
-`st.cache_data` 的 30-60s 旧数据。
 
 **读 embedding 必须过 `db._parse_pgvector`。** PostgREST 把 `vector(768)` 序列化成
 字符串，不归一的话 `cosine_similarity` 静默返回 0.0 —— 查重变哑弹且不报错（R-034）。

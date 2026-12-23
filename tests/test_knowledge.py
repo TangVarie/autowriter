@@ -9,13 +9,15 @@
   · 导入: 内容没变不写、不升 revision; 文件里没有的不动; 一批里每行的键一样; 只有「已核」的给写手模型;
   · 三个出口: 开关关着 / 项目没订包时一个字不变、**不读库**; 读挂了只少这一块(日志只有异常类型);
     comments_for 单号双号都给(算项目的配置); 工具的 status 六种;
-  · CLI: 文件在 git 工作树里就拒; 有问题一条都不导; 导出再导入没有变化; 订阅只动 knowledge_packs 这一个键。
+  · CLI: 文件在 git 工作树里就拒; 有问题一条都不导; 导出再导入没有变化; 订阅只动 knowledge_packs 这一个键;
+  · 三省六部那份逐字节副本: 这边改了 knowledge.py 就红, 提醒把那边一起换掉。
 
 全部是合成数据: 一个虚构的「求职」知识包(和行业无关的那套机制用别的行业也一样), 写作台项目和身份的 id 从别的用例文件里拿,
 本文件里没有 UUID 样子的串。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -30,6 +32,7 @@ import config
 import dedup
 from deskcore import calllog, cli, core, knowledge, readernums, store, tools as T
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_writer_facing_text import _assert_writer_safe
 
 REPO = Path(__file__).resolve().parents[1]
@@ -146,6 +149,10 @@ def test_the_sample_entries_are_valid():
     ({"sources": []}, "x.sources:required_for_yes"),
     ({"sources": [{"name": "甲", "url": "http://example.com"}]}, "x.sources[0].url:not_https"),
     ({"sources": [{"name": "甲｜乙", "url": ""}]}, "x.sources[0].name:has_separator"),
+    ({"sources": [{"name": "甲", "url": "", "quote": "长" * 201}]}, "x.sources[0].quote:too_long(201>200)"),
+    ({"sources": [{"name": "甲", "url": "", "quote": "第一行\n第二行"}]}, "x.sources[0].quote:control_char"),
+    ({"sources": [{"name": "甲", "url": "", "quote": "看不见的\u200b字"}]}, "x.sources[0].quote:control_char"),
+    ({"sources": [{"name": "甲", "url": "", "quote": ["不是字"]}]}, "x.sources[0].quote:not_text"),
     ({"sayable": "maybe"}, "x.sayable:not_in_set"),
     ({"as_of": "去年"}, "x.as_of:bad_format"),
     ({"status": "done"}, "x.status:not_in_set"),
@@ -202,6 +209,24 @@ def test_dump_then_parse_gives_back_exactly_the_same():
     pack, entries, problems = knowledge.parse_markdown(text)
     assert problems == [] and pack == PACK and entries == ENTRIES
     assert knowledge.dump_markdown(pack, entries) == text
+
+
+def test_source_quotes_are_optional_and_survive_the_template_round_trip():
+    """出处的原文摘录(quote, 12-22): 校验认、导出再导入一字不差、跟着自己那一条出处; 没有的不带这个键, 旧条目的指纹不变。"""
+    quoted = _e("x", sources=[{"name": "示例出处甲", "url": "https://example.com/a", "quote": "原文｜第一段：讲清楚了。"},
+                              {"name": "示例出处乙", "url": "", "quote": "长" * knowledge.SOURCE_QUOTE_MAX},
+                              {"name": "示例出处丙", "url": ""}])
+    assert knowledge.validate_entry(quoted, PACK["facets"]) == []
+    text = knowledge.dump_markdown(PACK, [quoted, *ENTRIES])
+    assert text.count("\n原文：") == 2
+    _, entries, problems = knowledge.parse_markdown(text)
+    assert problems == [] and entries == [quoted, *ENTRIES]
+    assert knowledge._row_to_entry({"entry_key": "x", "body": knowledge._entry_to_body(quoted)})["sources"] == quoted["sources"]
+    assert knowledge.entry_sha(ENTRIES[0]) == "d2410de9be455c61", "没有 quote 的旧条目指纹一个字不变, 不会白升一版"
+    assert knowledge.entry_sha(quoted) != knowledge.entry_sha(dict(quoted, sources=[
+        {k: v for k, v in s.items() if k != "quote"} for s in quoted["sources"]])), "多了原文算改动"
+    _, _, problems = knowledge.parse_markdown(SAMPLE_MD.replace("出处：示例出处甲｜https://example.com/a", "原文：没有出处的原文"))
+    assert any(p.startswith("resume.first-line.sources:quote_without_source") for p in problems), problems
 
 
 def test_template_accepts_half_width_colons_and_comma_lists():
@@ -645,6 +670,35 @@ def test_comments_for_carries_matching_knowledge_and_nothing_else_changes(reader
     _assert_writer_safe(block, "comments_for.domain_knowledge")
 
 
+def test_source_quotes_never_reach_writers(reader, monkeypatch):
+    """原文摘录只给核的人看: comments_for、open_project、domain_knowledge 三个出口都不带, 带不带原文写手拿到的一字不差。"""
+    from tests.test_rule_compile import ME as BRIEF_ME, PROJ as BRIEF_PROJ
+    mark = "原文标记QUOTEMARK"
+
+    def outs(entries) -> str:
+        c = _brief_client()
+        knowledge.import_pack(c, PACK, entries)
+        c.rows["projects"][0]["default_params"] = json.dumps({"knowledge_packs": ["demo_career"]})
+        knowledge.forget()
+        monkeypatch.setattr(core, "sb", lambda: c)
+        found = T.domain_knowledge(BRIEF_PROJ, query="简历第一行写什么", _user_id=BRIEF_ME)
+        assert found["entries"][0]["key"] == "resume.first-line"
+        T.open_project(BRIEF_PROJ, _user_id=BRIEF_ME)
+        brief = T.open_project(BRIEF_PROJ, _user_id=BRIEF_ME)
+        assert brief["knowledge"]["packs"]
+        knowledge.import_pack(reader, PACK, entries)
+        _subscribe(reader, ["demo_career"])
+        monkeypatch.setattr(core, "sb", lambda: reader)
+        block = _comments(reader)["domain_knowledge"]
+        assert block["entries"][0]["key"] == "resume.first-line"
+        assert mark not in json.dumps([found, brief, block], ensure_ascii=False, default=str)
+        return json.dumps([found, brief["knowledge"], block], ensure_ascii=False)
+
+    quoted = [dict(e, sources=[dict(s, quote=mark) for s in e["sources"]]) for e in ENTRIES]
+    assert mark in json.dumps(quoted, ensure_ascii=False)
+    assert outs(quoted) == outs(ENTRIES)
+
+
 def test_comments_for_gives_knowledge_on_either_day(reader, monkeypatch):
     _subscribe(reader, ["demo_career"])
     give = _comments(reader)["domain_knowledge"]
@@ -720,7 +774,7 @@ def test_the_tool_is_registered_and_documented():
 
 
 def test_protocol_version_does_not_move():
-    assert T.protocol_text()[1] == "00ff79b30fcc"
+    assert T.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -840,3 +894,20 @@ UUIDISH = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
                                  "docs/knowledge-pack-template.md"])
 def test_new_files_have_no_uuid_looking_strings(rel):
     assert not UUIDISH.search((REPO / rel).read_text(encoding="utf-8")), rel
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 11 · 三省六部那份副本
+# ══════════════════════════════════════════════════════════════════════
+
+# 三省六部仓 context_card/desk_contract/knowledge.py 是本文件的逐字节副本(知识起草的 worker 用它校验、写库; 那边也钉着同一个
+# sha)。只钉那边的话, 这边改了没人知道: worker 照旧用老的校验往同一张表里写。改了 deskcore/knowledge.py: 把新文件原样拷过去、
+# 改那边的 KNOWLEDGE_AW_COMMIT 和 KNOWLEDGE_SHA256, 再把这里的值换成新的 sha(同 test_project_context_card.py 钉 context.py)。
+SSLL_COPY_SHA256 = "798ce5f49ed42a62438b1bbff51206aad2f9efedede8d6a589b5a4cab13ccfa5"
+
+
+def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():
+    raw = (REPO / "deskcore" / "knowledge.py").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == SSLL_COPY_SHA256, (
+        "deskcore/knowledge.py 改了: 三省六部仓 context_card/desk_contract/knowledge.py 要原样重新拷(改那边的 "
+        "KNOWLEDGE_AW_COMMIT / KNOWLEDGE_SHA256), 拷完把 SSLL_COPY_SHA256 换成新的 sha")

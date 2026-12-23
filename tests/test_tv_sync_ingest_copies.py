@@ -218,31 +218,6 @@ def test_list_projects_reports_ingest_copies_next_to_fingerprint_count():
     assert got2[P1]["ingest_copies"] == 0 and got2[P1]["fingerprint_count"] == 7
 
 
-def test_review_page_labels_ingest_batches_with_the_one_predicate():
-    """app.py 是 Streamlit 脚本, import 就会跑页面(session_state 炸), 所以按源码钉:
-    批次标签和审核页都得经 ``_is_ingest_batch`` → ``deskcore.store.is_ingest_batch``, 不许另抄一份口径。"""
-    import ast
-    from pathlib import Path
-    src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-    assert "_is_ingest_batch" in fns, "app.py 缺 _is_ingest_batch"
-    helper = ast.get_source_segment(src, fns["_is_ingest_batch"])
-    assert "from deskcore.store import is_ingest_batch" in helper, "口径只能来自 deskcore.store, 不许在 app.py 另抄"
-    label = ast.get_source_segment(src, fns["_format_batch_label"])
-    assert "_is_ingest_batch(batch)" in label and "补录副本" in label, "批次标签没标补录副本"
-    review = ast.get_source_segment(src, fns["page_review"])
-    assert "_is_ingest_batch(selected_batch)" in review and "不需要审核" in review, "审核页没对补录批次说明"
-    # 真跑一遍标签函数: 把它的源码单独编译, 不 import app
-    ns: dict = {"datetime": __import__("datetime").datetime, "timezone": __import__("datetime").timezone,
-                "_BEIJING_TZ": __import__("datetime").timezone(__import__("datetime").timedelta(hours=8))}
-    exec(helper + "\n" + label, ns)
-    assert ns["_format_batch_label"]({"tactic": "通用", "created_at": "2026-10-08T00:00:00+00:00",
-                                      "params": {"source": "ingest", "file": "tv:X"}}, "P").startswith("补录副本 · P")
-    assert not ns["_format_batch_label"]({"tactic": "通用", "created_at": "2026-10-08T00:00:00+00:00",
-                                          "params": {"source": "deskcore"}}, "P").startswith("补录副本")
-
-
 # ══════════════════════════════════════════════════════════════════════
 # 5. codex review on #93: 补录块炸了退出码非零; 副本计数自己翻页 (不走 1000 行静默钳位的裸 in_)
 # ══════════════════════════════════════════════════════════════════════

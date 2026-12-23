@@ -13,7 +13,7 @@
   · 存档那一行指标里的 context {v, level}; 最近那次简报没带卡就没有;
   · project_context 工具: 存 / 重复 / 超长 400 / 存不上说清楚 / 只给方向也存 / 丢了上一版的几段照实说 / 读卡; 归属照常校验;
     资料原文不进日志、不进回包;
-  · create_project 新建时带 context_next; 协议版本不动(00ff79b30fcc), 工具在 OUTSIDE_PROTOCOL 里、落点都在。
+  · create_project 新建时带 context_next; 协议里写了什么时候调这个工具、落点都在。
 
 全部是合成数据: 「栖木课堂」是虚构的品牌。
 """
@@ -32,6 +32,7 @@ import librarian_client as lib
 import memory
 from deskcore import context, core, priors, store, tools
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_project_context_card import card
 
 ME = "11111111-1111-1111-1111-111111111111"
@@ -812,14 +813,14 @@ def test_create_project_asks_once_for_materials_only_when_it_created_one(monkeyp
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 协议不动
+# 协议里的落点
 # ══════════════════════════════════════════════════════════════════════
 
-def test_protocol_version_is_unchanged_and_the_tool_lives_outside_it():
-    from tests.test_protocol_tool import OUTSIDE_PROTOCOL
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
+def test_the_protocol_says_when_to_call_it():
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
     assert "project_context" in tools.TOOLS and tools.TOOLS["project_context"] == (tools.project_context, True)
-    assert "project_context" in OUTSIDE_PROTOCOL and "`project_context`" not in tools.get_protocol()["protocol"]
+    # 2026-12-22(§3.64): 原来只写在工具说明里, 现在协议「零、先找到要写的项目」里也写了什么时候调
+    assert "**用户贴来这个项目的 brief、产品资料、策略方向 → `project_context`**" in tools.get_protocol()["protocol"]
     doc = tools.project_context.__doc__
     assert "原样贴" in doc and "≤12000 字一段, 最多 4 段" in doc
     assert "project_context" in tools.CONTEXT_NEXT and "12000" in tools.CONTEXT_NEXT

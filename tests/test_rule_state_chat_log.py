@@ -31,6 +31,7 @@ import pytest
 
 from deskcore import core, identity, store, tools, viewpage
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION, pinned_description
 from tests.test_writer_facing_text import FORBIDDEN
 
 TEAM = "10000000-0000-4000-8000-0000000000c0"
@@ -538,9 +539,6 @@ def test_a_global_rule_kicks_on_the_teams_mapped_project(kicks):
 
 # ── 8. 工具层 ─────────────────────────────────────────────────────────────────────────────────
 
-_DOC_SHA256 = "7d2f9b948f7e1c6d5d147ec2c48e8568d869a54f67d445650b9654948db81648"   # 12-11 之前的工具说明, 一个字不改
-# 先 cleandoc 再算: 3.13 编译时会去掉说明的缩进, 3.11 (CI) 不去, 直接算两边对不上
-_PROTOCOL_VERSION = "00ff79b30fcc"
 _SCHEMA = {"properties": {"action": {"title": "Action", "type": "string"},
                           "days": {"default": 90, "title": "Days", "type": "integer"},
                           "direction": {"default": "", "title": "Direction", "type": "string"},
@@ -575,9 +573,14 @@ def test_the_server_injects_name_and_key_and_ignores_what_the_caller_sends(monke
     assert {"_caller_name", "_caller_key_fp"} <= set(A._INJECTED_PARAMS)
 
 
-def test_the_tool_description_and_protocol_version_did_not_change():
-    assert hashlib.sha256(inspect.cleandoc(tools.set_rule_state.__doc__).encode("utf-8")).hexdigest() == _DOC_SHA256
-    assert tools.protocol_text()[1] == _PROTOCOL_VERSION
+def _description_sha(fn) -> str:
+    # 先 cleandoc 再算: 3.13 编译时会去掉说明的缩进, 3.11 (CI) 不去, 直接算两边对不上
+    return hashlib.sha256(inspect.cleandoc(fn.__doc__).encode("utf-8")).hexdigest()
+
+
+def test_the_tool_description_and_protocol_version_match_the_snapshot():
+    assert _description_sha(tools.set_rule_state) == pinned_description("set_rule_state"), "说明跟快照对不上"
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 def test_the_mcp_schema_does_not_show_the_injected_name_and_key():
@@ -629,13 +632,13 @@ def test_chat_edits_do_not_use_up_the_pages_thirty_per_hour():
 
 def test_the_recent_hint_says_chat_edits_are_listed_too():
     assert viewpage.RECENT_HINT == ("这里列你在这一页看得到的规则最近 20 次改动(页面上点的和在对话里改的都在)。"
-                                    "每次改动只能撤销一次; 那次之后这条规则又改过的, 撤销不了, 直接在规则下面点停用或恢复。")
+                                    "每次改动只能撤销一次; 那次之后这条规则又改过的, 撤销不了, 直接点规则右边的开关。")
     assert "还不记在这里" not in viewpage.RECENT_HINT
 
 
 def test_a_read_only_page_is_still_byte_for_byte_the_same():
     from tests.test_rules_page_edit import _V3_PAGE, _V3_SHA256
-    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001")
+    out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)
     assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256
 
 

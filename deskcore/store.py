@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 import db
 
 from . import clientmark, vocab
+from .context import CARD_FIT
 
 logger = logging.getLogger("deskcore.store")
 
@@ -131,8 +132,10 @@ def project_row(sb, project_id: str) -> dict | None:
 
 
 def set_project_default_params(sb, project_id: str, params_json: str) -> dict | None:
-    """整列写回 ``projects.default_params``(调用方先读、合并、校验; 2026-10-20 起 cli delivery-format / project-archive 用,
-    2026-11-11 起写手的 set_comment_mix 也用, 2026-11-28 起还有 set_delivery_tags)。
+    """整列写回 ``projects.default_params``(调用方先读、合并、校验)。
+
+    ⚠️ 只能在 ``core.params_write_lock`` 里调, 而且合并的必须是**拿到锁之后**读的那一份: 整列写回, 拿旧的一份合并会把别人刚改的
+    键盖掉(2026-12-22 起七个写入方都这样, 那里写了还有哪几种情况挡不住; tests/test_params_write_lock.py 扫着新加的调用)。
 
     传进来的是 **JSON 字符串**: 生产库这一列 80 行全是字符串形状(db.create_project 用 json.dumps 写), 同一列混两种
     形状的话, 读它的地方(isolation.markers、delivery.parse_params)都得一直两头兼容下去。
@@ -2340,6 +2343,23 @@ def check_drafts_sql(sb, project_id: str, rows: list[dict],
         else:
             return res.data or []
     return None
+
+
+def check_drafts_excluding_sql(sb, project_id: str, rows: list[dict], contain_min_sample: int) -> list[dict] | None:
+    """四字串、标题语义两路在库里比, 每篇点名不比哪几行(migrations/031, 2026-12-22)。check_drafts 改稿排除旧版时用。
+
+    ``rows`` = [{ngram_hashes, title_embedding, embedding_model, exclude_ids}, ...]; 哪一路不用比就传空。每篇一行
+    ``{idx, best_sim, sim_title, best_j, j_title, best_c, c_title, c_sample}``。分数打平取最近存的那条(同 ``fingerprints``
+    的排序), 不是标题序 —— 和调用方在 Python 里逐行比出来的是同一条。
+    函数不存在(031 没跑)回 None, 由调用方把历史拉回来比; 别的错误一律上抛(查重是硬闸)。"""
+    try:
+        return sb.rpc("deskcore_check_drafts_excluding",
+                      {"_project_id": project_id, "_rows": rows,
+                       "_contain_min_sample": contain_min_sample}).execute().data or []
+    except Exception as exc:
+        if not rpc_missing(exc):
+            raise
+        return None
 
 
 def ingest_copy_counts(sb, project_ids: list[str], since: str | None = None,
@@ -4849,6 +4869,30 @@ def version_times(sb, version_ids: list[str]) -> dict[str, str]:
     return out
 
 
+def draft_snapshots_by_id(sb, project_id: str, user_id: str | None, ids: list[str]) -> dict[str, dict]:
+    """按行号取查重时记下的底稿 ``{id: {title, body, angle_key, status, checked_at}}``(score_drafts 只给 draft_id 时用)。只取本项目、
+    这位写手自己查重判过 pass / warn 的; 别的一律当没有。"""
+    out: dict[str, dict] = {}
+    if not user_id:
+        return out
+    for chunk in db._in_chunks(list(dict.fromkeys(str(i) for i in ids)), 100):
+        rows = (sb.table("draft_snapshots").select("id, title, body, angle_key, status, checked_at")
+                .eq("project_id", project_id).eq("user_id", user_id).in_("status", ["pass", "warn"])
+                .in_("id", chunk).execute()).data or []
+        out.update({str(r["id"]): r for r in rows})
+    return out
+
+
+def draft_snapshots_after(sb, project_id: str, user_id: str | None, since: str) -> list[dict]:
+    """这位写手在本项目 ``since`` 之后记下的底稿(新的在前), 翻页拉全。fill_drafts_by_id 拿它看某一稿后来有没有又改过:
+    截掉一截的话, 后来改过的那一稿正好在截掉的里面, 就会把写手已经不要的旧稿当成最新的存进去。"""
+    def _build(off, lim):
+        return (sb.table("draft_snapshots").select("id, title, body, angle_key, checked_at")
+                .eq("project_id", project_id).eq("user_id", user_id).gt("checked_at", since)
+                .order("checked_at", desc=True).order("id").range(off, off + lim - 1))
+    return _paged(_build)
+
+
 def snapshot_states(sb, ids: list[str]) -> dict[str, str | None]:
     """这几行底稿现在转没转正: ``{id: 转到的 version_id}``, 还没转正的是 None, 已经删了的不在里面。"""
     out: dict[str, str | None] = {}
@@ -6201,7 +6245,9 @@ def ingest_unlock(sb, project_id: str, holder: str) -> bool:
 #     失败的, 不算退掉的)的资料带过来(carried), 再接上这一段 —— 只贴一段补充, 新卡也照全部资料整理。放不下时先丢最早
 #     带过来的几段, 这一次贴的一段都不丢; 这一次贴的自己就放不下才拒。丢了几段记在回执的 ``dropped`` 里(工具和 CLI 都
 #     照实说, 那几段里可能有客户的禁用说法);
-#   · 每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理;
+#   · 对话里、CLI 里每进来一段, claimable_at 推到 CONTEXT_DEBOUNCE_SEC 秒之后: 分几段贴的资料攒成一版再整理。运营面板传的
+#     文件(src = ops)一次就是完整的一份, 没有「下一段」要等: claimable_at 就是现在(2026-12-22, 原来白等 90 秒); 那一版里
+#     还攒着对话 / CLI 刚贴的段时照旧等(后面可能还有);
 #   · 并进 pending 是比较并替换(materials_sha 和 updated_at 都没变才写), 新开一版撞了唯一索引就重读再来; 几次都撞上报 ContextBusy;
 #   · 一份资料切出来的几段(运营面板传的文件)用 insert_context_batch 一次读、一次写: 这几段都算这一次贴的, 不会被同一次的
 #     后几段挤掉; 要么全存下、要么一段都没存;
@@ -6280,12 +6326,14 @@ def _context_parts(row: dict | None) -> list[tuple[dict, str]]:
 
 
 def _context_join(entries: list[tuple[dict, str]]) -> tuple[str, list[dict]]:
+    """几段拼成一版。每一段都写上 ``card_fit``(这一版写作台的卡预算规矩, context.CARD_FIT): 三省六部看到才把事实全留在卡上。"""
     texts, parts, pos = [], [], 0
     for meta, text in entries:
         if texts:
             pos += len(CONTEXT_PART_SEP)
         parts.append({**{k: meta[k] for k in ("sha", "at", "src") if k in meta},
-                      "chars": len(text), "offset": pos, "carried": bool(meta.get("carried"))})
+                      "chars": len(text), "offset": pos, "carried": bool(meta.get("carried")),
+                      "card_fit": CARD_FIT})
         texts.append(text)
         pos += len(text)
     return CONTEXT_PART_SEP.join(texts), parts
@@ -6378,13 +6426,14 @@ def _context_cas(q, row: dict):
 
 def _context_write(sb, project_id: str, entries: list[tuple[dict, str]], *, pending: dict | None,
                    newest: dict | None, direction: str, hints: dict | None,
-                   at: datetime) -> tuple[int, str, list[dict]] | None:
+                   at: datetime, wait: bool = True) -> tuple[int, str, list[dict]] | None:
     """把放得下的这几段写进库(insert_context_part / insert_context_batch 共用): 有攒着的那一版就比较并替换地改它
-    (带了方向才改方向), 没有就开新的一版(方向 = 给的方向, 没给就沿用 ``newest`` 的)。回 ``(版本号, 资料, parts)``;
+    (带了方向才改方向), 没有就开新的一版(方向 = 给的方向, 没给就沿用 ``newest`` 的)。``wait`` 假 = 不会再有下一段, 马上就能
+    整理(claimable_at 就是现在)。回 ``(版本号, 资料, parts)``;
     比较并替换没写上、新开一版撞了唯一索引回 None —— 调用方重读再来。别的错原样上抛。"""
     materials, parts = _context_join(entries)
     payload = {"materials": materials, "parts": parts, "materials_sha": _sha256(materials),
-               "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC)).isoformat(),
+               "claimable_at": (at + timedelta(seconds=CONTEXT_DEBOUNCE_SEC if wait else 0)).isoformat(),
                "updated_at": at.isoformat()}
     if hints:
         payload["hints"] = hints
@@ -6561,8 +6610,10 @@ def insert_context_batch(sb, project_id: str, texts, *, direction: str = "", sou
             before = [({**m, "carried": True}, t) for m, t in old if m.get("sha") not in seen] + mine
         entries = _context_fit(before)
         dropped = len(before) - len(entries)
+        # 面板传的文件一次就是一整份, 马上整理; 这一版里还有对话 / CLI 刚贴的段就照旧等(后面可能还有一段)
+        wait = any(m.get("src") != "ops" and not m.get("carried") for m, _t in entries)
         written = _context_write(sb, project_id, entries, pending=pending, newest=newest, direction=direction,
-                                 hints=hints, at=at)
+                                 hints=hints, at=at, wait=wait)
         if written is None:
             continue
         version, materials, parts = written

@@ -6,7 +6,7 @@
   · 有整理好的卡 → ``{version, direction, red_lines, note}``; 红线是「不能说的 → 换成」(没有换成就只写不能说的), 最多 8 条;
     方向和红线都空 → 没有这个键; 卡读挂了、出了意外 → 没有这个键, comments_for 照常(日志只有异常类型);
   · 不碰 next_step: 读者数那一句(W-62 ③)仍然是 next_step 的最后一句; 单号双号都给(算项目的配置, 不是要比的那一臂);
-  · 回包里没有 FORBIDDEN_WORDS; 协议版本不动(00ff79b30fcc); comments_for 的工具说明里写了 project_card。
+  · 回包里没有 FORBIDDEN_WORDS; 协议版本是快照里那一版; comments_for 的工具说明里写了 project_card。
 
 全部是合成数据: 卡是 tests/test_project_context_card.py 那张虚构品牌的卡; 写作台项目和身份的 id 从别的用例文件里拿,
 本文件里没有 UUID 样子的串。
@@ -22,6 +22,7 @@ import pytest
 from deskcore import calllog, core, readernums, store, tools
 from tests.test_deskcore_commit_judge import PROJ
 from tests.test_deskcore_score_and_comments import LINK, ME
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_project_context_card import card
 from tests.test_reader_numbers import HEAD, _client as _reader_client, _warm
 
@@ -199,7 +200,7 @@ def test_no_forbidden_words_and_the_protocol_does_not_move():
     for word in FORBIDDEN_WORDS:
         assert word not in text
         assert word not in core.COMMENT_CARD_NOTE
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 def test_the_tool_description_says_when_project_card_is_there():

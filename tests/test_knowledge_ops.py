@@ -108,6 +108,7 @@ def test_editor_name_is_required_cleaned_and_capped():
     ("demo.alpha.title:missing", "标题没填"),
     ("demo.alpha.tags.阶段:has_separator", "标签「阶段」里面不能有顿号、逗号、分号、等号或竖线（这几个是用来分隔的）"),
     ("demo.alpha.sources[0].url:not_https", "出处第 1 条的链接要是 https:// 开头的完整链接"),
+    ("demo.alpha.sources[1].quote:too_long(230>200)", "出处第 2 条的原文摘录太长（230 字，最多 200 字）"),
     ("demo.alpha.sources:required_for_yes", "出处「直接说」的条目至少要写一个出处（官方规定、数字要说得出是哪来的）"),
     ("demo.alpha.as_of:bad_format", "版本要写成 2026、2026-09 或 2026-09-01"),
     ("pack.title:too_long(21>20)", "标题太长（21 字，最多 20 字）"),
@@ -169,6 +170,39 @@ def test_editing_bumps_the_revision_and_keeps_who_created_it():
     assert row["body"]["reviewed_by"] == WHO2, "改了再存成已核 = 这次改的人担保"
     assert out["entry"]["revision"] == 2 and out["entry"]["points"] == ["问团队现在最难的事"]
     assert [h["revision"] for h in c.rows[K.REVISIONS_TABLE] if h["entry_key"] == key] == [1, 2]
+
+
+def test_source_quotes_show_on_the_panel_and_survive_a_save():
+    """自动起草带的出处原文(quote): GET 带出去给面板; 面板那一格只有「名字 | 链接」, 存回来时照库里同一个出处的补上。"""
+    c = _db()
+    row = _row(c, "resume.first-line")
+    row["body"]["sources"] = [{"name": "示例出处甲", "url": "https://example.com/a", "quote": "页面上的原话"},
+                              {"name": "示例用户说法", "url": "", "quote": "摘录里的原话"}]
+    row["sha"] = K.entry_sha(K._row_to_entry(row))
+    [seen] = KO.view(c, pack=PACK["pack"], key="resume.first-line")["pack_detail"]["entries"]
+    assert [s.get("quote") for s in seen["sources"]] == ["页面上的原话", "摘录里的原话"] and seen["problems"] == []
+
+    def save(base, sources, **over):
+        got = _save(c, key="resume.first-line", base=base, sources=sources, **over)
+        return got["entry"]["sources"]
+
+    rev = seen["revision"]
+    text = "示例出处甲（改了名字） | https://example.com/a\n示例用户说法\n示例出处丙 | https://example.com/c"
+    assert save(rev, text) == [{"name": "示例出处甲（改了名字）", "url": "https://example.com/a", "quote": "页面上的原话"},
+                               {"name": "示例用户说法", "url": "", "quote": "摘录里的原话"},
+                               {"name": "示例出处丙", "url": "https://example.com/c"}]
+    assert _row(c, "resume.first-line")["body"]["sources"][0]["quote"] == "页面上的原话"
+    assert KO.act(c, {"action": "status", "pack": PACK["pack"], "key": "resume.first-line", "base_revision": rev + 1,
+                      "editor": WHO, "to": "draft"})["entry"]["sources"][1]["quote"] == "摘录里的原话"
+    assert save(rev + 2, "示例出处甲 | https://example.com/other") == [
+        {"name": "示例出处甲", "url": "https://example.com/other"}], "链接换了: 不是那一页的原文, 不留"
+    same = [{"name": "示例出处丁", "url": "https://example.com/d", "quote": " 新的原话 "}]
+    assert save(rev + 3, same) == [{"name": "示例出处丁", "url": "https://example.com/d", "quote": "新的原话"}]
+    assert save(rev + 4, [dict(same[0], quote="")]) == [{"name": "示例出处丁", "url": "https://example.com/d"}], \
+        "明写了空的: 去掉, 不留空键"
+    body = _refused(lambda: save(rev + 5, [dict(same[0], quote="长" * 201)]), 400)
+    assert body["problems"] == ["出处第 1 条的原文摘录太长（201 字，最多 200 字）"]
+    _refused(lambda: save(rev + 5, [{"name": "甲", "url": ["不是字"]}]), 400)
 
 
 def test_nothing_changed_writes_nothing():
@@ -444,6 +478,8 @@ def test_a_failed_revision_write_does_not_undo_the_save(monkeypatch, caplog):
 def test_logs_carry_no_names_or_entry_text(caplog):
     caplog.set_level(logging.DEBUG)
     c = _db()
+    # 生产库有 009 的锁。没有它时内核会记一行 warning 带项目号(「只剩进程内锁」), 那是给工程看的, 不是这一路自己的日志
+    c.rpc_impl.update(deskcore_ingest_lock=lambda a: True, deskcore_ingest_unlock=lambda a: True)
     key = _save(c, title="示例" + TEXTMARK[:10], points=TEXTMARK)["entry"]["key"]
     _status(c, key, "retired")
     KO.act(c, {"action": "pack", "pack": "", "title": "示例行业", "facets": [], "editor": WHO})

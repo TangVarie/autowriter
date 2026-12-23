@@ -388,16 +388,17 @@ def export_target(client, project_id: str, *, table: str | None = None, content_
     project = store.project_row(client, project_id)
     if project is None:
         raise core.ProjectNotFound(f"project not found: {project_id}")
-    params = delivery.parse_params(project.get("default_params"))
+    delivery.parse_params(project.get("default_params"))        # 解析不了: 只看也照实报, 不去等锁
     out: dict = {"project_id": project_id, "project_name": project.get("name") or ""}
     if clear or table is not None:
-        if clear:
-            params = {k: v for k, v in params.items() if k != TARGET_KEY}
-        else:
+        new = None
+        if not clear:
             app_token, table_id = parse_table(table)
-            params = {**params, TARGET_KEY: validate_target(
-                {"app_token": app_token, "table_id": table_id, "content_column": content_column})}
-        store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
+            new = validate_target({"app_token": app_token, "table_id": table_id, "content_column": content_column})
+        with core.params_write_lock(client, project_id):    # 拿到了再读一次, 在最新的那份上换自己这个键
+            params = delivery.parse_params((store.project_row(client, project_id) or project).get("default_params"))
+            params = {k: v for k, v in params.items() if k != TARGET_KEY} if clear else {**params, TARGET_KEY: new}
+            store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
         out["written"] = True
         project = store.project_row(client, project_id) or {}     # 以库里实际的值回报
     try:
@@ -441,7 +442,7 @@ def cli(client, args) -> int:
     except core.ProjectNotFound as exc:
         print(f"项目不存在: {exc}")
         return 1
-    except (TargetError, delivery.TemplateError) as exc:
+    except (TargetError, delivery.TemplateError, core.IngestBusy) as exc:
         print(f"没写进去: {exc}")
         return 1
     print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
@@ -636,7 +637,7 @@ _EXPORT_LOCKS_GUARD = threading.Lock()
 
 def _export_lock(pid: str) -> threading.Lock:
     """一个项目的导出在进程里排队(线上是单进程): 排到了再读台账, 同一版不会被两次同时进来的调用各建一行。只在过了归属
-    校验之后按真的项目 id 取, 锁的个数不超过项目数(同 core._mix_lock)。"""
+    校验之后按真的项目 id 取, 锁的个数不超过项目数。"""
     with _EXPORT_LOCKS_GUARD:
         return _EXPORT_LOCKS.setdefault(pid, threading.Lock())
 

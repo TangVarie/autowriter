@@ -338,7 +338,8 @@ def test_a_failed_snapshot_write_never_changes_the_verdict(monkeypatch, caplog):
         raise RuntimeError("PGRST205 Could not find the table 'autowriter.draft_snapshots' in the schema cache")
     monkeypatch.setattr(store, "insert_draft_snapshots", boom)
     got = core.check_drafts(c, P1, [{"title": "骑了一百公里", "body": BODY_S}], user_id=WRITER, record_snapshot=True)
-    assert got == want
+    assert want["results"][0].pop("draft_id") == c.rows["draft_snapshots"][0]["id"]
+    assert got == want, "记不上只是没有 draft_id, 判定一个字不变"
     assert "记底稿失败" in caplog.text
 
 

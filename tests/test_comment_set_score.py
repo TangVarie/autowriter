@@ -312,6 +312,35 @@ def test_score_comments_says_when_existing_comments_were_not_read(wired, monkeyp
     assert out["judge_status"] == "ok" and core.EXISTING_UNREAD_HINT in out["thread_hints"]
 
 
+# 整组那几道参考题 Jev 没判成时(2026-12-22 起单条结果照回, thread_judged = false)它在 hints 里说的那一句
+NOT_JUDGED = {"slot": None, "why": "整组参考（夸得多不多）这次没判成，不等于没问题；每条评论的结果照算，不用为它重判"}
+THREE_ENDINGS = ["作品集改了两轮，最后靠的还是示例牌", "面试前一晚没睡着，陪我捋思路的还是示例牌", "投了二十份没回音，拉我一把的还是示例牌"]
+
+
+def _two_own_hints(monkeypatch):
+    """写作台自己的两句提示都在: 帖子下已有评论没读到, 三条都以品牌收尾、一个句式。"""
+    monkeypatch.setattr(store, "tv_note_comments", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
+
+
+def test_the_thread_was_not_judged_line_is_never_cut_by_the_two_hint_cap(wired, monkeypatch):
+    _, reply = wired
+    _two_own_hints(monkeypatch)
+    reply["fn"] = _judge(_acts(THREE_ENDINGS), thread_judged=False, hints=[NOT_JUDGED])
+    hints = _score(_client(cfg=None), THREE_ENDINGS)["thread_hints"]
+    assert hints[0].startswith("收尾句式重复") and hints[1] == core.EXISTING_UNREAD_HINT
+    assert hints[2:] == [NOT_JUDGED["why"]], "没判成那一句不占两条的名额, 被截掉的话看着和整组没问题一样"
+
+
+@pytest.mark.parametrize("extra", [{}, {"thread_judged": True}, {"thread_judged": None}])
+def test_a_judged_thread_or_an_older_judge_keeps_the_two_hint_cap(wired, monkeypatch, extra):
+    """没有这个字段(老的 Jev)当判成了: 照旧只留前两句。"""
+    _, reply = wired
+    _two_own_hints(monkeypatch)
+    reply["fn"] = _judge(_acts(THREE_ENDINGS), hints=[{"slot": None, "why": "评论区参考题（未验收）不理想：praise_share"}], **extra)
+    hints = _score(_client(cfg=None), THREE_ENDINGS)["thread_hints"]
+    assert len(hints) == 2 and hints[0].startswith("收尾句式重复") and hints[1] == core.EXISTING_UNREAD_HINT
+
+
 # ── 5. earlier_comments ─────────────────────────────────────────────────────────────────────────
 
 def test_earlier_comments_are_only_a_reference(wired):

@@ -244,8 +244,9 @@ def test_next_step_says_archive_before_showing_and_how_to_resave_edits():
     # 整串里找会被它顶替(review on aw#137)
     rewrite = next(c for c in step.split("; ") if "整篇推翻" in c)
     assert "先过 check_drafts" in rewrite and rewrite.index("check_drafts") < rewrite.index("存"), rewrite
-    # 共用一个身份, cards 是整个团队的: 和协议同一句 —— 只管这一场自己用的, 存完还在的是别人手上的
-    assert "整个团队" in step and "只管这一场自己用的" in step and "别人手上的" in step
+    # cards 只数调用者这个身份的(D-208 起写手各有各的钥匙): 和协议同一句 —— 只管这一场自己用的, 存完还在的是别的对话里的
+    assert "这位写手" in step and "只管这一场自己用的" in step and "别的对话里的" in step
+    assert "整个团队" not in step and "共用一个身份" not in step
 
 
 def test_open_project_debt_note_leaves_archiving_to_archive_pending(use, monkeypatch):
@@ -348,7 +349,7 @@ def test_a_teammates_misfiled_draft_is_not_put_to_this_writer(use, no_embeddings
     core._note_angle_key_misses(PID, ME, [{"index": 0, "angle_key": "f" * 20, "length": 20, "problem": "other_project"},
                                           {"index": 1, "angle_key": "A_01", "length": 4, "problem": "unknown"}])
     note = T.draw_angles(PID, 1, _user_id=ME)["archive_pending"]["angle_key_mismatch"]["note"]
-    assert "不跟用户提" in note and "团队别的对话" in note
+    assert "不跟用户提" in note and "这位写手别的对话" in note and "共用一个身份" not in note
     for bad in ("跟用户确认", "你在别的项目", "存错了项目", "不是你编的"):
         assert bad not in note, bad
 

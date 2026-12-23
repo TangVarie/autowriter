@@ -6,6 +6,8 @@
 >
 > 跑通过的：从 Git 地址安装；`/desk-setup`、`/desk-status`；点入口开出写作台对话；普通对话里的指路；在真项目里写一批（开项目、借卡、发牌、查重、存档、规则检查后自己改稿再存，库里核对过）；同一个对话连写四批、中间压缩一次，12 篇全部入库，压缩后模型先重新开了项目；评论先取简报再写；经插件索引从 1.0.0 更新到 1.0.1。
 >
+> **1.1.0（2026-12-22）只在 Linux 的命令行版 DSH 上真起过**：0.2.2-rc.2、rc.3、rc.5 和 0.3.0-rc.4，用假的写作台服务，没调真模型。侧栏点开对话、30 个写作台工具都在、拦发牌、催存档、压缩后的提醒都走通。Windows / Mac 桌面端没装过，0.3.0 正式版那时还没出，也没真写过一批稿：发给全体写手之前，先在负责人的桌面端点一次更新、开一个写作台对话试一遍。
+>
 > 还没验证的：运营在 Mac 上自己装一遍；没开项目就调发牌、查重、存档时的硬拦截（单元测试里是通的，真实环境里模型每次都先开了项目，没触发过）；评论的整组判定（测的那个项目没接判定服务）。
 >
 > 成稿质量：流程守得住不等于稿子没毛病。实测里出现过写错的字、标题里混进英文词、同一篇前后对不上，换更强的模型后明显减少但没有清零；1.0.1 加的「交付前自查」样本太少，看不出效果。交付后人还是要读一遍。
@@ -64,7 +66,8 @@
 
 ## 维护时要记得
 
-- **「写作台」预设的工具清单是从 DSH 的 `standard` 预设抄的**（shell、读写文件、搜索、子智能体、office、网页、待办、压缩等）。DSH 升级后 `standard` 变了，这份不会跟着变，要人工对照 `@deepseek-ai/dsh-web-app` 的 `presets/standard.patch.yml` 同步一次。
+- **「写作台」预设的工具清单是从 DSH 的 `standard` 预设抄来再删过的**：只留写稿用得到的（shell、读写文件、搜索、后台任务、office、技能、网页、待办、问用户、交付文件、压缩）。定时任务、长期目标、计划模式、子智能体、多智能体工作流、插件管理故意不带，别照 `standard` 补回来；`test/preset.test.js` 钉着这份清单。
+- **DSH 升一个小版本（0.3 → 0.4）前，先在新版上真起一次**：预设里有一行的包名在新版里没有，整个预设就起不来，写手开不了写作台对话。0.3.0 就把 `dsh-tool-office` 换成了 `dsh-tool-document`，还把 `tools.definitions()` 改名叫 `tools.getAll()`。真起过再放宽 `package.json` 的 `engines.dsh`。
 - **`skill-filesystem` 那一行不要加回 `customSkillDirs`**：`standard` 里那行靠 `createRequire` 去解析 DSH 自己的包，从这个包的位置解析不到，会抛错连累整行。
 - **服务端那几样是写死在插件里的**：被拦的三个工具名和旧名 `commit_drafts`、按 `project_id` 认项目、`/tool/get_protocol` 回包里的 `protocol` / `version` / `skill_header`、钥匙走 `X-Deskcore-Key` 头。服务端改这些之前先改插件、发一版插件。服务端仓的 `tests/test_dsh_plugin_contract.py` 直接读 `lib/desk.js` 逐样对服务端，对不上就红。
 - **不要加构建步骤，也不要加运行时依赖**。从 Git 装的包不会跑构建脚本；`client.js` 是手写的 `window.__ModuleLoader__.load(...)`，它的 `id` 必须和 `package.json` 的包名一致。
@@ -76,7 +79,7 @@
 | `index.js` | 入口，只做 import |
 | `lib/desk.js` | 纯逻辑，不依赖 DSH：地址解析、协议拉取、系统提示怎么拼、每个会话的流程状态 |
 | `lib/plugin.js` | 接到 DSH 的扩展点上；DSH 的东西都从参数进来，测试里用假的 |
-| `presets/writing-desk.patch.yml` | 「写作台」智能体预设：标准工具面 + deskcore 的 MCP 客户端 |
+| `presets/writing-desk.patch.yml` | 「写作台」智能体预设：写稿用得到的本机工具 + deskcore 的 MCP 客户端 |
 | `client.js` | 浏览器端：侧栏入口，和一个只负责「开对话」的面板 |
 | `locale/`、`docs/`、`icon.svg` | 插件页上的标题、说明、图标 |
 

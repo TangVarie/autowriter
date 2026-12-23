@@ -1,6 +1,6 @@
 {
   "name": "bywood-writing-desk-dsh",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "写作台：左侧栏的一个入口，只在从它开的对话里接上项目规则、查重和存档。",
   "type": "module",
   "exports": {
@@ -23,7 +23,7 @@
   ],
   "license": "UNLICENSED",
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.2-rc.2 <0.4.0-0"
   },
   "dsh": {
     "bundle": {

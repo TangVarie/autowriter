@@ -3,8 +3,8 @@
 钉住: 闭集只认 TV 词表(vendor 副本)里的词; 每个字段的上限; 卡上的数字只能来自事实的出处原文(整串比、中文数字写的量
 也算、红线的 instead 也查); 给了资料原文时出处要是资料里的原文; 明摆着的元指令(全角、零宽字符拆开的、换了动词的)
 和控制字符 / 格式字符挡掉; 什么形状的怪卡 validate / render 都不抛; 不合格的卡一个字都不渲染(fail closed); 三档的上限
-(full ≤ 1200 / compact ≤ 500 / show ≤ 4000)渲染出来从不超过, 必带的品类人群、事实(compact 前 5 条)和红线一条不丢,
-必带的部分放不下就判不合格; 给馆员的那一行只有词表里的词; 问题清单里没有卡上的字。
+渲染出来从不超过, 必带的品类人群、前 3 条事实和全部红线一条不丢(各字段都写到上限的卡也放得下, 不用为字数删东西),
+其余的事实装到 full 1200 / compact 900 字为止; 给馆员的那一行只有词表里的词; 问题清单里没有卡上的字。
 
 全部是合成数据: 「栖木课堂」是虚构的品牌。
 """
@@ -92,14 +92,14 @@ def test_full_view_keeps_every_fact_and_the_fixed_section_order():
     assert "口吻：素人分享的口吻" in text and "别用：保过（广告法不让承诺结果）" in text
 
 
-def test_compact_view_is_category_top_five_facts_red_lines_and_gaps():
+def test_compact_view_is_category_facts_red_lines_and_gaps():
     facts = [{"id": f"F{i}", "text": f"事实第{i}条", "quote": f"资料里写着事实第{i}条", "sayable": "yes"}
              for i in range(1, 9)]
     c = card(facts=facts, directions=[])
     text = C.render(c, C.COMPACT, version=1)
     assert len(text) <= C.CAPS[C.COMPACT]
     assert "【品类/人群】教育｜学生党、年轻女性" in text and "准备第一次找实习" not in text, "compact 不带人群细节"
-    assert all(f"事实第{i}条" in text for i in range(1, 6)) and "事实第6条" not in text, "只带前 5 条"
+    assert all(f"· 事实第{i}条" in text for i in range(1, 9)), "放得下的事实都带, 不只前几条"
     for absent in ("【背景】", "【策略方向】", "【内容方向】", "【调性】", "【这个项目的不同】"):
         assert absent not in text
     assert "【资料没写的】价格；老师的资历" in text
@@ -119,7 +119,7 @@ def test_optional_sections_are_dropped_by_priority_and_background_by_whole_sente
     assert len(long_bg) <= C.TEXT_CAPS["background"]
     long_fact = ("这是一条写得比较长的事实用来把必带的那部分撑大一些" * 4)[:78]
     short = ("这条事实写得短一些用来放进精简版的前五条里面" * 3)[:30]
-    # 前 5 条写短(精简版必带它们, 要放得进 500 字), 后 7 条写长, 把 full 的必带部分撑大
+    # 前 5 条写短, 后 7 条写长, 把事实那几段撑大
     facts = [{"id": f"F{i}", "text": t, "quote": t, "sayable": "yes"}
              for i, t in enumerate([short + f"之{x}" for x in "甲乙丙丁戊"] + [long_fact] * 7, start=1)]
     c = card(background=long_bg, facts=facts, directions=[], distinct="这一段的优先级最低。")
@@ -323,18 +323,11 @@ def test_chinese_numerals_with_a_percent_sign_and_other_scripts_digits_count_the
 
 
 def test_render_never_returns_more_than_the_cap_even_with_a_long_version_number():
-    """validate 量必带那部分时用的是三位数的版本号; 真实的版本号更长、必带那部分又刚好卡在上限上时, 拼出来会超 —— render 回
-    None(fail closed), 不交一段超了上限的卡。(复审 r2 12-01: 去掉 render 最后那道上限检查, 原来的用例都还是绿的)"""
-    def must(c, v=999):
-        return len(C._assemble(c, C.COMPACT, version=v, day="12-31", must_only=True))
-    reds = card()["red_lines"] + [{"rule": "规" * 60, "basis": "client", "instead": "换" * 40}] * 2
-    room = C.CAPS[C.COMPACT] - must(card(red_lines=reds)) - len("\n· ") - len(" → ") - 40
-    assert 0 < room <= C.RULE_MAX
-    tight = card(red_lines=reds + [{"rule": "规" * room, "basis": "client", "instead": "换" * 40}])
-    assert must(tight) == C.CAPS[C.COMPACT] and C.validate(tight) == []
-    out = C.render(tight, C.COMPACT, version=7)
-    assert out is not None and len(out) <= C.CAPS[C.COMPACT]
-    assert C.render(tight, C.COMPACT, version=123456789) is None
+    """validate 量必带那部分时用的是三位数的版本号; 真实的版本号长得多时拼出来会超 —— render 回 None(fail closed), 不交一段
+    超了上限的卡。(复审 r2 12-01: 去掉 render 最后那道上限检查, 原来的用例都还是绿的)"""
+    big = _longest_card()
+    assert C.validate(big) == [] and C.render(big, C.COMPACT, version=7)
+    assert C.render(big, C.COMPACT, version=int("9" * 200)) is None
 
 
 def test_quotes_must_be_in_the_materials_when_they_are_given():
@@ -413,34 +406,70 @@ def _fact(i: int, n: int) -> dict:
     return {"id": f"F{i}", "text": t, "quote": t, "sayable": "yes" if i % 3 else "careful"}
 
 
-def test_compact_keeps_all_of_the_top_five_facts_or_the_card_is_invalid():
-    """复审 12-01: 原来精简版的事实不算必带, 三条长红线一占地方, 前 5 条事实只剩 1 条, 卡还算合格。"""
-    facts = [{"id": f"F{i}", "text": t, "quote": t, "sayable": "yes"}
-             for i, t in enumerate((f"第{x}条事实写得很长" + "长" * 70)[:78] for x in "一二三四五")]
+def _longest_card(n_facts: int = 12) -> dict:
+    """事实、红线的每个字段都写到上限的卡(别的几段留短的: 整张卡另有 8000 字的上限)。"""
+    return card(facts=[_fact(i, C.FACT_TEXT_MAX) for i in range(1, n_facts + 1)],
+                red_lines=[{"rule": "规" * C.RULE_MAX, "basis": "client", "instead": "换" * C.INSTEAD_MAX}
+                           for _ in range(C.RED_LINES_MAX)], directions=[])
+
+
+def test_the_longest_red_lines_still_leave_the_first_facts_on_both_levels():
+    """12-22: 原来精简版 500 字, 红线一多就把事实挤没了(整理那一头为了塞进 500 字把事实整条删掉, 完整版里也没有)。现在红线
+    和前 3 条事实都是必带的, 八条红线条条写到上限也放得下: 不用删事实、也不用删红线。"""
+    big = _longest_card()
+    assert C.validate(big) == [], C.validate(big)
+    for lv in (C.FULL, C.COMPACT):
+        need = len(C._assemble(big, lv, version=999, day="12-31", must_only=True))
+        assert C.FILL[lv] < need <= C.CAPS[lv] - 30, (lv, need, "最长的必带部分离上限还有余量")
+        text = C.render(big, lv, version=1)
+        assert text.count("规" * C.RULE_MAX + " → " + "换" * C.INSTEAD_MAX) == C.RED_LINES_MAX, "红线一条不少"
+        assert text.count("事" * C.FACT_TEXT_MAX) == C.FACTS_FLOOR, "前 3 条事实还在; 别的这一档放不下"
+    assert C.render(big, C.SHOW, version=1).count("事" * C.FACT_TEXT_MAX) == 12, "给人看的那份一条不少"
+
+
+def test_the_floor_follows_the_card_order_across_yes_and_careful_facts():
+    facts = [dict(_fact(i, 80), sayable="careful" if i <= 2 else "yes", id=f"F{i}") for i in range(1, 6)]
     for i, f in enumerate(facts, start=1):
-        f["id"] = f"F{i}"
-    reds = [{"rule": "规" * 58, "basis": "law", "instead": "换" * 38} for _ in range(3)]
-    big = card(facts=facts, red_lines=reds, directions=[])
-    assert any(p.startswith("compact_must_over_budget") for p in C.validate(big)), \
-        "前 5 条事实和红线放不进 500 字: 不合格, 不是悄悄少几条事实"
-    assert all(C.render(big, lv) is None for lv in C.LEVELS)
-    fit = card(facts=[dict(f, text=f["text"][:30], quote=f["text"][:30]) for f in facts], red_lines=reds[:1],
-               directions=[])
-    assert C.validate(fit) == [], C.validate(fit)
-    text = C.render(fit, C.COMPACT, version=1)
-    assert all(f["text"][:30] in text for f in facts) and len(text) <= C.CAPS[C.COMPACT]
+        f["text"] = f["quote"] = f"第{'一二三四五'[i - 1]}条" + "事" * 77
+    c = card(facts=facts, red_lines=_longest_card()["red_lines"], directions=[])
+    assert C.validate(c) == [], C.validate(c)
+    for lv in (C.FULL, C.COMPACT):
+        text = C.render(c, lv, version=1)
+        assert all(f"第{x}条" in text for x in "一二三") and "第四条" not in text and "第五条" not in text, lv
+    assert "第一条" in C.render(c, C.FULL, version=1).split("【要小心说的】")[1], "要小心说的照样单列"
 
 
-def test_a_card_whose_must_part_overflows_is_invalid_not_truncated():
-    big = card(facts=[_fact(i, 80) for i in range(1, 13)],
-               red_lines=[{"rule": "规" * 60, "basis": "law", "instead": "换" * 40} for _ in range(8)],
+def test_a_typical_regulated_card_shows_every_fact_in_the_compact_view():
+    """受监管品类的样子: 八条四五十字的红线 + 十条二十来字的事实, 精简版全放得下。"""
+    facts = [{"id": f"F{i}", "text": f"第{'一二三四五六七八九十'[i - 1]}条" + "事" * 22, "quote": "事", "sayable": "yes"}
+             for i in range(1, 11)]
+    for f in facts:
+        f["quote"] = f["text"]
+    reds = [{"rule": "规" * 28, "basis": "law", "instead": "换" * 18} for _ in range(8)]
+    c = card(facts=facts, red_lines=reds, directions=[])
+    assert C.validate(c) == [], C.validate(c)
+    text = C.render(c, C.COMPACT, version=1)
+    assert len(text) <= C.FILL[C.COMPACT] and all(f["text"] in text for f in facts)
+    assert text.count("规" * 28 + " → ") == 8
+
+
+def test_a_card_made_for_the_old_budget_still_renders():
+    """旧卡(按 500 字压过、事实已经删掉的)进新写作台: 照样合格、照样渲染。"""
+    old = card(facts=[], red_lines=[{"rule": "规" * 28, "basis": "law", "instead": "换" * 18} for _ in range(7)],
                directions=[])
+    assert C.validate(old) == [], C.validate(old)
+    for lv in C.LEVELS:
+        text = C.render(old, lv, version=2)
+        assert text and text.count("规" * 28) == 7 and "【事实" not in text and "【可说的事实" not in text
+
+
+def test_a_card_whose_must_part_overflows_is_invalid_not_truncated(monkeypatch):
+    """CAPS 按最长的卡定, 平时碰不到; 以后谁把上限改小了, 放不下的卡判不合格、一个字不渲染, 不悄悄少几条红线。"""
+    monkeypatch.setitem(C.CAPS, C.COMPACT, 500)
+    big = _longest_card()
     problems = C.validate(big)
-    assert any(p.startswith("full_must_over_budget") for p in problems), problems
-    assert C.render(big, C.FULL) is None and C.render(big, C.SHOW) is None
-    reds_only = card(red_lines=[{"rule": "规" * 60, "basis": "law", "instead": "换" * 40} for _ in range(8)])
-    assert any(p.startswith("compact_must_over_budget") for p in C.validate(reds_only)), \
-        "八条最长的红线放不进精简版: 不合格, 而不是悄悄少几条"
+    assert any(p.startswith("compact_must_over_budget") for p in problems), problems
+    assert all(C.render(big, lv) is None for lv in C.LEVELS)
 
 
 def test_random_cards_never_exceed_a_cap_and_never_drop_a_red_line():
@@ -468,8 +497,7 @@ def test_random_cards_never_exceed_a_cap_and_never_drop_a_red_line():
         c["category"]["tv"] = rng.choice(C.CATEGORIES)
         problems = C.validate(c)
         if problems:
-            assert all(p.split("(")[0].endswith("must_over_budget") or p.startswith("card:too_long")
-                       for p in problems), problems
+            assert all(p.startswith("card:too_long") for p in problems), problems
             assert all(C.render(c, lv) is None for lv in C.LEVELS)
             continue
         valid += 1
@@ -478,12 +506,10 @@ def test_random_cards_never_exceed_a_cap_and_never_drop_a_red_line():
             assert text is not None and len(text) <= C.CAPS[lv], (lv, len(text or ""))
             for r in reds:
                 assert f"{r['rule']} → {r['instead']}" in text
-            if lv == C.COMPACT:
-                for f in facts[:C.COMPACT_MAX_FACTS]:
-                    assert f"· {f['text']}" in text, "精简版的前 5 条事实一条不丢"
-            else:
-                for f in facts:
-                    assert f"{f['id']} {f['text']}" in text
+            for f in facts if lv == C.SHOW else facts[:C.FACTS_FLOOR]:
+                assert (f"· {f['text']}" if lv == C.COMPACT else f"{f['id']} {f['text']}") in text, "前 3 条事实一条不丢"
+            if len(text) > C.FILL[lv]:
+                assert text == C._assemble(c, lv, version=12, day="12-09", must_only=True), "超过 FILL 的只有必带的那部分"
     assert valid > 100, "随机卡里合格的太少, 这条测不到东西"
 
 
@@ -537,7 +563,7 @@ def test_a_thin_card_is_category_and_gaps_only():
 
 # 三省六部仓 context_card/desk_contract/context.py 是本文件的逐字节副本(那边落 ready 前用它的 validate / _assemble 把关)。
 # 改了 deskcore/context.py: 把新文件原样拷过去、改那边的 AW_COMMIT 和 CONTEXT_SHA256, 再把这里的值换成新的 sha。
-SSLL_COPY_SHA256 = "ce0c4484280ec0b4cc9d8fdd135813f16bf874b58991117b71875be6aa77acad"
+SSLL_COPY_SHA256 = "356598c7cbad58090358171f02ed62c0cef26719b1357cb412e2e4760547a6a9"
 
 
 def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():

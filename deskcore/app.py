@@ -24,7 +24,7 @@
   check_drafts 例外 → 出错抛 500。查重静默放行 = 重演 config.py 那个
   ENABLE_DEDUP_REGEN 默认关着的老问题。
 
-部署 (Railway / Render, 与 worker.py 同为独立 service):
+部署 (Railway 上的独立 service):
   start:  uvicorn deskcore.app:app --host 0.0.0.0 --port $PORT
   env:    SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY   (service_role, 绕 RLS)
           GOOGLE_API_KEY          embedding; 不设则查重降级为纯确定性
@@ -38,21 +38,19 @@
              (GET /v/{令牌}, 见 viewpage.py): 都不配也能用 —— 签名的钥匙从 service_role 派生, 地址用
              Railway 给的公网域名; DESKCORE_VIEW_PAGE=0 整个关掉。
              DESKCORE_PLAIN_LAYOUT=0 不给没有交付模板的项目那句默认的排法(core.PLAIN_LAYOUT_NEXT_STEP, 默认给)。
-          DESKCORE_OPS_TOKEN        可选, 随机 ≥ 32 个字符: 运营面板(监控服务)服务对服务打 /ops/context 用的那一把
-             (docs/deskcore.md §3.55)。没设或太短 = 这两个路由 404, 和没有这个功能一样。
+          DESKCORE_OPS_TOKEN        可选, 随机 ≥ 32 个字符: 运营面板(监控服务)服务对服务打 /ops/… 那几个路由用的那一把
+             (docs/deskcore.md §3.55、§3.65)。没设或太短 = 这几个路由 404, 和没有这个功能一样。
           DESKCORE_ALLOWED_ORIGINS  可选, 逗号分隔的完整 origin; 不设 = 允许全部。
              放开是安全的: 身份靠显式传的 key, 从不靠 cookie, 浏览器不会自动
              附上 —— 没有 CSRF 面。见 CORS 那段。
           ⚠️ 【不需要】ANTHROPIC_API_KEY / DESKCORE_MODEL —— deskcore 不调 LLM,
              推理全部归调用方模型。见 core.py 里"故意没有 resolve_model"那段。
   部署设置见 Railway 服务设置(抄本 docs/railway-service-settings.json)。
-
-⚠️ import 顺序: 本模块通过包 __init__ 先设 AW_DISABLE_ST_CACHE=1 再 import db
-(R-042; 同 worker.py 顶部)。别在 __init__ 之前 import db。
 """
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
 import contextvars
@@ -78,7 +76,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from logger_utils import SecretMaskingFormatter
 
-from . import (calllog, clientmark, core, dshindex, feishuexport, identity, knowledge, knowledge_ops, opsdoc,
+from . import (calllog, clientmark, core, dshindex, feishuexport, flowinfo, identity, knowledge, knowledge_ops, opsdoc,
                skillcheck, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
@@ -237,9 +235,12 @@ def _bind_tool_args(fn, kwargs: dict) -> None:
     """REST 那条路调工具之前先按签名绑一次参数: 缺必填 / 多了不认识的参数 → ``tools.InvalidInput``(400, 说清是哪个名字),
     不再掉进 ``fn(**kwargs)`` 的 TypeError 变成 500。只绑签名、不调用, 所以工具内部真出 bug 的 TypeError 照旧是 500。
     (MCP 那条路 FastMCP 先按 schema 校验过参数, 不走这里。) 名字是调用方给的: 去掉控制字符、截短, 免得一行日志被拆开。"""
+    params = inspect.signature(fn).parameters
     try:
         inspect.signature(fn).bind(**kwargs)
     except TypeError as exc:
+        calllog.note(bad_args={**{k: "missing" for k, p in params.items() if p.default is p.empty and k not in kwargs},
+                               **({"other": "unexpected"} if set(kwargs) - set(params) else {})})
         why = "".join(ch for ch in str(exc) if ch.isprintable())[:160]
         raise tools.InvalidInput(f"参数不对: {why}") from None
 
@@ -314,7 +315,8 @@ def _log_tool_failure(name: str, kwargs: dict, exc: BaseException, elapsed_ms: i
                            channel, name, label, pid, uid, elapsed_ms)
             return
         if not isinstance(exc, Exception):
-            # 取消 / 进程退出: 多半是客户端断了或在重新部署, 工具线程可能还在跑。不是故障, 但要看得见调到了这里。
+            # 取消 / 进程退出: 比如进程被强行停下, 工具线程可能还在跑。不是故障, 但要看得见调到了这里。
+            # 客户端等不及先断开不走这里: 工具照样跑完、记 ok(tests/test_tool_call_log.py 钉着)。
             logger.warning("%s tool %s interrupted: %s (project=%s user=%s %dms)",
                            channel, name, label, pid, uid, elapsed_ms)
             return
@@ -339,6 +341,26 @@ def _log_bad_arguments(name: str, arguments, cause) -> None:
                        name, fields, more, pid, uid)
     except Exception:  # noqa: BLE001
         logger.warning("mcp tool %s rejected bad arguments (details could not be logged)", name)
+
+
+def _bad_args(name: str, cause) -> dict:
+    """参数校验没过的那几个参数: ``{参数名: pydantic 的错误类型}``, 进留痕的 ``meta.bad_args``。同一个参数里错了几处只记头一处;
+    只记到参数名这一层, 参数里面的键(可能是调用方自己起的)和内容都不记; 不是这个工具的参数一律记成 other。"""
+    known = inspect.signature(tools.TOOLS[name][0]).parameters
+    out: dict = {}
+    for e in cause.errors(include_input=False, include_url=False, include_context=False):
+        param = (e.get("loc") or ("",))[0]
+        out.setdefault(param if param in known else "other", e.get("type"))
+    return out
+
+
+def _record_bad_arguments(name: str, arguments, cause, t0: float) -> None:
+    """MCP 参数校验没过的调用到不了 _wrap, 原来只有一行日志、Railway 只留 7 天。在这里照「正常拒绝」补一行留痕(2026-12-22):
+    和 REST 那条路缺参数时的那一行长一样(refused + InvalidInput), 多一个 ``bad_args``。不抛。"""
+    try:
+        _record_call(name, "mcp", arguments, t0, {"bad_args": _bad_args(name, cause)}, exc=tools.InvalidInput(name))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _reference_text_refusal(name: str, cause) -> str | None:
@@ -384,6 +406,8 @@ def _record_call(name: str, channel: str, args, t0: float, sink, *, result=None,
         calllog.submit(tool=name, channel=channel, user_id=_caller.get().user_id, args=args, sink=sink,
                        elapsed_ms=int((time.monotonic() - t0) * 1000), result=result, outcome=outcome, error_class=label,
                        client=clientmark.current().as_dict())
+        if exc is None:
+            flowinfo.note_call(name, clientmark.current())      # 写手插件来取协议的时刻(只记在内存里, 工作流图用)
     except Exception:  # noqa: BLE001
         pass
 
@@ -495,15 +519,18 @@ def _is_view_request(request: Request) -> bool:
 # 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放 _OPS_ROUTES 里写明的(动词, 路径),
 # 整个相等才算: ``GET`` / ``POST /ops/context``(交文件、看卡)、``GET /ops/codes``(写作台认得的代号, 面板给项目定「写作台
 # 代号」用)、``POST /ops/extract``(只抽字不存, 面板的 AI 读方向文件用)、``GET`` / ``POST /ops/knowledge``(面板上看、改
-# 行业知识库, 12-18, deskcore/knowledge_ops.py)。不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、
-# 这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个 scope["path"]。
+# 行业知识库, 12-18, deskcore/knowledge_ops.py)、``GET /ops/flow``(首页工作流图要的个数和时刻, 12-22, deskcore/flowinfo.py)。
+# 不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个
+# scope["path"]。
 _OPS_PATH = "/ops/context"
 _OPS_CODES_PATH = "/ops/codes"
 _OPS_EXTRACT_PATH = "/ops/extract"
 _OPS_KNOWLEDGE_PATH = "/ops/knowledge"
+_OPS_FLOW_PATH = "/ops/flow"
 _OPS_ROUTES = frozenset({("GET", _OPS_PATH), ("POST", _OPS_PATH),
                          ("GET", _OPS_CODES_PATH), ("POST", _OPS_EXTRACT_PATH),
-                         ("GET", _OPS_KNOWLEDGE_PATH), ("POST", _OPS_KNOWLEDGE_PATH)})
+                         ("GET", _OPS_KNOWLEDGE_PATH), ("POST", _OPS_KNOWLEDGE_PATH),
+                         ("GET", _OPS_FLOW_PATH)})
 
 
 def _is_ops_request(request: Request) -> bool:
@@ -704,21 +731,14 @@ def _health_probe_client():
         if _HEALTH_PROBE_CLIENT is None:
             import config
             import db
-            from supabase import create_client
-            from supabase.client import ClientOptions
             key = getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "")
             if not key:
                 # 没配 service_role 时退回原路径, 让 _db_probe 照常报出那条错。
                 return db.get_service_client()
-            _HEALTH_PROBE_CLIENT = create_client(
-                config.SUPABASE_URL, key,
-                options=ClientOptions(
-                    schema="autowriter",
-                    # 略小于墙钟预算: 让网络层先于 fail_after 收手, 这样常见情况下
-                    # 我们拿到的是一条**有信息的**超时错误, 而不是被取消掉的空壳。
-                    postgrest_client_timeout=max(1.0, _HEALTH_PROBE_TIMEOUT - 1.0),
-                ),
-            )
+            # 略小于墙钟预算: 让网络层先于 fail_after 收手, 这样常见情况下
+            # 我们拿到的是一条**有信息的**超时错误, 而不是被取消掉的空壳。
+            _HEALTH_PROBE_CLIENT = db.make_client(
+                key, postgrest_client_timeout=max(1.0, _HEALTH_PROBE_TIMEOUT - 1.0))
     return _HEALTH_PROBE_CLIENT
 
 
@@ -1070,14 +1090,10 @@ def _view_client():
         if _VIEW_CLIENT is None:
             import config
             import db
-            from supabase import create_client
-            from supabase.client import ClientOptions
             key = getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "")
             if not key:
                 return db.get_service_client()      # 没配 service_role: 照常抛那条错, 页面回 503
-            _VIEW_CLIENT = create_client(
-                config.SUPABASE_URL, key,
-                options=ClientOptions(schema="autowriter", postgrest_client_timeout=max(1.0, _VIEW_TIMEOUT - 2.0)))
+            _VIEW_CLIENT = db.make_client(key, postgrest_client_timeout=max(1.0, _VIEW_TIMEOUT - 2.0))
     return _VIEW_CLIENT
 
 
@@ -1414,6 +1430,8 @@ logging.getLogger("uvicorn.access").addFilter(_HideViewToken())
 # 文件名、一句话说明、正文、项目名、project_id 都不进日志。GET 不记正文(访问日志里路径带代号, 那是代号, 没关系)。
 # ``/ops/codes`` 一行 INFO 只有代号个数; ``/ops/extract`` 一行 INFO 只有字数和截没截。
 _OPS_LIMITER = anyio.CapacityLimiter(2)
+# 一次问几个代号(``GET /ops/context?codes=``)从进来到回去最多这么久: 面板那头 5 秒就不等了, 再读下去没人收, 只是占着额度和库
+_OPS_BATCH_BUDGET_SEC = 5.0
 
 
 def _ops_token() -> str | None:
@@ -1474,22 +1492,74 @@ async def ops_context_upload(request: Request):
     return JSONResponse(result)
 
 
+async def _ops_card(code: str, reads: "opsdoc.CommonReads | None" = None,
+                    limiter: anyio.CapacityLimiter = _OPS_LIMITER) -> tuple[int, dict]:
+    """问一个代号(已经校验过的): ``(状态码, 回包)``。单个问和一次问几个里的每一项都走这里, 两边逐字一样。"""
+    try:
+        return 200, await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), code, reads=reads),
+                                                   limiter=limiter)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ops context: card read failed (%s)", _exc_label(exc))
+        return 503, {"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}
+
+
+_ops_left_behind: set = set()       # 到点没等的那几次读: 留着引用, 不然可能读到一半被回收
+
+
+async def _ops_card_by(deadline: float, code: str, reads: "opsdoc.CommonReads") -> tuple[int, dict] | None:
+    """``_ops_card``, 最多等到 ``deadline``, 排队也算在里面; 到点回 None。已经在读的那一次停不下来, 它读完之前额度照占着,
+    不然到点一次就多放一个进来。"""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
+    ticket = object()
+    with anyio.move_on_after(left) as waited:
+        await _OPS_LIMITER.acquire_on_behalf_of(ticket)
+    if waited.cancelled_caught:
+        return None
+
+    async def _read() -> tuple[int, dict]:
+        try:
+            return await _ops_card(code, reads, anyio.CapacityLimiter(1))
+        finally:
+            _OPS_LIMITER.release_on_behalf_of(ticket)
+
+    task = asyncio.create_task(_read())
+    _ops_left_behind.add(task)
+    task.add_done_callback(_ops_left_behind.discard)
+    done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
+    return task.result() if done else None
+
+
 @app.get(_OPS_PATH)
-async def ops_context_cards(request: Request, code: str = ""):
-    """代号对上的每个写作台项目现在的背景卡(现读, 不走备忘)和最近几版: ``{in_brief, projects: [{name, card, history}]}``。"""
+async def ops_context_cards(request: Request, code: str = "", codes: str | None = None):
+    """代号对上的每个写作台项目现在的背景卡(现读, 不走备忘)和最近几版: ``{in_brief, projects: [{name, card, history}]}``。
+
+    ``?codes=A,B,C`` 一次问几个(2026-12-22, 面板打开时原来一个一个问): 回 ``{"ok": true, "items": {代号: {"http": 单个问它时的
+    状态码, "body": 单个问它时的回包}}}``, 问了几个就有几项, 一个读挂了只影响它自己那一项。一个读完再读下一个, 每读一个才
+    占一个额度: 一次整批任何时候只占 _OPS_LIMITER 两个里的一个, 中间传文件、看知识库的插得进来。到了 _OPS_BATCH_BUDGET_SEC
+    还没读完, 整个回 503(面板改成一个一个问)。"""
     denied = _ops_gate(request)
     if denied is not None:
         return denied
+    if codes is not None:
+        asked = None if "code" in request.query_params else opsdoc.parse_codes(codes)
+        if asked is None:
+            return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request", "message": opsdoc.BAD_CODES_MSG}))
+        deadline, reads, items = time.monotonic() + _OPS_BATCH_BUDGET_SEC, opsdoc.CommonReads(), {}
+        for one in asked:
+            got = await _ops_card_by(deadline, one, reads)
+            if got is None:
+                logger.warning("ops context: batch ran out of time (%d of %d codes read)", len(items), len(asked))
+                return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+            items[one] = {"http": got[0], "body": got[1]}
+        return JSONResponse({"ok": True, "items": items})
     norm = opsdoc.normalize_code(code)
     if norm is None:
         return _ops_refused(opsdoc.OpsError(400, {"error": "bad_request",
                                                   "message": "code 不对：要是项目代号，只有字母和数字，最多 32 个"}))
-    try:
-        result = await anyio.to_thread.run_sync(lambda: opsdoc.card_view(_view_client(), norm), limiter=_OPS_LIMITER)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ops context: card read failed (%s)", _exc_label(exc))
-        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
-    return JSONResponse(result)
+    status, body = await _ops_card(norm)
+    return JSONResponse(body, status_code=status)
 
 
 @app.get(_OPS_CODES_PATH)
@@ -1596,6 +1666,27 @@ async def ops_knowledge_act(request: Request):
         logger.warning("ops knowledge: write failed (%s)", _exc_label(exc))
         return JSONResponse({"error": "unavailable", "message": knowledge_ops.UNAVAILABLE_MSG}, status_code=503)
     return JSONResponse(result)
+
+
+# 运营面板首页工作流图要的数  GET /ops/flow  (2026-12-22, TV D-274, deskcore/flowinfo.py, docs/deskcore.md §3.65)
+# 什么时候读库、哪些键能出门、读不到说哪个词, 都在 flowinfo 里。这里只有鉴权和「手上没有就等一会儿」: 等的线程用自己的额度
+# (_FLOW_LIMITER), 不和传文件、查代号抢 _OPS_LIMITER 那两个; 排队也算在 10 秒里。它不是写手工具, 不进调用留痕。
+_FLOW_LIMITER = anyio.CapacityLimiter(2)
+
+
+@app.get(_OPS_FLOW_PATH)
+async def ops_flow(request: Request):
+    """``{v, desk, tv, errors, proc}``, 只有个数和时刻。一部分读不到是 null + ``errors`` 里一个词, 照样 200; 两部分都读不到
+    503(``not_ready``: migrations/032 还没跑; ``unavailable``: 别的)。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    flowinfo.refresh(_view_client)
+    if flowinfo.waiting():
+        with anyio.move_on_after(flowinfo.FIRST_WAIT):
+            await anyio.to_thread.run_sync(flowinfo.wait, limiter=_FLOW_LIMITER, abandon_on_cancel=True)
+    status, body = flowinfo.reply(BUILD_COMMIT)
+    return JSONResponse(body, status_code=status)
 
 
 @app.get("/skill-versions")
@@ -1758,13 +1849,15 @@ def _register_mcp():
 
     class _LoggedFastMCP(FastMCP):
         # 参数校验不过的那条路不经过 _wrap(见 _log_bad_arguments)。FastMCP 的 _setup_handlers 绑的是
-        # self.call_tool, 在这里覆盖就能接住; 只记一行再原样抛, isError 的文本不变 —— 只有一种例外(_reference_text_refusal)。
+        # self.call_tool, 在这里覆盖就能接住; 只记一行日志、一行留痕再原样抛, isError 的文本不变 —— 只有一种例外(_reference_text_refusal)。
         async def call_tool(self, name, arguments):
+            t0 = time.monotonic()
             try:
                 return await super().call_tool(name, arguments)
             except ToolError as exc:
                 if isinstance(exc.__cause__, pydantic.ValidationError):
                     _log_bad_arguments(name, arguments, exc.__cause__)
+                    _record_bad_arguments(name, arguments, exc.__cause__, t0)
                     plain = _reference_text_refusal(name, exc.__cause__)
                     if plain:
                         raise ToolError(plain) from exc.__cause__

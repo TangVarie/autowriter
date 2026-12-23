@@ -27,6 +27,7 @@ pytest.importorskip("mcp")
 import deskcore.app as A                                  # noqa: E402
 from deskcore import clientmark, core, store              # noqa: E402
 from deskcore.identity import Caller                      # noqa: E402
+from tests.fakes import mask_draft_ids                     # noqa: E402
 from tests.test_deskcore_commit_judge import BODY_A, BODY_B  # noqa: E402
 from tests.test_deskcore_commit_judge import PROJ as COMMIT_PROJ  # noqa: E402
 from tests.test_deskcore_commit_judge import _client as _commit_client  # noqa: E402
@@ -315,7 +316,7 @@ def test_a_classification_failure_never_changes_a_rest_reply(log, monkeypatch):
     assert row["meta"]["client_mark"]["app"] == "dsh_plugin"
     monkeypatch.setattr(clientmark, "classify", _boom)
     got_status, got_body, got_row = run()
-    assert (got_status, got_body) == (status, body)
+    assert (got_status, mask_draft_ids(got_body)) == (status, mask_draft_ids(body))
     assert got_row["meta"]["client_mark"] == {"app": "unknown", "basis": "none"}
 
     cc = _commit_client()
@@ -335,7 +336,7 @@ def test_a_classification_failure_never_changes_an_mcp_reply(mcp, monkeypatch, b
     clientmark.reset()
     monkeypatch.setattr(clientmark, broken, _boom)
     assert _post(client, INIT, **ua) == want_init
-    assert _post(client, _call("check_drafts", _check_args()), **ua) == want_call
+    assert mask_draft_ids(_post(client, _call("check_drafts", _check_args()), **ua)) == mask_draft_ids(want_call)
     before, after = _rows(c)
     assert before["meta"]["client_mark"]["app"] == "dsh_plugin"
     assert after["meta"]["client_mark"] == ({"app": "unknown", "basis": "none"} if broken == "classify" else

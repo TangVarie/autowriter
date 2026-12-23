@@ -6,11 +6,13 @@
      都没有是 None; 几天前按北京日算; 共享基线看项目行上的 calibration_notes(那一列不在就不给这一项); 背景卡看有没有一版
      ready(退掉的、攒着的、失败的不算), 读挂了 / 表没建 / 慢了 / 截止过了是 None, 日志里没有报错原文; 整个算挂了是
      ``{"error": True}``, 页面照出; 只读不写;
-  2. 页面: 一行在页头下面、别的块前面, 读法同例句; 过了 30 天那一段标黄(30 天整不标); 没有规则写「还没有」; 读挂了写
-     「这次没读到」; 不带 ``freshness`` 的页面数据不出这一行、不加样式; 字都转义; 新字过 FORBIDDEN;
+  2. 页面(12-22 重排, TV D-277): 页头右边只写缺的、旧的、没读到的 —— 过了 30 天没新记标黄(30 天整不标)、没有项目底稿、
+     没读到的标黄, 都正常一个字不写; 整行收在页尾默认关着的「口径和怎么改」里, 读法同例句; 不带 ``freshness`` 的页面数据
+     两处都不出; 字都转义; 新字过 FORBIDDEN;
   2a. 2026-12-13(WD-4): 本周方向原来写死「还没接上」, 现在只在这一页的团队规则里有一条在用的、以「评论区：本周方向」开头
      的规则时写「本周方向：见团队规则里「评论区：本周方向」那条」, 没有就不出这一段(不另读库); 背景卡进简报的开关关着时那一段写「背景卡：还没给写手
-     打开」, 不写「有」, 开着照旧有 / 没有; 「共享基线」改叫「项目底稿（共享基线）」; 页面上哪里都没有「还没接上」;
+     打开」, 不写「有」, 开着照旧有 / 没有; 「共享基线」改叫「项目底稿（共享基线）」; 页面上哪里都没有「还没接上」; 12-22 起那条规则提到它那一块的第一条、
+     底色不一样, 页头不再写「见哪条」;
   3. 别处一个字没动: 工具说明、MCP 入参、``protocol_version``, my_rules 的回包不多键;
   4. 路由: 页面照常 200 带这一行, 整个算挂了也 200、别的照出。
 所有文本都是合成的。
@@ -18,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import inspect
 import json
 import logging
@@ -30,6 +33,7 @@ import pytest
 import db as aw_db
 from deskcore import core, store, tools, viewpage
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION, pinned_description
 from tests.test_viewpage import _Doc
 from tests.test_writer_facing_text import FORBIDDEN
 
@@ -74,14 +78,19 @@ def _html(db, **kw) -> str:
 
 
 def _line(out: str) -> str:
-    """页头下面那一行的字(没有就是空串)。"""
-    m = re.search(r"<p class=\"fresh\">(.*?)</p>", out, re.S)
+    """那一整行的字(没有就是空串): 12-22 起收在页尾的「口径和怎么改」里(TV D-277)。"""
+    m = re.search(r"<dd class=\"fresh\">(.*?)</dd>", out, re.S)
     return "".join(t for _tag, t in _Doc(m.group(0)).text) if m else ""
 
 
+def _issues(out: str) -> list[tuple[str, bool]]:
+    """页头右边那几格: (字, 标没标黄)。只写缺的、旧的、没读到的。"""
+    head = out.split("</header>", 1)[0].split("<header", 1)[1]
+    return [(html.unescape(t), cls == "stale") for cls, t in re.findall(r"<span class=\"(stale|lack)\">(.*?)</span>", head)]
+
+
 def _stale(out: str) -> list[str]:
-    m = re.search(r"<p class=\"fresh\">(.*?)</p>", out, re.S)
-    return re.findall(r"<span class=\"stale\">(.*?)</span>", m.group(1)) if m else []
+    return [t for t, amber in _issues(out) if amber]
 
 
 # ── 1. 读库那一步 ─────────────────────────────────────────────────────────────────────────────────
@@ -190,7 +199,8 @@ def test_a_failed_card_read_is_none_and_the_log_has_no_detail(monkeypatch, caplo
     logs = [r.getMessage() for r in caplog.records if "背景卡" in r.getMessage()]
     assert len(logs) == 1 and why in logs[0] and f"project={PROJ[:8]}" in logs[0]
     assert all(SECRET_DETAIL not in r.getMessage() and PROJ not in r.getMessage() for r in caplog.records)
-    assert "背景卡：这次没读到" in _line(viewpage.render_rules(page, "n"))
+    out = viewpage.render_rules(page, "n")
+    assert "背景卡：这次没读到" in _line(out) and ("背景卡这次没读到", True) in _issues(out)
 
 
 class _SlowCard(FakeClient):
@@ -236,9 +246,9 @@ def test_a_total_failure_is_an_error_flag_and_the_page_still_renders(monkeypatch
     assert [r["content"] for r in page["rules"]] == ["合成规则第1条"] and page["baseline"]["chars"] == 5
     assert all(SECRET_DETAIL not in r.getMessage() for r in caplog.records)
     out = viewpage.render_rules(page, "n")
-    assert _line(out) == viewpage.FRESH_ERROR and not _stale(out)
+    assert _line(out) == viewpage.FRESH_ERROR and _issues(out) == [(viewpage.FRESH_ERROR, True)]
     words = "".join(t for tag, t in _Doc(out).text if tag not in ("style", "title"))
-    for must in ("硬约束(0 条)", "软规则(1 条)", "合成规则第1条", "交付稿的话题", "项目总要求"):
+    for must in ("硬约束—", "软规则1", "合成规则第1条", "这个项目没有交付模板", "项目总要求"):
         assert must in words, must
 
 
@@ -252,26 +262,36 @@ def test_the_page_still_only_reads():
 
 # ── 2. 页面 ──────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_line_reads_like_the_example_and_sits_right_under_the_header():
+def test_the_line_reads_like_the_example_and_the_header_says_only_what_is_off():
     out = _html(_db([_rule(1, "2026-09-06T17:30:00+00:00")]))
     assert _line(out) == "团队规则最后新记：约 09-07（95 天前） · 项目底稿（共享基线）：有 · 背景卡：还没给写手打开"
-    assert _stale(out) == ["团队规则最后新记：约 09-07（95 天前）"], "过了 30 天那一段标黄, 别的不标"
+    assert _issues(out) == [("团队规则 95 天没新记", True)], "过了 30 天标黄; 有底稿、有总要求的不写"
     assert "还没接上" not in out
-    assert out.index("</header>") < out.index("<p class=\"fresh\">") < out.index("<section"), "页头下面、别的块前面"
+    assert out.index("<details class=\"more\">") < out.index("<dd class=\"fresh\">"), "整行在页尾"
     css = out.split("<style", 1)[1].split("</style>", 1)[0]
-    assert ".fresh .stale{" in css and "--warn-bg" in css and "--warn:" in css
+    assert "\n.stale{" in css and "--warn-bg" in css and "--warn:" in css
+
+
+def test_a_healthy_project_has_an_empty_corner(monkeypatch):
+    monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
+    ready = {"id": "cccccccc-0000-4000-8000-000000000001", "project_id": PROJ, "version": 2, "status": "ready"}
+    out = _html(_db([_rule(1, "2026-12-10T03:00:00+00:00")], contexts=[ready]))
+    assert _issues(out) == [] and "团队规则最后新记：约 12-10（1 天前）" in _line(out)
 
 
 def test_thirty_days_is_not_yellow_and_thirty_one_is():
     assert _stale(_html(_db([_rule(1, "2026-11-11T03:00:00+00:00")]))) == []                      # 30 天
-    assert _stale(_html(_db([_rule(1, "2026-11-10T03:00:00+00:00")]))) == ["团队规则最后新记：约 11-10（31 天前）"]
+    assert _stale(_html(_db([_rule(1, "2026-11-10T03:00:00+00:00")]))) == ["团队规则 31 天没新记"]
     assert "（今天）" in _line(_html(_db([_rule(1, "2026-12-11T01:00:00+00:00")])))
 
 
 def test_no_rules_says_so_and_nothing_is_yellow():
     out = _html(_db(calibration_notes=""))
     assert _line(out) == "团队规则最后新记：还没有 · 项目底稿（共享基线）：没有 · 背景卡：还没给写手打开"
-    assert _stale(out) == []
+    assert _issues(out) == [("没有项目底稿", False)], "一条规则都没有的, 下面那一块自己说了, 这里不再说一遍"
+    # 只有个人规则: 这时才在页头说还没有团队规则
+    only_mine = _html(_db([_rule(1, "2026-12-01T03:00:00+00:00", layer="personal")]), viewer_user_id=ME)
+    assert _issues(only_mine) == [("还没有团队规则", False)]
 
 
 def test_the_line_from_page_data_alone():
@@ -282,11 +302,13 @@ def test_the_line_from_page_data_alone():
         out = viewpage.render_rules(page, "n")
         return _line(out), _stale(out)
     assert line(team_rule_last_added="2025-12-20", days_since=356, has_background_card=True) == (
-        "团队规则最后新记：约 2025-12-20（356 天前） · 背景卡：有", ["团队规则最后新记：约 2025-12-20（356 天前）"])
-    assert line(team_rule_last_added="2026-09-07", days_since=None) == ("团队规则最后新记：约 2026-09-07 · 背景卡：这次没读到", [])
-    assert line(team_rule_last_added="2026-09-07", days_since=True)[1] == []
-    assert line(team_rule_last_added="不是日期", days_since=3)[0].startswith("团队规则最后新记：这次没读到")
-    assert line(error=True) == (viewpage.FRESH_ERROR, [])
+        "团队规则最后新记：约 2025-12-20（356 天前） · 背景卡：有", ["团队规则 356 天没新记"])
+    assert line(team_rule_last_added="2026-09-07", days_since=None) == (
+        "团队规则最后新记：约 2026-09-07 · 背景卡：这次没读到", ["背景卡这次没读到"])
+    assert line(team_rule_last_added="2026-09-07", days_since=True, has_background_card=True)[1] == []
+    got = line(team_rule_last_added="不是日期", days_since=3, has_background_card=True)
+    assert got[0].startswith("团队规则最后新记：这次没读到") and got[1] == ["团队规则哪天新记的, 这次没读到"]
+    assert line(error=True) == (viewpage.FRESH_ERROR, [viewpage.FRESH_ERROR])
     assert line(has_background_card=["怪值"], has_shared_baseline="怪值")[0] == (
         "团队规则最后新记：还没有 · 项目底稿（共享基线）：这次没读到 · 背景卡：这次没读到")
     # 开关(WD-4): 明说关着(False)才写「还没给写手打开」, 卡有没有、读没读到都一样; 开着、没有这一项、怪值照旧有 / 没有
@@ -304,6 +326,7 @@ def test_the_direction_text_is_escaped():
         "weekly_direction": "<script>alert(1)</script>"}}
     out = viewpage.render_rules(page, "n")
     assert "<script>alert(1)</script>" not in out and "本周方向：<script>alert(1)</script>" in _line(out)
+    assert ("本周方向：<script>alert(1)</script>", False) in _issues(out), "不在规则里的方向: 页头照数据写出来"
     assert not _Doc(out).named("script")
 
 
@@ -311,7 +334,7 @@ def test_page_data_without_freshness_has_no_line_and_no_extra_css():
     page = core.rules_page_data(_db([_rule(1, "2026-09-06T17:30:00+00:00")]), PROJ, EXP)
     page.pop("freshness")
     out = viewpage.render_rules(page, "n")
-    assert "class=\"fresh\"" not in out and viewpage._FRESH_CSS not in out
+    assert "class=\"fresh\"" not in out and _issues(out) == []
 
 
 def test_the_v4_page_shows_the_line_too():
@@ -320,7 +343,7 @@ def test_the_v4_page_shows_the_line_too():
     page["recent"] = {"unread": False, "rows": []}
     out = viewpage.render_rules(page, "n")
     assert _line(out).startswith("团队规则最后新记：约 09-07") and viewpage._RULES_EDIT_CSS in out
-    assert viewpage._FRESH_CSS in out
+    assert ("团队规则 95 天没新记", True) in _issues(out)
 
 
 def test_new_words_pass_the_forbidden_list():
@@ -349,7 +372,9 @@ def test_weekly_direction_points_to_the_team_rule_only_when_there_is_one():
         assert _fresh(db, viewer_user_id=viewer)["weekly_direction"] == core.RULES_PAGE_WEEKLY_DIRECTION, viewer
         out = _html(db, viewer_user_id=viewer)
         assert _line(out).endswith(" · 本周方向：" + core.RULES_PAGE_WEEKLY_DIRECTION) and "还没接上" not in out
-        assert WEEKLY in out, "那条规则就在这一页的团队规则里"
+        assert "本周方向" not in "".join(t for t, _amber in _issues(out)), "页头不写「见哪条」"
+        first = out.split("<article class=\"", 2)
+        assert first[1].startswith("rule week\"") and WEEKLY in first[1] and "rule week" not in first[2], "提到第一条、底色不一样"
     # 开头有空白的、半角冒号的、方向不符(还在用)的、所有项目通用的团队规则也认
     for content, kw in ((" \n" + WEEKLY, {}), ("评论区:本周方向：示例方向第二条", {}), (WEEKLY, {"applicability": "流量向"}),
                         (WEEKLY, {"scope": "global", "project_id": None})):
@@ -373,6 +398,20 @@ def test_weekly_direction_is_left_out_for_rules_that_do_not_count(kw):
         assert "weekly_direction" not in _fresh(db, viewer_user_id=viewer), (kw, viewer)
         out = _html(db, viewer_user_id=viewer)
         assert "本周方向" not in _line(out) and "还没接上" not in out
+
+
+def test_a_direction_kept_on_the_card_is_not_announced_in_the_header():
+    page = {"project": "示例项目丁", "rules": [], "freshness": {
+        "team_rule_last_added": None, "days_since": None, "has_background_card": True,
+        "weekly_direction": core.RULES_PAGE_WEEKLY_CARD_DIRECTION}}
+    out = viewpage.render_rules(page, "n")
+    assert viewpage.WEEKLY_IN_CARD == core.RULES_PAGE_WEEKLY_CARD_DIRECTION
+    assert _issues(out) == [] and _line(out).endswith(" · 本周方向：" + viewpage.WEEKLY_CARD_NOT_HERE)
+    assert "见本页" not in out, "只读的页面上没有背景卡, 别让人在这一页上找"
+
+
+def test_the_page_and_the_ledger_agree_on_which_rule_is_the_weekly_one():
+    assert viewpage.WEEKLY_RULE_HEADS == core.RULES_PAGE_WEEKLY_RULE_HEADS, "viewpage 不 import core, 开头两边各写一份"
 
 
 def test_weekly_direction_needs_no_extra_read():
@@ -404,45 +443,19 @@ def test_with_the_card_switch_off_the_card_part_says_it_is_not_open_to_writers_y
 
 # ── 3. 别处一个字没动 ─────────────────────────────────────────────────────────────────────────────
 
-# b3f3f78(这一步开始前)全部工具说明拼起来的 sha256(先 cleandoc 再算: 3.13 编译时去缩进, 3.11 不去)、MCP 入参的 sha256
-# D-232 W2: 有意更新了 check_rules 的说明(软建议 Top 3 / folded_low_priority / batch_focus_suggestions), 其余工具说明未动。
-_TOOL_DOCS_SHA256 = "57216a9d8842aca38d5b35396d8edcd4b69806ce49a1c2c1ebf545c2a6274610"
+# b3f3f78(这一步开始前)MCP 入参的 sha256; 之后新加的工具不比。工具说明的文字 2026-12-22(§3.64)整份压短过, 从那以后只在
+# tests/golden/mcp_surface_v1.json 里钉一份, 这里不另抄。
 _MCP_SCHEMAS_SHA256 = "b7de830aa020421a5f93e910e74361700d371885e6c7bf38f3fc732baf60b8bf"
-_PROTOCOL_VERSION = "00ff79b30fcc"
 
 
-def _without_bullet(doc: str, marker: str) -> str:
-    """去掉说明串「返回」里以 ``· <marker> ——`` 开头的那一条(连同它缩进更深的续行)。score_comments 那几条的写法是
-    「· ``<marker>``(…)」, 也认。"""
-    lines = doc.split("\n")
-    i = next(k for k, x in enumerate(lines) if f"· {marker} ——" in x or f"· ``{marker}``" in x)
-    indent = len(lines[i]) - len(lines[i].lstrip())
-    j = i + 1
-    while j < len(lines) and len(lines[j]) - len(lines[j].lstrip()) > indent:
-        j += 1
-    return "\n".join(lines[:i] + lines[j:])
-
-
-# 之后有意改的说明(每一处都在 docs/deskcore.md 写明), 去掉再比 b3f3f78 那一版, 别处一个字没动照样钉得住:
-#   · 2026-12-12 §3.55: comments_for 的 project_card;
-#   · 2026-12-18 §3.60(D-238): comments_for 的 domain_knowledge、open_project 的 knowledge, 新工具 domain_knowledge 整个不比;
-#   · 2026-12-21 §3.62: score_comments 的 delivery_copy(评论默认放进代码块交)。
-_LATER_BULLETS = {"comments_for": ("project_card", "domain_knowledge"), "open_project": ("knowledge",),
-                  "score_comments": ("delivery_copy",)}
 _LATER_TOOLS = ("domain_knowledge",)
 
 
-def test_tool_descriptions_and_protocol_version_did_not_change():
-    def doc(name, fn):
-        text = inspect.cleandoc(fn.__doc__ or "")
-        for marker in _LATER_BULLETS.get(name, ()):
-            text = _without_bullet(text, marker)
-        return text
-
-    docs = "\n\x00\n".join(f"{name}\n{doc(name, fn)}" for name, (fn, _who) in sorted(tools.TOOLS.items())
-                           if name not in _LATER_TOOLS)
-    assert hashlib.sha256(docs.encode("utf-8")).hexdigest() == _TOOL_DOCS_SHA256
-    assert tools.protocol_text()[1] == _PROTOCOL_VERSION
+def test_tool_descriptions_and_protocol_version_match_the_snapshot():
+    for name, (fn, _who) in tools.TOOLS.items():
+        sha = hashlib.sha256(inspect.cleandoc(fn.__doc__ or "").encode("utf-8")).hexdigest()
+        assert sha == pinned_description(name), name
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 def test_the_mcp_input_schemas_did_not_change():

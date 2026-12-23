@@ -508,7 +508,7 @@ def test_end_to_end_template_project_store_open_revise_refresh(http):
     assert first["written"] == 3 and first["delivery"]["text"].endswith("\n\n" + first["view"]["note"])
     r = client.get(_path(first["view"]))                   # 不带钥匙
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-    assert "示例项目" in r.text and "共 3 篇笔记" in r.text
+    assert "示例项目" in r.text and '<span class="n">3 篇</span>' in r.text
     assert _in_order(r.text, [d["title"] for d in drafts])
     assert "方向0" in r.text and "示例品第1条" in r.text and "#话题2甲 #话题2乙 #固定甲" in r.text
     assert "后来补了一句一" not in r.text
@@ -520,7 +520,7 @@ def test_end_to_end_template_project_store_open_revise_refresh(http):
     assert again.status_code == 200 and "后来补了一句一" in again.text and "改过的方向一" in again.text
     assert _in_order(again.text, [d["title"] for d in drafts]), "顺序不变"
     newer = client.get(_path(second["view"]))              # 改稿那次拿到的链接, 是同一页
-    assert newer.status_code == 200 and "后来补了一句一" in newer.text and "共 3 篇笔记" in newer.text
+    assert newer.status_code == 200 and "后来补了一句一" in newer.text and '<span class="n">3 篇</span>' in newer.text
     assert client.post("/tool/list_projects", json={}).status_code == 401, "别的照旧要钥匙"
 
 
@@ -537,7 +537,7 @@ def test_end_to_end_project_without_a_template_uses_the_request_address(http, mo
     assert "delivery" not in first and core.PLAIN_LAYOUT_NEXT_STEP in first["next_step"]
     assert core.VIEW_NOTE_NEXT_STEP in first["next_step"]
     r = client.get(_path(first["view"], "https://testserver"))
-    assert r.status_code == 200 and "共 4 篇笔记" in r.text
+    assert r.status_code == 200 and '<span class="n">4 篇</span>' in r.text
     assert _in_order(r.text, [d["title"] for d in drafts]), "照写手传的顺序, 不是 item id 的顺序"
     assert "读者：" in r.text and "合成的一条读者评论" in r.text and "#单独传的话题" in r.text
 

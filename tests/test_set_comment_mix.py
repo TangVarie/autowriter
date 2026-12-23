@@ -487,16 +487,15 @@ def test_two_calls_on_one_project_queue_and_the_second_builds_on_the_first(monke
 
 
 def test_the_lock_is_per_project():
-    assert core._mix_lock("示例-a") is core._mix_lock("示例-a") and core._mix_lock("示例-a") is not core._mix_lock("示例-b")
     c = _client()
-    with core._mix_lock("另一个项目"):                   # 别的项目占着锁, 不挡这个项目
+    with core.params_write_lock(c, "另一个项目"):        # 别的项目占着锁, 不挡这个项目
         assert _set(c, {"brand_max": 0.6})["changed"] is True
     with pytest.raises(core.CommentMixError):
         core.set_comment_mix(c, _pid(c), user_id=ME, mix={"column": "另一列"}, by=BY, at=AT)
-    before = len(core._MIX_LOCKS)
+    before = len(core._ingest_proc_locks)
     with pytest.raises(core.ProjectNotFound):
         core.set_comment_mix(c, "no-such-project", user_id=ME, mix={"brand_max": 0.6}, by=BY, at=AT)
-    assert len(core._MIX_LOCKS) == before, "没过归属校验的 id 不占一把锁"
+    assert len(core._ingest_proc_locks) == before, "没过归属校验的 id 不占一把锁"
 
 
 def test_the_row_is_read_again_once_the_lock_is_held(monkeypatch):

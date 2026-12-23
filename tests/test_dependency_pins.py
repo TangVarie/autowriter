@@ -1,11 +1,8 @@
-"""S-23(2026-12): 图片库 Pillow 12.3.0 → 13.0.0, 以及被它逼着一起动的几样。
+"""线上装哪些包、装哪一版: 只读三个 requirements 文件, 不装、不 import。
 
-Pillow 12.3.0 在 OSV 上有 62 条(有标 CRITICAL 的), 13.0.0 是 0 条。13 要 Python ≥ 3.11(CI 是 3.11; Railway 上 deskcore 构建用 3.12、
-tv-sync 的 cron 用 3.13)。Pillow 不能单独升: 锁着的 streamlit 1.57.0 声明 pillow<13, 1.58 到 1.66.0 也是, 第一个放到 pillow<14 的是
-1.66.1 —— 所以 streamlit 同一个提交里升到 1.66.1(R-017「一次只升一个」的例外, 被上限逼的)。streamlit 1.66.1 不再要 httptools, 它就从
-锁文件里掉了; deskcore 的 uvicorn[standard] 还要它, 所以 deskcore/requirements.txt 自己钉住(钉在线上一直在用的那一版)。
-
-这里只读三个文件, 不装、不 import 这几个包: 哪天有人把锁退回 12.x、或者只升 Pillow 不管 streamlit, 在这儿先红。
+- S-23(2026-12): Pillow 12.3.0 在 OSV 上有 62 条(有标 CRITICAL 的), 13.0.0 是 0 条。锁退回 12.x 在这儿先红。
+- 2026-12-22(TV D-264): 老网页界面删了, streamlit 那一支从锁里去掉。写作台的 fastapi / uvicorn / mcp 有几个包原来靠它
+  「顺带」钉着, 掉出锁以后每次部署都会现解最新的 —— 所以在 deskcore/requirements.txt 里按原版本钉住。
 """
 
 from __future__ import annotations
@@ -35,8 +32,10 @@ def test_lock_pins_pillow_13():
     assert _ver(_lock()["pillow"])[0] == 13, "S-23: Pillow 12.x 有已公开的高危漏洞"
 
 
-def test_lock_pins_a_streamlit_that_allows_pillow_13():
-    assert _ver(_lock()["streamlit"]) >= (1, 66, 1), "1.66.1 之前的 streamlit 都声明 pillow<13, 和 13.x 装不到一起"
+def test_streamlit_and_what_only_it_needed_stay_out_of_the_lock():
+    back = {"streamlit", "extra-streamlit-components", "altair", "itsdangerous", "jinja2", "markupsafe", "narwhals", "pandas",
+            "protobuf", "pyarrow", "pydeck", "watchdog"} & _lock().keys()
+    assert not back, f"{sorted(back)} 是老网页界面带来的, 写作台不用"
 
 
 def test_requirements_txt_allows_pillow_13_but_not_14():
@@ -51,11 +50,21 @@ def test_lock_header_is_the_plain_uv_command():
     assert tuple(head) == LOCK_HEADER
 
 
-def test_deskcore_pins_httptools_now_that_streamlit_no_longer_does():
+# fastapi / uvicorn / mcp 要、锁里没有的包 → 线上一直在用的那一版
+ONCE_PINNED_VIA_STREAMLIT = {
+    "httptools": "0.8.0", "uvicorn": "0.48.0", "starlette": "1.6.0", "python-multipart": "0.0.32", "jsonschema": "4.26.0",
+    "jsonschema-specifications": "2025.9.1", "referencing": "0.37.0", "rpds-py": "0.30.0", "attrs": "26.1.0",
+}
+
+
+def test_deskcore_pins_what_the_lock_used_to_pin_via_streamlit():
     lock = _lock()
     deskcore = (ROOT / "deskcore" / "requirements.txt").read_text(encoding="utf-8")
-    assert "httptools" not in lock, "锁里又有 httptools 了: 那就不用在 deskcore 里再钉一遍, 两处会打架"
-    assert re.search(r"^httptools==\d", deskcore, re.M), "uvicorn[standard] 要它; 不钉就每次部署现解"
+    pins = dict(re.findall(r"^([a-z0-9-]+)==(\S+)$", deskcore, re.M))
+    for name, version in ONCE_PINNED_VIA_STREAMLIT.items():
+        assert name not in lock, f"锁里又有 {name} 了: 那就不用在 deskcore 里再钉一遍, 两处会打架"
+        assert name in pins, f"{name} 没钉: 每次部署都会现解最新的"
+        assert _ver(pins[name]) >= _ver(version), f"{name} 退回了比 {version} 更老的版本"
 
 
 def test_deskcore_pins_pypdf_exactly_and_the_lock_does_not_carry_it():

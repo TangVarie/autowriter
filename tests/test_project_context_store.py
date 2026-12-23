@@ -64,7 +64,8 @@ def test_first_part_opens_a_pending_version_and_stores_the_text_verbatim():
     assert row["materials"] == CANARY + "第一段资料\n第二行", "只去首尾空白, 中间一个字不改"
     assert row["direction"] == "先讲适合谁"
     assert row["parts"] == [{"sha": store._sha256(row["materials"]), "at": "2026-12-08T07:00:00+00:00", "src": "tool",
-                             "chars": len(row["materials"]), "offset": 0, "carried": False}]
+                             "chars": len(row["materials"]), "offset": 0, "carried": False,
+                             "card_fit": context.CARD_FIT}], "每一段写上卡的预算规矩: 三省六部看到才把事实全留在卡上"
     assert row["claimable_at"] == (T0 + timedelta(seconds=store.CONTEXT_DEBOUNCE_SEC)).isoformat()
     assert row["materials_sha"] == store._sha256(row["materials"])
 

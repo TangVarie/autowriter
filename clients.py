@@ -52,7 +52,7 @@ import relay_failover
 
 
 def _relay_getenv(name: str) -> Optional[str]:
-    """relay_failover 读配置走 config(先 env 再 st.secrets); config 里没有的名字退回 env。"""
+    """relay_failover 读配置走 config(只读环境变量); config 里没有的名字退回 env。"""
     if hasattr(config, name):
         v = getattr(config, name)
         return None if v is None else str(v)

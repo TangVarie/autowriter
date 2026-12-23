@@ -100,12 +100,14 @@ ARCHIVE_PENDING_DAYS = 1
 # 原来这里说「要先过 check_drafts 的话」, 读起来是可以跳过; 它在离交付最近的回包里, 协议和它说法不同时模型照它做。
 # 同一次复审: cards 是整个团队的(共用一个身份), 和协议「5. score_drafts」那段一样说清只管这一场自己用的牌 —— 不然存完自己的
 # 还剩几张, 模型会当存档没成(W-31 那种误会)。
+# 2026-12-22(§3.64, D-267): 写手现在各有各的钥匙(D-208), 这笔账只数调用者这个身份抽的牌, 不再是整个团队的 —— 话跟着改:
+# 数的是这位写手的, 这一场存完还在的是他别的对话里的。几个人还共用一把钥匙的团队, 这句的做法也一样(只管这一场自己用的)。
 ARCHIVE_PENDING_NEXT_STEP = (
     "查重通过的稿子, 交给用户之前就在同一轮里调 score_drafts 存档(每篇带 angle_key, 不等用户表态); "
     "按反馈改的是已经存过的那篇, 就让那篇带上 replaces_version_id 先过 check_drafts(不会拿它和自己的旧版比), "
     "再带同一个 replaces_version_id 调 score_drafts(它会先摘掉旧版再存); 整篇推翻、换角度重写的当新稿, 先过 check_drafts "
-    "再存; cards 数的是整个团队这一天在这个项目上没存的牌(大家共用一个身份), 只管这一场自己用的那几张, 存完它还在就是"
-    "别人手上的, 不用管; 这一场的都存完再给用户看"
+    "再存; cards 数的是这位写手这一天在这个项目上没存的牌, 只管这一场自己用的那几张, 存完它还在就是"
+    "别的对话里的, 不用管; 这一场的都存完再给用户看"
     "(存档是你这边的事, 别跟用户提「存档」、也别让用户做什么: 用户写完贴进飞书就行, 查重时带了 angle_key 的稿子"
     "发出去以后写作台会自己从飞书对回来)。")
 # 认不出调用者 / 项目不归这个身份时念给写手的话(2026-10-30 复审, 和 protocol.md「例外：403」那段同一个口径): 找负责人, 不重试,
@@ -853,11 +855,11 @@ def _ctx_librarian_line(project: dict, *, mapped: bool | None, now: datetime | N
 
 # open_project 回包放不放得下 full 卡(复审 r2 12-01)。卡用哪一档原来只看项目规则有几条(≥ 10 条用精简版), 可规则少的新项目
 # 回包并不短: 借到的经验卡一张就上千字, 生产里一个一条规则都没有的项目头一天的 open_project 回包就有 7.5k~8.7k 字(calllog 的
-# 紧凑 JSON), 再加一张 full 卡(约 1.2k)就过了 DSH 的 8192 —— DSH 只留头 4096 + 尾 1024, 中间那一段(p1、正反案例、中间
-# 几张经验卡)写手模型整段看不见。所以 open_project 的回包拼完之后(tools 层: edit_digest / skill_update / desk_first 都加上了)
+# 紧凑 JSON), 再加一张 full 卡(约 1.2k)就过了 DSH 的 8192 —— 会话快满时 DSH 只留头 4096 + 尾 1024, 中间那一段(p1、正反案例、
+# 中间几张经验卡)写手模型整段看不见。所以 open_project 的回包拼完之后(tools 层: edit_digest / skill_update / desk_first 都加上了)
 # 按线上的样子量一次: FastMCP 把工具结果写成 indent=2 的 JSON(mcp 的 func_metadata 用 pydantic_core.to_json(..., indent=2)),
-# 比 calllog 量的紧凑 JSON 长约 6%。带的是 full 卡、量出来超过 CONTEXT_FULL_REPLY_MAX 就换成精简版(≤ 500 字, 必带的
-# 是品类人群、前 5 条事实和全部红线)。7800 和 DISTILL_RESULT_BUDGET_CHARS 同一个账: 8192 留 392 字给 FastMCP 的外壳和
+# 比 calllog 量的紧凑 JSON 长约 6%。带的是 full 卡、量出来超过 CONTEXT_FULL_REPLY_MAX 就换成精简版(装到 900 字, 必带的
+# 是品类人群、前 3 条事实和全部红线)。7800 和 DISTILL_RESULT_BUDGET_CHARS 同一个账: 8192 留 392 字给 FastMCP 的外壳和
 # 量法的细差(json.dumps 和 pydantic 的)。精简版不再往下换: 不带卡的回包本来就过了 8192 的, 卡在头 4096 里照样看得见。
 CONTEXT_FULL_REPLY_MAX = 7800
 
@@ -2125,8 +2127,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
     ⚠️ 只有"RPC 不存在"才降级到 B。查重是 deskcore 唯一不 fail-open 的路径,
     其它异常(权限 / 库故障)一律冒泡。
 
-    ``own``: 每篇不比的行(这一次被替换的旧 item 的指纹, 见 _gate / _gate_revisions)。A 路径库里排除不了, 交给
-    _without_own_versions 在 Python 里补; B 路径本来就把历史拉回来了, 直接跳过那几行。``revising`` 见 _gate。
+    ``own``: 每篇不比的行(这一次被替换的旧 item 的指纹, 见 _gate / _gate_revisions)。A 路径这一次查询排除不了, 交给
+    _without_own_versions 补; B 路径本来就把历史拉回来了, 直接跳过那几行。``revising`` 见 _gate。
     """
     # ⚠️ ``embed_texts`` 是**逐位对齐**的, 但某一位可能是 None —— 那条稿子没有
     # 可嵌入的标题(空标题)。所以判据必须是"这一位有没有向量", 不能只判
@@ -2209,8 +2211,8 @@ def _history_probe(client, project_id: str, o_hashes: list[str],
                 int(r.get("c_sample") or 0),
             )
 
-        # 下推路径比的是【全量】—— 库里没有 4000 条那个上限, 所以库里那一路永不截断。改稿那几篇排除旧版重比时要把历史
-        # 拉回 Python(store.fingerprints, 同样 4000 条上限), 那一步截了就照实带出去(2026-10-30 复审: 原来只记日志,
+        # 下推路径比的是【全量】—— 库里没有 4000 条那个上限, 所以库里那一路永不截断。改稿那几篇排除旧版重比时, 没有
+        # migrations/031 的库要把历史拉回 Python(store.fingerprints, 同样 4000 条上限), 那一步截了就照实带出去(2026-10-30 复审: 原来只记日志,
         # history_truncated 恒为 False, 写手听不到「更早的没参与查重」)。
         if own:
             probe, cap = _without_own_versions(client, project_id, _probe, own, o_hashes, grams, new_vecs,
@@ -2342,20 +2344,48 @@ def _best_hits(rows: list[tuple[dict, set, list | None]], o_hash: str, grams_i: 
 #   1. 拿旧版那几行和这篇逐路比一次(几行而已)。库里回的最佳命中比得过它们(更像), 或者标题和它们都对不上, 那就是别的
 #      稿子, 照用 —— 这时"其余历史里最像的"就是它;
 #   2. 比不过的(命中的就是旧版, 或者分不清): 这一路在去掉旧版之后的历史上重比。开头精确撞车按开头哈希点查(取旧版行数 + 1
-#      行就够分清有没有别的稿子); 标题语义 / 四字串把项目指纹拉回来、去掉旧版那几行再比, 只拉要比的列, 一次查重只拉一遍。
+#      行就够分清有没有别的稿子); 标题语义 / 四字串在库里点名排除那几行再比(migrations/031, 2026-12-22, _recheck_in_db)。
+#      031 没跑的库上照旧: 把项目指纹拉回来、去掉旧版那几行在这里比, 只拉要比的列, 一次查重只拉一遍 —— 两边结果一样。
 # 拿不准时一律当成"命中的是旧版"去重比: 重比算的就是去掉旧版之后的真值, 多比一次只是慢, 不会错。改稿时标题、正文多半和
-# 旧版很像, 所以第 2 步在改稿时几乎总要走 —— 那是这条路的代价(同 Python 路径)。2026-11-30 起有改稿的批次里新稿也可能走
+# 旧版很像, 所以第 2 步在改稿时几乎总要走。2026-11-30 起有改稿的批次里新稿也可能走
 # (它的最佳命中正是被替换的旧版时); 没有改稿的批次一行都不多拉。
 SIM_TIE_EPS = 1e-3          # 库里(pgvector)和这里(double)算同一对余弦能差出来的量; 差在这以内的当打平
 SKETCH_TIE_EPS = 1e-9       # sketch 的两个比值两边都是整数相除, 只差浮点误差
+
+
+def _recheck_in_db(client, project_id: str, redo: dict[int, set[str]], own_ids: dict[int, set[str]],
+                   grams: list[set], new_vecs) -> dict[int, HistHit] | None:
+    """``redo`` 里要重比四字串 / 标题的那几篇, 在库里去掉各自的旧版比一遍(migrations/031)。回 ``{下标: HistHit}``(开头那一路
+    不在里面), 031 没跑回 None。比的是全量, 没有条数上限。"""
+    todo = [i for i, sig in redo.items() if sig - {"opening"}]
+    rows = []
+    for i in todo:
+        vec = _vec_at(new_vecs, i) if "title" in redo[i] else None
+        rows.append({"ngram_hashes": sorted(grams[i]) if redo[i] & {"ngram", "contain"} else [],
+                     "title_embedding": f"[{','.join(repr(float(x)) for x in vec)}]" if vec else None,
+                     "embedding_model": dedup.EMBEDDING_MODEL if vec else None,
+                     "exclude_ids": sorted(own_ids[i])})
+    got = store.check_drafts_excluding_sql(client, project_id, rows, fp.CONTAIN_MIN_SAMPLE)
+    if got is None:
+        return None
+    by_idx = {int(r.get("idx", -1)): r for r in got}
+    missing = [k for k in range(len(todo)) if k not in by_idx]
+    if missing:                 # 同 _history_probe: 少一行 = 那一篇没比过, 不能当成没撞车
+        raise RuntimeError(f"deskcore_check_drafts_excluding 回执缺 {len(missing)}/{len(todo)} 篇(idx={missing[:5]}) "
+                           "—— 拒绝按'没撞车'放行")
+    return {i: HistHit(float(r.get("best_sim") or 0.0), r.get("sim_title"),
+                       float(r.get("best_j") or 0.0), r.get("j_title"), False, None,
+                       float(r.get("best_c") or 0.0), r.get("c_title"), int(r.get("c_sample") or 0))
+            for i, r in ((i, by_idx[k]) for k, i in enumerate(todo))}
 
 
 def _without_own_versions(client, project_id: str, probe, own: dict[int, list[dict]],
                           o_hashes: list[str], grams: list[set], new_vecs, *, revising: set[int] | None = None):
     """库里那一路的 ``probe`` → 改稿那几篇不算旧版之后的 ``(probe, 截断)``(见上面那段说明)。出错照样上抛: 查重是硬闸。
 
-    截断(2026-10-30 复审): 重比要把历史拉回来(store.fingerprints, 有条数上限), 拉不全时回实际比了的条数, 否则 0;
-    _history_probe 原样交给 _gate, 写手那边照 history_truncated 的规矩说一句「更早的没参与查重」。
+    截断(2026-10-30 复审): 库里没有 migrations/031 时重比要把历史拉回来(store.fingerprints, 有条数上限), 拉不全时回实际
+    比了的条数, 否则 0; _history_probe 原样交给 _gate, 写手那边照 history_truncated 的规矩说一句「更早的没参与查重」。
+    有 031 时在库里比, 比的是全量, 恒为 0。
 
     ``revising``(2026-11-30): 这一批里改稿的那几篇; None = ``own`` 里的每一篇都是。``own`` 现在整批都有(_gate_revisions),
     新稿也会撞上被替换的旧版、要重比。可拉回来的历史有条数上限: 拉不全时新稿**不重比**, 留着库里那一路(全量)的命中 ——
@@ -2400,7 +2430,10 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
                                          open_title=(other.get("title") or "") if other is not None else None)
     heavy = {s for sig in redo.values() for s in sig} - {"opening"}
     cap = 0
-    if heavy:
+    redone = _recheck_in_db(client, project_id, redo, own_ids, grams, new_vecs) if heavy else {}
+    where = "库里比"
+    if redone is None:                  # 031 没跑: 把历史拉回来在这里比
+        redone, where = {}, "拉回来比"
         revising = set(own) if revising is None else set(revising)
         history, truncated = store.fingerprints(client, project_id, vectors="title" in heavy)
         if truncated and any(sig & heavy for i, sig in redo.items() if i in revising):
@@ -2413,18 +2446,20 @@ def _without_own_versions(client, project_id: str, probe, own: dict[int, list[di
                 continue
             if truncated and i not in revising:
                 continue                # 新稿: 拉回来的历史不全, 留着库里那一路的全量命中(见上)
-            m = _best_hits([x for x in prepped if str(x[0].get("id")) not in own_ids[i]],
-                           "", grams[i], _vec_at(new_vecs, i) if "title" in sig else None)
-            patch: dict = {}
-            if "title" in sig:
-                patch.update(sim=m.sim, sim_title=m.sim_title)
-            if "ngram" in sig:
-                patch.update(jac=m.jac, j_title=m.j_title)
-            if "contain" in sig:
-                patch.update(contain=m.contain, contain_title=m.contain_title, contain_sample=m.contain_sample)
-            fixed[i] = fixed[i]._replace(**patch)
-        logger.info("check_drafts: %d 篇排除了这一次被替换的旧版重比(project=%s, 信号=%s, 历史 %d 行)",
-                    len(redo), project_id, sorted(heavy), len(history))
+            redone[i] = _best_hits([x for x in prepped if str(x[0].get("id")) not in own_ids[i]],
+                                   "", grams[i], _vec_at(new_vecs, i) if "title" in sig else None)
+    for i, m in redone.items():
+        sig, patch = redo[i], {}
+        if "title" in sig:
+            patch.update(sim=m.sim, sim_title=m.sim_title)
+        if "ngram" in sig:
+            patch.update(jac=m.jac, j_title=m.j_title)
+        if "contain" in sig:
+            patch.update(contain=m.contain, contain_title=m.contain_title, contain_sample=m.contain_sample)
+        fixed[i] = fixed[i]._replace(**patch)
+    if heavy:
+        logger.info("check_drafts: %d 篇排除了这一次被替换的旧版重比(project=%s, 信号=%s, %s)",
+                    len(redo), project_id, sorted(heavy), where)
     return (lambda i: fixed[i] if i in fixed else probe(i)), cap
 
 
@@ -2657,6 +2692,7 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
             exposure = lesson_exposure(project_id, user_id)
         check_id = str(uuid.uuid4())
         rows = []
+        ids: dict[int, str] = {}
         for i, d in enumerate(drafts):
             title = (d.get("title") or "").strip()
             body = _no_view_note(d.get("body") or "").strip()      # 那一行页面链接不进底稿(见 _no_view_note)
@@ -2664,7 +2700,8 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
                 continue                                # 没正文的对不上任何帖(W-30 / W-36), 不记
             key = d.get("angle_key")
             key = key.strip()[:SNAPSHOT_ANGLE_KEY_MAX] if isinstance(key, str) and key.strip() else None
-            rows.append({"project_id": project_id, "user_id": user_id, "check_id": check_id,
+            ids[i] = str(uuid.uuid4())                  # 行号在这里定(原来由库给): 查重的回包要拿它当 draft_id
+            rows.append({"id": ids[i], "project_id": project_id, "user_id": user_id, "check_id": check_id,
                          "title": title, "body": body, "angle_key": key,
                          "text_fp": _draft_text_fp(title, body),
                          "status": status if status is not None else verdicts.get(i),
@@ -2676,6 +2713,7 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
             # (底稿上没有这一列), 拿 params.check_id 的前 8 位对回这一行的 meta.client_mark。不是工具调用(cli check)时什么都不做。
             # record_edit 记的那一行同样记在 record_edit 那次调用上
             calllog.note(check8=check_id[:8])
+            _attach_draft_ids(gate, ids)
         return n
     except Exception as exc:                            # noqa: BLE001 — 判定已经算好了(或原来的错照旧上抛), 记不上只少一份底稿
         if what != "check_drafts":
@@ -2688,6 +2726,177 @@ def _record_snapshots(client, project_id: str, user_id: str | None, drafts: list
             logger.warning("check_drafts: 记底稿失败 (project=%s), 判定照常返回; 这一批发出去以后认不回写作台, 除非存了档",
                            project_id, exc_info=True)
         return 0
+
+
+# ── 存档时只给 draft_id, 不用把整篇再传一遍(2026-12-22, aw-16) ───────────────────────────────────────────────
+# 12-22 只读量过近 30 天: 一场写作平均查重 5.4 次、存档 3.6 次, 存档那几次又把 14.6 篇、约 4,200 字的标题正文逐字重打一遍;
+# 查重回来到开始存档中间隔 28 秒(中位), 大半花在这上面。查重时稿子已经记成底稿了(draft_snapshots), 所以判 pass / warn 的
+# 每一行带上底稿的行号 ``draft_id``, score_drafts 的那一篇可以只给它: 服务端按它取回查过的那一版标题和正文。
+# 可选: 不给 draft_id 的照旧传全文, 一个字不变。取回来之后走的还是同一条存档路(照样再查一次重)。
+class DraftIdError(ValueError):
+    """draft_id 用不了(查不到 / 标题对不上 / 是旧的一版)。工具层映成 400, 一篇都没存。"""
+
+
+def _attach_draft_ids(gate: dict | None, ids: dict[int, str]) -> None:
+    """底稿真记上了才调: 判 pass / warn 的那几行带上 ``draft_id``。reject 的存不进去, 不给。"""
+    for r in (gate or {}).get("results") or []:
+        if r.get("status") in ("pass", "warn") and r.get("index") in ids:
+            r["draft_id"] = ids[r["index"]]
+
+
+def fill_drafts_by_id(client, project_id: str, drafts, *, user_id: str | None, team_id: str | None = None):
+    """只给了 ``draft_id``、没给正文的那几篇: 换成查重时记下的标题和正文(没带 angle_key 的顺带补上当时那个)。
+    给了正文的以正文为准, draft_id 不看。一篇都没用 draft_id 时原样返回、不查库。
+
+    只认本项目、调用者自己查过的底稿。这三种整次抛 DraftIdError, 一篇都没存(不会半批存进去半批没存):
+      · 查不到(抄错了、别人的、别的项目的、判了 reject 的);
+      · 另给的标题和查过的不一样 —— 改了就是新的一版, 得再查重;
+      · 那一稿之后, 同一个标题或同一个 angle_key 又记过不一样的稿子(后来又改过、又查过): 多半是拿错了旧的 id, 存进去的就是
+        写手已经不要的那一版。真要存旧的那一版, 传全文就行。"""
+    if not isinstance(drafts, list):
+        return drafts
+    want = {i: str(d.get("draft_id") or "").strip() for i, d in enumerate(drafts)
+            if isinstance(d, dict) and str(d.get("draft_id") or "").strip() and not str(d.get("body") or "").strip()}
+    if not want:
+        return drafts
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    good = sorted({v for v in want.values() if _is_uuid(v)})
+    rows = store.draft_snapshots_by_id(client, project_id, user_id, good) if good else {}
+
+    def refuse(bad: list[int], why: str):
+        if bad:
+            raise DraftIdError(f"drafts 里 index 是 {'、'.join(map(str, bad))} 的 {why}。这一次一篇都没存")
+
+    refuse([i for i, v in want.items() if v not in rows], "draft_id 找不到对应的那一稿: 把这几篇的标题和正文传全, 再调一次")
+    refuse([i for i, v in want.items() if str(drafts[i].get("title") or "").strip() not in ("", rows[v].get("title") or "")],
+           "标题和 draft_id 那一稿的不一样: 改过的稿子先过 check_drafts, 再用新的 draft_id 或者把标题和正文传全")
+    since = min((str(rows[v].get("checked_at") or "") for v in want.values()), default="")
+    later = store.draft_snapshots_after(client, project_id, user_id, since) if since else []
+
+    def outdated(row: dict) -> bool:
+        # 只凭标题或角度一样认「同一篇」: 两篇本来就不同的也可能中(所以报错不下结论); 两边都没标题的不算一样
+        return any(str(r.get("checked_at") or "") > str(row["checked_at"])
+                   and ((row.get("title") and r.get("title") == row["title"])
+                        or (row.get("angle_key") and r.get("angle_key") == row["angle_key"]))
+                   and (r.get("title"), r.get("body")) != (row.get("title"), row.get("body")) for r in later)
+
+    refuse([i for i, v in want.items() if outdated(rows[v])],
+           "同一个标题或同一张角度牌后来又查过不一样的一稿, 分不清要存的是哪一稿: 改过的用最近一次 check_drafts 回的 draft_id; "
+           "就是要存这一稿的, 把标题和正文传全")
+    out = list(drafts)
+    for i, v in want.items():
+        row, d = rows[v], drafts[i]
+        out[i] = {**d, "title": row.get("title") or "", "body": row.get("body") or "",
+                  **({} if str(d.get("angle_key") or "").strip() or not row.get("angle_key")
+                     else {"angle_key": row["angle_key"]})}
+    return out
+
+
+SAVED_BY_ID_NEXT_STEP = ("saved_text 里的几篇只给了 draft_id, 存的就是查重时那一稿: 交给用户的标题和正文要和它一字不差; 查重之后又动过字的, "
+                         "带上它的 version_id 当 replaces_version_id, 先过 check_drafts 再存一次。")
+
+
+def saved_by_id(out: dict, given, saved) -> dict:
+    """只给 draft_id 存进去的那几篇, 回包里带一小段核对用的字(标题、正文开头、字数): 存的是查重那一稿, 之后又顺手改过的话这里看得
+    出来 —— 没有交付模板的项目, 回包里别处看不到存进去的是什么。没人用 draft_id、或者一篇都没存进去时, 回包一个字不变。"""
+    if not (isinstance(out, dict) and out.get("written") and isinstance(given, list) and isinstance(saved, list)):
+        return out
+    refused = {r.get("index") for r in out.get("rejected") or [] if isinstance(r, dict)}
+    rows = [{"index": i, "title": s.get("title") or "", "opening": str(s.get("body") or "")[:20], "chars": len(str(s.get("body") or ""))}
+            for i, (g, s) in enumerate(zip(given, saved)) if s is not g and i not in refused]
+    if rows:
+        out["saved_text"] = rows
+        out["next_step"] = " ".join(x for x in (out.get("next_step"), SAVED_BY_ID_NEXT_STEP) if x)
+    return out
+
+
+# ── 查重时顺带把存档那一步才报的代码检查先报出来(2026-12-22, aw-30) ───────────────────────────────────────────
+# 禁词、字数这类带 check 的规则(rulecheck)、同一批里的重复说法和混进正文的标记(_draft_checks)原来只在 score_drafts 里报:
+# 稿子已经存了、分也打了, 才知道要改, 又得查重、存档、打分各来一遍。12-22 只读量过: 近 30 天 265 次存档里 30 次报了重复说法、
+# 5 次报了禁词 / 字数。这里用同一套检查在查重时先算一遍, 只读、不碰判定(status 一个不改)、不拦; 存档那一步照旧再报。
+#
+# 有三种这一步拿不准, 不提前报, 留给存档: ① 只管产品向 / 流量向的规则(查重不知道这场的 tactic 和卡上的贴型); ② 要看话题 /
+# 评论的「必须带」(那两样多半存档时才传); ③ 规则编出来的代码检查(归 check_rules —— 提前报会让它的「必须改」条数变少, 那是
+# 对照实验在看的数)。
+# 挡不干净的一小块: 人手设过 check 的规则, 编出来也可能有交给 Jev 的题(12-22 数过 7 条硬规则)。这里先报、写手存之前改掉了, check_rules
+# 那道题就不再判不过, 「必须改」会略少一点(近 30 天这类命中 5 次)。两组同一天起、一样地少, 不影响两组相比; 周报看这个数的绝对值时
+# 记着部署那一天。
+EARLY_CHECKS_ENV = "DESKCORE_CHECK_EARLY_HINTS"     # 默认开; 设成 0 / off 就不提前报(查重行上的 draft_id 照带, 它没有开关)
+EARLY_CHECKS_NEXT_STEP = ("index 是 {idx} 的 {n} 篇有代码当场查出来的问题(rule_checks 里标「必须改」的、draft_checks 里的): 现在就改, "
+                          "改完这几篇再过一次 check_drafts, 再和其余的一起交给 score_drafts —— 不改的话存完档照样会报。改过一轮"
+                          "还查出来的, 照常往下走, 交付时照实说一句。")
+EARLY_SOFT_NEXT_STEP = ("rule_checks 里标「建议改」的不用专门为它改一轮, 这会儿也不用跟用户说: 本来就要改的那几篇顺手带上, "
+                        "存档时还会列。")
+
+
+def early_checks_on() -> bool:
+    return _switch_on(EARLY_CHECKS_ENV)
+
+
+def _early_rule(rule: dict) -> bool:
+    """这条带 check 的规则查重这一步能不能先查(哪几种不能, 见上面那段)。"""
+    spec = rulecheck.spec_of(rule)
+    if spec is None or any(t in (rule.get("applicability") or "") for t in DIRECTION_TAGS):
+        return False
+    return spec["kind"] != "required_phrase" or set(spec["where"]) <= {"title", "body"}
+
+
+def early_checks(client, project_id: str, drafts: list[dict], gate: dict, *, user_id: str | None = None,
+                 team_id: str | None = None) -> dict:
+    """check_drafts 判完之后调(归属闸在那里过过了): 回要挂上去的键 ``rule_checks`` / ``rule_checks_more`` / ``draft_checks``
+    (有命中才带, 样子和 score_drafts 的一样)和 ``next_step``(私有, 工具层拼进自己那一句)。没有就回空的。**不抛**: 只是提前
+    说一声, 出了错照旧等存档那一步报。只记几个数进调用留痕(calllog.note)。"""
+    if not early_checks_on():
+        return {}
+    t0 = time.monotonic()
+    try:
+        status = {r.get("index"): r.get("status") for r in gate.get("results") or []}
+        idx = [i for i, d in enumerate(drafts) if isinstance(d, dict) and str(d.get("body") or "").strip()]
+        if not idx:
+            return {}
+        project = store.project_row(client, project_id) or {}
+        try:
+            tpl = delivery.template_of(project)
+        except Exception:                               # noqa: BLE001 — 模板坏了照没有模板查, 存档那边会记日志
+            tpl = None
+        out: dict = {}
+        hard, soft = store.shared_memories(client, project_id, user_id, team_id=_effective_team(user_id, team_id),
+                                           rule_kinds=rulecheck.CHECK_KINDS)
+        rules = [r for r in map(_comment_check_rule, hard + soft) if _early_rule(r)]
+        if rules:
+            checked, tags = _as_delivered(tpl, [drafts[i] for i in idx])
+            hits, _stats = rulecheck.check(rules, checked, indices=idx, tags=tags)
+            if hits:
+                out["rule_checks"], more = rulecheck.top_hits(hits)
+                if more:
+                    out["rule_checks_more"] = more
+        # 重复说法只在过了的几篇里数: reject 的反正要重写
+        keep = [i for i in idx if status.get(i) != "reject"]
+        revised = {i for i in keep if drafts[i].get("replaces_version_id")}
+        if keep:
+            scratch: dict = {"delivery": True} if tpl is not None else {}
+            _draft_checks(client, project, project_id, user_id, [drafts[i] for i in keep], keep, scratch, tpl=tpl,
+                          revised=revised, team_id=team_id, marks_reported=False)
+            # 改稿那几篇的写法问题不在这里叫改: 存档那一步也只照实说一句(改一轮就够, 见 _draft_checks_steps)
+            rows = [r for r in scratch.get("draft_checks") or [] if r["index"] not in revised]
+            if rows:
+                out["draft_checks"] = rows
+        must = {h["index"] for h in out.get("rule_checks") or [] if h["severity"] == "hard"}
+        todo = sorted(must | {r["index"] for r in out.get("draft_checks") or []})
+        steps = ([EARLY_CHECKS_NEXT_STEP.format(idx="、".join(map(str, todo)), n=len(todo))] if todo else [])
+        if any(h["severity"] != "hard" for h in out.get("rule_checks") or []):
+            steps.append(EARLY_SOFT_NEXT_STEP)
+        if steps:
+            out["next_step"] = " ".join(steps)
+        if out:
+            hard_n = sum(1 for h in out.get("rule_checks") or [] if h["severity"] == "hard")
+            calllog.note(early={"must": hard_n, "suggest": len(out.get("rule_checks") or []) - hard_n,
+                                "style": len(out.get("draft_checks") or []), "ms": _ms_since(t0)})
+        return out
+    except Exception as exc:                            # noqa: BLE001 — 判定已经算好了, 这里只少几句提前的提醒
+        logger.warning("check_drafts: 提前查规则和写法没查成 (project=%s): %s; 判定照常返回, 存档时照旧会查",
+                       project_id, type(exc).__name__)
+        return {}
 
 
 def _gate(client, project_id: str, titles: list[str], bodies: list[str],
@@ -5065,12 +5274,9 @@ def _comment_set_lines(cfg: dict) -> list[str]:
 #     (同 delivery_format: 拿 {} 去合并会把别的键抹掉)。
 #   · 留痕在同一个 JSON 里: ``comment_set_log``, 新的在前, 最多 20 条, 每条 {at(UTC), by(钥匙的备注名, 不是钥匙), before,
 #     after}。时间和是谁由工具那一层传进来, 这里不看钟、不认人。
-#   · 读、改、写不在一个事务里(同 delivery_format / project_archive)。复审 11-11: 这一列现在是写手的模型在对话里写, 不只是
-#     负责人手敲的命令, 所以这里多做三件事: ① 同一个项目的 set_comment_mix 在进程里排队(``_mix_lock``; 线上是单进程,
-#     Railway 启动命令的 uvicorn 没开 --workers), ② 排到了再读一次项目行, 在最新的那份上合并(不拿排队之前读的那份),
-#     ③ 写完再读一次, 配比或这次的留痕有一样对不上就照实说没改成。
-#     还剩的一个口子: 这次读和写之间(一次库往返)另一个进程写了这一列(负责人正好在跑 delivery-format / project-archive),
-#     那一次会被这次盖掉, 两边都看不出来 —— 要关上得让库按「读到的值没变才写」来写, 这一版没做。
+#   · 读、改、写不在一个事务里, 所以这里多做三件事(复审 11-11): ① 排队 —— 改这一列的七处都拿同一把项目锁
+#     (``params_write_lock``, 2026-12-22 起跨进程: 那边写清了还有哪几种情况挡不住), ② 排到了再读一次项目行, 在最新的那份上
+#     合并(不拿排队之前读的那份), ③ 写完再读一次, 配比或这次的留痕有一样对不上就照实说没改成。
 COMMENT_SET_LOG_KEY = "comment_set_log"
 COMMENT_SET_LOG_MAX = 20
 MIX_KEYS = ("brand_max", "neutral_min", "short_min", "short_chars")
@@ -5106,17 +5312,6 @@ MIX_UNCHANGED_NEXT_STEP = "跟用户说一句配比和现在的一样、没有�
 
 class CommentMixError(ValueError):
     """set_comment_mix 的入参不对, 或这个项目的设置现在改不了。消息是念给调用方的一句; 工具层收成 InvalidInput(400)。"""
-
-
-_MIX_LOCKS: dict[str, threading.Lock] = {}
-_MIX_LOCKS_GUARD = threading.Lock()
-
-
-def _mix_lock(pid: str) -> threading.Lock:
-    """一个项目一把锁(进程内)。只在过了归属校验之后按真的项目 id 取, 所以锁的个数不超过项目数。
-    2026-11-28 起 set_delivery_tags 也用这一把: 两个都是读、改、写整列 default_params, 得排在同一个队里。"""
-    with _MIX_LOCKS_GUARD:
-        return _MIX_LOCKS.setdefault(pid, threading.Lock())
 
 
 def _mix_share(key: str, v) -> float:
@@ -5212,6 +5407,7 @@ def set_comment_mix(client, project_id: str, *, user_id: str | None, mix, by: st
 
     ``mix``: 只放要改的键; 值是 None 的去掉那一项(不再数)。``by`` / ``at``: 留痕用的是谁、什么时候(UTC ISO), 工具层传进来。
     入参不对、项目的设置读不出来或有这里改不了的毛病 → ``CommentMixError``, 一个字不写。和现在一样 → 不写, ``changed`` false。
+    这个项目正在存稿 / 补录、等了 PARAMS_LOCK_WAIT_SEC 还没放 → ``IngestBusy``(稍后再试), 一个字不写。
     """
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
@@ -5224,7 +5420,7 @@ def set_comment_mix(client, project_id: str, *, user_id: str | None, mix, by: st
         raise CommentMixError(f"mix 里不认识 {'、'.join(unknown)}, 什么都没改。{MIX_KEYS_HELP}")
     wanted = {key: None if value is None else _mix_chars(value) if key == "short_chars" else _mix_share(key, value)
               for key, value in mix.items()}
-    with _mix_lock(pid):                                # 同一个项目排队: 排到了再读, 在最新的那份上改(见上面那段)
+    with params_write_lock(client, pid):                # 同一个项目排队: 排到了再读, 在最新的那份上改(见上面那段)
         project = store.project_row(client, pid) or project
         return _set_comment_mix_locked(client, project, pid, user_id=user_id, wanted=wanted, by=by, at=at)
 
@@ -5338,8 +5534,8 @@ def _canonical(obj) -> str:
 #     写了的(不分大小写)用模板里那个写法 —— 客户点名的话题怎么写不由这里改。最多 10 个只数写手自己的, 锁住的另算: 模型照说明
 #     把锁住的也写进完整列表、和没写它们, 要的是同一个结果, 不能一个收一个拒。
 #   · 合并完拿整份过 delivery.template_of(读的时候同一道闸), 不过就不写: 收下的设置不会事后被当成「模板坏了」。
-#   · 和 set_comment_mix 同一把锁(_mix_lock): 两个都是读、改、写整列 default_params, 各用各的锁的话, 进程里一个照样会拿
-#     旧的一份把另一个盖掉。锁里再读一次项目行、写完再读一次核对; 读、改、写不是一个库事务, 跨进程的那个口子同 set_comment_mix。
+#   · 和 set_comment_mix 同一把锁(params_write_lock): 两个都是读、改、写整列 default_params, 各用各的锁的话, 一个照样会拿
+#     旧的一份把另一个盖掉。锁里再读一次项目行、写完再读一次核对。
 #   · 留痕 delivery_tags_log 在 default_params 顶层(delivery 里的键校验是严的, 多一个不认识的键整个模板就坏了), 新的在前,
 #     最多 20 条, 每条 {at, by, before: {content, fixed}, after: {content, fixed}}; at / by 由工具那一层传进来。
 DELIVERY_TAGS_LOG_KEY = "delivery_tags_log"
@@ -5430,7 +5626,7 @@ def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=N
 
     ``content`` / ``fixed`` 是 None 的不动(至少给一个); ``fixed=[]`` 是不要固定话题(锁住的照留)。``by`` / ``at``: 留痕用的
     是谁、什么时候(UTC ISO), 工具层传进来。入参不对、项目没有交付模板、模板或设置读不了 → ``DeliveryTagsError``, 一个字不写。
-    和现在一样 → 不写、不留痕, ``changed`` false。
+    和现在一样 → 不写、不留痕, ``changed`` false。锁没等到 → ``IngestBusy``(同 set_comment_mix)。
     """
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     pid = str(project["id"])
@@ -5438,7 +5634,7 @@ def set_delivery_tags(client, project_id: str, *, user_id: str | None, content=N
         raise DeliveryTagsError(DTAGS_EMPTY.format(hi=delivery.MAX_CONTENT_TAGS))
     want_content = None if content is None else _dtags_content(content)
     want_fixed = None if fixed is None else _dtags_fixed(fixed)
-    with _mix_lock(pid):                                # 和 set_comment_mix 同一把: 同一列 default_params(见上面那段)
+    with params_write_lock(client, pid):                # 和 set_comment_mix 同一把: 同一列 default_params(见上面那段)
         project = store.project_row(client, pid) or project
         return _set_delivery_tags_locked(client, project, pid, user_id=user_id, content=want_content, fixed=want_fixed,
                                          by=by, at=at)
@@ -6607,7 +6803,15 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
         plan_lines = [over if line == THREAD_NO_SLOT_PLAN else line for line in plan_lines]
     thread_fix = ([set_line] if set_line else []) + plan_lines
     ends = checks["ends"]
-    thread_hints = ([ends["thread_hint"]] if ends["thread_hint"] else []) + hints_extra + _thread_lines(res.get("hints"))
+    thread_hints = ([ends["thread_hint"]] if ends["thread_hint"] else []) + hints_extra
+    jev_hints = _thread_lines(res.get("hints"))
+    if res.get("thread_judged") is False:
+        # 整组那几道参考题这次一道没判成(2026-12-22 起 Jev 单条结果照回、这个字段是 false): 它的 hints 就是说这件事的那一句,
+        # 不占两条的名额 —— 被截掉的话, 写手看到的和「整组没问题」一个样。没有这个字段(老的 Jev)当判成了
+        thread_hints = thread_hints[:2] + jev_hints
+        calllog.note(thread_judged=False)
+    else:
+        thread_hints = (thread_hints + jev_hints)[:2]
     out = {**head, "check_scope": COMMENT_SCOPE_FULL, "remote_judged": True,
            "passed": bool(res.get("passed")) and not any(style) and not set_fail,
            "needs_review": bool(res.get("needs_review")),
@@ -6620,7 +6824,7 @@ def score_comments(client, *, user_id: str | None, comments: list, link: str = "
     if thread_fix:
         out["thread_fix"] = thread_fix[:SCORE_MAX_FIXES]
     if thread_hints:
-        out["thread_hints"] = thread_hints[:2]
+        out["thread_hints"] = thread_hints
     if any(style):
         out["style_next_step"] = COMMENT_STYLE_NEXT_STEP
     step = _set_next_step(checks)
@@ -7182,13 +7386,15 @@ def _rule_texts(client, project_id: str, user_id, *, team_id: str | None = None)
 
 
 def _draft_checks(client, project: dict, project_id: str, user_id, picked: list[dict], indices: list[int],
-                  out: dict, *, tpl: dict | None, revised: set[int], team_id: str | None = None) -> dict:
+                  out: dict, *, tpl: dict | None, revised: set[int], team_id: str | None = None,
+                  marks_reported: bool = True) -> dict:
     """一批笔记的写法检查(2026-11-10, deskcore/poststyle.py): 只看存进去了的那几篇(``picked``, 调用方的位置是 ``indices``)。
 
     · ``out["draft_checks"]``(有才带): 每条 ``{index, kind, what}``。``kind`` 是 ``repeat``(同一批里重复的说法, 第 need 篇起)
       或版式残留(poststyle.DEBRIS_KINDS)。有交付模板、拼成了 delivery 的, 【标题】【正文】不再报(delivery.problems 报过了),
       评论段、【话题】的说法跟着模板拼不拼评论、管不管话题走;
     · ``out["batch_hints"]``(有才带): 一半以上、至少 5 篇开头一样 —— 只提示, 不进 draft_checks。
+    ``marks_reported=False``(查重那一步, early_checks): 还没拼 delivery, 没人报过【标题】【正文】, 有模板也照报。
     重复说法: 这次改过重存的那几篇(``revised``)先算进前面不算的那几篇, 要改的落到新稿上。查出来了才读项目规则原文做豁免;
     读失败这一次不报重复说法(把规则要求的话术当重复叫人改, 比漏报一句更糟), 原因进 meta。回给 batch_metrics.meta 的那一块:
     只有数, 没有稿子里的字(format 是每样几篇, once 是改过重存还查出来的几篇)。"""
@@ -7196,7 +7402,7 @@ def _draft_checks(client, project: dict, project_id: str, user_id, picked: list[
     aliases = _brand_aliases(project)
     labels = [str(i) for i in indices]
     has_tpl = "delivery" in out and tpl is not None
-    skip = set((tpl or {}).get("markers", {}).values()) if has_tpl else set()
+    skip = set((tpl or {}).get("markers", {}).values()) if has_tpl and marks_reported else set()
     # 模板拼不拼评论、管不管话题: 不拼评论的不能叫写手把评论挪进 comments(挪过去就从交付稿里没了); 不管话题的, 话题行
     # 本来就照项目规则写在正文里, 【话题】不报
     form = ({"takes_comments": tpl.get("comments") is not None, "takes_tags": delivery.wants_tags(tpl)} if has_tpl else {})
@@ -8443,7 +8649,7 @@ def review_drafts(client, project_id: str, decisions: list[dict],
     「用户说了全过、模型照实记」。所以从此:
 
       · 这里**只写** ``db.DecisionSource.HUMAN_VIA_AGENT``, 永远不写 ``human`` ——
-        那个值留给 Streamlit 里真的点了按钮的路(app.py);
+        那个值原来留给老界面里真的点了按钮的路(2026-12 删了, 现在没有代码写它);
       · ``user_words`` **必填**: 用户给结论时的原话, strip 后 1 ~ 200 字, 落到
         ``items.decision_note``。缺了 / 空的 / 超长 → 整批不写, 回 ``error``;
       · ``decided_within_s`` 服务端算(距这批稿子 ``batches.created_at`` 的秒数),
@@ -9194,6 +9400,11 @@ MIGRATION_PROJECT_CONTEXT = "024_project_context.sql"
 MIGRATION_KNOWLEDGE = "029_knowledge.sql"
 # 030 建自动起草知识包的单子(knowledge_draft_jobs, §3.61, D-238 续)。表探得到。
 MIGRATION_KNOWLEDGE_DRAFTS = "030_knowledge_drafts.sql"
+# 031 建 deskcore_check_drafts_excluding(改稿查重时排除旧版, 在库里比)。RPC 探得到: 空数组一篇都不比, 回空。
+MIGRATION_DEDUP_EXCLUDE = "031_dedup_exclude_versions.sql"
+# 032 建 flow_signals / flow_snapshot(首页工作流图要的数, GET /ops/flow 用)。前一个探得到: 不认得的词直接回 {}, 一张表都不读;
+# 后一个和它在同一个文件、同一个事务里建, 不另探。
+MIGRATION_FLOW_SIGNALS = "032_flow_signals.sql"
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -9547,8 +9758,7 @@ def migration_state(client) -> dict:
     _add(MIGRATION_REVIEW_PROVENANCE, "items 的 decision_note / decided_within_s 两列",
          state, note,
          "⚠️ 硬失败, 但只打 review_drafts: 它无条件写 human_via_agent + 这两列, 缺了"
-         "每条都报 failed(db.update_item_status 会翻译成人话)。Streamlit 的通过 / 打回"
-         "仍写 human + 三列, 不受影响")
+         "每条都报 failed(db.update_item_status 会翻译成人话)")
 
     # ── 013: 人在发布前改了什么 + 'edited' 一档(D-120 / W-23) ──
     state, note = _probe_ok(lambda: (client.table("tv_edit_diffs").select("note_id, edited_sentences").limit(1).execute(),
@@ -9774,6 +9984,20 @@ def migration_state(client) -> dict:
         state, note = "missing", "表在, 但 service_role 缺权限 —— 重跑 030(它自己带 GRANT, 不是 007)。" + note
     _add(MIGRATION_KNOWLEDGE_DRAFTS, "表 knowledge_draft_jobs", state, note, drafts_impact)
 
+    # ── 031: 改稿查重时排除旧版, 在库里比。只读函数, 空数组一篇都不比 ──
+    state, note = _probe_ok(lambda: client.rpc("deskcore_check_drafts_excluding", {
+        "_project_id": _PROBE_NIL_UUID, "_rows": [], "_contain_min_sample": fp.CONTAIN_MIN_SAMPLE,
+    }).execute())
+    _add(MIGRATION_DEDUP_EXCLUDE, "deskcore_check_drafts_excluding", state, note,
+         "可降级(先后都行): 函数不在时改稿查重把整个项目的历史指纹拉回来比(结果一样, 历史多的项目慢几秒, 超过 4000 条"
+         "只比最近的); 新稿查重和存档不受影响。跑了之后不用重新部署; 生产库执行前需负责人单独确认")
+
+    # ── 032: 首页工作流图要的数(§3.65)。不认得的 _part 直接回空, 一张表都不读 ──
+    state, note = _probe_ok(lambda: client.rpc("flow_signals", {"_part": ""}).execute())
+    _add(MIGRATION_FLOW_SIGNALS, "flow_signals", state, note,
+         "可降级(先后都行): 函数不在时 GET /ops/flow 回 503 not_ready, 面板首页的工作流图写「看不到」; 写手用的功能一样不少。"
+         "跑了之后不用重新部署; 生产库执行前需负责人单独确认")
+
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
     # 一遍根本不缺的 SQL, 而同一份输出里那条 note 明明写着"不是「没跑迁移」"。
@@ -9837,9 +10061,12 @@ def _ingest_proc_lock(project_id: str) -> threading.Lock:
         return _ingest_proc_locks.setdefault(str(project_id), threading.Lock())
 
 
-def _acquire_ingest_lock(client, project_id: str, holder: str) -> bool | None:
-    """轮询拿库锁。True 拿到; None 锁 RPC 没部署(降级); 等超时抛 IngestBusy。"""
-    deadline = time.monotonic() + INGEST_LOCK_WAIT_SEC
+def _acquire_ingest_lock(client, project_id: str, holder: str, wait_sec: float, *,
+                         deadline: float | None = None) -> bool | None:
+    """轮询拿库锁, 最多等 wait_sec 秒(给了 ``deadline`` 就等到那一刻, wait_sec 只用在报错里)。至少试一次。
+    True 拿到; None 锁 RPC 没部署(降级); 等超时抛 IngestBusy。"""
+    capped = deadline is not None
+    deadline = deadline if capped else time.monotonic() + wait_sec
     while True:
         got = store.try_ingest_lock(client, project_id, holder, INGEST_LOCK_TTL_SEC)
         if got is None:
@@ -9850,13 +10077,14 @@ def _acquire_ingest_lock(client, project_id: str, holder: str) -> bool | None:
             return True
         if time.monotonic() >= deadline:
             raise IngestBusy(f"项目 {project_id} 上另一个写操作(补录或入库)正在跑(锁被别的"
-                             f"进程持有), 等了 {INGEST_LOCK_WAIT_SEC}s 没放 —— 稍后再试")
-        time.sleep(INGEST_LOCK_POLL_SEC)
+                             f"进程持有), 等了 {wait_sec:.0f}s 没放 —— 稍后再试")
+        # 有总时限的(改设置那几处): 最后一觉只睡到点, 不多睡; 存稿 / 补录那条路的节奏不变
+        time.sleep(min(INGEST_LOCK_POLL_SEC, max(0.0, deadline - time.monotonic())) if capped else INGEST_LOCK_POLL_SEC)
 
 
 @contextlib.contextmanager
-def _project_write_lock(client, project_id: str, holder: str):
-    """项目级写锁: 进程内锁 + 009 的库锁(RPC 没部署就只有进程内那把)。
+def _project_write_lock(client, project_id: str, holder: str, *, wait_sec: float | None = None):
+    """项目级写锁: 进程内锁 + 009 的库锁(RPC 没部署就只有进程内那把)。``wait_sec`` 不给就等 INGEST_LOCK_WAIT_SEC。
 
     2026-09-18 起 commit_drafts 也拿它(codex #84 P1): 改稿替换要"先摘旧指纹、再查重
     写入", 这两步不在一个事务里 —— 中间那一瞬别的 commit 能把与旧稿相同的文字塞进来。
@@ -9865,13 +10093,18 @@ def _project_write_lock(client, project_id: str, holder: str):
 
     进程内那把也限时(ROC1.0 审查): 原来是 ``with`` 阻塞拿、不设超时 —— 同进程里持锁的那次卡住(比如锁内的向量调用),
     这个项目之后的写操作全部无限期挂起、每次重试多占一个线程, 不是上面说的等满 INGEST_LOCK_WAIT_SEC 报 409。
+
+    给了 ``wait_sec`` 的(改设置那几处), 两把锁**一共**等这么久: 进程内那把等掉多少, 库锁就少等多少(2026-12-22 复审:
+    原来各等一遍, 面板说好的 6 秒能等到 11 秒多, 那头早就报超时了)。不给的照旧各等 INGEST_LOCK_WAIT_SEC。
     """
+    deadline = None if wait_sec is None else time.monotonic() + max(0.0, wait_sec)
+    wait_sec = INGEST_LOCK_WAIT_SEC if wait_sec is None else max(0.0, wait_sec)
     proc_lock = _ingest_proc_lock(project_id)
-    if not proc_lock.acquire(timeout=INGEST_LOCK_WAIT_SEC):
+    if not proc_lock.acquire(timeout=wait_sec):
         raise IngestBusy(f"项目 {project_id} 上另一个写操作(补录或入库)正在跑(本进程持有), "
-                         f"等了 {INGEST_LOCK_WAIT_SEC}s 没放 —— 稍后再试")
+                         f"等了 {wait_sec:.0f}s 没放 —— 稍后再试")
     try:
-        got = _acquire_ingest_lock(client, project_id, holder)
+        got = _acquire_ingest_lock(client, project_id, holder, wait_sec, deadline=deadline)
         try:
             yield got
         finally:
@@ -9883,6 +10116,33 @@ def _project_write_lock(client, project_id: str, holder: str):
                                      "holder=%s); 锁会在 TTL 后自动过期", project_id, holder)
     finally:
         proc_lock.release()
+
+
+# ── 改 projects.default_params 的排队(2026-12-22) ─────────────────────────────────────────────
+# 这一列是一整个 JSON: 归档标记、交付模板、导出目标、配比、订的知识包、两份留痕都在里面, 谁改都是「读出来、换掉自己那个键、
+# 整列写回去」。七处会写(set_comment_mix / set_delivery_tags / delivery_format / project_archive / feishuexport.export_target /
+# cli knowledge-subscribe / knowledge_ops.subscribe), 原来只有前两处在进程里排队: 面板上订包和写手改话题撞在一起, 或者负责人在
+# 自己机器上跑命令的那一刻写手正好改配比, 后写的拿旧的一份盖回去, 先写的那一处就没了, 两边都报改成了。现在七处都拿这一把,
+# 拿到之后**重新读一次项目行**再合并、写回(tests/test_params_write_lock.py 逐处钉着, 新加的写入方不拿锁会红)。
+#
+# 为什么用 009 那把锁, 不做「写回前核对旧值再重试」: 核对要么把整列旧值放进更新的条件里(PostgREST 的条件在网址上, 带 20 条
+# 留痕的中文一转义就是几 KB 到十几 KB, 随时顶到网关上限), 要么再加一个库函数(要跑迁移)。009 生产库 2026-09 就跑了, 跨进程。
+# 和存稿、补录同一把: 它们都很快放(补录大项目除外), 单开一把要再加一张表。
+#
+# 还挡不住的(都是绕开这把锁的):
+#   · 不走这里的写: 在 Supabase 后台手改这一列、手敲 SQL;
+#   · 还没更新的旧版本进程: 发版那一两分钟新旧两个写作台并存, 或者谁的机器上还是老代码跑命令;
+#   · 库里没有 009 的 RPC(doctor 会报): 只剩进程内那把, 日志有一行 warning;
+#   · 拿着锁读完、写之前卡住超过 INGEST_LOCK_TTL_SEC(10 分钟): 锁会被别人接管, 它醒过来照样写。
+# 这个项目正在补录 / 存稿、等满了还没放: 这次不写, 抛 IngestBusy(「稍后再试」)—— 是没改成, 不是悄悄丢。
+PARAMS_LOCK_WAIT_SEC = 20          # 比补录那边短: 改设置的是对话里的写手、面板上的人, 等不到就照实说, 过一会儿再来
+
+
+def params_write_lock(client, project_id: str, *, wait_sec: float | None = None):
+    """改 ``projects.default_params`` 要拿的锁(``with`` 用): 就是 _project_write_lock 那一把。**先确认项目真的在再拿**(锁表
+    的外键指着 projects; 传错的 id 也不该占一把锁), 拿到之后**重新读一次项目行**再合并。等不到抛 IngestBusy, 什么都没写。"""
+    return _project_write_lock(client, project_id, f"params:{uuid.uuid4().hex[:8]}",
+                               wait_sec=PARAMS_LOCK_WAIT_SEC if wait_sec is None else wait_sec)
 
 
 def ingest_published(client, project_id: str, entries: list[dict], *,
@@ -10177,14 +10437,14 @@ def delivery_format(client, project_id: str, *, template=SHOW_ONLY, clear: bool 
     project = store.project_row(client, project_id)
     if project is None:
         raise ProjectNotFound(f"project not found: {project_id}")
-    params = delivery.parse_params(project.get("default_params"))
+    delivery.parse_params(project.get("default_params"))        # 解析不了: 只看也照实报, 不去等锁
     out = {"project_id": project_id, "project_name": project.get("name") or ""}
     if template is not SHOW_ONLY or clear:
-        if clear:
-            params = {k: v for k, v in params.items() if k != "delivery"}
-        else:
-            params = {**params, "delivery": delivery.validate(template)}
-        store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
+        new = None if clear else delivery.validate(template)
+        with params_write_lock(client, project_id):     # 拿到了再读一次, 在最新的那份上换自己这个键
+            params = delivery.parse_params((store.project_row(client, project_id) or project).get("default_params"))
+            params = {k: v for k, v in params.items() if k != "delivery"} if clear else {**params, "delivery": new}
+            store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
         out["written"] = True
         project = store.project_row(client, project_id) or {}
     try:
@@ -10265,8 +10525,8 @@ def archive_pending(client, project_id: str, *, user_id: str | None) -> dict | N
     oldest_drawn_at 就早于这次发牌。同一次发牌的牌 drawn_at 都一样。
 
     复用简报 angle_debt 那一条查询(store.angle_debt, 只取最早的一行 + 精确计数): 每次调用只多一次查询, 走
-    (project_id, drawn_at) 那个索引。只数 drawn_by = 调用者这个身份的行, 别的身份、别的项目的牌都不算 —— 但团队共用一个
-    身份, 所以数到的是整个团队这一天在这个项目上没存的牌, 不只是这一场抽的(2026-10-30 复审)。因此只挂在这一场确实在用牌的
+    (project_id, drawn_at) 那个索引。只数 drawn_by = 调用者这个身份的行, 别的身份、别的项目的牌都不算 —— 但同一位
+    写手这一天可能开了几场, 数到的不只是这一场抽的(几个人共用一把钥匙时更是)。因此只挂在这一场确实在用牌的
     回包上: 不过归属闸, 只被已过闸的 draw_angles、带 angle_key 的 check_drafts 在它们成功之后调(tools._archive_pending)。
     查询失败时 store.angle_debt 自己留痕、回 0, 这里就回 None; 工具层再兜一层, 怎么都不会把工具结果弄坏。
 
@@ -10345,8 +10605,8 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
 
     「牌其实写完存了、不用为它们再写」只对 unknown / used 说: 那两种是这个项目的牌写了却带错了 key。别的项目的牌、
     台账里没有这一行的, 这个项目挂着的牌跟那几篇无关。「不要自己编号、缩写或改写」只对形状不对的(unknown)说。
-    记的是 (项目, 身份), 团队共用一个身份, 所以那几篇可能是队友的对话存的(2026-10-30 复审): 只给模型看, 不叫它问用户
-    —— 这一场存的那几篇, score_drafts 当时的 angle_key_warning 已经说过; 别人存的, 这一场的写手管不着。"""
+    记的是 (项目, 身份), 不分是哪一场, 所以那几篇可能是这位写手别的对话存的: 只给模型看, 不叫它问用户
+    —— 这一场存的那几篇, score_drafts 当时的 angle_key_warning 已经说过。"""
     unknown, used = n.get(store.ANGLE_KEY_UNKNOWN, 0), n.get(store.ANGLE_KEY_USED, 0)
     other, missing = n.get(store.ANGLE_KEY_OTHER_PROJECT, 0), n.get(store.ANGLE_KEY_NOT_IN_LEDGER, 0)
     parts = []
@@ -10361,7 +10621,7 @@ def _angle_key_mismatch_note(n: dict[str, int]) -> str:
     if missing:
         parts.append(f"有 {missing} 篇带的 angle_key 形状是对的({fp.ANGLE_KEY_HEX_LEN} 位十六进制), 但台账里没有这一行: "
                      "多半是发牌时台账没写进去, 不是编的或抄错的。")
-    parts.append("这几篇可能是这一场存的, 也可能是团队别的对话存的(大家共用一个身份); 这一场存的, score_drafts 当时已经说过。"
+    parts.append("这几篇可能是这一场存的, 也可能是这位写手别的对话存的; 这一场存的, score_drafts 当时已经说过。"
                  "不用回头处理, 也不跟用户提。")
     return "".join(parts)
 
@@ -10854,18 +11114,19 @@ def my_rules(client, project_id: str, *, user_id: str,
 #     项目总要求(负责人建项目时写的整体要求, system_prompt; 只说有没有、多少字、开头一小段; 12-09 前页面上叫「项目基线」)。
 #   · 只读这一个项目: 项目行、这个项目的项目规则、项目 owner 名下的 global 规则(它们在这个项目上也生效, 页面上标着
 #     「所有项目通用」)。别的项目的规则、话题、配比一个字不读。
-#   · 页面本身不写库。每条规则带一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
+#   · 页面本身不写库。每条规则点开有一句给写手复制回对话里的话(``_rule_copy_line``), 由写手那边的模型用 set_rule_state 照做;
 #     那一句里的编号是 memory_id 的前 8 位。
-#   · 2026-12-10(docs/deskcore.md §3.50): my_rules 拿得到调用者的钥匙指纹时发 v4 链接, 那一页上写手能改的本项目规则直接有
-#     「停用 90 天」/「恢复」两个按钮(rules_page_edit, 只走 027 的 deskcore_rule_set_state), 那几条不再带复制回对话的那一句。
+#   · 2026-12-10(docs/deskcore.md §3.50): my_rules 拿得到调用者的钥匙指纹时发 v4 链接, 那一页上写手能改的本项目规则右边直接有
+#     停用 / 恢复的开关(rules_page_edit, 只走 027 的 deskcore_rule_set_state), 那几条不再带复制回对话的那一句。
 #     读页面(GET)照旧不写库。
 RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的页面(规则、交付稿的话题、评论的配比、项目总要求都在上面, "
                         "每条规则带录入日期和录入时用户的原话): 用户问这个项目有哪些规定、哪一条是什么时候怎么录进去的, 把 "
                         "page.note 那一行原样给用户, 链接一个字不改, 不用自己另排一份网页。page.note 里说能在页面上停用、恢复的, "
-                        "用户自己能改的本项目规则在页面上直接点「停用 90 天」或「恢复」就改好了, 不用再在对话里改一遍。"
-                        "页面上其余本项目的规则下面有一句给用户"
-                        "复制回来的话(比如「停用这条规则(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
-                        "在 rules 里找到那一条, 用 set_rule_state 照做。所有项目通用的规则页面上没有这一句, 写的是要改找负责人。")
+                        "用户自己能改的本项目规则点一下右边的开关就改好了(关掉是停用 90 天), 不用再在对话里改一遍。"
+                        "没有开关、用户又改得了的本项目规则(比如试用的), 点开有一句给用户"
+                        "复制回来的话(比如「让这条规则生效(编号 xxxxxxxx): …」): 用户贴回来时, 编号是 memory_id 的前 8 位, "
+                        "在 rules 里找到那一条, 用 set_rule_state 照做。用户改不了的团队规则、所有项目通用的规则页面上没有这一句, "
+                        "点开写着该找谁、在哪改。")
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
 RULES_PAGE_BASELINE_CHARS = 120                     # 项目总要求只露开头这么多字
 RULES_PAGE_COPY_HEAD_CHARS = 30                     # 复制回对话的那一句里带规则开头这么多字
@@ -10897,7 +11158,7 @@ def rules_page_link(project: dict, *, user_id: str | None = None,
 
 
 def _rule_copy_line(entry: dict) -> str:
-    """页面上一条规则下面那一句(写手复制回对话里, 模型照做): 动作 + memory_id 的前 8 位 + 规则开头的几个字。"""
+    """页面上点开一条规则看到的那一句(写手复制回对话里, 模型照做): 动作 + memory_id 的前 8 位 + 规则开头的几个字。"""
     first = next((ln.strip() for ln in str(entry.get("content") or "").splitlines() if ln.strip()), "")
     head = first[:RULES_PAGE_COPY_HEAD_CHARS] + ("…" if len(first) > RULES_PAGE_COPY_HEAD_CHARS else "")
     verb = _RULE_COPY_VERBS.get(entry.get("state"), "停用这条规则")
@@ -11418,7 +11679,7 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
 #   · 别的出错(本不该有): 整项是 ``{"error": True}``, 页面那一行写「这次没读到」, 别的照出。
 RULES_PAGE_FRESH_BUDGET_SEC = 1.0
 RULES_PAGE_WEEKLY_DIRECTION = "见团队规则里「评论区：本周方向」那条"
-RULES_PAGE_WEEKLY_CARD_DIRECTION = "已随项目背景卡同步（见本页下方背景卡方向）"
+RULES_PAGE_WEEKLY_CARD_DIRECTION = "已随项目背景卡同步（见本页「我的背景卡」）"
 RULES_PAGE_WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
 _RULES_PAGE_FRESH_STATES = ("生效中", "方向不符")
 
@@ -11874,8 +12135,7 @@ def reembed_my_rules(client, *, user_id: str, batch: int = 50,
     所以它跟其它工具是同一套归属口径, 不是新开的管理面。
 
     **一次只补一批**: 补算要逐条调 embedding API, 一次几百条会把工具调用拖到
-    超时。返回 ``remaining`` 让调用方自己决定要不要再来一次 —— 与 Streamlit
-    那个「立即补算(最多 50 条)」按钮同一个节奏。
+    超时。返回 ``remaining`` 让调用方自己决定要不要再来一次。
     """
     if not user_id:
         raise PermissionError("无法识别调用者身份, 拒绝补算")
@@ -15114,7 +15374,7 @@ def create_project(client, name: str, *, brand: str = "",
     """新建一个项目。owner **恒由服务端按调用者所属团队定**, 不接受 owner 参数。
 
     为什么必须有这个工具(2026-08-27): 在此之前 deskcore 的十二个工具里没有
-    "新建项目"这个动作 —— 建项目的代码只在停用中的 Streamlit 工作台里。
+    "新建项目"这个动作 —— 建项目的代码当时只在老 Streamlit 工作台里。
     于是现场卡成死结: 文案想给新品牌开项目, 模型如实回答"我没有这个工具";
     想跳过项目直接写, skill 又强制要求先 open_project 取硬约束。**新品牌
     完全进不来**, 而这一层在任何文档里都没写。
@@ -15420,16 +15680,17 @@ def project_archive(client, project_id: str, *, archived: bool = True) -> dict:
     project = store.project_row(client, project_id)
     if project is None:
         raise ProjectNotFound(f"project not found: {project_id}")
-    params = delivery.parse_params(project.get("default_params"))
-    was = params.get(ARCHIVED_KEY) is True
+    was = delivery.parse_params(project.get("default_params")).get(ARCHIVED_KEY) is True
     out = {"project_id": project_id, "project_name": project.get("name") or "",
            "archived": was, "changed": False}
     if was == bool(archived):
         return out
-    params = {k: v for k, v in params.items() if k != ARCHIVED_KEY}
-    if archived:
-        params[ARCHIVED_KEY] = True
-    store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
+    with params_write_lock(client, project_id):         # 拿到了再读一次, 在最新的那份上换自己这个键
+        params = delivery.parse_params((store.project_row(client, project_id) or project).get("default_params"))
+        params = {k: v for k, v in params.items() if k != ARCHIVED_KEY}
+        if archived:
+            params[ARCHIVED_KEY] = True
+        store.set_project_default_params(client, project_id, json.dumps(params, ensure_ascii=False))
     out["changed"] = True
     # 以库里实际的值回报(同 record_rule / set_rule_state 的纪律), 不回报入参
     out["archived"] = project_archived(store.project_row(client, project_id))

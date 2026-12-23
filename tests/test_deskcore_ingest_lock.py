@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -165,6 +166,41 @@ def test_process_lock_wait_is_bounded_too(monkeypatch):
     assert len(lock_calls) == 1
     assert held.acquire(timeout=0), "用完要放开进程内锁"
     held.release()
+
+
+@pytest.mark.parametrize("wait_sec, held_for, waited", [
+    (6.0, 5.5, 6.0),        # 给了时限的(改设置、面板订包): 两把锁一共等这么久
+    (6.0, 0.0, 6.0),
+    (0.0, 0.0, 0.0),        # 时限已经用完: 照样试一次, 不睡
+    (None, 5.5, 95.5),      # 不给的(存稿、补录)照旧: 各等一遍、两秒一轮
+])
+def test_a_given_wait_covers_both_locks(monkeypatch, wait_sec, held_for, waited):
+    """进程内那把等掉多少, 库锁就少等多少(2026-12-22 复审: 原来各等一遍, 说好 6 秒能等到 11 秒多)。时钟是假的, 不真等。"""
+    clock = SimpleNamespace(now=100.0, polls=0)
+
+    class _Held:                                    # 本进程另一个写操作, held_for 秒后放开
+        def acquire(self, timeout):
+            assert timeout >= held_for
+            clock.now += held_for
+            return True
+
+        def release(self):
+            pass
+
+    def _poll(*_a, **_k):                           # 库锁一直在别的进程手里
+        clock.polls += 1
+        return False
+
+    monkeypatch.setattr(core, "INGEST_LOCK_WAIT_SEC", 90)
+    monkeypatch.setattr(core, "INGEST_LOCK_POLL_SEC", 2.0)
+    monkeypatch.setattr(core, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s)))
+    monkeypatch.setattr(core, "_ingest_proc_lock", lambda _pid: _Held())
+    monkeypatch.setattr(store, "try_ingest_lock", _poll)
+    with pytest.raises(core.IngestBusy):
+        with core._project_write_lock(None, "p", "t", wait_sec=wait_sec):
+            pass
+    assert clock.polls >= 1 and clock.now - 100.0 == pytest.approx(waited)
 
 
 def test_process_lock_is_released_when_the_db_lock_times_out(monkeypatch):

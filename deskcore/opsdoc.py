@@ -17,7 +17,8 @@ owner 12-11: 大的内容方向在会上定, 整理成文档(PDF / Word / MD), �
                       只回前 4 万字, 不碰库、不存(面板的 AI 读方向文件、草拟节点和指标用);
   · ``upload``        每个项目一次写进去(store.insert_context_batch, source="ops"): 这一次切出来的几段都算这一次贴的,
                       不会被同一次的后几段挤掉; 要么全存下、要么一段都没存 —— 一个项目一次上传 = 一版 = 一次整理;
-  · ``card_view``     GET 那一路: 每个项目现在的卡(现读, 不走 10 分钟的备忘)和最近几版。
+  · ``card_view``     GET 那一路: 每个项目现在的卡(现读, 不走 10 分钟的备忘)和最近几版;
+  · ``parse_codes``   GET 一次问几个代号(``?codes=A,B``, 12-22)时那一串的校验; ``CommonReads`` 让这几个代号共用两次读。
 
 写作台一次模型都不调; 整理是三省六部的 worker 做的(花费走背景卡现成的上限)。日志只有代号、字数、项目个数、结果:
 文件名、一句话说明、正文、项目名、project_id 一个字都不进日志(``ops_codes`` 只记代号个数, ``extract`` 只记字数和截没截)。
@@ -52,6 +53,7 @@ EXTENSIONS = (".md", ".txt", ".docx", ".pdf")
 KINDS = ("方向", "知识")
 RECENT_DAYS = 30
 HISTORY_MAX = 5
+CODES_MAX = 40                     # GET /ops/context?codes= 一次最多问几个代号(去重后)
 BUSY_RETRY_SEC = 1.0
 # .docx 是个 zip: 解开以后各部分加起来超过这么多就不读(当空), 免得一个 10 MB 的压缩炸弹把内存吃光
 DOCX_MAX_UNZIPPED_BYTES = 200 * 1024 * 1024
@@ -69,6 +71,8 @@ FILE_TOO_LARGE_MSG = "文件超过 10 MB，请删减或拆开再传"
 BODY_TOO_LARGE_MSG = "请求超过 15 MB，请删减或拆开再传"
 NO_PROJECT_MSG = ("写作台上代号 {code} 近 30 天没有写过稿的项目，这次没整理（文件在运营面板上存着）；"
                   "写手在写作台写过一批以后，在这一行点「重新交给写作台」")
+BAD_CODES_MSG = (f"codes 不对：用英文逗号隔开的项目代号，每个只有大写字母和数字、最多 32 个，去重后 1～{CODES_MAX} 个；"
+                 "不能和 code 一起给")
 NOT_READY_MSG = "写作台的背景卡表还没建，找工程"
 UNAVAILABLE_MSG = "写作台这会儿读不了库，过几分钟重新上传一次"
 QUEUED_MSG = "已交给后台：{n} 个写作台项目，几分钟后整理好（同一个项目一次上传整理一次）"
@@ -107,6 +111,13 @@ def normalize_code(raw) -> str | None:
         return None
     code = "".join(unicodedata.normalize("NFKC", raw).split()).upper()
     return code if _CODE.fullmatch(code) else None
+
+
+def parse_codes(raw: str) -> list[str] | None:
+    """``?codes=A,B,C`` → 去重后的代号(先后不变)。每个都得整个合 ``[A-Z0-9]{1,32}``(不像 normalize_code 那样替人改写:
+    回包按代号点名, 改写过就对不上号了)、去重后 1～CODES_MAX 个; 不合回 None。"""
+    codes = list(dict.fromkeys(raw.split(",")))
+    return codes if len(codes) <= CODES_MAX and all(_CODE.fullmatch(c) for c in codes) else None
 
 
 def _one_line(value: str) -> str:
@@ -348,6 +359,26 @@ def _recent_projects(sb, now: datetime | None) -> list[dict]:
     return store.projects_written_since(sb, since)
 
 
+class CommonReads:
+    """问一个代号都要先读的那两样(对照表、近 30 天存过稿的项目)。一次问几个代号时共用一份, 不每个代号各读一遍;
+    读成了才留着, 读挂了不留 —— 那个代号自己报读不了, 下一个代号重新读。"""
+
+    def __init__(self, now: datetime | None = None):
+        self._now = now
+        self._map: list[dict] | None = None
+        self._recent: list[dict] | None = None
+
+    def map_rows(self, sb) -> list[dict]:
+        if self._map is None:
+            self._map = store.tv_project_map(sb)
+        return self._map
+
+    def recent(self, sb) -> list[dict]:
+        if self._recent is None:
+            self._recent = _recent_projects(sb, self._now)
+        return self._recent
+
+
 def _in_use(ids: set[str], recent: list[dict]) -> list[dict]:
     """``ids`` 里近 RECENT_DAYS 天存过稿(在 ``recent`` 里)、没归档的项目, 一个项目一条, 按项目名排,
     ``[{"id", "name", "project"}]``。ops_projects 和 ops_codes 用的是这同一个筛法。"""
@@ -361,17 +392,18 @@ def _in_use(ids: set[str], recent: list[dict]) -> list[dict]:
     return out
 
 
-def ops_projects(sb, code: str, now: datetime | None = None) -> list[dict]:
+def ops_projects(sb, code: str, now: datetime | None = None, *, reads: CommonReads | None = None) -> list[dict]:
     """``tv_project_map`` 里 TV 项目 id(去空白、大写)等于 ``code``、或以 ``code + "_"`` 开头的那些写作台项目, 只留近
     RECENT_DAYS 天存过稿(``store.projects_written_since``)、没归档的。按项目名排, ``[{"id", "name", "project"}]``。
-    ``DEMO2_…`` 不算 ``DEMO`` 的。异常原样上抛。"""
+    ``DEMO2_…`` 不算 ``DEMO`` 的。``reads`` 只有一次问几个代号时给(几个代号共用两次读)。异常原样上抛。"""
     code = (code or "").upper()
     if not code:
         return []
-    ids = _mapped_ids(store.tv_project_map(sb), code)
+    reads = reads or CommonReads(now)
+    ids = _mapped_ids(reads.map_rows(sb), code)
     if not ids:
         return []
-    return _in_use(ids, _recent_projects(sb, now))
+    return _in_use(ids, reads.recent(sb))
 
 
 def ops_codes(sb, now: datetime | None = None) -> dict:
@@ -535,8 +567,9 @@ def _history(sb, pid: str) -> list[dict]:
     return out
 
 
-def card_view(sb, code: str, now: datetime | None = None) -> dict:
-    """GET 的回包 ``{in_brief, projects: [{name, card, history}]}``。读项目挂了原样上抛; 每个项目的卡读挂了是 unavailable。"""
+def card_view(sb, code: str, now: datetime | None = None, *, reads: CommonReads | None = None) -> dict:
+    """GET 的回包 ``{in_brief, projects: [{name, card, history}]}``。读项目挂了原样上抛; 每个项目的卡读挂了是 unavailable。
+    ``reads`` 同 ops_projects。"""
     return {"in_brief": core.context_card_on(),
             "projects": [{"name": p["name"], "card": _card(sb, p["id"]), "history": _history(sb, p["id"])}
-                         for p in ops_projects(sb, code, now)]}
+                         for p in ops_projects(sb, code, now, reads=reads)]}

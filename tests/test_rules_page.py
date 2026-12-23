@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import time
 import uuid
 
@@ -83,6 +84,20 @@ def _html(db, project_id=PROJ, *, viewer_user_id=None) -> str:
 
 def _words(out: str) -> str:
     return "\n".join(text for tag, text in _Doc(out).text if tag not in ("style", "script", "title"))
+
+
+def _rows(out: str) -> list[dict]:
+    """规则那几行: 录入日、原文、小标签、原话、变没变淡、点开之后的字。"""
+    rows = []
+    for cls, chunk in re.findall(r'<article class="(rule[^"]*)">(.*?)</article>', out, re.S):
+        said = re.search(r'<q class="said">(.*?)</q>', chunk, re.S)
+        top = chunk.split("</summary>", 1)[0]
+        rows.append({"when": re.search(r'<time class="when"[^>]*>([^<]*)</time>', top).group(1),
+                     "body": re.search(r'<span class="body">(.*?)</span>', top, re.S).group(1),
+                     "chips": re.findall(r'<span class="chip[^"]*"[^>]*>([^<]*)</span>', top),
+                     "said": said.group(1) if said else None, "off": "off" in cls.split(),
+                     "more": chunk.split('<div class="in">', 1)[1].split("</div>", 1)[0]})
+    return rows
 
 
 @pytest.fixture()
@@ -195,33 +210,48 @@ def _full_db() -> FakeClient:
 def test_the_page_has_all_four_blocks():
     out = _html(_full_db())
     words = _words(out)
-    for must in ("本项目的规定", "硬约束(2 条)", "软规则(4 条)", "交付稿的话题", "评论", "项目总要求", "示例项目甲-产品向",
-                 "只能看, 不能在这里改"):
+    for must in ("示例项目甲-产品向", "的规定", "交付稿的话题", "评论", "项目总要求"):
         assert must in words, must
+    # 条数贴在标题后面, 只写数; 「只能看」不写在页头: 一个能点的开关都没有, 怎么改写在页尾
+    assert '<h2>硬约束<span class="n">2</span></h2>' in out and '<h2>软规则<span class="n">4</span></h2>' in out
+    assert viewpage.VIEW_FOOT in "".join(text for tag, text in _Doc(out).text if tag == "dd")
     assert "项目基线" not in words, "12-09 改名: 那是建项目时写的总要求, 不是一条规则"
-    # 规则: 原文、状态、方向、范围、录入日期、原话
-    for must in ("合成硬约束：不写医疗功效", "生效中", "方向不符", "试用", "已停用(到 1 月 5 日)", "方向: 流量向", "方向: 通用",
-                 "只管本项目", "所有项目通用", "2026 年 11 月 1 日录入", "以后都别写功效"):
-        assert must in words, must
-    assert words.count("录入时的原话") == 6 and words.count(viewpage.SAID_MISSING) == 5, "没记过的照实写「当时没有记」"
-    # 话题: 固定、条件、锁定, 最近的改动
-    for must in ("4 个话题", "#甲固定 #锁住的话题", "标题或正文提到「示例词甲」「示例词乙」时加 #条件话题",
-                 "2026 年 11 月 28 日 10:20 · 示例写手: 每篇写的话题 3 个 → 4 个; 固定话题 #甲固定、#乙固定 → #甲固定"):
-        assert must in words, must
-    locked = next(text for _tag, text in _Doc(out).text if text == "#锁住的话题")
-    assert locked, "锁定的单独列一行"
-    # 评论: 一组评论的配比 + 模板要的每篇条数
-    for must in ("提到品牌的最多 60%", "至少 20% 是中性评论", "至少 30% 是 12 字以内的一句话短评",
-                 "每篇笔记配 1~3 条评论, 每条都要提到「示例牌」里的一个"):
-        assert must in words, must
+    # 规则那一行: 录入日、原文、和平常不一样的才有小标签(12-22, TV D-277), 平常的(生效中、通用、只管本项目)不占行
+    rows = _rows(out)
+    assert [(r["when"], r["body"], r["chips"], r["said"]) for r in rows] == [
+        ("11-06", "所有项目通用的硬约束", ["所有项目"], None),
+        ("11-01", "合成硬约束：不写医疗功效", [], "以后都别写功效"),
+        ("11-02", "合成软规则甲<br>第二行", [], None),
+        ("11-03", "另一个方向的规则", ["只管流量向"], None),
+        ("11-04", "试用档的规则", ["试用"], None),
+        ("11-05", "停着的规则", ["停到 1 月 5 日"], None)]
+    assert [r["off"] for r in rows] == [False, False, False, False, True, True], "停着的、试用的那一行变淡"
+    # 平常的那几样没丢: 点开那一条还在
+    assert "2026 年 11 月 1 日录入 · 团队规则 · 方向: 通用 · 只管本项目" in rows[1]["more"]
+    assert "方向: 流量向 · 只管本项目 · 方向不符" in rows[3]["more"] and "所有项目通用" in rows[0]["more"]
+    assert [viewpage.SAID_MISSING in r["more"] for r in rows] == [True, False, True, True, True, True], "没记过的点开写着"
+    # 话题照样子画: 自己写几个是虚线的, 固定的一个一个列, 锁住的带锁; 按条件加的、最近的改动各一行
+    tags = out.split("<h2>交付稿的话题</h2>", 1)[1].split("</section>", 1)[0]
+    assert ('<p class="tagrow"><span class="tag own">自己写 4 个</span><span class="tag">#甲固定</span>'
+            '<span class="tag locked" title="负责人锁的, 对话里去不掉">#锁住的话题</span></p>') in tags
+    assert '<li>标题或正文提到「示例词甲」「示例词乙」<span class="tag">#条件话题</span></li>' in tags
+    assert ('<li><time title="2026 年 11 月 28 日 10:20">11-28 10:20</time><span class="who">示例写手</span>'
+            '<span class="what">每篇写的话题 3 个 → 4 个; 固定话题 #甲固定、#乙固定 → #甲固定</span></li>') in tags
+    # 评论: 「一组评论里」只写一次, 数字放大; 模板要的每篇条数在后面
+    comments = out.split("<h2>评论</h2>", 1)[1].split("</section>", 1)[0]
+    assert re.sub(r"<[^>]+>", "|", comments).count("一组评论里") == 1
+    said = [re.sub(r"</?b>", "", x) for x in re.findall(r"<li>(.*?)</li>", comments)]
+    assert said[0] == "提到品牌的最多 60%" and said[1].startswith("至少 20% 是中性评论")
+    assert said[2] == "至少 30% 是 12 字以内的一句话短评" and said[3] == "每篇笔记配 1~3 条评论, 每条都要提到「示例牌」里的一个"
+    assert re.findall(r"<b>([^<]+)</b>", comments) == ["60%", "20%", "30%", "12", "1~3"]
     # 总要求: 多少字、开头一段, 后面的不露(全文要等后面那一步)
     assert "示例项目甲的整体要求第一段, 写给新来的同事看。…" in words and "第二段不该出现在页面上" not in out
-    assert f"共 {len(''.join(BASELINE.split()))} 字" in words
+    assert f"{len(''.join(BASELINE.split()))} 字" in words
 
 
 def test_hard_rules_come_first_and_states_follow_the_ledger_order():
     out = _html(_full_db())
-    hard, soft = out.index("硬约束(2 条)"), out.index("软规则(4 条)")
+    hard, soft = out.index("<h2>硬约束"), out.index("<h2>软规则")
     # 同一个状态里的先后就是台账的先后(my_rules 回的那个顺序): 名下通用的在前, 本项目的在后
     assert hard < out.index("所有项目通用的硬约束") < out.index("合成硬约束：不写医疗功效") < soft
     assert soft < out.index("合成软规则甲") < out.index("另一个方向的规则") < out.index("试用档的规则") < out.index("停着的规则")
@@ -236,10 +266,11 @@ def test_each_rule_carries_one_sentence_to_paste_back_and_it_is_selectable_whole
     assert says == ["停用这条规则(编号 00000001): 「合成硬约束：不写医疗功效」",
                     "停用这条规则(编号 00000002): 「合成软规则甲」", "停用这条规则(编号 00000003): 「另一个方向的规则」",
                     "让这条规则生效(编号 00000004): 「试用档的规则」", "恢复这条规则(编号 00000005): 「停着的规则」"]
+    assert _html(db).count("要改它, 把这一句复制回写作台的对话里:") == 5
     asks = [text for tag, text in doc.text if tag == "p" and text == viewpage.GLOBAL_RULE_NOTE]
     assert asks == ["所有项目通用, 要改找负责人。"]
     css = _html(db).split("<style", 1)[1].split("</style>", 1)[0]
-    say_rule = next(r for r in css.split("}") if r.strip().startswith(".say{"))
+    say_rule = next(r for r in css.split("}") if r.strip().startswith(".in .say{"))
     assert "user-select:all" in say_rule and "-webkit-user-select:all" in say_rule
     for row in db.rows["memories"]:
         assert row["id"] not in _html(db), "页面上只有编号的前 8 位"
@@ -296,20 +327,31 @@ def test_every_word_from_the_database_is_escaped():
 
 
 def test_a_project_with_nothing_configured_says_so_plainly():
-    words = _words(_html(_db(), PROJ_PLAIN))
-    for must in ("硬约束(0 条)", "软规则(0 条)", "现在没有。", "这个项目没有交付模板: 话题照上面的规则写。",
-                 "这个项目没有另外定评论的条数和配比。", "没有内容。"):
+    out = _html(_db(), PROJ_PLAIN)
+    words = _words(out)
+    # 空的那几块不出(12-22, TV D-277): 一条规则都没有时说一句怎么开始, 缺的写在页头右边, 没配的写在页尾
+    assert re.findall(r"<h2>([^<]+)", out) == [], "没有标题挂着「没有」"
+    assert '<p class="empty">还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。</p>' in out
+    head = out.split('<header class="top">', 1)[1].split("</header>", 1)[0]
+    assert '<span class="lack">没有项目总要求</span>' in head
+    assert "背景卡" not in head and "背景卡：还没给写手打开" in words, "全站的开关, 不是这个项目缺什么: 只在页尾写"
+    for must in ("这个项目没有交付模板: 话题照上面的规则写。", "这个项目没有另外定评论的条数和配比。"):
         assert must in words, must
     assert "要改它" not in words
+    # 有硬约束、没有软规则: 那一块的标题还在, 数是「—」, 不写成 0 条
+    one = _html(_db([_rule(1, severity="hard")]))
+    assert '<h2>硬约束<span class="n">1</span></h2>' in one and '<h2>软规则<span class="n">—</span></h2>' in one
 
 
 def test_a_template_without_a_change_log_and_one_that_leaves_tags_alone():
     params = json.loads(json.dumps(PARAMS))
     params.pop("delivery_tags_log")
-    assert "还没有人在对话里改过。" in _words(_html(_db(default_params=json.dumps(params, ensure_ascii=False))))
+    out = _html(_db(default_params=json.dumps(params, ensure_ascii=False)))
+    assert "自己写 4 个" in out and '<ul class="log">' not in out, "没人改过就没有那几行"
     params["delivery"]["tags"] = {}
     out = _words(_html(_db(default_params=json.dumps(params, ensure_ascii=False))))
-    assert "这个项目的交付模板不管话题: 话题照上面的规则写。" in out and "0 个话题" not in out
+    assert "这个项目的交付模板不管话题: 话题照上面的规则写。" in out and "0 个" not in out
+    assert "交付稿的话题" not in out, "模板不管话题的, 这一块整个不出, 页尾说一句"
 
 
 def test_only_the_latest_changes_are_listed():
@@ -397,6 +439,8 @@ def test_a_broken_comment_mix_is_said_plainly():
     params = {**PARAMS, "comment_set": {"brand_max": 7}}
     lines = _page(_db(default_params=json.dumps(params, ensure_ascii=False)))["comments"]
     assert lines[0] == "一组评论的配比现在读不出来, 请截图发 owner。" and lines[1].startswith("每篇笔记配 1~3 条评论")
+    assert lines[0].startswith(viewpage._COMMENT_MIX_BROKEN), "页面按这个开头认, 标黄"
+    assert f'<p class="note">{lines[0]}</p>' in _html(_db(default_params=json.dumps(params, ensure_ascii=False)))
 
 
 # ── 4. 路由 ──────────────────────────────────────────────────────────────────────────────────────

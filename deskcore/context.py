@@ -6,17 +6,19 @@
 ``autowriter.project_context``(migrations/024)。这个模块只回答四件事:
 
   · ``validate(card)``       这张卡能不能用。回问题清单, 空的才算合格。问题清单里只有字段路径和固定的词, 没有卡上的字。
-  · ``render(card, level)``  放进简报 stable 层的那段话。``full`` ≤ 1200 字; ``compact`` ≤ 500 字(项目规则 ≥ 10 条时用,
+  · ``render(card, level)``  放进简报 stable 层的那段话。``full`` 装到 1200 字; ``compact`` 装到 900 字(项目规则 ≥ 10 条时用,
                              见 ``level_for``; open_project 的回包放了 full 太长时 core.fit_context_card 也换成它);
                              ``show`` ≤ 4000 字(用户问「写作台对这个项目知道什么」时给的那份)。
                              卡不合格回 None —— **fail closed**: 不合格的卡一个字都不进简报。
   · ``librarian_line(card)`` 发给馆员的那一行: 只有 TV 词表里的品类词和人群词。事实、调性、资料里的任何一句都不出去。
   · ``category_for(card)``   卡上的品类(TV 词表的 14 个之一; 「其他」不算, 回 None)。
 
-渲染的取舍(docs/deskcore.md §3.47): 品类/人群、全部事实(compact 只取前 5 条)、全部红线是**必带**的, 别的几段按
-资料没写的 → 策略方向 → 背景 → 人群细节 → 内容方向 → 调性 → 这个项目的不同 的先后往里放, 放不下的那一段(或那一段后面几条)就不放;
-输出的段落顺序始终是固定的那一套。必带的那部分放不下, 卡就不合格(validate 报 ``*_must_over_budget``) —— 整理那一头
-(三省六部的 D2 闸)按同一条规则把卡压在预算里, 这里是最后一道。
+渲染的取舍(docs/deskcore.md §3.47): 品类/人群、全部红线、最前面 FACTS_FLOOR 条事实是**必带**的(红线再多, 最要紧的几条
+事实也在; 12-22 查库: 原来精简版 500 字让红线占满, 6 个项目里 5 个的事实被整理那一头删光)。别的先放其余的事实, 再按
+资料没写的 → 策略方向 → 背景 → 人群细节 → 内容方向 → 调性 → 这个项目的不同 的先后往里放, 装到 FILL 为止, 放不下的那一段
+(或那一段后面几条)这一次就不放 —— 只是这一档不显示, 卡上照样留着, ``show`` 看得到。输出的段落顺序始终是固定的那一套。
+CAPS 是硬上限: 按各字段的上限把必带的那部分撑到最长也放得下(tests/test_project_context_card.py 照最长的卡钉着),
+所以没有哪张卡要为了字数删事实或红线。
 
 闭集都从 vocab 取(TV 词表的 vendor 副本): 品类 14 个(含「其他」)、人群 11 个(「通用」不算人群)。这里不手写。
 
@@ -44,11 +46,21 @@ FULL = "full"
 COMPACT = "compact"
 SHOW = "show"
 LEVELS = (FULL, COMPACT, SHOW)
-CAPS = {FULL: 1200, COMPACT: 500, SHOW: 4000}
-# 项目自己的规则(scope=project, 硬的软的都算)到这么多条, 简报里的卡换成精简版: 规则多的项目回包本来就长, DSH 把超过
-# 8192 字的工具结果裁成头 4096 + 尾 1024(writing-desk.patch.yml), 卡太长会把 p0 挤出头那一段。
+# FILL: 必带之外的往里放到多少字为止(平时一张卡就这么长)。CAPS: 硬上限, 只有红线特别多、特别长时必带的那部分才会超过 FILL。
+# 900 怎么来的(12-22): 受监管品类的 5 条底线已经占 290 字, 加 3 条客户红线约 480 字, 原来的 500 字留不下事实; 900 字放得下
+# 8 条红线加十条上下的事实。上头的约束是桌面插件 DSH: 会话用到约 80% 才把超过 8192 字的旧工具回包裁成头 4096 + 尾 1024
+# (没到那一步一个字都不裁), 裁的时候 1200 字的 full 卡也整张在头 4096 里, 900 字更在。多出来的 400 字对回包也几乎没影响:
+# 近 7 天有卡项目的 31 次 open_project, 21 次本来就过了 8192, 只有 1 次会因此跨过去。
+FILL = {FULL: 1200, COMPACT: 900, SHOW: 4000}
+CAPS = {FULL: 1300, COMPACT: 1300, SHOW: 4000}
+# 红线再多也带上的前几条事实(整理那一头照要紧的先后排)。
+FACTS_FLOOR = 3
+# 这份预算规矩是第几版。写作台存资料时写进 parts 每一段的 ``card_fit``(store._context_join), 三省六部整理时看到是这一版的才把
+# 事实全留在卡上; 没写的是旧写作台收的资料, 照旧写作台的 500 / 1200 字出卡 —— 两个仓谁先部署都读得到卡。
+CARD_FIT = 2
+# 项目自己的规则(scope=project, 硬的软的都算)到这么多条, 简报里的卡换成精简版: 规则多的项目回包本来就长, 会话快满时
+# DSH 裁过的回包只剩头 4096 + 尾 1024(见上), 卡太长会把 p0 往后挤。
 COMPACT_MIN_PROJECT_RULES = 10
-COMPACT_MAX_FACTS = 5
 
 CATEGORIES: tuple[str, ...] = vocab.CATEGORIES
 CATEGORY_OTHER = "其他"
@@ -274,7 +286,7 @@ def validate(card, *, materials: str | None = None) -> list[str]:
       · 中文数字写的量(「九成」「三倍」「八折」「百分之九十」)同样要在出处里出现(中文、阿拉伯数字写的都算);
       · 给了 ``materials``(这一版的资料原文)时, 每条事实的出处都要是资料里的原文(NFKC、去掉空白之后比)。
 
-    最后是必带的那部分在 full / compact 的预算里放得下(compact 必带前 5 条事实和全部红线)。
+    最后是必带的那部分在 full / compact 的预算里放得下(两档都必带前 3 条事实和全部红线)。
     """
     try:
         return _validate(card, materials)
@@ -453,11 +465,10 @@ def _sections(card: dict, level: str) -> list[_Section]:
     gaps = [_clean(g) for g in (card.get("gaps") or []) if _clean(g)]
 
     if level == COMPACT:
-        top = facts[:COMPACT_MAX_FACTS]
-        fact_items = [_clean(f.get("text")) + ("（小心说）" if f.get("sayable") == "careful" else "") for f in top]
+        fact_items = [_clean(f.get("text")) + ("（小心说）" if f.get("sayable") == "careful" else "") for f in facts]
         return [
             _Section("who", "【品类/人群】", who_items, 1, 0, True, "｜"),
-            _Section("facts", "【事实（数字照抄）】", fact_items, len(fact_items), 0, False),
+            _Section("facts", "【事实（数字照抄）】", fact_items, FACTS_FLOOR, 0, False),
             _Section("red_lines", "【红线→换成】", reds, len(reds), 0, False),
             _Section("gaps", "【资料没写的】", gaps, 0, 2, True),
         ]
@@ -470,6 +481,7 @@ def _sections(card: dict, level: str) -> list[_Section]:
         who_items.append("在意：" + "；".join(triggers))
     yes = [f"{f.get('id')} {_clean(f.get('text'))}" for f in facts if f.get("sayable") != "careful"]
     careful = [f"{f.get('id')} {_clean(f.get('text'))}" for f in facts if f.get("sayable") == "careful"]
+    floor_careful = sum(1 for f in facts[:FACTS_FLOOR] if f.get("sayable") == "careful")
     dirs = []
     for d in card.get("directions") or []:
         if not isinstance(d, dict):
@@ -492,8 +504,8 @@ def _sections(card: dict, level: str) -> list[_Section]:
         _Section("who", "【品类/人群】", who_items, 1, 4, True, "｜"),
         _Section("background", "【背景】", _sentences(card.get("background")), 0, 3, True, ""),
         _Section("direction", "【策略方向】", _sentences(card.get("direction")), 0, 2, True, ""),
-        _Section("facts_yes", "【可说的事实（数字照抄）】", yes, len(yes), 0, False),
-        _Section("facts_careful", "【要小心说的】", careful, len(careful), 0, False),
+        _Section("facts_yes", "【可说的事实（数字照抄）】", yes, len(facts[:FACTS_FLOOR]) - floor_careful, 0, False),
+        _Section("facts_careful", "【要小心说的】", careful, floor_careful, 0, False),
         _Section("red_lines", "【红线→换成】", reds, len(reds), 0, False),
         _Section("directions", "【内容方向】", dirs, 0, 5, False),
         _Section("distinct", "【这个项目的不同】", _sentences(card.get("distinct")), 0, 7, True, ""),
@@ -517,14 +529,14 @@ def _text(header: str, sections: list[_Section], chosen: dict[str, int]) -> str:
 
 
 def _assemble(card: dict, level: str, *, version, day: str, must_only: bool = False) -> str:
-    """按预算拼出那段话。必带的先放; 别的按 prio 一条一条往里放, 一段里放不下某一条就不再往这一段放(保住「前几条」
+    """按预算拼出那段话。必带的先放; 别的按 prio 一条一条往里放到 FILL, 一段里放不下某一条就不再往这一段放(保住「前几条」
     的意思), 接着放下一段。段落的输出顺序固定。``must_only`` 只拼必带的那部分(validate 用来量预算)。"""
     header = HEADER[level].format(v=version, d=day)
     sections = _sections(card, level)
     chosen = {s.key: min(s.must, len(s.items)) for s in sections}
     if must_only:
         return _text(header, sections, chosen)
-    cap = CAPS[level]
+    cap = FILL[level]
     for s in sorted((s for s in sections if len(s.items) > s.must), key=lambda s: s.prio):
         for n in range(chosen[s.key] + 1, len(s.items) + 1):
             trial = dict(chosen, **{s.key: n})

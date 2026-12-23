@@ -48,6 +48,10 @@ FINAL_SOURCE = {
         "019_dedup_gin_first.sql",
         "005 换 3 参 + 包含度, 008 再加 embedding_model 过滤, 019 取候选先走 GIN(签名不变)",
     ),
+    "deskcore_check_drafts_excluding": (
+        "031_dedup_exclude_versions.sql",
+        "031 建: 改稿查重时点名排除旧版那几行, 在库里比(算法照 019 的 deskcore_check_drafts)",
+    ),
     "deskcore_commit_fingerprints": (
         "019_dedup_gin_first.sql",
         "005 换 6 参 + 包含度重查, 019 取候选先走 GIN(签名不变)",
@@ -82,6 +86,12 @@ FINAL_SOURCE = {
     "deskcore_supersede_snapshots": (
         "028_batch_commit_helpers.sql",
         "028 建: 存稿时按批将同项目同 text_fp 的未转正查重底稿标记为已转正并返回逐条计数",
+    ),
+    "flow_snapshot": (
+        "032_flow_signals.sql", "032 建: 选题页那份快照哪天、几点、花了多久(service_role 读不到 workbench, 走这个小函数)",
+    ),
+    "flow_signals": (
+        "032_flow_signals.sql", "032 建: 首页工作流图要的个数和时刻, 一段一个 EXCEPTION, 坏了只回五位码",
     ),
 }
 

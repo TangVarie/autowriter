@@ -6,11 +6,55 @@
 ## 线上跑着什么
 
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
-- **根目录 Streamlit 时代的文件线上不跑**（12-21 标了退役，见 `AGENTS.md`）：`app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`。Railway 只跑 `uvicorn deskcore.app:app` 和每日 cron（抄本 `docs/railway-service-settings.json`），`Procfile` 里的 web / worker 两行是老的。新功能、界面、提示文案一律做在 `deskcore/`（D-228 在 `app.py` 上做的一轮 toast / 撤销条线上没生效）。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。
+- **老网页工作台的代码 12-22 删了**（TV D-262）：根目录的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`，还有 `memory.py`、`projects.py`、`image_handler.py` 里的网页部分和 `db.py` 那层 Streamlit 缓存。Railway 上两个服务用自己的启动命令（`uvicorn deskcore.app:app` 和每日 cron，抄本 `docs/railway-service-settings.json`），没人用它们。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。要看老代码：`git show 8cf59f2:app.py`。
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
-- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `00ff79b30fcc`（本轮修补均未改动协议签名，写手无需重导 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `d55e604f2184`（2026-12-22 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
 
-## 12-21 评论默认放进代码块交、贴主回复另一段（评论组需求，最新）
+## 12-22 交稿页和规定页重排（TV D-277）
+
+每一页现在怎么排、说明去了哪、怎么撤，在 `docs/deskcore.md` §3.66。没有迁移、没有新依赖，协议没改。**合并会重启写作台一次。**
+
+- 只动 `deskcore/viewpage.py` 怎么画：说明字收进规定页页尾一个「口径和怎么改」，一条规则一行，停用 / 恢复画成开关，体检只在有事时出声；交稿页像一篇真帖，复制按钮贴着它复制的东西。
+- 没动：读库、判法、口径、链接、`POST` 那几步、复制出去的内容。工具说明只改了 `my_rules` 里教人用规定页的那一句（右边的开关、点开那一条才有复制的话），协议号不变。发出去的旧链接照样能开，打开就是新样子。
+- 顺手修了一处：交稿页上从标题第一个字开始拖选，原来会丢【标题】，贴进飞书认不出标题；现在带得上。
+
+## 12-22 首页工作流图要的数：`GET /ops/flow`（TV D-274）
+
+设计、每一段给哪一格用、怎么撤在 `docs/deskcore.md` §3.65；看不到数时怎么查在 runbook §1.28。写手看不到变化，协议没改，没有新依赖。**合并会重启写作台一次。**
+
+- 新迁移 `032_flow_signals.sql`：两个只读函数，只回个数和时刻。**生产库还没跑**，等负责人确认；先后都行，没跑时那个路由回 503，首页的图写「看不到」。
+- 新路由 `GET /ops/flow`（`deskcore/flowinfo.py`）：给运营面板的监控服务用，钥匙是已经配好的 `DESKCORE_OPS_TOKEN`，不用加变量。
+- 写手工具：断在半路的（服务端把那次调用取消了）和按规矩回绝的，不算成功也不算失败，断了几次、成了几次另有 `cut_24h` / `cut_streak` / `ok_24h`。写手那头等不及先断开的照样跑完、记成 `ok`，要看 `p95_ms`（本机试过，`docs/deskcore.md` §3.65）。标了「暂时不用」的项目不算没做成的卡。
+- 借卡那一段只有三个数，不回时刻、总次数、哪天、哪个项目（W-62）；给卡规则、判稿口径、打分模型、分组和曝光都没碰。
+- 面板那一头是 linkcheck 的另一个合并，先后都行。它要认几个新键（`cut_24h` / `ok_24h` / `cut_streak`、`last_review_sent`、`notes_today`），没认之前：全断开的工具写成「这几天没人用」，刚出过一张资料太少的卡会误写「有一家没回话」。
+- **跑完 032 要量一次**：两部分在生产上各要多久没量过（本地几万行的假数据是 0.3 秒和 0.7 秒），超过 3 秒告诉工程。
+
+## 12-22 协议升版：压短、改准，查重先报、存档可只给 id
+
+设计、数字和怎么撤在 `docs/deskcore.md` §3.64。协议 `00ff79b30fcc` → `d55e604f2184`，没有迁移、没有新依赖。合并会重启写作台一次。
+
+- **协议和工具说明压短约两成**（合计约 7.5 万字 → 6.2 万字），补上后来加的五个工具，「团队共用一个身份」改成团队的 / 个人的（TV `OPEN-ITEMS.md` ROC-13）。
+- **`check_drafts` 先报代码能算的问题**（禁词、字数、同批重复、混进正文的标记）：只提醒，不改判定；`DESKCORE_CHECK_EARLY_HINTS=0` 关掉这一项（`draft_id` 没有开关）。
+- **`score_drafts` 可以只传 `draft_id`**，不用把正文再打一遍；老用法不变。回包的 `saved_text` 说明存进去的是哪一稿。
+- 给卡规则、判稿口径、打分模型、分组和曝光都没碰；两组写手看到的一样，同一天起变。W-62 周报里「每次必须改条数」的绝对值从部署那天起可能略低一点（两组一样），原因见 §3.64。
+
+## 12-22 核对报告里的五件内部加固
+
+写手看不到变化，协议没改（`protocol_version` 不变，不用重导 skill）；都不碰 W-62 的给卡规则、判稿口径、打分模型。合并会重启写作台一次。
+
+- **改稿查重排除旧版在库里比**（`docs/deskcore.md` §3.63）：新迁移 `031_dedup_exclude_versions.sql`（只加一个只读函数，**生产库还没跑**，等负责人确认；先后都行）。没跑时照旧把项目的历史指纹拉回来比，结果一样、只是慢；本地 PostgreSQL 16 上逐篇比过两条路。
+- **`projects.default_params` 的七个写入方排同一个队**（§3.23 (I)）：评论占比、飞书标签、交付格式、归档、飞书表位置、知识包订阅（面板和 CLI）都先拿这个项目的写锁（`migrations/009` 那把，跨进程）、锁里重读再写，两边同时改不再互相盖掉。排队 20 秒等不到就说「正忙，稍后再试」。挡不住的：有人在 Supabase 里手改、部署交接那几十秒里还在跑的旧版本。
+- **`GET /ops/context?codes=A,B,C`**（§3.55）：运营面板一次问几个项目的背景卡，不再一个一个问；单个 `code` 不变。面板那一头是 linkcheck 的另一个合并，先后都行。
+- **自动起草失败说明**补上 `internal`（§3.61）；**`deskcore/knowledge.py` 的指纹**钉进测试：改了它就提醒把三省六部那份副本一起换掉。
+
+## 12-22 背景卡事实不再被红线挤没、传文件不白等、条目带出处原文（最新；和三省六部那一半一起上，这边先部署）
+
+- **背景卡**（ssll-33，`deskcore/context.py`，`docs/deskcore.md` §3.47）：每次一定带的改成品类和人群、**前 3 条事实**、全部红线；精简版从 500 字放宽到平时填到 900 字，两档最长都不超过 1300 字。写进资料行的每一段多一个 `card_fit`，三省六部看到它才把全部事实留在卡上。以前整理的卡照样能用，但删掉的事实要重新整理才回来（花多少、怎么做见三省六部仓 `HANDOFF.md`，要 owner 点头）。
+- **传文件**（ssll-21 / aw-25）：运营面板传的文件存下就能开工；写手在对话里分段贴的照旧等 90 秒。
+- **知识条目的出处原文 `quote`**（ssll-27，§3.60）：存、导入导出、面板保存都不丢，只给面板上核的人看，写手的三个出口都不带。
+- `deskcore/context.py` 和 `deskcore/knowledge.py` 都改了，三省六部那边的逐字节副本要一起换。
+
+## 12-21 评论默认放进代码块交、贴主回复另一段（评论组需求）
 
 评论组 12-21：写作台每个新对话交出来的评论都带序号，复制进表单要删序号，写手每次都得补一句「整理成能直接复制的版本，帖主回复单独列出来，不要序号」。现在 `score_comments` 对**所有项目**回 `delivery_copy`（读者评论一段、贴主回复一段，一行一条、不编号不加标签）和 `delivery_copy_next_step`（各放进一个代码块交）；`comments_for` 的 `next_step` 多一句同样的话。配了飞书那一列的项目，`delivery_column.text` 改成只有读者评论（贴主回复在第二个代码块）——12-21 只读核过生产库：途鸽「维护评论」218 格没有一格放贴主那一行（贴主的写在「随贴评论」），这一格的行数又是「已铺几条」（TV D-150），所以贴主回复不进这一格；依据和改回去的办法见 `docs/deskcore.md` §3.62。只改回包和工具说明：协议 `00ff79b30fcc` 不变，写手不用重导 skill；0 迁移、0 新变量、0 新付费调用。测试 `tests/test_comment_delivery_copy.py`。
 
@@ -75,6 +119,8 @@
 - **12-09 分层前存量老稿同团队替换放开**（W-76 收口，`docs/deskcore.md` §3.58）：以生产多写手拆分时刻 `2026-12-09T15:43:00Z` 为界，此前入库的本团队存量老稿（含挂在旧写手编号或团队共享 `team_id` 下的记录）允许同团队任意写手通过 `replaces_version_id` 查重 / 替换升版及 `check_rules` 单查；此后新建的稿件继续严格按个人 `items.user_id` 隔离。无迁移、无新增变量、`protocol_version` 不变。
 
 ## 12-15 写作台反馈分流与防吞错（D-228）
+
+> 这一节改的都是老 Streamlit 界面，线上一行没生效；12-22 连同老界面一起删了（只剩 `db.restore_negative_proposal`）。留作记录。
 
 - **纯模块 `ui_feedback.py`**：不 import streamlit / 不依赖 ScriptRunContext；`queue_toast` / `drain_toasts`（队列封顶最新 2 条、drain 后清空）、`push_notice` / `pop_notice` / `get_notice`（按 scope 持久提示，kind 限 error/warning/info/success，文本统一 `logger_utils.mask_secrets`）、`set_undo` / `get_undo` / `clear_undo`（默认 30s，过期静默移除且不消费有效项），并给纯 HTML 片段 `inline_note_html` / `undo_bar_html`。`app.py` 加 `.aw-inline-note` / `.aw-undo-bar` Studio 硬直角（`border-radius:0`）+ 4px 左缘强调条，认证后顶层与审核卡片 / 历史片段开头统一 drain。
 - **`app.py` 反馈接线**：太子自动学习成功排 toast + 持久回执（无新观察也留完成回执），失败写脱敏 warning notice（`重试提炼` / `知道了` 位于审核页批量操作上方，重试清回执并重新学习）；手动保存调教笔记、封窗重开、删除批次在 `st.rerun()` 前的 `st.success` 改为排队 toast；`_run_iteration` 沉淀成功仅一条路由 toast，沉淀异常改 toast + `item_{id}` warning（新版已生成、可去记忆管理手动添加）；手动精修用 `calib_ok` 标记，成功单条 toast，失败 toast + `item_{id}` warning，卡片内可关闭；token / 批次 / 指标面板异常提示均脱敏。

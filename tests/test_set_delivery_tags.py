@@ -28,6 +28,7 @@ import pytest
 
 from deskcore import core, delivery, store, tools
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION
 from tests.test_writer_facing_text import FORBIDDEN
 
 ME = "11111111-1111-1111-1111-111111111111"
@@ -745,16 +746,16 @@ def test_the_other_way_round_too(monkeypatch):
 def test_both_tools_take_the_same_lock_object_and_only_for_real_projects(monkeypatch):
     c = _client()
     taken = []
-    real = core._mix_lock
-    monkeypatch.setattr(core, "_mix_lock", lambda pid: taken.append(pid) or real(pid))
+    real = core.params_write_lock
+    monkeypatch.setattr(core, "params_write_lock", lambda client, pid: taken.append(pid) or real(client, pid))
     core.set_comment_mix(c, PROJ, user_id=ME, mix={"brand_max": 0.6}, by=BY, at=AT)
     _set(c, content=9)
-    assert taken == [PROJ, PROJ] and real(PROJ) is real(PROJ)
-    before = len(core._MIX_LOCKS)
+    assert taken == [PROJ, PROJ]
+    before = len(core._ingest_proc_locks)
     with pytest.raises(core.ProjectNotFound):
         core.set_delivery_tags(c, "no-such-project-dt", user_id=ME, content=9, by=BY, at=AT)
-    assert len(core._MIX_LOCKS) == before, "没过归属校验的 id 不占一把锁"
-    with real("另一个项目"):                             # 别的项目占着锁, 不挡这个项目
+    assert len(core._ingest_proc_locks) == before, "没过归属校验的 id 不占一把锁"
+    with real(c, "另一个项目"):                             # 别的项目占着锁, 不挡这个项目
         assert _set(c, content=8)["changed"] is True
 
 
@@ -887,9 +888,10 @@ def test_every_reply_is_writer_safe():
         assert not any(w in json.dumps(out, ensure_ascii=False) for w in ("default_params", "delivery_tags_log", "JSON"))
 
 
-def test_the_protocol_is_unchanged_so_writers_reimport_nothing():
-    assert tools.protocol_text()[1] == "00ff79b30fcc"
-    assert "set_delivery_tags" not in tools.PROTOCOL_PATH.read_text(encoding="utf-8")
+def test_the_protocol_says_when_to_call_it_and_the_skill_is_in_sync():
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
+    # 2026-12-22(§3.64): 协议第 6 条和「规则更新类请求」那张表里写了它, 不再只靠工具说明
+    assert "交付稿每篇几个话题、固定带哪几个话题 → `set_delivery_tags`" in tools.PROTOCOL_PATH.read_text(encoding="utf-8")
     state = tools.skill_sync_state()
     assert state.get("in_sync", state.get("ok")) is True, state
 

@@ -21,165 +21,57 @@ from collections import OrderedDict
 from typing import Any, Optional
 from datetime import datetime, timezone, timedelta
 
+import httpx
 from supabase import create_client, Client
 from supabase.client import ClientOptions
 import config
 import telemetry
 
-try:
-    import streamlit as st
-    _HAS_ST = True
-except Exception:
-    _HAS_ST = False
 
-# R-042: worker.py 独立进程里 streamlit 同样可 import(同一份 requirements),
-# _HAS_ST=True 会让缓存 shim 走真 st.cache_data —— 跨进程缓存无法被 app 的
-# .clear() 失效, Phase 2 的 worker handler 一旦调 get_confirmed_memories 等
-# 就会拿 30-60s 旧数据(用户改完记忆立刻排队生成, worker 用旧记忆)。worker
-# 入口设 AW_DISABLE_ST_CACHE=1 让 shim 在该进程退化为透传。
-import os as _os
-if _os.environ.get("AW_DISABLE_ST_CACHE", "") in ("1", "true", "True"):
-    _HAS_ST = False
+# ── 查库用的连接(2026-12-22) ──────────────────────────────────────────────
+# supabase-py 自己建的连接开着 HTTP/2: 一个 client 的请求全挤在一条连接上, 请求头的压缩表也只有一份, 而 httpcore 往里写
+# 请求头那一步没有锁。打开项目时四路线程一起查, 撞上了就报「deque mutated during iteration」, 或者发出去的头解不开、网关
+# 把整条连接断掉, 几路查询一起失败(12-17、12-21 各一次)。所以我们自己给它一个只走 HTTP/1.1 的连接池: 每个正在进行的
+# 请求各占一条连接, 池子自己有锁, 几个线程可以一起用。tests/test_db_client_thread_safety.py 守着。
+_SERVICE_TIMEOUT = 120.0                     # 秒; 同 postgrest-py 的默认值
+_service_http: Optional[httpx.Client] = None
+_SERVICE_HTTP_LOCK = threading.Lock()
 
 
-def _cache_data(**kwargs):
-    """Streamlit cache_data shim — no-op decorator when Streamlit isn't loaded
-    (e.g. unit-test imports), and otherwise delegate to ``st.cache_data``.
-
-    Callers pass the underlying Client positionally as a ``_client`` parameter
-    so Streamlit's hasher skips it (leading underscore == unhashable).  Cache
-    invalidation is done by writers calling ``<reader>.clear()`` after mutating
-    the underlying row.
-    """
-    if _HAS_ST:
-        return st.cache_data(**kwargs)
-    def passthrough(fn):
-        fn.clear = lambda: None  # match cache_data API for unconditional callers
-        return fn
-    return passthrough
+def _http_pool(timeout: float) -> httpx.Client:
+    """只走 HTTP/1.1 的连接池(不传 ``http2=True`` 就是)。不限条数: 正在用的条数由写作台自己的线程数管着。"""
+    return httpx.Client(timeout=timeout, follow_redirects=True,
+                        limits=httpx.Limits(max_connections=None, max_keepalive_connections=20))
 
 
-def _cache_resource(**kwargs):
-    """Same shim, for objects whose identity matters (e.g. Supabase Client)."""
-    if _HAS_ST:
-        return st.cache_resource(**kwargs)
-    def passthrough(fn):
-        fn.clear = lambda: None
-        return fn
-    return passthrough
+def _shared_service_http() -> httpx.Client:
+    """整个进程共用的那一个池子: client 每次调用都新建, 连接不跟着新建, 也不留一地没关的。"""
+    global _service_http
+    with _SERVICE_HTTP_LOCK:
+        if _service_http is None:
+            _service_http = _http_pool(_SERVICE_TIMEOUT)
+        return _service_http
 
 
-# 审计 SUP-007 / ROB-013: 这个缓存原来【无上限、无过期】, 而 key 里带的
-# access_token 是**每小时轮换**的 —— 同一个人每小时就新增一个 Client, 每个
-# Client 自带 httpx 连接池和一把文件描述符, 而且永远不会被回收。跑得久一点就是
-# Supabase 连接数爬满 / Too many open files, 表现是所有查询突然开始超时。
-#
-# ttl 取 2 小时: 必须【大于】token 的有效期(约 1 小时), 否则活跃会话的 client
-# 会在用得正欢的时候被踢掉、每次重建连接池 —— 那是另一种浪费。
-# max_entries 是并发用户数的上限, 不是"最多缓存几个 token": 超出后 Streamlit
-# 按 LRU 淘汰, 被淘汰的人下次请求重建一个 —— 慢一点, 不会错。
-_CLIENT_CACHE_TTL = 7200
-_CLIENT_CACHE_MAX = 64
-
-
-@_cache_resource(show_spinner=False, ttl=_CLIENT_CACHE_TTL,
-                 max_entries=_CLIENT_CACHE_MAX)
-def _make_client_cached(supabase_url: str, anon_key: str, access_token: str) -> Client:
-    """Per-token Supabase client singleton.  Keyed on the token so each
-    authenticated user gets their own client; ``access_token=""`` returns the
-    anonymous client.
-
-    2026-05-21: schema='autowriter' 让所有 ``client.table("items")`` 等调用
-    透明指向 ``autowriter.items``（共享 Supabase + schema 隔离，避免和
-    sanshengliubu 在 public 里冲突）。前置条件：autowriter-migrations 已跑
-    且 Supabase Dashboard → Settings → API → Exposed schemas 已包含
-    ``autowriter``。
-
-    ⚠️ 登出【不要】调 ``.clear()``(审计 SUP-007)。``st.cache_resource`` 是
-    **进程级**的 —— clear() 会把所有在线用户的 client 一起清掉, 一个人点登出,
-    其他人下一次查询全部重建连接池。而且根本没必要: 这个缓存**按 token 分键**,
-    换个人登录本来就拿不到上一个人的 client。登出的人那一份留到 ttl 到期即可。
-    """
+def make_client(key: str, postgrest_client_timeout: float) -> Client:
+    """带网络层超时、连接池自己一份的 client(/health 探测和页面用; 调用方留成单例)。"""
     client = create_client(
-        supabase_url, anon_key,
-        options=ClientOptions(schema="autowriter"),
-    )
-    if access_token:
-        client.postgrest.auth(access_token)
+        config.SUPABASE_URL, key,
+        options=ClientOptions(schema="autowriter", postgrest_client_timeout=postgrest_client_timeout,
+                              httpx_client=_http_pool(postgrest_client_timeout)))
+    client.postgrest.timeout = postgrest_client_timeout       # 自己给了连接池, supabase-py 就不把超时传下去了; .schema() 另开的那条要按它走
     return client
-
-
-def get_client(access_token: Optional[str] = None) -> Client:
-    """Return a Supabase client, optionally authenticated with the user JWT.
-
-    Cached per-token via ``_make_client_cached`` so each Streamlit rerun
-    reuses the same Client (and underlying httpx connection pool) instead of
-    rebuilding it.  Falls back to a fresh client when Streamlit isn't loaded.
-    """
-    return _make_client_cached(
-        config.SUPABASE_URL, config.SUPABASE_ANON_KEY, access_token or ""
-    )
-
-
-# supabase-py 的子客户端是【惰性】建的: client._postgrest / _storage /
-# _functions 在被访问之前都是 None(实测 supabase 2.30)。所以关连接必须走这几个
-# **私有**属性 —— 用 client.postgrest 这样的属性访问会把还不存在的子客户端
-# **现建一个**出来, 本意是释放描述符, 结果反而多占一个。
-_CLOSABLE_SUBCLIENTS = ("_postgrest", "_storage", "_functions")
-
-
-def close_client(client) -> None:
-    """尽力关掉一个一次性 Supabase client 底下的 httpx 连接(审计 ROB-013)。
-
-    supabase-py 没有统一的 ``close()``: postgrest 上叫 ``aclose``(名字带 a,
-    实际是同步的), auth 上叫 ``close``, storage / functions 则是各自的
-    ``_client`` 是个 httpx.Client。一次性 client 用完不关, 连接和文件描述符
-    要等 GC —— 而 ``auth._try_refresh_session`` / ``_try_cookie_restore``
-    是每次 rerun 都可能走的路径, 攒起来就是 Too many open files, 表现却是
-    "所有查询突然开始超时", 极难往这上面想。
-
-    ⚠️ 只用于 ``auth._fresh_auth_client()`` 那种一次性对象。
-    绝不能对 ``get_client()`` 返回的缓存 client 调 —— 那是别人还在用的。
-
-    每个子客户端单独 try: 关不掉一个不该拦住其余的。
-    """
-    targets = []
-    auth = client.__dict__.get("auth")     # auth 是 __init__ 里就建好的
-    if auth is not None:
-        targets.append(auth)
-    for attr in _CLOSABLE_SUBCLIENTS:
-        sub = getattr(client, attr, None)  # 已经建过才不是 None; 不触发惰性构造
-        if sub is not None:
-            targets.append(sub)
-
-    for sub in targets:
-        for holder in (sub, getattr(sub, "_client", None), getattr(sub, "session", None)):
-            if holder is None:
-                continue
-            fn = getattr(holder, "close", None) or getattr(holder, "aclose", None)
-            if not callable(fn):
-                continue
-            try:
-                res = fn()
-                # 万一哪天上游把它改成真的 async: 协程不 await 会留一条
-                # "coroutine was never awaited" 警告, 关掉它。
-                if hasattr(res, "close"):
-                    res.close()
-            except Exception:
-                pass
 
 
 def get_service_client() -> Client:
     """构造一个 service_role Supabase client（绕 RLS）。
 
-    线上调用方是写作台 deskcore（deskcore/store.py、deskcore/app.py）; 已停的后台
-    worker（worker.py）原来也用它。service_role 能读写所有用户的数据, 绝不能在
-    Streamlit app 路径里调用。需要 ``SUPABASE_SERVICE_ROLE_KEY`` 环境变量（见
+    调用方是写作台 deskcore（deskcore/store.py、deskcore/app.py）。service_role 能读写
+    所有用户的数据, 只能在服务端用。需要 ``SUPABASE_SERVICE_ROLE_KEY`` 环境变量（见
     config.py）; 未配时抛错而不是静默退化, 避免拿 anon key 走 RLS 读不到数据还
     查不出原因。
 
-    不走 ``_make_client_cached``（那个按 anon_key + access_token 缓存）: service
-    client 由调用方自己持有一份即可。
+    每次调用都新建一个, 由调用方自己持有一份; 底下的连接是进程里共用的(见上), 所以不要去关它。
     """
     key = getattr(config, "SUPABASE_SERVICE_ROLE_KEY", "")
     if not key:
@@ -189,7 +81,7 @@ def get_service_client() -> Client:
         )
     return create_client(
         config.SUPABASE_URL, key,
-        options=ClientOptions(schema="autowriter"),
+        options=ClientOptions(schema="autowriter", httpx_client=_shared_service_http()),
     )
 
 
@@ -210,7 +102,7 @@ class WriteReturnedNoRow(RuntimeError):
 
     PostgREST 对"匹配 0 行"的 UPDATE **不报错**, 只返回空 data(行已被并发删除 /
     被 RLS 拦下 / id 根本不存在)。全库有十余处直接 ``res.data[0]`` ——
-    那会抛 ``IndexError: list index out of range``, 在 Streamlit 上表现为一片
+    那会抛 ``IndexError: list index out of range``, 在老界面上表现为一片
     红屏, 既看不出是哪一步、也不知道该怎么办。
 
     ``update_version_content``(:1291-1299) 早就为同一个问题做过处理, 但只修了
@@ -241,7 +133,6 @@ def _first_row(res, op: str, **ctx) -> dict:
 
 # ── Project CRUD ──────────────────────────────────────────────────────────
 
-@_cache_data(ttl=60, show_spinner=False)
 def list_projects(_client: Client, user_id: str) -> list[dict]:
     res = (
         _client.table("projects")
@@ -313,27 +204,7 @@ def create_project(
         "owner_id": user_id,
     }
     res = client.table("projects").insert(data).execute()
-    list_projects.clear()
     return _first_row(res, "创建项目", name=name, user_id=user_id)
-
-
-def _record_schema_drift(missing_cols: list[str]) -> None:
-    """R-027: 把列漂移记到 ``st.session_state`` 让主页面渲染一次可见告警。
-
-    之前 ``update_project`` 撞"列不存在"只剥列 + telemetry，用户在 UI 改了
-    值、DB 没生效却没有任何提示。这里在有 Streamlit ScriptRunContext 时（即
-    UI 主线程）把缺失列塞进 session_state，``app.py`` 顶部统一 pop 出来
-    ``st.warning``。worker 线程没有 context，写入会抛 → 被吞掉（那边本来就
-    只能靠 telemetry）。
-    """
-    if not _HAS_ST or not missing_cols:
-        return
-    try:
-        import streamlit as st
-        prev = st.session_state.get("_schema_drift_cols") or []
-        st.session_state["_schema_drift_cols"] = sorted(set(list(prev) + list(missing_cols)))
-    except Exception:
-        pass
 
 
 def update_project(client: Client, project_id: str, updates: dict) -> dict:
@@ -359,7 +230,6 @@ def update_project(client: Client, project_id: str, updates: dict) -> dict:
     # 恰是这段兜底要避免的结果。改成循环剥列: 每轮捕获 → 识别 → 剥 → 重试,
     # 至多 len(_NEW_COLUMNS) 轮; 非缺列错误原样上抛。
     payload = dict(updates)
-    all_missing: list[str] = []
     res = None
     for _ in range(len(_NEW_COLUMNS) + 1):
         try:
@@ -376,7 +246,6 @@ def update_project(client: Client, project_id: str, updates: dict) -> dict:
             hit_cols = [c for c in _NEW_COLUMNS if c in msg and c in payload]
             if not hit_cols:
                 raise
-            all_missing.extend(hit_cols)
             telemetry.log_event(
                 "update_project_schema_fallback",
                 project_id=project_id,
@@ -386,19 +255,13 @@ def update_project(client: Client, project_id: str, updates: dict) -> dict:
             payload = {k: v for k, v in payload.items() if k not in hit_cols}
             if not payload:
                 # 这次写入的全部字段都是"新列"，剥完什么都没了，直接返回当前行
-                _record_schema_drift(all_missing)
                 cur = client.table("projects").select("*").eq("id", project_id).execute()
                 return (cur.data or [{}])[0]
-    if all_missing:
-        # R-027: 不再静默——把缺失列塞 session_state 让主页面显式告警一次。
-        _record_schema_drift(all_missing)
-    list_projects.clear()
     return _first_row(res, "保存项目设置", project_id=project_id)
 
 
 def delete_project(client: Client, project_id: str) -> None:
     client.table("projects").delete().eq("id", project_id).execute()
-    list_projects.clear()
 
 
 class CalibrationCasRpcMissing(RuntimeError):
@@ -447,13 +310,6 @@ def update_calibration_notes_cas(
     rows = res.data or []
     if not rows:
         return None          # CAS 冲突: 并发已经改过这一列
-    # RPC 绕过 db.update_project, 必须自己失效 list_projects(ttl=60)。否则
-    # "刚沉淀完笔记就排下一批"时, 队列 worker 从缓存拿旧 project 行拼 prompt,
-    # 刚学的笔记看不到 —— 体感"学了没生效"。(R-036 同款理由)
-    try:
-        list_projects.clear()
-    except Exception:
-        pass
     return rows[0]
 
 
@@ -475,11 +331,9 @@ def create_batch(
         "user_id": user_id,
     }
     res = client.table("batches").insert(data).execute()
-    list_batches.clear()
     return _first_row(res, "创建批次", project_id=project_id, user_id=user_id)
 
 
-@_cache_data(ttl=30, show_spinner=False)
 def list_batches(_client: Client, project_id: str, limit: int = 20) -> list[dict]:
     res = (
         _client.table("batches")
@@ -506,10 +360,6 @@ def mark_batch_auto_calibrated(client: Client, batch_id: str) -> bool:
         client.table("batches").update({
             "auto_calibrated_at": datetime.now(timezone.utc).isoformat(),
         }).eq("id", batch_id).execute()
-        try:
-            list_batches.clear()
-        except Exception:
-            pass
         return True
     except Exception as exc:
         msg = str(exc)
@@ -546,13 +396,6 @@ def delete_batch(client: Client, batch_id: str) -> None:
 
     # 4. Delete batch
     client.table("batches").delete().eq("id", batch_id).execute()
-    list_batches.clear()
-    # list_items 也要 invalidate（cache key 含 batch_id；这里宽口径全 clear，
-    # cache 体积小成本可忽略）
-    try:
-        list_items.clear()
-    except Exception:
-        pass
 
 
 # ── Item CRUD ──────────────────────────────────────────────────────────────
@@ -574,16 +417,12 @@ def delete_items(client: Client, item_ids: list[str]) -> None:
     """按 id 批量删除 items(R-042: _save_batch_results 的孤儿回收用)。
 
     versions 对 items 是 ON DELETE CASCADE(本场景下 versions 本就没插成功),
-    直接删 items 即可。分块防超长 .in_(); 删后清 list_items 缓存。"""
+    直接删 items 即可。分块防超长 .in_()。"""
     ids = [i for i in (item_ids or []) if i]
     if not ids:
         return
     for i in range(0, len(ids), 100):
         client.table("items").delete().in_("id", ids[i:i + 100]).execute()
-    try:
-        list_items.clear()
-    except Exception:
-        pass
 
 
 def bulk_create_items(client: Client, rows: list[dict]) -> list[dict]:
@@ -593,10 +432,6 @@ def bulk_create_items(client: Client, rows: list[dict]) -> list[dict]:
     if not rows:
         return []
     res = client.table("items").insert(rows).execute()
-    try:
-        list_items.clear()
-    except Exception:
-        pass
     return res.data or []
 
 
@@ -641,10 +476,6 @@ def update_version_content(
             "version_content_update_failed",
             version_id=version_id, error=str(exc)[:200],
         )
-    try:
-        list_items.clear()
-    except Exception:
-        pass
     if ok and embedding is not None:
         try:
             client.table("versions").update({"embedding": embedding}).eq("id", version_id).execute()
@@ -971,33 +802,11 @@ def bulk_create_initial_versions(client: Client, rows: list[dict]) -> list[dict]
             "token_usage": r.get("token_usage") or {},
         })
     res = client.table("versions").insert(payload).execute()
-    # 审计 COR-009: 失效必须在 INSERT **之后**。原来 clear() 写在前面 ——
-    # clear 与 insert 之间任何并发读(另一个标签页 / 队列横幅那个 2s 自动刷新
-    # 的 fragment)都会把缓存回填成【写入前】的旧快照, 此后 30s 内审核页看不到
-    # 刚生成的版本, 而用户只会觉得"生成完了但卡片是空的"。
-    try:
-        list_items.clear()
-    except Exception:
-        pass
     return res.data or []
 
 
-@_cache_data(ttl=30, show_spinner=False)
 def list_items(_client: Client, batch_id: str) -> list[dict]:
-    """List items + their versions for one batch.
-
-    30s cache：审核页用户连续点"通过/打回/迭代"按钮时不重复查 DB。所有写
-    items / versions 的路径都要在写入后调用 ``list_items.clear()``——这种
-    write-through invalidation 是手动的，遗漏点会让 UI 显示旧状态。已知调
-    用点（必须 clear）：
-      - update_item_status                — items.status
-      - set_item_example_label            — items.example_label
-      - delete_batch                      — cascade 删 items
-      - bulk_create_initial_versions      — 新建 versions（影响 list_items 的 versions(*) 嵌套）
-      - bulk_create_items                  — 新建 items
-      - update_version_content            — versions.title/body/keywords
-    cache 失败回原始查询（_cache_data shim 在 no-streamlit 环境是 no-op）。
-    """
+    """List items + their versions for one batch."""
     res = (
         _client.table("items")
         .select("*, versions(*)")
@@ -1013,14 +822,11 @@ def list_items_for_batches(
 ) -> dict[str, list[dict]]:
     """Bulk-fetch items for many batches in one round trip.
 
-    Returns ``{batch_id: [items]}``. 给 page_export 这种需要遍历多个 batch
+    Returns ``{batch_id: [items]}``. 给需要遍历多个 batch
     的入口用，消除 N+1 — 之前每个 batch 一次 query，50 个 batch 就要 50
     次 RT。现在一次 ``in_(batch_ids)`` 拿回全部，client 侧按 batch_id 分桶。
 
-    Streamlit cache 不做这里：export 页交互低频，但 batch_ids 集合频繁
-    变化（用户勾选），cache_data 反而命中率低。
-
-    ⚠️ 必须分页。调用方 (app.py page_export) 传的是 list_batches(limit=50) 的
+    ⚠️ 必须分页。老界面的导出页传的是 list_batches(limit=50) 的
     全部批次，一批最多 20 条 item —— 上界正好 50×20 = 1000，**贴着 PostgREST
     的 max-rows 上限**，零余量。一旦哪天 limit 或单批容量往上挪一格，这里就会
     【静默截断】：导出页少几篇，不报错、不告警，跟"那几篇本来就没写"看起来一样。
@@ -1085,7 +891,7 @@ def _bucket_items(page: list[dict], grouped: dict[str, list[dict]]) -> None:
 # items.status 的**出处**。与 migrations/006 里那个 CHECK 是同一个闭集 ——
 # 加值必须两边一起加, 否则写进去会被数据库拒。
 class DecisionSource:
-    HUMAN = "human"                      # 人在 Streamlit 里亲手点了通过 / 打回
+    HUMAN = "human"                      # 人在老界面里亲手点了通过 / 打回(界面 2026-12 删了, 只剩老数据是它)
     # 用户给了结论、但经模型(deskcore review_drafts 工具)之手写入。审计 A-01:
     # 生产库里 'human' 的 32 行全是工具链里写的, 和真点按钮的分不开 —— 所以工具
     # 从此只写这个值, 原话落 decision_note, 让人能复核。
@@ -1205,10 +1011,6 @@ def update_item_status(
                 "还没跑。用 Supabase SQL Editor 跑一遍即可(幂等)。"
                 "自检: python -m deskcore.cli doctor") from exc
         raise
-    try:
-        list_items.clear()
-    except Exception:
-        pass
     return _first_row(res, "更新条目状态", item_id=item_id, status=status)
 
 
@@ -1227,10 +1029,6 @@ def set_best_version(client: Client, item_id: str, version_id: str) -> dict:
     res = (client.table("items")
            .update({"best_version_id": version_id})
            .eq("id", item_id).execute())
-    try:
-        list_items.clear()
-    except Exception:
-        pass
     return _first_row(res, "选为最佳版本", item_id=item_id)
 
 
@@ -1373,10 +1171,6 @@ def create_version(
                 time.sleep(_VERSION_NUM_RETRY_DELAY * (attempt + 1))
                 continue
             raise
-        try:
-            list_items.clear()
-        except Exception:
-            pass
         return _first_row(res, "创建版本", item_id=item_id, version_num=next_num)
     # 控制流到这里说明重试用尽且最后一次是唯一冲突
     assert last_exc is not None
@@ -1538,16 +1332,6 @@ def list_memories(
         if "embedding" in r:
             r["embedding"] = _parse_pgvector(r.get("embedding"))
     return rows
-
-
-def _invalidate_memory_caches() -> None:
-    """Drop every memory-related cache after a write so the next read pulls fresh
-    rows.  Called from every memory mutator."""
-    for fn in (get_confirmed_memories, get_session_instructions, list_example_items):
-        try:
-            fn.clear()
-        except Exception:
-            pass
 
 
 # 进程内 per-content 锁：AI 合并器并发分类反馈时，多个 worker 线程会对同一条
@@ -1742,7 +1526,6 @@ def _upsert_memory_locked(
             .execute()
         )
         if res.data:
-            _invalidate_memory_caches()
             return res.data[0]
         # 冲突：别的 worker 抢先改了 frequency，下一轮重读
         telemetry.log_event(
@@ -1772,7 +1555,6 @@ def _upsert_memory_locked(
                 .eq("id", latest["id"])
                 .execute()
             )
-            _invalidate_memory_caches()
             return res.data[0] if res.data else latest
         # 兜底落空（不该发生），继续走 INSERT
 
@@ -1867,7 +1649,6 @@ def _upsert_memory_locked(
                 stripped_new_cols = True
                 continue
             raise
-    _invalidate_memory_caches()
     return _first_row(res, "写入记忆", scope=scope, content=content[:60])
 
 
@@ -1986,7 +1767,6 @@ def record_user_login(
         )
 
 
-@_cache_data(ttl=60, show_spinner=False)
 def list_batch_metrics(
     _client: Client, project_id: str, limit: int = 50,
     user_id: Optional[str] = None,
@@ -2110,8 +1890,6 @@ def backfill_memory_embeddings(
                 "backfill_memory_row_failed",
                 memory_id=r.get("id"), error=str(exc)[:200],
             )
-    if updated:
-        _invalidate_memory_caches()
     return {"status": "ok", "updated": updated}
 
 
@@ -2144,7 +1922,6 @@ def increment_memory_frequency(client: Client, memory_id: str) -> dict:
             .execute()
         )
         if res.data:
-            _invalidate_memory_caches()
             return res.data[0]
         # CAS 失败：被别的事务抢先；下一次循环重读再试
     # 重试上限——极端并发或行被删时落到这里。回退到无 CAS 的最后一次写入，
@@ -2163,7 +1940,6 @@ def increment_memory_frequency(client: Client, memory_id: str) -> dict:
         .eq("id", memory_id)
         .execute()
     )
-    _invalidate_memory_caches()
     return _first_row(res, "累加记忆频次", memory_id=memory_id)
 
 
@@ -2171,39 +1947,26 @@ def update_memory(client: Client, memory_id: str, updates: dict) -> dict:
     res = (
         client.table("memories").update(updates).eq("id", memory_id).execute()
     )
-    _invalidate_memory_caches()
     return _first_row(res, "更新记忆", memory_id=memory_id)
 
 
 def delete_memory(client: Client, memory_id: str) -> None:
     client.table("memories").delete().eq("id", memory_id).execute()
-    _invalidate_memory_caches()
 
 
 def set_item_example_label(
     client: Client, item_id: str, label: Optional[str]
 ) -> dict:
-    """Set or clear the example_label on an item ('positive', 'negative', or None).
-
-    同时清掉 list_example_items / list_items / list_labeled_items 三处
-    cache，让"审核与迭代"卡片、Memory Manager 的"已确认"列表、注入路径
-    都立刻反映新状态。
-    """
+    """Set or clear the example_label on an item ('positive', 'negative', or None)."""
     res = (
         client.table("items")
         .update({"example_label": label})
         .eq("id", item_id)
         .execute()
     )
-    for fn in (list_example_items, list_items, list_labeled_items):
-        try:
-            fn.clear()
-        except Exception:
-            pass
     return _first_row(res, "标记正负例", item_id=item_id, label=label)
 
 
-@_cache_data(ttl=120, show_spinner=False)
 def list_example_items(
     _client: Client, project_id: str, label: str, limit: int = 5
 ) -> list[dict]:
@@ -2256,7 +2019,6 @@ def list_example_items(
 # 的"负例候选审核" tab 人工确认才升级为 example_label='negative'。这样
 # build_system_prompt 只读 example_label，候选不会污染 prompt 池。
 
-@_cache_data(ttl=30, show_spinner=False)
 def list_negative_proposals(
     _client: Client, project_id: str, limit: int = 50,
 ) -> list[dict]:
@@ -2303,53 +2065,31 @@ def list_negative_proposals(
 
 
 def confirm_negative_proposal(client: Client, item_id: str) -> dict:
-    """User 在 UI 上点"确认为负例"：写 example_label='negative'，清空 proposal。
-
-    清四份 cache：
-    - list_example_items     注入路径要立刻看到新增的负例
-    - list_negative_proposals 审核 tab 要把这条移出"待审核"段
-    - list_items             审核与迭代页的卡片要立刻显示新 label
-    - list_labeled_items     "已确认 example 池"段要立刻看到新进池的这条
-                              （30s TTL 不清会让用户 rerun 后看不到自己刚
-                              确认的 item，flow 看起来不一致）
-    """
+    """把候选确认成负例：写 example_label='negative'，清空 proposal。"""
     res = (
         client.table("items")
         .update({"example_label": "negative", "example_label_proposal": None})
         .eq("id", item_id)
         .execute()
     )
-    for fn in (list_example_items, list_negative_proposals, list_items, list_labeled_items):
-        try:
-            fn.clear()
-        except Exception:
-            pass
     return (res.data or [{}])[0]
 
 
 def dismiss_negative_proposal(client: Client, item_id: str) -> dict:
-    """User 点"驳回"：只清空 proposal，不写 example_label。
-
-    清 list_negative_proposals cache 让审核 tab 立刻把这条移出。
-    """
+    """驳回候选：只清空 proposal，不写 example_label。"""
     res = (
         client.table("items")
         .update({"example_label_proposal": None})
         .eq("id", item_id)
         .execute()
     )
-    try:
-        list_negative_proposals.clear()
-    except Exception:
-        pass
     return (res.data or [{}])[0]
 
 
 def restore_negative_proposal(client: Client, item_id: str, proposal: str) -> dict:
     """撤销「驳回」：把原来源写回 items.example_label_proposal。
 
-    只恢复候选标记，不碰 example_label（驳回本来也没改它）。清
-    list_negative_proposals cache，让审核 tab 下一轮立刻重新列出这条。
+    只恢复候选标记，不碰 example_label（驳回本来也没改它）。
     """
     if not proposal:
         raise ValueError("缺少要恢复的候选来源")
@@ -2359,14 +2099,9 @@ def restore_negative_proposal(client: Client, item_id: str, proposal: str) -> di
         .eq("id", item_id)
         .execute()
     )
-    try:
-        list_negative_proposals.clear()
-    except Exception:
-        pass
     return (res.data or [{}])[0]
 
 
-@_cache_data(ttl=30, show_spinner=False)
 def list_labeled_items(
     _client: Client, project_id: str, limit: int = 50,
 ) -> list[dict]:
@@ -2461,7 +2196,6 @@ def _rank_memories_for_injection(mems: list[dict], cap: int) -> list[dict]:
     return recent + older[:remaining]
 
 
-@_cache_data(ttl=60, show_spinner=False)
 def get_confirmed_memories(
     _client: Client,
     user_id: str,
@@ -2572,7 +2306,6 @@ def _is_muted(memory_row: dict) -> bool:
     return is_memory_muted_now(memory_row.get("muted_until"))
 
 
-@_cache_data(ttl=30, show_spinner=False)
 def get_session_instructions(
     _client: Client,
     user_id: str,
@@ -2669,7 +2402,6 @@ def insert_session_instruction(
         payload["source_batch_id"] = source_batch_id
     try:
         res = client.table("memories").insert(payload).execute()
-        _invalidate_memory_caches()
         return (res.data or [None])[0]
     except Exception as exc:
         telemetry.log_event(
@@ -3212,7 +2944,7 @@ def count_session_messages(client: Client, session_id: str) -> int:
 # heartbeat / progress / finish / sweep（走 service client 绕 RLS）。
 # 状态机: pending →(claim)→ running →(handler)→ success | failed;
 # 失败且未超 max_attempts → 回 pending + next_retry_at 退避; sweeper 把心跳
-# 超时的 running 行也退回。详见 worker.py。
+# 超时的 running 行也退回。领任务的 worker 从没上过线, 代码 2026-12-22 删了。
 
 def _now_iso() -> str:
     """UTC ISO 字符串(秒精度), 给 jobs 的时间戳列用。"""

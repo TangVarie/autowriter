@@ -134,7 +134,7 @@ def test_the_page_opens_without_a_key(client, db):
     batch = db.add_batch(PROJ_T, [_draft(0), _draft(1)], created_at="2026-11-12T06:30:00+00:00")
     r = client.get(f"/v/{_token(batch)}")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-    assert "示例项目甲" in r.text and "共 2 篇笔记" in r.text
+    assert "示例项目甲" in r.text and '<span class="n">2 篇</span>' in r.text
     assert r.text.index("合成标题第0篇") < r.text.index("合成标题第1篇")
     assert "读者：" in r.text and "第0篇的读者评论" in r.text and "#话题0甲 #话题0乙 #固定话题" in r.text
 
@@ -369,7 +369,7 @@ def test_a_revised_post_shows_its_current_version_on_refresh(client, db):
     assert "合成标题改过的第1篇" in after and "合成标题第1篇" not in after
     assert "改过的第1篇的读者评论" in after and "#新话题甲 #新话题乙 #固定话题" in after
     assert after.index("合成标题第0篇") < after.index("合成标题改过的第1篇"), "改过的那篇还在原位"
-    assert "共 2 篇笔记" in after
+    assert '<span class="n">2 篇</span>' in after
 
 
 def test_a_version_without_recorded_parts_borrows_the_posts_latest_recorded_ones(db):

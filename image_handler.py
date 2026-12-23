@@ -2,7 +2,6 @@
 Image handling for XHS Content Workstation.
 
 Responsibilities:
-  - Accept uploaded images (from Streamlit file_uploader)
   - Compress / resize to stay within API token limits
   - Encode to base64 for Claude/Gemini vision APIs
   - Upload to Supabase Storage and return public URLs
@@ -17,7 +16,6 @@ import re
 from typing import Optional
 
 from PIL import Image
-import streamlit as st
 from supabase import Client
 
 import config
@@ -95,7 +93,7 @@ def compress_image(raw_bytes: bytes, max_dim: int = MAX_DIM) -> tuple[bytes, str
     Returns (compressed_bytes, mime_type).
 
     Raises ``ValueError`` 时调用方应捕获并 surface 给 UI——避免一张异常图把
-    整个 Streamlit 进程拖死。
+    整个进程拖死。
     """
     # max_dim 必须是正整数；外部允许通过环境变量配置，错配（0/负数）会让
     # 下面的 ratio 计算除零或返回 inf。这里兜底到一个合理默认值。
@@ -172,7 +170,7 @@ def encode_image_b64(raw_bytes: bytes, max_dim: int = MAX_DIM) -> dict:
 
 def encode_images(files) -> list[dict]:
     """
-    Accept a list of Streamlit UploadedFile objects and return a list of
+    Accept a list of uploaded-file objects (``.name`` / ``.read()``) and return a list of
     encoded image dicts ready for the AI API.
     """
     encoded = []
@@ -210,38 +208,6 @@ def upload_image_to_storage(
         file_options={"content-type": mime},
     )
     return client.storage.from_(bucket).get_public_url(path)
-
-
-# ── Streamlit upload widget ────────────────────────────────────────────────
-
-def render_image_uploader(label: str = "上传参考图片（可选）") -> list[dict]:
-    """
-    Render a Streamlit file uploader and return encoded images.
-
-    Returns a list of base64-encoded image dicts for direct use with
-    Claude / Gemini vision APIs.
-    """
-    files = st.file_uploader(
-        label,
-        type=list(SUPPORTED_MIME.keys()),
-        accept_multiple_files=True,
-        key="generation_image_upload",
-    )
-    if not files:
-        return []
-
-    encoded = []
-    for f in files:
-        raw = f.read()
-        try:
-            img_dict = encode_image_b64(raw)
-            encoded.append(img_dict)
-            # Show a thumbnail
-            st.image(f, caption=f.name, width=120)
-        except Exception as e:
-            st.warning(f"图片处理失败：{f.name} — {e}")
-
-    return encoded
 
 
 # ── 这里**曾经**有一个 url_to_b64 ────────────────────────────────────────

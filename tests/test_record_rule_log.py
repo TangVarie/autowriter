@@ -35,6 +35,7 @@ import db as aw_db
 import dedup
 from deskcore import core, identity, store, tools, viewpage
 from tests.fakes import FakeClient
+from tests.test_mcp_surface_v1 import PINNED_PROTOCOL_VERSION, pinned_description
 
 TEAM = "10000000-0000-4000-8000-0000000000d0"
 WRITER_B = "20000000-0000-4000-8000-0000000000db"
@@ -543,9 +544,6 @@ def test_every_bad_shape_the_store_refuses_that_025_also_refuses_is_refused_by_t
 
 # ── 8. 工具层 ─────────────────────────────────────────────────────────────────────────────────
 
-# 01c6013(12-11 第三步合并时)的 record_rule 工具说明的 sha256: 一个字不改。先 cleandoc 再算(3.13 编译时去缩进, 3.11 不去)
-_DOC_SHA256 = "ee38a6de0d94858e0bd6dd70e5f9dedc4444aeb28d94840bb7756231f60a825f"
-_PROTOCOL_VERSION = "00ff79b30fcc"
 _SCHEMA = {
     "properties": {
         "applicability": {"default": "", "title": "Applicability", "type": "string"},
@@ -598,9 +596,14 @@ def test_the_server_injects_name_and_key_and_ignores_what_the_caller_sends(monke
     assert params["_caller_name"].default is None and params["_caller_key_fp"].default is None
 
 
-def test_the_tool_description_and_protocol_version_did_not_change():
-    assert hashlib.sha256(inspect.cleandoc(tools.record_rule.__doc__).encode("utf-8")).hexdigest() == _DOC_SHA256
-    assert tools.protocol_text()[1] == _PROTOCOL_VERSION
+def _description_sha(fn) -> str:
+    # 先 cleandoc 再算: 3.13 编译时会去掉说明的缩进, 3.11 (CI) 不去, 直接算两边对不上
+    return hashlib.sha256(inspect.cleandoc(fn.__doc__).encode("utf-8")).hexdigest()
+
+
+def test_the_tool_description_and_protocol_version_match_the_snapshot():
+    assert _description_sha(tools.record_rule) == pinned_description("record_rule"), "说明跟快照对不上"
+    assert tools.protocol_text()[1] == PINNED_PROTOCOL_VERSION
 
 
 def test_the_mcp_schema_does_not_show_the_injected_name_and_key():
@@ -663,10 +666,12 @@ def test_the_rules_page_lists_create_and_merge_as_chat_rows_without_an_undo_butt
     text = html.unescape(page)
     mid8 = c.rows["rule_edits"][1]["memory_id"][:8]
     head = CONTENT[:30]
-    assert f" · {NAME_B} · 对话 · 「{head}」(编号 {mid8}) · 合并</li>" in text
-    assert f" · {NAME_B} · 对话 · 「{head}」(编号 {mid8}) · 新记</li>" in text
+    rows = re.findall(r'<li title="([^"]*)"><time title="[^"]+">[^<]+</time><span class="who">([^<]*)</span>'
+                      r'<span class="what">([^<]*)</span><span class="of">([^<]*)</span>', text)
+    assert (f"在对话里改的 · 编号 {mid8}", NAME_B, "合并", head) in rows
+    assert (f"在对话里改的 · 编号 {mid8}", NAME_B, "新记", head) in rows
     assert _undo_ids(page) == ["1"], "只有那次档位改动有撤销按钮"
-    assert "时间不详" not in text and "改了</li>" not in text, "库里的时间默认值照出、不说「改了」"
+    assert "时间不详" not in text and ">改了</span>" not in text, "库里的时间默认值照出、不说「改了」"
 
 
 def test_the_recent_read_handles_a_null_before():

@@ -48,7 +48,7 @@ def test_weekly_direction_falls_back_to_background_card_only_when_card_switch_on
     monkeypatch.setenv(core.CONTEXT_CARD_ENV, "1")
     got = _fresh(_db(contexts=[ready]))
     assert got["weekly_direction"] == core.RULES_PAGE_WEEKLY_CARD_DIRECTION
-    assert got["weekly_direction"] == "已随项目背景卡同步（见本页下方背景卡方向）"
+    assert got["weekly_direction"] == "已随项目背景卡同步（见本页「我的背景卡」）"
     assert "weekly_direction" not in _fresh(_db(contexts=[no_dir])), "卡里 direction 空着不算"
     assert "weekly_direction" not in _fresh(_db(contexts=[]))
     # 只在 direction 列、card 里没有也算卡内方向非空

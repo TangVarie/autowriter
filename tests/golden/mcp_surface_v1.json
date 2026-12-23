@@ -1,8 +1,8 @@
 {
- "protocol_version": "00ff79b30fcc",
+ "protocol_version": "d55e604f2184",
  "tools": {
   "ack_edit_digest": {
-   "description_sha256": "be9e5301196c0f8485e853767b5ababf2f993cdc338818c6522597ae9d14ae8b",
+   "description_sha256": "ad416e350addcec91e0ec24beec2567e4ccbce2c2b8a95eaa597370dcf6f5556",
    "needs_user": true,
    "params": [
     {
@@ -91,7 +91,7 @@
    ]
   },
   "check_drafts": {
-   "description_sha256": "81741668bd32b9109fb757ec161512d396b0733e4d2ab5a6c32356386742ec84",
+   "description_sha256": "15dab551ce98be83aa8e55e11c96cd76cb0569e3cb2b442a205ca8be075d4954",
    "needs_user": true,
    "params": [
     {
@@ -118,7 +118,7 @@
    ]
   },
   "check_rules": {
-   "description_sha256": "feb2070c8578b4700b5e14e296ca62c2b9aa63fbc1c10c256b53ade427a3c238",
+   "description_sha256": "364a1ac765b0ad44647b58fc12be5de0524cb05710d7f7d9cc516b6e34207090",
    "needs_user": true,
    "params": [
     {
@@ -145,7 +145,7 @@
    ]
   },
   "comments_for": {
-   "description_sha256": "14e6d90493c848048105156750f9a9446671b0817b3120a52dfee775389cc2db",
+   "description_sha256": "4433b163ea0534a11977c9a3f3f4828623cad33a2d2782bdf3775201ee471350",
    "needs_user": true,
    "params": [
     {
@@ -186,7 +186,7 @@
    ]
   },
   "commit_drafts": {
-   "description_sha256": "0c7da6ec94ac8c7441d3340ad4204faeb208642b88f70bdce199cbd579f0942f",
+   "description_sha256": "4b80d1757febc5bb795486b9e674d97d22d32667437ba23a7cfe970c24c113d7",
    "needs_user": true,
    "params": [
     {
@@ -220,7 +220,7 @@
    ]
   },
   "create_project": {
-   "description_sha256": "14efdcaf69fbe00d4384c56176ce47dead6f607ba93078ee5b6da72ff9d1691d",
+   "description_sha256": "58ac6a561db8340399898d647044889d8f0bf000480cc394106d8da3826981cd",
    "needs_user": true,
    "params": [
     {
@@ -240,7 +240,7 @@
    ]
   },
   "domain_knowledge": {
-   "description_sha256": "ebe202f32c2bfe64326fd086ad4418fe401038b90f70d3545834fa118a5467a4",
+   "description_sha256": "0885b29171c9475a023d45a1f0437f7e2001c6e4dd9c30a0e7cba2a1098e63a3",
    "needs_user": true,
    "params": [
     {
@@ -267,7 +267,7 @@
    ]
   },
   "draw_angles": {
-   "description_sha256": "9907aaaf735293b0ad912e22668a53cf074ab78565d99fcd92594b455cdd68fb",
+   "description_sha256": "d329b619e88685648698f366939136528d4a8c4a9851f502196e773ee81d011c",
    "needs_user": true,
    "params": [
     {
@@ -322,7 +322,7 @@
    ]
   },
   "export_to_feishu": {
-   "description_sha256": "a01beec95512d516833fdd6f9bed84823ce15c8fb1c6f3cd822b346549551891",
+   "description_sha256": "8d37651b90bfe6c436f52825354868f227ec9fc943726172edb6b7f48476bdcc",
    "needs_user": true,
    "params": [
     {
@@ -356,7 +356,7 @@
    ]
   },
   "get_protocol": {
-   "description_sha256": "2c0c8eb274347c0df06164a7011516b0077799c85a607281baeaa42ba46185ad",
+   "description_sha256": "7319e09e087d55e473d815f6b71610a41ab6783bd0240397e09a33390aae79e6",
    "needs_user": true,
    "params": [
     {
@@ -369,7 +369,7 @@
    ]
   },
   "ingest_published": {
-   "description_sha256": "309d5f206cc0e37df1a65b7bb78b5a301c33c1ba0a7cda7faeefed970c9a3dc4",
+   "description_sha256": "241512e597998ffd7005c322b69c42970c96544abf5a6d2472a840de8ed163b9",
    "needs_user": true,
    "params": [
     {
@@ -403,7 +403,7 @@
    ]
   },
   "judge_draft": {
-   "description_sha256": "de682ad16d82405e2dbe547980d317d96628bf2c8f5d1ff3a603db483241c85a",
+   "description_sha256": "312b6ae64a86c05a889ed80ccd2f9587e73fc0d29384eb5306d844a3c64248ad",
    "needs_user": true,
    "params": [
     {
@@ -472,7 +472,7 @@
    ]
   },
   "label_example": {
-   "description_sha256": "ce0dc9013117bac5a1d8d03dc5e6afb71fe489610086b9c9132566bf2f1690de",
+   "description_sha256": "3e5f36f43610207940b9cbcbaa02ea23b827b0e49dedb4b1eed78a3e5538655e",
    "needs_user": true,
    "params": [
     {
@@ -492,12 +492,12 @@
    ]
   },
   "list_banks": {
-   "description_sha256": "271aa5f9c4596de96bbccfe46a9345baf1d588f566d1ef19a05a03dbb55c197b",
+   "description_sha256": "72fdba5277e646582095219598d4a4a8944fad8a16d69262e6aaf5acf32b9904",
    "needs_user": true,
    "params": []
   },
   "list_projects": {
-   "description_sha256": "48d47150e613e4b597c4e8aad6b6bcf1eb518b16dc165e7c5cd5ef6ce0cf6d80",
+   "description_sha256": "6cc823be2c82761ac59dc63391491c6a6b8b7a46afc97f3bb0286602f0a11515",
    "needs_user": true,
    "params": [
     {
@@ -510,7 +510,7 @@
    ]
   },
   "my_rules": {
-   "description_sha256": "7d34666badf729a37fa1f8721de3eebfab644f568f67c96cc22b99750c711268",
+   "description_sha256": "d6df3d7e6261cb3e1d65cebdf048722b6fb8d0ff1b0b4a79bc8e8039a40f412b",
    "needs_user": true,
    "params": [
     {
@@ -523,7 +523,7 @@
    ]
   },
   "my_style": {
-   "description_sha256": "c7861a59944808356ed29a16968b8e3ef95669afdfa7860cdd0883022ceb75f9",
+   "description_sha256": "7188d4375e699195f8cfb3618362df91d3ab4a7f581dd2282375e275cd03a6d7",
    "needs_user": true,
    "params": [
     {
@@ -536,7 +536,7 @@
    ]
   },
   "open_project": {
-   "description_sha256": "6a7bf4593d92c5f286bd5323fc3ea4b25e167272d1764c2bf90b501ad23139d4",
+   "description_sha256": "d39a7e1bc72232899dcd2862ae514830af752f70db9554f0ed721f815f6c1d56",
    "needs_user": true,
    "params": [
     {
@@ -598,7 +598,7 @@
    ]
   },
   "project_context": {
-   "description_sha256": "a17d9551481aa63bb1f21a67a177c642cc456c3188b29f4b6b24bb45b59b536e",
+   "description_sha256": "bd17fd87b98cc6f615820b8b8580c0f11b330aeccd2f541f925cd39417f5fedf",
    "needs_user": true,
    "params": [
     {
@@ -625,7 +625,7 @@
    ]
   },
   "record_edit": {
-   "description_sha256": "ba9d05716f113da2f5272124942ba1d85a3c08e9d81b9734b21f819cd285a52b",
+   "description_sha256": "122c5f9aab7e7ac425b4ce7bab8ed11ffb1cab53525d437c4e02bac784d7815d",
    "needs_user": true,
    "params": [
     {
@@ -673,7 +673,7 @@
    ]
   },
   "record_rule": {
-   "description_sha256": "ee38a6de0d94858e0bd6dd70e5f9dedc4444aeb28d94840bb7756231f60a825f",
+   "description_sha256": "75423d159225b17b2e408caa8bf87ca1c78c1409ab54a63ed8fd2f6abd3d1211",
    "needs_user": true,
    "params": [
     {
@@ -735,7 +735,7 @@
    ]
   },
   "reembed_my_rules": {
-   "description_sha256": "8a2e49dc96a7b3655dd075f97312933863a1fdb7cc5393dd91bad529598e3d6c",
+   "description_sha256": "3a29f4a7336d6cf17c4e6928f238cd52d595108368161c772a7535c30ae8db4f",
    "needs_user": true,
    "params": [
     {
@@ -748,7 +748,7 @@
    ]
   },
   "repair_plan_for": {
-   "description_sha256": "7ffd8d94c3b039d098dbeddfd6ea23960d6f6366c3b9221ec92470675a20dc7b",
+   "description_sha256": "2e34275cfa8dff2d2ee99c14b57628343bdd72ef2bff0bc153d6c70907fe4d51",
    "needs_user": true,
    "params": [
     {
@@ -810,7 +810,7 @@
    ]
   },
   "save_my_style": {
-   "description_sha256": "2e59b7b2e1ae2bb53cc63f785475caeae128c53b2e3869543b33816fb4e6d2f2",
+   "description_sha256": "a1b0bf35e63d92ac8b75070df054223bfb782f769ae04c742aad6e82c58736cd",
    "needs_user": true,
    "params": [
     {
@@ -844,7 +844,7 @@
    ]
   },
   "score_comments": {
-   "description_sha256": "72a7210417062da0a7c1884d7dfd9fe27fb64c91551afdc8d30427f11c202ac3",
+   "description_sha256": "4965e3784c27df5bd3d08632c807a9987fd531cb52388ec89f0dab9e5fb1d9bc",
    "needs_user": true,
    "params": [
     {
@@ -906,7 +906,7 @@
    ]
   },
   "score_drafts": {
-   "description_sha256": "c929dac7d8a656bf6ba87c519a9d8e21ba79bacffdaac5edef4185708e5c362b",
+   "description_sha256": "fd268d7d4577cadb23d244983c1961642939d1a761cd7f38bf11bf0481ee346b",
    "needs_user": true,
    "params": [
     {
@@ -940,7 +940,7 @@
    ]
   },
   "set_comment_mix": {
-   "description_sha256": "350c9fec6aa69652c3ed64cf5983371f5e05fc7e8f68d111a6f6fb2242753566",
+   "description_sha256": "82f9f99ef068eef5a98578af1465df85e2d199daef2d699dd4dce7777eb47b09",
    "needs_user": true,
    "params": [
     {
@@ -960,7 +960,7 @@
    ]
   },
   "set_delivery_tags": {
-   "description_sha256": "8d33ba16e442ecfa449c512ade76c8ef97f7c5e76901dfc5335282997e2dba49",
+   "description_sha256": "28f9149b84876417d87efb46fa0d2e9774e9eb0754b6dac905a85327147f3f2e",
    "needs_user": true,
    "params": [
     {
@@ -987,7 +987,7 @@
    ]
   },
   "set_rule_state": {
-   "description_sha256": "7d2f9b948f7e1c6d5d147ec2c48e8568d869a54f67d445650b9654948db81648",
+   "description_sha256": "3123732998931a48c17442cd2af8ce75dd69fe0f127e12415f4f1ecfc68a7ae3",
    "needs_user": true,
    "params": [
     {

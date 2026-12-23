@@ -675,7 +675,7 @@ def http(monkeypatch):
     real_upload = opsdoc.upload
     monkeypatch.setattr(opsdoc, "upload", lambda sb, f, p, **kw: real_upload(sb, f, p, now=NOW, sleep=lambda s: None))
     real_view = opsdoc.card_view
-    monkeypatch.setattr(opsdoc, "card_view", lambda sb, code, now=None: real_view(sb, code, NOW))
+    monkeypatch.setattr(opsdoc, "card_view", lambda sb, code, now=None, **kw: real_view(sb, code, NOW, **kw))
     return testclient.TestClient(A.app, raise_server_exceptions=False), state
 
 
@@ -805,7 +805,8 @@ def test_http_logs_carry_nothing_from_the_file(http, caplog):
 # ══════════════════════════════════════════════════════════════════════
 
 NEW_FILES = ("deskcore/opsdoc.py", "tests/test_ops_context.py", "tests/test_comments_for_card.py",
-             "tests/test_project_context_batch.py", "tests/test_ops_codes_extract.py")
+             "tests/test_project_context_batch.py", "tests/test_ops_codes_extract.py",
+             "tests/test_ops_context_batch.py")
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 

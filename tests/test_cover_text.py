@@ -361,17 +361,19 @@ def test_the_page_shows_the_cover_above_the_title_with_its_own_copy_button(tpl):
     html = viewpage.render(_page(drafts, tpl), nonce="n0nce")
     plain = viewpage.render(_page(_drafts(), tpl), nonce="n0nce")
     esc = "&lt;i&gt;大字&lt;/i&gt;&amp;&quot;"
-    line = f'<p class="cover" data-t="{LABEL}：{esc}"></p>'
+    # 画成一张竖版封面(12-22, TV D-277): 看得见的只有封面上的字, 「封面文案」这个名字在 aria-label 里
+    line = f'<p class="cover" role="img" aria-label="{LABEL}：{esc}" data-t="{esc}"></p>'
     assert line in html and html.count('class="cover"') == 1, "只有带了的那篇有这一行"
-    assert html.index(line) < html.index("示例标题一</h2>"), "在标题上面"
-    assert f'data-kind="cover" data-label="复制{LABEL}" data-copy="{esc}">复制{LABEL}</button>' in html
+    assert html.index(line) < html.index("示例标题一<"), "在标题上面"
+    assert f'data-kind="cover" data-label="复制" aria-label="复制第1篇的{LABEL}" data-copy="{esc}">复制</button></div>' in html
     assert "<i>" not in html, "转义"
     assert "大字" not in re.sub(r"<[^>]+>", "", html), "字只在属性里(样式画出来), 拖选带不走"
     assert viewpage._COVER_CSS in html
     # 复制笔记 / 复制全部笔记照旧: 每篇那一格和没有封面文案时一样
-    copies = re.findall(r'data-kind="post" data-label="复制笔记" data-copy="([^"]*)"', html)
-    assert copies == re.findall(r'data-kind="post" data-label="复制笔记" data-copy="([^"]*)"', plain)
-    assert '<button type="button" class="copy" data-kind="all" data-label="复制全部笔记">' in html
+    copies = re.findall(r'data-kind="post" data-label="复制" aria-label="复制第\d+篇笔记" data-copy="([^"]*)"', html)
+    assert copies == re.findall(r'data-kind="post" data-label="复制" aria-label="复制第\d+篇笔记" data-copy="([^"]*)"', plain)
+    assert len(copies) == 2
+    assert '<button type="button" class="copy" data-kind="all" data-label="复制全部笔记" aria-label="复制全部笔记">' in html
 
 
 # ══════════════════════════════════════════════════════════════════════

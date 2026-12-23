@@ -1,6 +1,7 @@
 """deskcore/viewpage.py — 一批稿子排好版的页面(2026-11-12)。
 
-写手那边要的是一张排好版的页面: 一篇一行, 左边笔记(小标签、【标题】、分好段的正文、话题单独一行), 右边这篇的评论。
+写手那边要的是一张排好版的页面: 一篇一行, 稿子像一篇真帖那样摆在中间(标题、分好段的正文、话题), 第几篇和封面文案在左边,
+评论在右边。每一页怎么排、哪些话放在哪, 见 docs/deskcore.md §3.66(12-22, TV D-277: 靠位置、大小、颜色说清楚, 不靠说明字)。
 让写手的模型每次自己写 HTML 太慢; 版式又是每批都一样的东西 —— 所以页面由服务端拿已经存下的稿子拼, 回包里带一个链接
 (``GET /v/{令牌}``, deskcore/app.py), 写手那边的模型一个字不用多写。改稿重存之后刷新页面, 看到的就是现在那一版。
 一次交付分几组存的(一次最多存 10 篇), 后一组拿到的链接把前面几组一起带上, 一页上连着编号(core._view_session_batches)。
@@ -495,93 +496,114 @@ def _beijing(value) -> datetime | None:
 
 
 _CSS = """
-:root{--bg:#f5f6f8;--card:#fff;--line:#e3e6ec;--text:#1f2329;--sub:#5f6672;--faint:#7a818d;
---pill-bg:#e1eeff;--pill:#1456c8;--badge-bg:#fde8e6;--badge:#b3261e;--mark:#cf2f27;--tag:#1565c0;
---head-bg:#eef1f6;--cmt-bg:#f3f5f8;--reader:#3370ff;--author:#98a0ad;--btn:#fff;--btn-line:#c9cfd9;--btn-text:#3c4350;--ok:#16713f;
---ease-out:cubic-bezier(0,0,.58,1);--ease-strong:cubic-bezier(.22,1,.36,1);--err:#b3261e}
+:root{--bg:#f5f6f8;--card:#fff;--line:#e3e6ec;--text:#1f2329;--sub:#5f6672;--faint:#686f7c;
+--pill-bg:#e1eeff;--pill:#1456c8;--mark:#cf2f27;--tag:#1565c0;--reader:#b9c1cd;
+--head-bg:#eef1f6;--btn:#fff;--btn-line:#c9cfd9;--btn-text:#3c4350;--ok:#16713f;--warn-bg:#fff3d6;--warn:#7a4f00;
+--ease-out:cubic-bezier(0,0,.58,1);--err:#b3261e}
 @media (prefers-color-scheme:dark){:root{--bg:#131519;--card:#1c1f24;--line:#2f343d;--text:#e7e9ec;--sub:#a9b0bb;--faint:#8c94a1;
---pill-bg:#18305a;--pill:#a3c7ff;--badge-bg:#4a1f1c;--badge:#ffada6;--mark:#ff8a82;--tag:#7db8ff;
---head-bg:#23272e;--cmt-bg:#252930;--reader:#5b8dff;--author:#747c8a;--btn:#262a31;--btn-line:#444b57;--btn-text:#d8dce2;--ok:#62d59b;--err:#ff8a82}}
+--pill-bg:#18305a;--pill:#a3c7ff;--mark:#ff8a82;--tag:#7db8ff;--reader:#5a6371;
+--head-bg:#23272e;--btn:#262a31;--btn-line:#444b57;--btn-text:#d8dce2;--ok:#62d59b;--warn-bg:#3d2f0b;--warn:#f2c35a;--err:#ff8a82}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
 :lang(zh){text-autospace:normal;text-spacing-trim:trim-start}
-button,.sub,.count,.badge,.chip,.say{text-autospace:no-autospace}
+button,time,.n,.badge,.chip,.say{text-autospace:no-autospace}
 h1,h2,h3{text-wrap:balance}
 p,li{text-wrap:pretty}
 body{margin:0;background:var(--bg);color:var(--text);overflow-wrap:anywhere;
 font:16px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif}
-.wrap{max-width:1200px;margin:0 auto;padding:36px 20px 72px}
-.wrap.single{max-width:780px}
-.top{text-align:center;margin-bottom:26px}
-.pill{display:inline-block;max-width:100%;padding:4px 14px;border-radius:999px;background:var(--pill-bg);color:var(--pill);font-size:14px;font-weight:600}
-h1{margin:16px 0 6px;font-size:28px;line-height:1.3}
-.sub{margin:0;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
-.sub span{display:inline-block}
-.sub span+span::before{content:"·";margin:0 6px}
-.top .copy{margin-top:16px;padding:6px 16px;font-size:14px}
-.sheet{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
-.cols,.row{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr)}
-.single .row{grid-template-columns:minmax(0,1fr)}
-.cols{background:var(--head-bg);font-weight:600;font-size:15px}
-.cols>div{padding:13px 24px}
-.cols>div+div{border-left:1px solid var(--line)}
-.row{border-top:1px solid var(--line)}
-.sheet>.row:first-child{border-top:0}
-.post,.side{padding:24px 24px 22px}
-.side{border-left:1px solid var(--line)}
-.meta,.side-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
-.badge{display:inline-block;padding:2px 10px;border-radius:4px;background:var(--badge-bg);color:var(--badge);font-size:13px;font-weight:600;line-height:1.7;font-variant-numeric:tabular-nums}
-h2{margin:0 0 12px;font-size:19px;line-height:1.5;font-weight:700}
-.mk{color:var(--mark);margin-right:6px}
+.wrap{max-width:1200px;margin:0 auto;padding:32px 20px 72px}
+.wrap.single{max-width:840px}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 24px;margin-bottom:28px}
+h1{margin:0;font-size:26px;line-height:1.35}
+.n{color:var(--faint);font-weight:400;font-variant-numeric:tabular-nums}
+h1 .n{margin-left:12px;font-size:18px}
+.now{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
+.stale{padding:2px 10px;border-radius:8px;background:var(--warn-bg);color:var(--warn)}
+.row{display:grid;grid-template-columns:152px minmax(0,1.8fr) minmax(0,1fr);gap:0 28px}
+.single .row{grid-template-columns:152px minmax(0,1fr)}
+.row+.row{margin-top:36px}
+.meta{position:sticky;top:20px;align-self:start;padding-top:24px}
+.badge{margin:0;color:var(--sub);font-size:14px;line-height:1.6}
+.badge b{display:inline-block;width:100%;color:var(--text);font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.post{display:grid;grid-template-columns:minmax(0,1fr) auto;align-self:start;align-content:start;gap:0 20px;padding:24px 28px 20px;background:var(--card);border:1px solid var(--line);border-radius:16px;transition:border-color 140ms var(--ease-out)}
+h2{margin:0;font-size:21px;line-height:1.5;font-weight:700}
+.mk,.badge i{display:inline-block;width:1px;height:1em;margin-right:-1px;overflow:hidden;white-space:pre;vertical-align:top}
+.body{grid-column:1/-1;margin-top:14px}
 .body p{margin:0 0 14px}
-.tags{margin:2px 0 0;color:var(--tag);font-size:15px}
-.count{margin:12px 0 0;color:var(--faint);font-size:13px;font-variant-numeric:tabular-nums}
-.count::before,.side-head span::before,.none::before{content:attr(data-t)}
-.side-head{align-items:center;color:var(--sub);font-size:13px}
-.cmt{margin:0 0 12px;padding:11px 14px;background:var(--cmt-bg);border-left:3px solid var(--reader);border-radius:0 8px 8px 0;font-size:15px}
-.cmt.author{border-left-color:var(--author)}
-.cmt b{margin-right:4px}
-.none{margin:0;color:var(--faint);font-size:14px}
-.copy{display:none;flex:none;align-items:center;justify-content:center;-webkit-user-select:none;user-select:none;padding:3px 12px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:13px;line-height:1.6;white-space:nowrap;cursor:pointer;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.end{grid-column:1/-1;display:flex;align-items:baseline;justify-content:space-between;gap:16px}
+.tags{margin:0;color:var(--tag)}
+.count{flex:none;margin-left:auto;color:var(--faint);font-size:14px;font-weight:400;font-variant-numeric:tabular-nums}
+h2 .count{margin-left:10px}
+.count::before,.me::before{content:attr(data-t)}
+.side{padding-top:24px}
+.side>.copy{position:relative;z-index:1;float:right;margin:-3px 0 6px 12px}
+.cmt{position:relative;margin:0 0 14px;padding-left:38px;font-size:15px;line-height:1.7}
+.who{display:inline-block;width:26px;height:26px;margin:0 12px 0 -38px;overflow:hidden;border-radius:50%;vertical-align:top;text-indent:40px;white-space:nowrap;
+background:radial-gradient(circle at 50% 36%,var(--bg) 0 17%,transparent 18%),radial-gradient(ellipse 30% 20% at 50% 74%,var(--bg) 0 97%,transparent),var(--reader)}
+.cmt.author{margin-left:38px}
+.author .who{background-color:var(--sub)}
+.me{margin-right:8px;padding:1px 7px;border-radius:4px;background:var(--head-bg);color:var(--sub);font-size:12px;font-style:normal}
+.copy{display:none;flex:none;align-items:center;justify-content:center;align-self:start;-webkit-user-select:none;user-select:none;min-height:32px;padding:3px 14px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;white-space:nowrap;cursor:pointer;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
 .js .copy{display:inline-flex}
+.post>.copy{border-color:transparent;background:var(--pill-bg);color:var(--pill);font-weight:600}
 .copy:hover{border-color:var(--pill);color:var(--pill)}
 .copy.done{border-color:var(--ok);color:var(--ok)}
+.post:has(>.copy:hover),.post:has(>.copy:focus-visible){border-color:var(--pill)}
+.post:has(>.copy.done){border-color:var(--ok)}
 .copy:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
 .clip{position:fixed;top:0;left:-9999px;opacity:0}
-.foot{margin:18px 0 0;text-align:center;color:var(--faint);font-size:13px}
-.msg{max-width:460px;margin:18vh auto 0;padding:28px 24px;background:var(--card);border:1px solid var(--line);border-radius:12px;text-align:center}
-.msg h1{margin:0 0 10px;font-size:20px}
-.msg p{margin:0;color:var(--sub);font-size:15px}
-@media (max-width:820px){.wrap{padding:22px 12px 56px}h1{font-size:23px}.cols{display:none}
-.row{grid-template-columns:minmax(0,1fr)}.post,.side{padding:20px 16px 16px}
-.side{border-left:0;border-top:1px dashed var(--line)}
-.sub span{display:block}.sub span+span::before{content:none}}
-@supports (corner-shape:superellipse(1.25)){.sheet,.msg,.fresh,.copy,.act button,.say,.writer-card textarea,.badge,.chip{corner-shape:superellipse(1.25)}.pill{corner-shape:round}}
+.foot{margin:28px 0 0;text-align:center;color:var(--sub);font-size:15px}
+.msg{max-width:480px;margin:16vh auto 0;padding:28px 32px}
+.msg h1{margin:0 0 18px;font-size:24px}
+.msg p{margin:0;color:var(--sub)}
+.msg ol{margin:0;padding-left:1.4em}
+.msg li{padding-left:6px}
+.msg li+li{margin-top:14px}
+.msg dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;margin:8px 0 0}
+.msg dt{color:var(--sub)}
+.msg dd{margin:0}
+@media (max-width:960px){.wrap{max-width:660px;padding:20px 14px 56px}h1{font-size:22px}h1 .n{font-size:16px}.top{margin-bottom:18px}.now{flex:1 0 100%;justify-content:space-between}
+.row,.single .row{grid-template-columns:minmax(0,1fr)}.row+.row{margin-top:32px}
+.meta{position:static;padding:0 4px 8px}.badge b{width:auto}.badge i{width:auto;margin:0;font-style:normal;overflow:visible}
+.post{padding:18px 18px 16px;gap:0 12px}h2{font-size:19px}
+.side{padding:18px 4px 0}.side:not(:has(.cmt)){display:none}}
+@media (pointer:coarse){.copy{min-height:40px}.side>.copy{margin-top:-8px}}
+@supports (corner-shape:superellipse(1.25)){.post,.copy,.chip,.stale{corner-shape:superellipse(1.25)}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important}}
 """.strip()
 
-# 封面文案那一行(2026-12-02): 字由 content:attr(data-t) 画(同 .count), 换行照显示
+# 封面文案(2026-12-02): 画成一张竖版封面, 一看就是封面上的大字, 不用再写「封面文案」。字由 content:attr(data-t) 画(同 .count),
+# 换行照显示; 全称在 aria-label 里
 _COVER_CSS = """
-.cover-line{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin:0 0 10px}
-.cover{margin:0;font-size:15px;font-weight:600;white-space:pre-line}
-.cover::before{content:attr(data-t)}""".rstrip()
+.cover-line{position:relative;margin-top:12px}
+.cover{display:grid;place-items:center;aspect-ratio:3/4;margin:0;padding:16px 14px 52px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(165deg,var(--card),var(--head-bg) 70%);font-size:18px;font-weight:700;line-height:1.5;text-align:center;white-space:pre-line}
+.cover::before{content:attr(data-t)}
+.cover-line .copy{position:absolute;right:10px;bottom:10px}
+@media (max-width:960px){.cover{aspect-ratio:16/9;padding:16px 16px 44px;font-size:22px}}""".rstrip()
 
 # 复制按钮。要复制的字在按钮的 data-copy 里(服务端拼的), 不从页面上看得见的排版里抠; 「复制全部笔记」把每篇那一份
 # 用一个空行连起来。先试 navigator.clipboard, 不行(老浏览器、没给权限)退回选中一个看不见的文本框再 execCommand。
+# 按钮上只写「复制」(它就贴在要复制的那一块上), 念给读屏听的全名在 aria-label, 复制完两样一起换再换回来。
+# 最后那段管拖选(写手习惯拖选一篇直接贴进飞书): 「【标题】」「读者：」不画在页面上了, 字还在, 从标题 / 评论的第一个字
+# 起手往下拖时会漏掉开头那一个 —— tv-sync 靠【标题】分标题和正文。复制那一刻把起点挪回去; 只选了标题里几个字的不动。
 _JS = """
 (function(){var d=document;d.documentElement.className+=' js';
 function old(t){return new Promise(function(ok,no){var a=d.createElement('textarea');a.value=t;a.className='clip';
 a.setAttribute('readonly','');d.body.appendChild(a);a.select();var g=false;try{g=d.execCommand('copy')}catch(e){}
 d.body.removeChild(a);g?ok():no()})}
 function put(t){if(navigator.clipboard&&window.isSecureContext){return navigator.clipboard.writeText(t).catch(function(){return old(t)})}return old(t)}
-function say(b,s,c){if(c){if(b._w)b.style.minWidth=b._w+'px';b.classList.add('done')}else{b.style.minWidth='';b.classList.remove('done')}
-b.textContent=s;clearTimeout(b._t);
-b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.style.minWidth='';b.classList.remove('done')},1800)}
+function say(b,s,c){if(!b._n)b._n=b.getAttribute('aria-label');if(c){if(b._w)b.style.minWidth=b._w+'px';b.classList.add('done')}else{b.style.minWidth='';b.classList.remove('done')}
+b.textContent=s;b.setAttribute('aria-label',s);clearTimeout(b._t);
+b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.setAttribute('aria-label',b._n);b.style.minWidth='';b.classList.remove('done')},1800)}
 d.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
 if(!b._w&&b.offsetWidth)b._w=b.offsetWidth;
 var t=b.getAttribute('data-copy');
 if(t===null){t=[].map.call(d.querySelectorAll('button.copy[data-kind="post"]'),function(x){return x.getAttribute('data-copy')}).join('\\n\\n')}
-put(t).then(function(){say(b,'已复制',1)},function(){say(b,'没复制上, 请手动选中',0)})})})();
+put(t).then(function(){say(b,'已复制',1)},function(){say(b,'没复制上, 请手动选中',0)})});
+d.addEventListener('copy',function(){var s=d.getSelection();if(!s||!s.rangeCount)return;var r=s.getRangeAt(0),n=r.startContainer;
+n=n.nodeType===1?n:n.parentElement;var h=n&&n.closest('h2,.cmt'),m=h&&h.querySelector('.mk,.who');if(!m||h.contains(r.endContainer))return;
+var q=d.createRange();q.setStart(h,0);q.setEnd(r.startContainer,r.startOffset);var g=q.toString();
+if(!g||g===m.textContent){q.setEnd(r.endContainer,r.endOffset);s.removeAllRanges();s.addRange(q)}})})();
 """.strip()
 
 
@@ -596,88 +618,109 @@ def _doc(title: str, body: str, nonce: str, script: bool, css: str = _CSS) -> st
             + (f"<script nonce=\"{n}\">{_JS}</script>\n" if script else "") + "</body></html>\n")
 
 
-def _button(label: str, kind: str, text: str | None = None) -> str:
+def _button(label: str, kind: str, text: str | None = None, name: str = "") -> str:
+    """复制按钮。``label``: 按钮上的字; ``name``: 念给读屏听的全名(按钮上只写「复制」时要说清复制哪一样), 不给就同 label。"""
     data = "" if text is None else f" data-copy=\"{_e(text)}\""
-    return (f"<button type=\"button\" class=\"copy\" data-kind=\"{_e(kind)}\" data-label=\"{_e(label)}\"{data}>"
-            f"{_e(label)}</button>")
+    return (f"<button type=\"button\" class=\"copy\" data-kind=\"{_e(kind)}\" data-label=\"{_e(label)}\""
+            f" aria-label=\"{_e(name or label)}\"{data}>{_e(label)}</button>")
 
 
-def _chrome(tag: str, cls: str, text: str) -> str:
-    """页面自己的小字(字数那一行、「评论 N 条」、「这篇没有评论」): 字放在属性里, 由样式画出来(``content:attr(data-t)``)。
-    看得见, 但用鼠标拖选、全选复制时带不走 —— 写手习惯拖选一篇直接贴进飞书, 这几行不是稿子, 跟着进了格子会被 tv-sync 当成
-    正文。不用 ``user-select:none``: 那样从这几个字上起手拖就什么都选不中(Chromium 实测)。按钮才用它。"""
-    cls = f" class=\"{_e(cls)}\"" if cls else ""
-    return f"<{tag}{cls} data-t=\"{_e(text)}\"></{tag}>"
+def _chrome(tag: str, cls: str, text: str, name: str = "") -> str:
+    """页面自己的小字(字数、「作者」、封面上的字): 字放在属性里, 由样式画出来(``content:attr(data-t)``)。看得见, 但用鼠标
+    拖选、全选复制时带不走 —— 写手习惯拖选一篇直接贴进飞书, 这几样不是稿子, 跟着进了格子会被 tv-sync 当成正文。不用
+    ``user-select:none``: 那样从这几个字上起手拖就什么都选不中(Chromium 实测)。按钮才用它。``name``: 全称, 放在 title 里。"""
+    title = f" title=\"{_e(name)}\"" if name else ""
+    return f"<{tag} class=\"{_e(cls)}\"{title} data-t=\"{_e(text)}\"></{tag}>"
 
 
 def _post_html(p: dict, two_columns: bool) -> str:
-    # 小标签写成「第N篇」, 中间不空格: 和没有模板的项目默认排法(core.PLAIN_LAYOUT_NEXT_STEP)里那一行是同一个写法,
-    # 写手拿对话里看到的「第37篇」在页面上查找能查到
-    badge = " · ".join(x for x in (f"第{int(p.get('n') or 0)}篇", str(p.get("direction") or "").strip(),
-                                   str(p.get("kind") or "").strip()) if x)
-    out = [f"<article class=\"row\" id=\"p{int(p.get('n') or 0)}\"><div class=\"post\">",
-           f"<div class=\"meta\"><span class=\"badge\">{_e(badge)}</span>"
-           f"{_button('复制笔记', 'post', str(p.get('copy_post') or ''))}</div>"]
-    # 封面文案(2026-12-02): 有才多一行, 在标题上面。字由样式画(_chrome): 拖选一篇贴进飞书时带不走 —— 它不在笔记那一格里,
-    # 跟着进了格子会被 tv-sync 当成正文。要用就点旁边那个按钮单独复制。「复制全部笔记」只收 data-kind="post" 的, 不带它
+    """一篇: 左边窄栏是第几篇、方向、封面; 中间一张白卡是稿子本身; 右边是这篇底下的评论。字段名一个不写, 靠字号和位置认。"""
+    n = int(p.get("n") or 0)
+    # 「第N篇」中间不空格: 和没有模板的项目默认排法(core.PLAIN_LAYOUT_NEXT_STEP)里那一行是同一个写法, 写手拿对话里看到的
+    # 「第37篇」在页面上查找能查到
+    about = [x for x in (str(p.get("direction") or "").strip(), str(p.get("kind") or "").strip()) if x]
+    out = [f"<article class=\"row\" id=\"p{n}\"><div class=\"meta\"><p class=\"badge\"><b>第{n}篇</b>"
+           + (f"<i> · </i>{_e(' · '.join(about))}" if about else "") + "</p>"]
+    # 封面文案(2026-12-02): 字由样式画(_chrome 那个道理): 拖选一篇贴进飞书时带不走 —— 它不在笔记那一格里, 跟着进了格子会被
+    # tv-sync 当成正文。要用就点它上面那个按钮单独复制。「复制全部笔记」只收 data-kind="post" 的, 不带它
     cover = str(p.get("cover") or "").strip()
     if cover:
-        out.append("<div class=\"cover-line\">" + _chrome("p", "cover", f"{delivery.COVER_LABEL}：{cover}")
-                   + _button(f"复制{delivery.COVER_LABEL}", "cover", cover) + "</div>")
-    out += [f"<h2><span class=\"mk\">{_e(delivery.DEFAULT_MARKERS['title'])}</span>{_e(p.get('title'))}</h2>",
+        out.append(f"<div class=\"cover-line\"><p class=\"cover\" role=\"img\" aria-label=\"{_e(delivery.COVER_LABEL)}："
+                   f"{_e(cover)}\" data-t=\"{_e(cover)}\"></p>"
+                   + _button("复制", "cover", cover, f"复制第{n}篇的{delivery.COVER_LABEL}") + "</div>")
+    title_n, body_n = int(p.get("title_chars") or 0), int(p.get("body_chars") or 0)
+    # 【标题】不画出来(.mk 只有 1px 宽: 宽是 0 的话 Chromium 复制时会跳过它), 字留着: 拖选一篇贴进飞书, tv-sync 靠它分得出哪一行是标题(tvlink.parse_raw)
+    out += [f"</div><div class=\"post\"><h2><span class=\"mk\" aria-hidden=\"true\">{_e(delivery.DEFAULT_MARKERS['title'])}</span>"
+            f"{_e(p.get('title'))}{_chrome('span', 'count', f'{title_n} 字', f'标题 {title_n} 字')}</h2>",
+            _button("复制", "post", str(p.get("copy_post") or ""), f"复制第{n}篇笔记"),
             "<div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in p.get("paragraphs") or []) + "</div>"]
     tags = [str(t) for t in p.get("tags") or [] if str(t).strip()]
-    if tags:
-        out.append("<p class=\"tags\">" + _e(" ".join("#" + t for t in tags)) + "</p>")
-    out.append(_chrome("p", "count", f"标题 {int(p.get('title_chars') or 0)} 字 · 正文 {int(p.get('body_chars') or 0)} 字")
-               + "</div>")
+    out.append("<div class=\"end\">" + ("<p class=\"tags\">" + _e(" ".join("#" + t for t in tags)) + "</p>" if tags else "")
+               + _chrome("span", "count", f"{body_n} 字", f"正文 {body_n} 字") + "</div></div>")
     if two_columns:
         comments = [c for c in p.get("comments") or [] if isinstance(c, dict)]
-        out.append("<div class=\"side\">")
+        out.append(f"<section class=\"side\" aria-label=\"{f'评论 {len(comments)} 条' if comments else '这篇没有评论'}\">")
         if comments:
-            out.append("<div class=\"side-head\">" + _chrome("span", "", f"评论 {len(comments)} 条")
-                       + f"{_button('复制评论', 'comments', str(p.get('copy_comments') or ''))}</div>")
+            out.append(_button("复制", "comments", str(p.get("copy_comments") or ""), f"复制第{n}篇的评论"))
             for c in comments:
-                role = "author" if c.get("role") == "author" else "reader"
+                # 标签(「读者：」「作者回复：」)画成头像, 字留在里面: 拖选几条评论贴走时照样带着
+                author = c.get("role") == "author"
                 label = str(c.get("label") or "")
-                out.append(f"<div class=\"cmt {role}\">" + (f"<b>{_e(label)}</b>" if label else "")
-                           + f"{_e(c.get('text'))}</div>")
-        else:
-            out.append(_chrome("p", "none", "这篇没有评论"))
-        out.append("</div>")
+                out.append(f"<div class=\"cmt {'author' if author else 'reader'}\"><b class=\"who\">{_e(label)}</b>"
+                           + (_chrome("i", "me", "作者") if author else "") + f"{_e(c.get('text'))}</div>")
+        out.append("</section>")
     out.append("</article>")
     return "".join(out)
 
 
-def render(page: dict, nonce: str | None = None) -> str:
+DUE_SOON_DAYS = 3               # 链接还剩不到这么多天才在页头写哪天到期; 平时不写
+
+
+def _due(expires_at, now: float | None) -> str:
+    """页头那一小格「链接 M 月 D 日到期」: 快到期(剩不到 DUE_SOON_DAYS 天)才有, 别的时候是空串。``now``: unix 秒, 不给看钟。"""
+    until = _beijing(expires_at)
+    if until is None:
+        return ""
+    if now is None:
+        import time
+        now = time.time()
+    if not 0 <= until.timestamp() - now < DUE_SOON_DAYS * 86400:
+        return ""
+    return f"<span class=\"stale\">链接 {until.month} 月 {until.day} 日到期</span>"
+
+
+def _valid(expires_at) -> str:
+    until = _beijing(expires_at)
+    return f"链接到 {until.month} 月 {until.day} 日前有效。" if until else ""
+
+
+def render(page: dict, nonce: str | None = None, *, now: float | None = None) -> str:
     """页面数据(``build_page`` 的结果) → 一整份 HTML。``nonce``: 这次响应的 nonce(和 ``headers`` 用同一个); 不给就现编一个
-    (存成文件直接打开时用, 那时没有 CSP 头)。库里来的字全部转义。"""
+    (存成文件直接打开时用, 那时没有 CSP 头)。``now`` 只管「链接快到期」那一格出不出(_due)。库里来的字全部转义。"""
     nonce = nonce or secrets.token_urlsafe(16)
     posts = [p for p in page.get("posts") or [] if isinstance(p, dict)]
     two = any(p.get("comments") for p in posts)
     project = str(page.get("project") or "").strip() or "写作台"
-    made, until = _beijing(page.get("created_at")), _beijing(page.get("expires_at"))
-    # 页面是直接给写手看的, 中间没有模型: 不说「存档」「重存」(协议叫模型别跟用户提这两个词, 她没有这一步)
-    sub = [f"{made.year} 年 {made.month} 月 {made.day} 日 {made:%H:%M} 写好(北京时间)"] if made else []
-    if until:
-        sub.append(f"链接到 {until.month} 月 {until.day} 日前有效")
+    made = _beijing(page.get("created_at"))
     more = int(page.get("more") or 0)
+    total = len(posts) + more
+    # 页面是直接给写手看的, 中间没有模型: 不说「存档」「重存」(协议叫模型别跟用户提这两个词, 她没有这一步)
+    stamp = (f"<time datetime=\"{made.isoformat(timespec='minutes')}\" title=\"{made.year} 年 {made.month} 月 {made.day} 日 "
+             f"{made:%H:%M} 写好(北京时间)。{_valid(page.get('expires_at'))}改过稿子之后刷新这个页面, 看到的就是最新的一版。\">{made:%m-%d %H:%M}</time>"
+             if made else "")
+    count = f"<span class=\"n\">{total} 篇</span>" if total > 1 else ""
     body = [f"<main class=\"wrap{'' if two else ' single'}\">",
-            f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>共 {len(posts) + more} 篇笔记</h1>",
-            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p>",
-            f"<div>{_button('复制全部笔记', 'all')}</div></header>",
-            "<section class=\"sheet\">"]
-    if two:
-        body.append("<div class=\"cols\"><div>笔记</div><div>评论</div></div>")
+            f"<header class=\"top\"><h1>{_e(project)}{count}</h1><div class=\"now\">"
+            + _due(page.get("expires_at"), now) + stamp
+            # 只有一篇时它和那一篇的「复制」是同一件事
+            + (_button("复制全部笔记", "all") if len(posts) > 1 else "") + "</div></header>"]
     body += [_post_html(p, two) for p in posts]
-    body.append("</section>")
-    notes = ["改过稿子之后刷新这个页面, 看到的就是最新的一版。"]
     if more:
-        notes.insert(0, f"这一页只排了前 {len(posts)} 篇, 还有 {more} 篇没排上。")
-    body.append(f"<p class=\"foot\">{_e(''.join(notes))}</p></main>")
-    # 封面文案那一行的样式只在有一篇带它时才加: 一篇都没带的页面和原来一字不差
+        body.append(f"<p class=\"foot\">还有 {more} 篇没排上: 这一页只排前 {len(posts)} 篇。</p>")
+    body.append("</main>")
+    # 封面那一块的样式只在有一篇带它时才加: 一篇都没带的页面里没有它
     css = _CSS + _COVER_CSS if any(str(p.get("cover") or "").strip() for p in posts) else _CSS
-    return _doc(f"{project} · {len(posts) + more} 篇", "\n".join(body), nonce, script=True, css=css)
+    return _doc(f"{project} · {total} 篇", "\n".join(body), nonce, script=True, css=css)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -688,56 +731,127 @@ def render(page: dict, nonce: str | None = None) -> str:
 # 写手眼里的「硬性规定」分在四处, 一页上都列: 规则(memories)、交付模板的话题、评论配比、项目总要求(12-09 前叫「项目基线」:
 # 那是负责人建项目时写的整体要求, 不是一条规则)。只列规则会误导 —— 11-27 有个项目就是规则停了、模板里的固定话题照出。
 # 数据由 core.rules_page_data 读库拼好, 这里只管排版和转义。
-#   · 每条规则下面一行「用没用上」(2026-12-09, _use_bits): 下一批会不会带上、近 30 天查了几篇守住几篇、一共被记过几次。
-#     这几样怎么算、哪几种照实写「这条查不到」、读不到写「这次没读到」见 core._rules_page_use 上面那段; 这里只把代号换成字。
-#   · 只读: 没有表单、没有按钮、没有脚本。每条规则下面那一句(「停用这条规则(编号 …): …」)是给写手复制回对话里的, 由写手
-#     那边的模型用现有的工具照做; 那一句整句一点就选中(user-select:all), 不靠脚本。
-#   · 所有项目通用的规则(global)不带那一句(复制回去停的是所有项目的), 写「所有项目通用, 要改找负责人」。
+# 2026-12-22(TV D-277)按「能靠排版看懂的, 不再写字」重排过。一条规则一行, 四格对齐:
+#   录入日 | 规则原文(后面跟着和平常不一样的那几个小标签, 底下是当时的原话) | 近 30 天守住几篇 | 开关
+#   · 平常的不写: 生效中、团队规则、通用、只管本项目、下一批会带上。不一样的才有小标签: 我的、所有项目、只管流量向、试用、
+#     停到几月几日、挤不进下一批(_rule_chips)。停着的、试用的整行变淡。
+#   · 「用没用上」(2026-12-09, _use_bits)画成一根条加「守住/查过」, 列名在这一块的标题那一行只写一次; 没有数的写「—」。整句
+#     (下一批带不带、近 30 天查了几篇守住几篇、为什么查不到、一共被记过几次)在 title 里, 也在点开那一条之后。读不到的不能
+#     看着像平常: 那一格变黄, 规则前面另有一句(_unread_note)。怎么算见 core._rules_page_use 上面那段。
+#   · 点开一条(原生 <details>, 没有脚本): 哪天录的、谁的、上面那一整句、怎么改。能在页面上改的说点了会怎样, 不能改的说找谁,
+#     别的给一句复制回对话里的话(「停用这条规则(编号 …): …」), 由写手那边的模型用现有的工具照做; 那一句整句一点就选中
+#     (user-select:all), 不靠脚本。所有项目通用的规则(global)不带那一句(复制回去停的是所有项目的)。
+#   · 页头右边只写缺的、旧的(_fresh_issues); 规则体检只在有重复、有冲突或者没核验成时才有一条(_governance_block)。
+#   · 原来写在每块标题下面的说明一条没丢, 都收在页尾那一个默认关着的「口径和怎么改」里(_notes)。
 #   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、总要求开头)都过 _e。
 _RULES_CSS = _CSS + """
-.rules .blk{margin-top:18px;padding:20px 24px 8px}
-.rules h2{margin:0 0 4px}
-.rules h3{margin:16px 0 6px;font-size:15px}
-.hint{margin:0 0 12px;color:var(--sub);font-size:14px}
-.empty{margin:0 0 12px;color:var(--faint);font-size:14px}
-.rule{padding:16px 0;border-top:1px solid var(--line)}
-.rule .body p{margin:0 0 6px}
-.rule.off .body{color:var(--sub)}
-.marks{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
-.chip{display:inline-block;padding:2px 10px;border-radius:4px;background:var(--head-bg);color:var(--sub);font-size:13px;line-height:1.7;font-variant-numeric:tabular-nums}
-.chip.on{background:var(--pill-bg);color:var(--pill);font-weight:600}
-.said{margin:8px 0 0;padding:9px 14px;background:var(--cmt-bg);border-left:3px solid var(--author);border-radius:0 8px 8px 0;font-size:14px}
-.said b,.kv b{margin-right:8px;font-weight:600}
-.ask{margin:10px 0 4px;color:var(--faint);font-size:13px}
-.say{margin:0;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:8px;font-size:14px;-webkit-user-select:all;user-select:all}
-.use{margin:8px 0 0;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
-.use b{margin-right:8px;font-weight:600;color:var(--text)}
-.kv,.log{margin:0 0 12px;padding:0;list-style:none}
-.kv li{padding:5px 0}
-.log li{padding:3px 0;color:var(--sub);font-size:14px}
-.rules .more{padding:14px 24px}
-.more summary{cursor:pointer;color:var(--sub);font-size:15px;font-weight:600}
-.more summary:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
-.more[open] summary{margin-bottom:12px}
-@media (max-width:820px){.rules .blk{padding:16px 16px 4px}.rules .more{padding:12px 16px}}
+.wrap.rules{max-width:920px}
+.rules .top{margin-bottom:20px}
+.rules h1 .n{margin-left:2px;font-size:inherit}
+.rules .now{gap:8px}
+.now .lack{padding:2px 10px;border-radius:8px;background:var(--head-bg)}
+.keep{margin:-8px 0 20px;color:var(--sub);font-size:14px}
+.keep::before{content:"";display:inline-block;width:7px;height:7px;margin:0 8px 2px 1px;border-radius:50%;background:var(--warn)}
+.note{margin:0 0 20px;padding:10px 16px;border-radius:12px;background:var(--warn-bg);color:var(--warn);font-size:15px}
+.blk{margin-top:32px}
+.top+.blk{margin-top:0}
+.note+.note{margin-top:-10px}
+.hd{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:0 0 10px;padding-right:20px}
+.acts-on .hd{padding-right:164px}
+.hd .n{font-size:14px}
+h2 .n{margin-left:8px;font-size:16px}
+.list,.pane{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.pane{padding:18px 20px}
+.pane>:first-child{margin-top:0}.pane>:last-child{margin-bottom:0}
+.empty{margin:0;color:var(--sub);font-size:15px}
+.rule{display:grid;grid-template-columns:56px minmax(0,1fr) 124px;gap:0 16px;align-items:start;padding:12px 20px;border-top:1px solid var(--line)}
+.acts-on .rule{grid-template-columns:56px minmax(0,1fr) 124px 128px}
+.rule:first-child{border-top:0}
+.hard .list{background:linear-gradient(var(--mark),var(--mark)) 0 0/4px 100% no-repeat,var(--card)}
+.hard .rule{margin-left:4px;padding-left:16px}
+.hard .body{font-weight:600}
+.rule .body{margin-right:8px}
+.rule.off .body,.rule.off .met{color:var(--faint);font-weight:400}
+.rule.week{background:var(--pill-bg)}
+.rule.week .when{color:var(--sub)}
+.when{padding-top:3px;color:var(--faint);font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.rule summary{list-style:none;cursor:pointer}
+.rule summary::-webkit-details-marker{display:none}
+.rule summary::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 3px 2px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);opacity:.75}
+.rule details[open] summary::after{margin-bottom:-1px;transform:rotate(-135deg)}
+summary:focus-visible{outline:2px solid var(--pill);outline-offset:3px;border-radius:4px}
+.chip{display:inline-block;margin-right:8px;padding:0 8px;border-radius:4px;background:var(--head-bg);color:var(--sub);font-size:13px;font-weight:400;line-height:1.7;vertical-align:1px;font-variant-numeric:tabular-nums}
+.chip.mine{background:var(--pill-bg);color:var(--pill)}
+.chip.low{background:var(--warn-bg);color:var(--warn)}
+.said{display:block;margin-top:2px;color:var(--sub);font-size:15px}
+.in{margin:10px 0 4px;padding-left:14px;border-left:2px solid var(--line);color:var(--sub);font-size:14px}
+.in p{margin:0 0 4px}
+.in .say{margin:6px 0 2px;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:8px;color:var(--text);-webkit-user-select:all;user-select:all}
+.met{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin:0;padding-top:1px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
+.met b{min-width:3em;font-weight:400;text-align:right;white-space:nowrap}
+.met .chip{margin:0}
+.met.un b{min-width:0;padding:0 10px;border-radius:4px;background:var(--warn-bg);color:var(--warn)}
+meter{-webkit-appearance:none;appearance:none;display:block;flex:0 1 64px;min-width:20px;height:6px;border:0;border-radius:3px;background:var(--gap);overflow:hidden}
+meter::-webkit-meter-bar{height:6px;border:0;border-radius:0;background:var(--gap)}
+meter::-webkit-meter-optimum-value{background:var(--held)}
+meter::-moz-meter-bar{background:var(--held)}
+:root{--held:#8fa3bf;--gap:#f0b45a;--sw:#1456c8;--sw-off:#868f9d}
+@media (prefers-color-scheme:dark){:root{--held:#6f86a8;--gap:#c98d31;--sw:#3a74d8;--sw-off:#737c8a}}
+.lock{justify-self:end;position:relative;width:12px;height:9px;margin:12px 14px 0 0;border-radius:2px;background:var(--faint);opacity:.7}
+.lock::before,.tag.locked::before{content:"";position:absolute;left:2px;bottom:100%;width:4px;height:5px;border:2px solid var(--faint);border-bottom:0;border-radius:4px 4px 0 0}
+.note+.gov{margin-top:-10px}
+.gov{margin:0 0 20px;border-radius:12px;background:var(--warn-bg);color:var(--text);font-size:15px}
+.gov summary{padding:10px 16px;color:var(--warn);cursor:pointer;font-weight:600}
+.gov ul{margin:0;padding:0 16px 12px 36px}
+.gov li{overflow-wrap:anywhere;margin:4px 0}
+.gov code{padding:1px 6px;border-radius:4px;background:var(--head-bg);font-variant-numeric:tabular-nums}
+.tagrow{display:flex;flex-wrap:wrap;gap:8px;margin:0}
+.tag{position:relative;padding:3px 12px;border-radius:999px;background:var(--pill-bg);color:var(--tag);font-size:15px}
+.tag.own{background:none;color:var(--sub);outline:1.5px dashed var(--btn-line);outline-offset:-1.5px}
+.tag.locked{padding-left:32px}
+.tag.locked::before{left:14px;top:9px;bottom:auto}
+.tag.locked::after{content:"";position:absolute;left:12px;top:15px;width:12px;height:9px;border-radius:2px;background:var(--faint)}
+.cond{margin:12px 0 0;padding:0;list-style:none;color:var(--sub);font-size:15px}
+.cond .tag{margin-left:8px}
+.log{margin:0;padding:0;list-style:none;font-size:15px}
+.log li{display:grid;grid-template-columns:92px 84px minmax(0,1fr);gap:0 14px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
+.log time,.log .who{color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
+.log .who{width:auto;height:auto;margin:0;overflow:visible;border-radius:0;background:none;text-indent:0;white-space:normal}
+.tagrow~.log{margin:16px 0 -9px}
+.list .log{padding:0 20px}.list .log li:first-child{border-top:0}
+.kv{margin:0;padding:0;list-style:none}
+.kv li{padding:3px 0}
+.kv b{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
+.lead{margin:0;color:var(--sub);font-size:15px}
+.lead+.kv{margin:2px 0 12px;padding-left:16px;border-left:2px solid var(--line)}
+.head{margin:0;color:var(--text)}
+.more{margin-top:40px;color:var(--sub);font-size:15px}
+.more summary{width:fit-content;margin:0 auto;padding:8px 12px;cursor:pointer;font-size:14px}
+.more dl{margin:12px 0 0;padding:18px 20px;border-radius:16px;background:var(--card);border:1px solid var(--line)}
+.more dt{color:var(--text);font-weight:600}
+.more dd{margin:0 0 14px}
+.more dd:last-child{margin-bottom:0}
+@media (max-width:960px){.wrap.rules{max-width:720px}.rules .now{justify-content:flex-start}}
+@media (pointer:coarse){.rule summary{margin:-6px 0;padding-top:6px;padding-bottom:6px}.rule summary::after{top:16px}.more summary,.gov summary{min-height:40px}}
+@media (max-width:780px){.hd,.acts-on .hd{padding-right:0}
+.rule summary{position:relative;padding-right:22px}.rule summary::after{position:absolute;right:4px;top:10px}
+.rule,.acts-on .rule{grid-template-columns:auto minmax(0,1fr) auto;gap:6px 14px;padding:14px 16px}
+.txt{grid-column:1/-1;grid-row:1}.when{padding:0;align-self:center}.met{padding:0;align-self:center;justify-content:flex-start}.met b{text-align:left}
+.lock{align-self:center;margin:6px 10px 0 0}}
+@media (max-width:620px){.keep{margin-top:-4px}
+.log li{grid-template-columns:auto minmax(0,1fr) auto;gap:2px 12px}.log .what{grid-column:1/-1}.list .log{padding:0 16px}.pane{padding:16px}}
 """.rstrip()
 
-# 生效中不说「每次写稿都带着」(复审): 软规则多了, 排不进上限的那几条下一批不带, 同一条下面「用没用上」写着「现在挤不进去」。
-# 方向不符的硬约束照样每批都带(卡上没写是哪种贴的稿也照守, 简报 DIRECTION_RULE_TAIL), 所以那一句只说软规则不算没用。
-_RULE_STATE_HINT = ("生效中: 在用; 硬约束每批都带, 软规则多了排不进上限的那几条下一批不带, 看每条下面的「用没用上」。"
-                    "方向不符: 标的是另一个方向(产品向 / 流量向), 管的是卡上标了那种贴的稿, 不算没用; 是硬约束的, 卡上没写是哪种贴"
-                    "的稿也照守。试用: 还没生效。已停用: 现在停着, 到期自动恢复。")
-# 规定页先看到规则本身(2026-12-13, WD-3): 第一次用的写手打开就是两大段说明, 第一条规则要往下翻才看得到。页头下面只留
-# 一句(USE_LEAD, 有「用没用上」那一行时才出); 上面这段和 USE_HINT 收进一个默认关着的 <details>(MORE_SUMMARY), 放在两块规则
-# 后面, 第一条规则总在它们前面; 两块规则的小字只留短的那半句。软规则原来那句「每条前面那几个词的意思同上」指向的说明挪到了
-# 规则后面, 那半句改成指过去(复审: 不然写手不知道下面有个关着的框; 硬约束那句照条目只留短的)。两段说明一个字没删, 只是挪了地方。
-USE_LEAD = "每条下面写着：下一批会不会带上、近 {days} 天查了几篇、守住几篇。"
-MORE_SUMMARY = "这些说法是什么意思"
-HARD_HINT = "不能违反的要求。"
-SOFT_HINT = "调性和习惯上的偏好, 适用的时候用。每条前面那几个词是什么意思, 点开所有规则下面的「" + MORE_SUMMARY + "」。"
+# 下面这几段原来写在页头和每块标题下面, 12-22 起都收进页尾的「口径和怎么改」(_notes), 意思一条没丢。
+# 生效中不说「每次写稿都带着」(复审): 软规则多了, 排不进上限的那几条下一批不带。方向不符的硬约束照样每批都带(卡上没写是
+# 哪种贴的稿也照守, 简报 DIRECTION_RULE_TAIL), 所以「不算没用」那一句只说软规则。
+_RULE_STATE_HINT = ("没有小标签的就是在用。硬约束是不能违反的要求, 每批都带; 软规则是调性和习惯上的偏好, 适用的时候用, 多了"
+                    "排不进上限的那几条标着「挤不进下一批」。「只管流量向」「只管产品向」: 管的是卡上标了那种贴的稿, 不算没用;"
+                    "是硬约束的, 卡上没写是哪种贴的稿也照守。「试用」: 还没生效。「停到几月几日」: 现在停着, 到期自动恢复。")
+MORE_SUMMARY = "口径和怎么改"
 _RULE_SCOPES = {"global": "所有项目通用", "project": "只管本项目"}
 _RULE_LAYERS = {"team": "团队规则", "personal": "我的个人规则"}
-SAID_MISSING = "当时没有记"
+SAID_MISSING = "当时没有记原话"
 GLOBAL_RULE_NOTE = "所有项目通用, 要改找负责人。"
 TEAM_RULE_READONLY_NOTE = "团队共享规则，仅团队规则管理员可修改。"
 PERSONAL_GLOBAL_NOTE = "我的个人跨项目规则，可在写作台对话里修改。"
@@ -752,15 +866,14 @@ EDIT_RESULTS = {
     "card_stale": "背景卡刚刚有更新。请看最新内容，再改一次。",
     "card_invalid": "这次没改。请核对字数、原文里的数字和红线，补充最多五行。",
     "card_audit": "个人卡的改动记录没写成，请刷新核对当前内容并截图发 owner。",
-    "muted": ("停好了。到期之前写稿、写评论都不带这条; 点错了或想提前用, 点这条下面的「恢复」, "
-              "也可以在下面「最近改过的」里撤销。"),
-    "unmuted": "恢复好了, 下一批起照常用。点错了再点一次「停用 90 天」, 也可以在下面「最近改过的」里撤销。",
+    "muted": "停好了, 到期之前写稿、写评论都不带这条。点错了, 在下面「最近改过的」里撤销。",
+    "unmuted": "恢复好了, 下一批起照常用。点错了, 在下面「最近改过的」里撤销。",
     "undone": "撤销好了, 这条规则回到了那次改动之前的样子。",
     "noop": "这条规则本来就是这样, 没有改。",
     "stale_read": "没改: 你打开这一页之后, 这条规则已经被改过了(可能是同事, 也可能是在对话里改的)。现在显示的是最新的样子, 看一眼再决定。",
-    "changed_again": "撤销不了: 那次之后这条规则又被改过。要改, 直接在这条规则下面点停用或恢复。",
+    "changed_again": "撤销不了: 那次之后这条规则又被改过。要改, 直接点这条规则右边的开关。",
     "outside_log": ("撤销不了: 那次之后这条规则被改过, 那次改动没记在这里。要改, "
-                    "直接在这条规则下面点停用或恢复。"),
+                    "直接点这条规则右边的开关。"),
     "already_undone": "这一次已经撤销过了, 不用再点。",
     "moved": "撤销不了: 这条规则后来换了归属(比如从团队规则变成了个人规则)。要改, 在写作台的对话里说。",
     "unsupported": "这一次改动在页面上撤销不了。要改, 在写作台的对话里说。",
@@ -776,40 +889,51 @@ RESULT_OK = frozenset({"card_saved", "muted", "unmuted", "undone"})
 RESULT_ERR = frozenset({"card_stale", "card_invalid", "card_audit", "stale_read", "changed_again",
                         "outside_log", "moved", "unsupported", "not_found", "forbidden", "bad", "rate",
                         "busy", "off"})
-EDIT_SUB = ("本项目里你能改的规则可以在这里停用、恢复; 别的照旧在写作台的对话里改", "这个链接能改你的规则, 别转给别人")
+EDIT_KEEP = "这个链接能改你的规则, 别转给别人"
 EDIT_MUTE_LABEL = "停用 90 天"
 EDIT_UNMUTE_LABEL = "恢复"
-EDIT_MUTE_HINT = "停用后写稿、写评论都不带它; 到 {month} 月 {day} 日自动恢复, 随时能点恢复"
-EDIT_UNMUTE_HINT = "恢复后下一批起照常用"
-EDIT_ALSO_CHAT = "也可以在写作台的对话里改。"
-EDIT_FOOT = "改完刷新这个页面就是最新的。改字、删除、试用转生效、改方向还在写作台的对话里说。"
+EDIT_MUTE_HINT = "关掉就是停用 90 天, 写稿、写评论都不带它; 到 {month} 月 {day} 日自动恢复, 随时能打开"
+EDIT_UNMUTE_HINT = "打开后下一批起照常用"
+EDIT_FOOT = "右边的开关: 关掉一条就是停用 90 天, 再点一下恢复; 在写作台的对话里说也行。改字、删除、试用转生效、改方向只能在对话里说。改完刷新这个页面就是最新的。"
+VIEW_FOOT = "这一页只能看。要改哪一条, 点开它, 把里面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。"
 _EDIT_LABELS = {"mute": EDIT_MUTE_LABEL, "unmute": EDIT_UNMUTE_LABEL}
 # 「最近改过的」(2026-12-11, §3.51; 只有 v4、改规则的开关开着): 每次改动一行, 能撤的那几行后面一个「撤销」按钮(同上, 不带
 # action 的表单, 隐藏的只有 op 和 edit_id)。哪一行有按钮由 core._rules_page_recent 定, 库里还会再核一遍。
 RECENT_TITLE = "最近改过的"
 RECENT_HINT = ("这里列你在这一页看得到的规则最近 20 次改动(页面上点的和在对话里改的都在)。每次改动只能撤销一次; "
-               "那次之后这条规则又改过的, 撤销不了, 直接在规则下面点停用或恢复。")
+               "那次之后这条规则又改过的, 撤销不了, 直接点规则右边的开关。")
 RECENT_UNREAD = "这次没读到最近改过的, 刷新页面再看。"
-RECENT_EMPTY = "这一页上的规则还没有改动记录。"
 RECENT_UNDO_LABEL = "撤销"
 RECENT_UNDO_PREFIX = "撤销 · "
-RECENT_VIA = {"page": "页面", "chat": "对话"}
+RECENT_VIA = {"page": "在页面上改的", "chat": "在对话里改的"}
 # core._recent_what 的代号 → 字(停用到哪天的那两种按北京日期填)
 RECENT_WHAT = {"mute": "停用到 {month} 月 {day} 日", "unmute": "恢复", "remute": "停用改到 {month} 月 {day} 日",
                "promote": "改成生效", "demote": "降回试用", "severity": "改了软硬", "direction": "改了方向",
                "other": "改了", "create": "新记", "merge": "合并", "text": "改字", "delete": "删除", "restore": "找回"}
 RECENT_WHAT_NO_DAY = {"mute": "停用", "remute": "改了停用的日子"}   # 停到哪天读不出来时
+# 规则那一行的开关就是那个提交按钮: 按钮上的字(「停用 90 天」/「恢复」)鼠标移到、键盘停到这一行时才看得见, 平时只有开关;
+# 触屏上没有「移到」, 只留开关, 字给读屏听、点开那一条也写着。
 _RULES_EDIT_CSS = """
-.result{margin:0 0 18px;padding:12px 16px;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--pill);border-radius:0 8px 8px 0;font-size:15px}
-.result.err{border-left-color:var(--err)}
-.result.ok{border-left-color:var(--ok)}
-.act{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:10px 0 4px}
-.act button{padding:3px 14px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer;min-height:34px;white-space:nowrap;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.result{margin:0 0 20px;padding:12px 16px;background:var(--card);border:1px solid var(--pill);border-radius:12px;font-size:15px}
+.result.err{border-color:var(--err);color:var(--err)}
+.result.ok{border-color:var(--ok);color:var(--ok)}
+.act{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0}
+.act button{min-height:34px;padding:3px 14px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer;white-space:nowrap;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
 .act button:hover{border-color:var(--pill);color:var(--pill)}
 .act button:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
-.act span{color:var(--sub);font-size:13px}
-.log .act{display:inline-flex;margin:0 0 0 10px;vertical-align:middle}
-.log .act button{padding:0 10px;font-size:13px}""".rstrip()
+.rule .act{justify-content:flex-end}
+.rule .act button{display:inline-flex;align-items:center;gap:10px;min-height:32px;margin-top:-1px;padding:0 0 0 6px;border:0;background:none;color:transparent}
+.rule .act button::after{content:"";flex:none;width:38px;height:22px;border-radius:11px;background:radial-gradient(circle at 27px 50%,#fff 0 8px,transparent 8.6px),var(--sw)}
+.rule.off .act button::after{background:radial-gradient(circle at 11px 50%,#fff 0 8px,transparent 8.6px),var(--sw-off)}
+.rule:hover .act button,.rule .act button:focus-visible{color:var(--sub)}
+.rule .act button:hover{color:var(--pill)}
+.log .act{justify-content:flex-end}
+.recent .log li{grid-template-columns:92px 84px minmax(0,auto) minmax(0,1fr) auto}
+.recent .log .what{color:var(--text)}
+.recent .log .of{color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (hover:none){.rule .act button{gap:0;padding:0;font-size:0}}
+@media (pointer:coarse){.act button,.rule .act button{min-height:40px}}
+@media (max-width:620px){.recent .log li{grid-template-columns:auto minmax(0,1fr) auto}.recent .log .act{grid-column:3;grid-row:1/3}.recent .log .what{grid-column:1/3}.recent .log .of{grid-column:1/-1;white-space:normal}}""".rstrip()
 
 # 「用没用上」那一行(core._rules_page_use 的代号 → 字)
 # 停着的不说「下一批不带」(复审): 停到几点就到几点, 过了点开的那一批照带(简报每次现读), 只说到期之前的不带。
@@ -828,12 +952,15 @@ USE_NONE_WHY = {"code": "代码查的, 不留每条的结果", "comments": "只�
 USE_PARTIAL_WHY = {"code": "只算送去查的那部分, 代码查的那部分不留每条的结果",
                    "unchecked": "这条只查了一部分, 没查的不在数里",
                    "both": "只算送去查的那部分, 别的部分代码查的或没查, 不在数里"}
-USE_HINT = ("每条规则下面那一行「用没用上」: 下一批会不会带上, 照写作台挑规则的同一套算(硬约束每批都带; 软规则通用的、本项目的"
-            "各最多 {cap} 条, 排不进的写「现在挤不进去」; 「只管另一种贴」的只管卡上标了另一种贴的稿, 不算没用)。"
+USE_HINT = ("「近 {days} 天守住几篇」: 前面是守住的, 后面是查过的; 「—」是这条查不到或者还没查过, 点开那一条写着是哪一种。下一批会不会带上, "
+            "照写作台挑规则的同一套算(硬约束每批都带; 软规则通用的、本项目的各最多 {cap} 条, 排不进的标「挤不进下一批」; "
+            "只管另一种贴的只管卡上标了那种贴的稿, 不算没用)。"
             "按这批写什么(打法、题目)还会再筛一道, 这里没算: 跟这批不相干的会拿掉, 挤不进去的可能因此补上, 打法定了方向的那一批里"
             "另一个方向的会分到「只管另一种贴」。查了几篇只数这个项目近 {days} 天(北京时间)查过的稿子: 一篇改过几版的按判出了结果的"
             "最新一版算; 每道题都判了守住才算守住, 拿不准的、没判出来的算查了、不算守住; 规则改过字的从改完那次算起; "
-            "代码查的、只看评论或话题的、项目没接查稿的, 写「这条查不到」。")
+            "代码查的、只看评论或话题的、项目没接查稿的, 都查不到。")
+USE_UNREAD_NOTE = "{what}, 这次没读到。刷新页面再看。"
+USE_COLUMN = "近 {days} 天守住几篇"
 
 
 def _day(value) -> str:
@@ -841,25 +968,32 @@ def _day(value) -> str:
     return f"{d.year} 年 {d.month} 月 {d.day} 日" if d else ""
 
 
-def _hashtags(tags) -> str:
-    shown = [str(t).strip() for t in (tags if isinstance(tags, (list, tuple)) else []) if str(t).strip()]
-    return " ".join("#" + t for t in shown) if shown else "没有"
+def _short_day(value, sent: datetime | None) -> str:
+    """录入日那一格: 链接发出(``sent``)之前 330 天以内的是「MM-DD」(不会和去年同一天认混), 更早的是「YYYY-MM」;
+    读不出来是「—」。哪年哪月哪日在 title 里。"""
+    d = _beijing(value)
+    if d is None:
+        return "—"
+    return f"{d:%m-%d}" if sent is not None and sent - d < timedelta(days=330) else f"{d:%Y-%m}"
 
 
-def _edit_form(edit: dict, mute_until) -> str:
-    """一条规则下面的停用 / 恢复按钮(v4): 一个不带 action 的表单, 隐藏的几项都过 _e; 旁边一句点了会怎样。"""
+def _edit_form(edit: dict, head: str = "") -> str:
+    """一条规则右边的开关(v4): 一个不带 action 的表单, 隐藏的几项都过 _e。按钮上的字就是点了会怎样, 画成开关见 _RULES_EDIT_CSS。
+    ``head``: 规则开头几个字, 只进读屏的名字 —— 一页几十个开关, 光念「停用 90 天」分不清是哪一条。"""
     op = "unmute" if edit.get("op") == "unmute" else "mute"
     fields = (("op", op), ("memory_id", edit.get("memory_id")), ("seen_status", edit.get("status")),
               ("seen_muted_until", edit.get("muted_until")))
-    if op == "mute":
-        until = _beijing(mute_until)
-        hint = EDIT_MUTE_HINT.format(month=until.month, day=until.day) if until else EDIT_MUTE_HINT.split("; ")[0]
-    else:
-        hint = EDIT_UNMUTE_HINT
     return ("<form method=\"post\" class=\"act\">"
             + "".join(f"<input type=\"hidden\" name=\"{_e(k)}\" value=\"{_e(v)}\">" for k, v in fields)
-            + f"<button type=\"submit\">{_e(_EDIT_LABELS[op])}</button><span>{_e(hint)}</span></form>"
-            + f"<p class=\"ask\">{_e(EDIT_ALSO_CHAT)}</p>")
+            + "<button type=\"submit\"" + (f" aria-label=\"{_e(_EDIT_LABELS[op])}：{_e(head)}\"" if head else "")
+            + f">{_e(_EDIT_LABELS[op])}</button></form>")
+
+
+def _edit_hint(edit: dict, mute_until) -> str:
+    if edit.get("op") == "unmute":
+        return EDIT_UNMUTE_HINT
+    until = _beijing(mute_until)
+    return EDIT_MUTE_HINT.format(month=until.month, day=until.day) if until else EDIT_MUTE_HINT.split("; ")[0]
 
 
 def _recent_what(code, mute_to) -> str:
@@ -870,71 +1004,135 @@ def _recent_what(code, mute_to) -> str:
     return RECENT_WHAT.get(code) or RECENT_WHAT["other"]
 
 
+def _log_time(value) -> str:
+    when = _beijing(value)
+    return (f"<time title=\"{when.year} 年 {when.month} 月 {when.day} 日 {when:%H:%M}\">{when:%m-%d %H:%M}</time>" if when
+            else "<time>时间不详</time>")
+
+
 def _recent_row(r: dict) -> str:
-    """「最近改过的」一行: M 月 D 日 HH:MM · 名字 · 页面/对话 · 「规则开头…」(编号 前 8 位) · 改了什么, 能撤的后面一个按钮。"""
-    when = _beijing(r.get("when"))
-    stamp = f"{when.month} 月 {when.day} 日 {when:%H:%M}" if when else "时间不详"
-    who = str(r.get("by") or "").strip() or "不详"
+    """「最近改过的」一行: 几时 | 谁 | 改了什么 | 哪条规则 | 能撤的有个按钮。在哪改的、规则编号的前 8 位在 title 里。"""
     via = RECENT_VIA.get(str(r.get("via") or ""))
     head = str(r.get("head") or "") + ("…" if r.get("more") else "")
     codes = r.get("what") if isinstance(r.get("what"), (list, tuple)) else []
     what = "、".join(_recent_what(c, r.get("mute_to")) for c in codes) or RECENT_WHAT["other"]
     if r.get("undo_row"):
         what = RECENT_UNDO_PREFIX + what
-    line = " · ".join([stamp, who] + ([via] if via else []) + [f"「{head}」(编号 {r.get('mid8') or ''})", what])
     edit_id = r.get("edit_id")
     form = ""
     if r.get("can_undo") and isinstance(edit_id, int) and not isinstance(edit_id, bool) and edit_id > 0:
         form = ("<form method=\"post\" class=\"act\"><input type=\"hidden\" name=\"op\" value=\"undo\">"
                 f"<input type=\"hidden\" name=\"edit_id\" value=\"{_e(edit_id)}\">"
-                f"<button type=\"submit\">{_e(RECENT_UNDO_LABEL)}</button></form>")
-    return f"<li>{_e(line)}{form}</li>"
+                f"<button type=\"submit\" aria-label=\"{_e(RECENT_UNDO_LABEL)}：{_e(what)}，{_e(head)}\">{_e(RECENT_UNDO_LABEL)}</button></form>")
+    more = " · ".join(([via] if via else []) + [f"编号 {r.get('mid8') or ''}"])
+    return (f"<li title=\"{_e(more)}\">{_log_time(r.get('when'))}<span class=\"who\">{_e(str(r.get('by') or '').strip() or '不详')}</span>"
+            f"<span class=\"what\">{_e(what)}</span><span class=\"of\">{_e(head)}</span>{form}</li>")
 
 
 def _recent_block(recent: dict) -> str:
     rows = [r for r in recent.get("rows") or [] if isinstance(r, dict)]
-    out = [f"<section class=\"sheet blk\"><h2>{_e(RECENT_TITLE)}</h2><p class=\"hint\">{_e(RECENT_HINT)}</p>"]
     if recent.get("unread"):
-        out.append(f"<p class=\"empty\">{_e(RECENT_UNREAD)}</p>")
+        inner = f"<p class=\"note\">{_e(RECENT_UNREAD)}</p>"
     elif not rows:
-        out.append(f"<p class=\"empty\">{_e(RECENT_EMPTY)}</p>")
+        return ""
     else:
-        out.append("<ul class=\"log\">" + "".join(_recent_row(r) for r in rows) + "</ul>")
-    return "".join(out) + "</section>"
+        inner = "<div class=\"list\"><ul class=\"log\">" + "".join(_recent_row(r) for r in rows) + "</ul></div>"
+    return f"<section class=\"blk recent\"><div class=\"hd\"><h2>{_e(RECENT_TITLE)}</h2></div>{inner}</section>"
 
 
-def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=None) -> str:
+_COPY_ID_RE = re.compile(r"编号 ([0-9a-zA-Z]{1,8})\)")
+
+
+def _rule_id8(r: dict) -> str:
+    """规则编号的前 8 位(库里只有能改的那几条、和带复制回对话那一句的才给得出来), 没有是空串。"""
+    edit = r.get("edit")
+    if isinstance(edit, dict):
+        return str(edit.get("memory_id") or "")[:8]
+    got = _COPY_ID_RE.search(str(r.get("copy") or ""))
+    return got.group(1) if got else ""
+
+
+def _head(content, most: int = 24) -> str:
+    """规则第一行的开头几个字; 没写完的带省略号(「500 字」断成「50」会被看成另一个数)。"""
+    lines = [ln.strip() for ln in str(content or "").split("\n") if ln.strip()]
+    first = lines[0] if lines else ""
+    return first[:most] + ("…" if len(first) > most or len(lines) > 1 else "")
+
+
+def _rule_chips(r: dict) -> str:
+    """规则原文后面的小标签: 只有和平常(生效中、团队的、通用、只管本项目、下一批会带上)不一样的才有。"""
     state = str(r.get("state") or "").strip()
-    until = _beijing(r.get("muted_until")) if state == "已停用" else None
+    direction = str(r.get("direction") or "").strip()
+    nxt = str((r.get("use") or {}).get("next") or "") if isinstance(r.get("use"), dict) else ""
+    chips = []
+    if str(r.get("layer") or "").strip().lower() == "personal":
+        chips.append(("我的", "mine", _RULE_LAYERS["personal"]))
+    if str(r.get("scope") or "") == "global":
+        chips.append(("所有项目", "", _RULE_SCOPES["global"]))
+    if direction and direction != "通用":
+        chips.append((f"只管{direction}", "", state if state == "方向不符" else ""))
+    if state == "已停用":
+        until = _beijing(r.get("muted_until"))
+        chips.append((f"停到 {until.month} 月 {until.day} 日" if until else "停着", "", state))
+    elif state and state not in ("生效中", "方向不符"):
+        chips.append((state, "", ""))                          # 试用; 库里来不了的怪值也照原样出, 不当成在用
+    if nxt in ("squeezed", "other_squeezed"):
+        chips.append(("挤不进下一批", "low", USE_NEXT[nxt]))
+    return "".join(f"<span class=\"chip{' ' + cls if cls else ''}\"" + (f" title=\"{_e(name)}\"" if name else "") + f">{_e(text)}</span>"
+                   for text, cls, name in chips)
+
+
+def _use_cell(use, days: int) -> str:
+    """「守住/查过」那一格: 一根条加两个数; 只算了一部分的多「部分」两个字; 查不到的是「—」; 没读到的「—」变黄。整句在 title。"""
+    if not isinstance(use, dict):
+        return "<span></span>"
+    check = use.get("check") if isinstance(use.get("check"), dict) else {}
+    said = _use_bits(use, days)[1]
+    done, held = check.get("checked"), check.get("held")
+    if isinstance(done, int) and isinstance(held, int) and done > 0:
+        part = "<span class=\"chip\">部分</span>" if check.get("partial") else ""
+        return (f"<p class=\"met\" title=\"{_e(said)}\">{part}<meter min=\"0\" max=\"{done}\" value=\"{held}\" aria-label=\"{_e(said)}\">"
+                f"</meter><b>{held}/{done}</b></p>")
+    known = bool(check.get("none")) or isinstance(done, int)
+    return f"<p class=\"met{'' if known else ' un'}\" title=\"{_e(said)}\"><b role=\"img\" aria-label=\"{_e(said)}\">—</b></p>"
+
+
+def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=None,
+               sent: datetime | None = None) -> str:
+    state = str(r.get("state") or "").strip()
     day = _day(r.get("created_at"))
     layer = str(r.get("layer") or "").strip().lower()
-    marks = [(state + (f"(到 {until.month} 月 {until.day} 日)" if until else ""), state == "生效中")]
-    if layer in _RULE_LAYERS:
-        marks.append((_RULE_LAYERS[layer], False))
-    marks += [("方向: " + (str(r.get("direction") or "").strip() or "通用"), False),
-              (_RULE_SCOPES.get(str(r.get("scope") or ""), _RULE_SCOPES["project"]), False),
-              (f"{day}录入" if day else "录入日期不详", False)]
+    edit = r.get("edit") if editing and isinstance(r.get("edit"), dict) else None
     said = str(r.get("said") or "").strip()
-    lines = [ln.strip() for ln in str(r.get("content") or "").split("\n") if ln.strip()]
-    out = [f"<article class=\"rule{'' if state == '生效中' else ' off'}\"><div class=\"marks\">",
-           "".join(f"<span class=\"chip{' on' if on else ''}\">{_e(text)}</span>" for text, on in marks if text.strip()),
-           "</div><div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in lines) + "</div>",
-           f"<p class=\"said\"><b>录入时的原话</b>{_e(said or SAID_MISSING)}</p>"]
-    use = r.get("use")
-    if isinstance(use, dict):
-        out.append(f"<p class=\"use\"><b>用没用上</b>{_e('; '.join(_use_bits(use, days)))}</p>")
     copy = str(r.get("copy") or "").strip()
+    use = r.get("use")
+    lines = [ln.strip() for ln in str(r.get("content") or "").split("\n") if ln.strip()]
+    direction = str(r.get("direction") or "").strip() or "通用"
+    facts = [f"{day}录入" if day else "录入日期不详", _RULE_LAYERS.get(layer, ""), f"方向: {direction}",
+             _RULE_SCOPES.get(str(r.get("scope") or ""), _RULE_SCOPES["project"]), "" if state == "生效中" else state,
+             f"编号 {_rule_id8(r)}" if edit else "", "" if said else SAID_MISSING]
+    about = [f"<p>{_e(' · '.join(x for x in facts if x))}</p>"]
+    if isinstance(use, dict):
+        about.append(f"<p class=\"use\">{_e('; '.join(_use_bits(use, days)))}</p>")
+    lock = ""
     if str(r.get("scope") or "") == "global":
-        out.append(f"<p class=\"ask\">{_e(PERSONAL_GLOBAL_NOTE if layer == 'personal' else GLOBAL_RULE_NOTE)}</p>")
-    elif editing and isinstance(r.get("edit"), dict):
-        out.append(_edit_form(r["edit"], mute_until))      # v4: 按钮替掉复制回对话的那一句
-    elif r.get("readonly"):
-        out.append(f"<p class=\"ask\">{_e(TEAM_RULE_READONLY_NOTE)}</p>")
+        lock = PERSONAL_GLOBAL_NOTE if layer == "personal" else GLOBAL_RULE_NOTE
+    elif edit is None and r.get("readonly"):
+        lock = TEAM_RULE_READONLY_NOTE
+    if edit is not None:
+        about.append(f"<p>{_e(_edit_hint(edit, mute_until))}</p>")     # v4: 开关替掉复制回对话的那一句
+    elif lock:
+        about.append(f"<p>{_e(lock)}</p>")
     elif copy:
-        out.append("<p class=\"ask\">要改它, 把下面这一句复制回写作台的对话里:</p>"
-                   f"<p class=\"say\">{_e(copy)}</p>")
-    out.append("</article>")
-    return "".join(out)
+        about.append(f"<p>要改它, 把这一句复制回写作台的对话里:</p><p class=\"say\">{_e(copy)}</p>")
+    # 右边那一格: 能改的是开关, 改不了的是一把锁(为什么在 title 和点开之后); 只读的页面上谁都不能点, 这一格整个不要
+    right = (_edit_form(edit, _head(r.get("content"))) if edit is not None else
+             f"<span class=\"lock\" role=\"img\" aria-label=\"{_e(lock)}\" title=\"{_e(lock)}\"></span>" if editing and lock else "")
+    cls = "rule" + ("" if state in ("生效中", "方向不符") else " off") + (" week" if r.get("week") else "")
+    return (f"<article class=\"{cls}\"><time class=\"when\"" + (f" title=\"{_e(day)}录入\"" if day else " title=\"录入日期不详\"")
+            + f">{_e(_short_day(r.get('created_at'), sent))}</time><div class=\"txt\"><details><summary><span class=\"body\">"
+            + "<br>".join(_e(x) for x in lines) + f"</span>{_rule_chips(r)}</summary><div class=\"in\">{''.join(about)}</div></details>"
+            + (f"<q class=\"said\">{_e(said)}</q>" if said else "") + "</div>" + _use_cell(use, days) + right + "</article>")
 
 
 def _use_bits(use: dict, days: int) -> list[str]:
@@ -955,9 +1153,9 @@ def _use_bits(use: dict, days: int) -> list[str]:
     return bits
 
 
-# 「多久没更新」那一行(2026-12-11; docs/deskcore.md §3.54): 页头下面一行, 数据是 core.rules_page_data 的 ``freshness``
-# (见 core._rules_page_freshness)。团队规则最后新记过了 FRESH_STALE_DAYS 天的那一段标黄。没有 ``freshness`` 的页面数据
-# (12-11 之前的)不出这一行、不加它的样式, 和以前一个字不差。
+# 「多久没更新」(2026-12-11; docs/deskcore.md §3.54), 数据是 core.rules_page_data 的 ``freshness``(见 core._rules_page_freshness)。
+# 12-22 起页头右边只写缺的、旧的、没读到的(_fresh_issues), 一切正常一个字不写; 原来那一整行(_fresh_line)收进页尾的
+# 「口径和怎么改」。没有 ``freshness`` 的页面数据(12-11 之前的)两处都不出。
 FRESH_STALE_DAYS = 30
 FRESH_LAST = "团队规则最后新记："
 FRESH_NONE = "还没有"
@@ -971,31 +1169,17 @@ FRESH_CARD_OFF = "还没给写手打开"
 FRESH_DIRECTION = "本周方向："
 FRESH_UNREAD = "这次没读到"
 FRESH_ERROR = "这个项目多久没更新：这次没读到，刷新页面再看。"
-GOV_TITLE = "规则池治理建议"
-GOV_LEAD = "这个项目生效中的规则已有 {n} 条，建议先做一次规则池瘦身（只读统计，不会自动改规则）。"
-GOV_DUP = "重复 / 近似规则 {clusters} 组，可归档 {retire} 条"
+# 规则体检(D-232 / D-233): 只在有重复、有冲突, 或者这次没核验成时才有一条, 放在第一条规则前面。计数按全量算(明细只列前
+# GOV_LIST_MAX 组 / 处, 截断不改总数), 为 0 的那一项不写; 三项全零就整条不出。没核验成和「没毛病」不能看着一样, 那一句照出。
 GOV_CONFLICT = "疑似冲突 {n} 处"
-GOV_NONE = "暂未发现明显的重复或冲突。"
-# D-233 U8: 折叠摘要把三项计数直接写在标题后面, 计数一律按全量算(明细只列前 GOV_LIST_MAX 组 / 处, 截断不改总数);
-# 可归档按去重后的候选 ID 算。三项全零和「这次没核验成」各有一句, 后者不补零。
-GOV_SUMMARY = GOV_TITLE + "（重复 {clusters} 组 · 可归档 {retire} 条 · 疑似冲突 {conflicts} 处）"
-GOV_SUMMARY_NONE = GOV_TITLE + "（生效 {n} 条 · 暂无明显重复或冲突）"
-GOV_SUMMARY_UNKNOWN = GOV_TITLE + "（暂无法核验）"
-GOV_UNKNOWN = "这次没能核验规则池里的重复和冲突，请刷新页面再看。"
-GOV_MORE_CLUSTERS = "另有 {n} 组没有列出来。"
-GOV_MORE_CONFLICTS = "另有 {n} 处没有列出来。"
+GOV_DUP = "重复 {n} 组"
+GOV_RETIRE = "可归档 {n} 条"
+GOV_UNKNOWN = "规则里有没有重复、冲突, 这次没核验成。刷新页面再看。"
+GOV_MORE_CLUSTERS = "另有 {n} 组重复没有列出来。"
+GOV_MORE_CONFLICTS = "另有 {n} 处冲突没有列出来。"
+GOV_NOTE = "规则满 30 条才查重复和冲突, 有才在最上面写一条; 只是统计, 不会自动改规则。"
+GOV_CLEAN = "这次查了 {n} 条, 没有明显的重复和冲突。"
 GOV_LIST_MAX = 12
-_GOV_CSS = """
-.gov{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px}
-.gov summary{cursor:pointer;font-weight:600}
-.gov ul{margin:6px 0 0;padding-left:1.2rem}
-.gov li{overflow-wrap:anywhere;margin:2px 0}
-.gov code{padding:1px 6px;border-radius:4px;background:var(--head-bg);font-variant-numeric:tabular-nums}""".rstrip()
-_FRESH_CSS = """
-:root{--warn-bg:#fff3d6;--warn:#7a4f00}
-@media (prefers-color-scheme:dark){:root{--warn-bg:#3d2f0b;--warn:#f2c35a}}
-.fresh{margin:0 0 18px;padding:10px 16px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--sub);font-size:14px;text-align:center;font-variant-numeric:tabular-nums}
-.fresh .stale{padding:1px 8px;border-radius:6px;background:var(--warn-bg);color:var(--warn);font-weight:600}""".rstrip()
 
 
 def _fresh_yes(value) -> str:
@@ -1022,64 +1206,124 @@ def _fresh_last(iso, days) -> tuple[str, bool]:
     return f"{FRESH_LAST}约 {shown}（{ago}）", days > FRESH_STALE_DAYS
 
 
-def _fresh_line(fresh: dict) -> str:
-    """页头下面那一行: 团队规则最后新记 · 项目底稿（共享基线） · 背景卡 · 本周方向。字都过 _e。"""
+def _fresh_line(fresh: dict, *, card_here: bool) -> str:
+    """整行: 团队规则最后新记 · 项目底稿（共享基线） · 背景卡 · 本周方向, 收在页尾的说明里。``card_here`` 是这一页上有没有
+    背景卡。字都过 _e。"""
     if fresh.get("error"):
-        return f"<p class=\"fresh\">{_e(FRESH_ERROR)}</p>"
-    parts: list[tuple[str, bool]] = [_fresh_last(fresh.get("team_rule_last_added"), fresh.get("days_since"))]
+        return f"<dd class=\"fresh\">{_e(FRESH_ERROR)}</dd>"
+    parts = [_fresh_last(fresh.get("team_rule_last_added"), fresh.get("days_since"))[0]]
     if "has_shared_baseline" in fresh:
-        parts.append((FRESH_BASELINE + _fresh_yes(fresh["has_shared_baseline"]), False))
-    card = FRESH_CARD_OFF if fresh.get("card_in_brief") is False else _fresh_yes(fresh.get("has_background_card"))
-    parts.append((FRESH_CARD + card, False))
+        parts.append(FRESH_BASELINE + _fresh_yes(fresh["has_shared_baseline"]))
+    parts.append(FRESH_CARD + (FRESH_CARD_OFF if fresh.get("card_in_brief") is False
+                               else _fresh_yes(fresh.get("has_background_card"))))
     direction = str(fresh.get("weekly_direction") or "").strip()
     if direction:
-        parts.append((FRESH_DIRECTION + direction, False))
-    return ("<p class=\"fresh\">"
-            + " · ".join(f"<span class=\"stale\">{_e(t)}</span>" if stale else f"<span>{_e(t)}</span>"
-                         for t, stale in parts)
-            + "</p>")
+        parts.append(FRESH_DIRECTION + (WEEKLY_CARD_NOT_HERE if direction == WEEKLY_IN_CARD and not card_here else direction))
+    return f"<dd class=\"fresh\">{_e(' · '.join(parts))}</dd>"
 
 
-def _rules_block(title: str, hint: str, rules: list[dict], days: int = 30, *, editing: bool = False,
-                 mute_until=None) -> str:
-    return (f"<section class=\"sheet blk\"><h2>{_e(title)}({len(rules)} 条)</h2><p class=\"hint\">{_e(hint)}</p>"
-            + ("".join(_rule_html(r, days, editing=editing, mute_until=mute_until) for r in rules) if rules
-               else "<p class=\"empty\">现在没有。</p>") + "</section>")
+def _fresh_issues(fresh: dict, *, any_rule: bool) -> list[tuple[str, bool]]:
+    """页头右边那几格(字, 标不标黄): 太久没新记、缺底稿、缺背景卡、哪一样没读到。都正常是空的。"""
+    if fresh.get("error"):
+        return [(FRESH_ERROR, True)]
+    out: list[tuple[str, bool]] = []
+    last, stale = _fresh_last(fresh.get("team_rule_last_added"), fresh.get("days_since"))
+    if stale:
+        out.append((f"团队规则 {fresh['days_since']} 天没新记", True))
+    elif last.endswith(FRESH_UNREAD):
+        out.append(("团队规则哪天新记的, 这次没读到", True))
+    elif last.endswith(FRESH_NONE) and any_rule:
+        out.append(("还没有团队规则", False))
+    if "has_shared_baseline" in fresh and fresh["has_shared_baseline"] is not True:
+        out.append(("没有项目底稿", False) if fresh["has_shared_baseline"] is False else ("项目底稿这次没读到", True))
+    if fresh.get("card_in_brief") is not False and fresh.get("has_background_card") is not True:     # 开关关着是全站的事, 只在页尾写
+        out.append(("没有背景卡", False) if fresh.get("has_background_card") is False else ("背景卡这次没读到", True))
+    return out
+
+
+# 「本周方向」那条团队规则的开头(同 core.RULES_PAGE_WEEKLY_RULE_HEADS, tests/test_rules_page_freshness.py 钉着两边一样)
+WEEKLY_RULE_HEADS = ("评论区：本周方向", "评论区:本周方向")
+# 方向写在背景卡里时 core 给的那一句(同 core.RULES_PAGE_WEEKLY_CARD_DIRECTION): 不缺什么, 页头不写, 页尾照写。
+# 只有 v4 链接的页面上有那一块; 别的页面(只读链接、卡没读到)说「见本页」是让人白找, 换第二句
+WEEKLY_IN_CARD = "已随项目背景卡同步（见本页「我的背景卡」）"
+WEEKLY_CARD_NOT_HERE = "写在项目的背景卡里，写稿时会带上"
+
+
+def _lift_weekly(rules: list[dict]) -> tuple[list[dict], bool]:
+    """「本周方向」那条在用的团队规则提到它那一块的第一条、底色不一样: 不用在页头写一句「见下面哪条」。"""
+    week = [r for r in rules if str(r.get("layer") or "team") == "team" and r.get("state") in ("生效中", "方向不符")
+            and str(r.get("content") or "").lstrip().startswith(WEEKLY_RULE_HEADS)]
+    return [dict(r, week=True) for r in week] + [r for r in rules if not any(r is w for w in week)], bool(week)
+
+
+def _unread_note(rules: list[dict], days: int) -> str:
+    """有规则的「下一批带不带」「守住几篇」没读到时, 规则前面的那一句: 没读到的不能看着像「会带上」「没查过」。"""
+    uses = [r["use"] for r in rules if isinstance(r.get("use"), dict)]
+    nxt = sum(1 for u in uses if str(u.get("next") or "") not in USE_NEXT)
+    chk = sum(1 for u in uses if "—" in _use_cell(u, days) and "met un" in _use_cell(u, days))
+    what = ([f"{'' if nxt == len(uses) else f'有 {nxt} 条规则'}下一批带不带"] if nxt else []) \
+        + ([f"{'' if chk == len(uses) else f'有 {chk} 条规则'}近 {days} 天守住几篇"] if chk else [])
+    return f"<p class=\"note\">{_e(USE_UNREAD_NOTE.format(what='、'.join(what)))}</p>" if what else ""
+
+
+def _rules_block(title: str, cls: str, rules: list[dict], days: int = 30, *, editing: bool = False,
+                 mute_until=None, sent: datetime | None = None) -> str:
+    column = (f"<span class=\"n\">{_e(USE_COLUMN.format(days=days))}</span>"
+              if any(isinstance(r.get("use"), dict) for r in rules) else "")
+    return (f"<section class=\"blk {cls}{' acts-on' if editing else ''}\"><div class=\"hd\"><h2>{_e(title)}"
+            f"<span class=\"n\">{len(rules) or '—'}</span></h2>{column}</div>"
+            + ("<div class=\"list\">" + "".join(_rule_html(r, days, editing=editing, mute_until=mute_until, sent=sent)
+                                                for r in rules) + "</div>" if rules else "") + "</section>")
 
 
 def _tags_block(tags) -> str:
-    head = "<section class=\"sheet blk\"><h2>交付稿的话题</h2>"
-    if not isinstance(tags, dict):
-        return head + "<p class=\"empty\">这个项目没有交付模板: 话题照上面的规则写。</p></section>"
+    """每篇最后那一行话题照样子画出来: 虚线的是写手自己写几个, 实的是固定带的, 带锁的是负责人锁的; 底下是按条件加的和最近的改动。
+    没有交付模板、模板不管话题的项目整块不出(话题照规则写, 页尾说明里有一句)。"""
+    if not isinstance(tags, dict) or tags.get("unmanaged"):
+        return ""
+    head = "<section class=\"blk\"><div class=\"hd\"><h2>交付稿的话题</h2></div>"
     if tags.get("broken"):
-        return head + "<p class=\"empty\">交付模板现在读不出来, 请截图发 owner。</p></section>"
-    if tags.get("unmanaged"):
-        return head + "<p class=\"empty\">这个项目的交付模板不管话题: 话题照上面的规则写。</p></section>"
+        return head + "<p class=\"note\">交付模板现在读不出来, 请截图发 owner。</p></section>"
+
+    def _named(value) -> list[str]:
+        return [str(t).strip() for t in (value if isinstance(value, (list, tuple)) else []) if str(t).strip()]
+    locked = _named(tags.get("locked"))
+    fixed = _named(tags.get("fixed"))
+    own = tags.get("content")
+    row = [f"<span class=\"tag own\">自己写 {_e(own)} 个</span>" if own else ""]
+    row += [f"<span class=\"tag locked\" title=\"负责人锁的, 对话里去不掉\">{_e('#' + t)}</span>" if t in locked else
+            f"<span class=\"tag\">{_e('#' + t)}</span>" for t in fixed + [t for t in locked if t not in fixed]]
     conds = [c for c in tags.get("conditional") or [] if isinstance(c, dict)]
-    cond = "; ".join("标题或正文提到" + "".join(f"「{w}」" for w in c.get("when_any") or []) + f"时加 #{c.get('add')}"
-                     for c in conds) or "没有"
-    rows = [("每篇自己写", f"{tags.get('content')} 个话题"),
-            ("固定话题(每篇都带)", _hashtags(tags.get("fixed"))),
-            ("锁定的固定话题(负责人锁的, 对话里去不掉)", _hashtags(tags.get("locked"))),
-            ("按条件加的话题(负责人定的)", cond)]
-    log = [e for e in tags.get("log") or [] if isinstance(e, dict)]
-    out = [head, "<p class=\"hint\">每篇带几个话题、固定带哪几个, 交付稿按这里的设置拼; 上面的规则里写了别的个数或固定话题的, "
-                 "以这里为准。话题该写什么内容照规则。</p><ul class=\"kv\">",
-           "".join(f"<li><b>{_e(k)}</b>{_e(v)}</li>" for k, v in rows), "</ul><h3>最近的改动</h3>"]
-    if log:
-        out.append("<ul class=\"log\">")
-        for e in log:
-            when = _beijing(e.get("at"))
-            stamp = f"{_day(e.get('at'))} {when:%H:%M}" if when else "时间不详"
-            who = str(e.get("by") or "").strip() or "不详"
-            what = "; ".join(str(c) for c in e.get("changes") or []) or "没有记下改了什么"
-            out.append(f"<li>{_e(stamp)} · {_e(who)}: {_e(what)}</li>")
-        out.append("</ul>")
-    else:
-        out.append("<p class=\"empty\">还没有人在对话里改过。</p>")
-    out.append("<p class=\"hint\">要改每篇写几个话题、固定带哪几个, 在写作台的对话里直接说(比如「这个项目以后每篇写 4 个话题」); "
-               "锁定的和按条件加的找负责人。</p></section>")
-    return "".join(out)
+    cond = "".join("<li>标题或正文提到" + _e("".join(f"「{w}」" for w in c.get("when_any") or []))
+                   + f"<span class=\"tag\">{_e('#' + str(c.get('add')))}</span></li>" for c in conds)
+    log = "".join(f"<li>{_log_time(e.get('at'))}<span class=\"who\">{_e(str(e.get('by') or '').strip() or '不详')}</span>"
+                  f"<span class=\"what\">{_e('; '.join(str(c) for c in e.get('changes') or []) or '没有记下改了什么')}</span></li>"
+                  for e in tags.get("log") or [] if isinstance(e, dict))
+    tagrow = f"<p class=\"tagrow\">{''.join(row)}</p>" if any(row) else "" if cond else "<p class=\"empty\">不带话题。</p>"
+    return (head + "<div class=\"pane\">" + tagrow
+            + (f"<ul class=\"cond\">{cond}</ul>" if cond else "") + (f"<ul class=\"log\">{log}</ul>" if log else "")
+            + "</div></section>")
+
+
+_COMMENT_SET_LEAD = "一组评论里"
+_COMMENT_MIX_BROKEN = "一组评论的配比现在读不出来"       # core._rules_page_comments 的那一句, 标黄
+_NUMBER_RE = re.compile(r"(\d+(?:~\d+)?%?)")
+
+
+def _comments_block(lines: list[str]) -> str:
+    """评论的配比和条数: 数字放大; 几条都是「一组评论里…」的归在一个组头下, 组头写一次。没有另外定的整块不出。"""
+    if not lines:
+        return ""
+
+    def _li(text: str) -> str:
+        return "<li>" + "".join(f"<b>{_e(x)}</b>" if i % 2 else _e(x) for i, x in enumerate(_NUMBER_RE.split(text))) + "</li>"
+    group = [x[len(_COMMENT_SET_LEAD):] for x in lines if x.startswith(_COMMENT_SET_LEAD)]
+    rest = [x for x in lines if not x.startswith(_COMMENT_SET_LEAD)]
+    broken = "".join(f"<p class=\"note\">{_e(x)}</p>" for x in rest if x.startswith(_COMMENT_MIX_BROKEN))
+    rest = [x for x in rest if not x.startswith(_COMMENT_MIX_BROKEN)]
+    return ("<section class=\"blk\"><div class=\"hd\"><h2>评论</h2></div>" + broken + "<div class=\"pane\">"
+            + (f"<p class=\"lead\">{_COMMENT_SET_LEAD}</p><ul class=\"kv\">{''.join(_li(x) for x in group)}</ul>" if group else "")
+            + (f"<ul class=\"kv\">{''.join(_li(x) for x in rest)}</ul>" if rest else "") + "</div></section>")
 
 
 def _gov_id(value) -> str:
@@ -1124,73 +1368,101 @@ def _gov_verified(gov: dict) -> bool:
     return isinstance(retire, list) and all(isinstance(x, str) for x in retire)
 
 
-def _governance_block(gov: dict) -> str:
-    """D-232 W2: 规定页顶部的折叠式治理建议(只读; 项目规则池 >= 30 条时 core.rules_page_data 才带 ``governance``)。
+def _governance_block(gov: dict, heads: dict[str, str] | None = None) -> str:
+    """D-232 W2: 第一条规则前面的规则体检(只读; 项目规则池 >= 30 条时 core.rules_page_data 才带 ``governance``)。
 
-    D-233 U8: 折叠摘要按全量计数 —— duplicate_clusters 的组数、retire_candidates 去重后的候选数、conflicts 的处数, 明细截断到
-    前 GOV_LIST_MAX 项也不改总数; 三项全零(且核验成功)才写「生效 N 条 · 暂无明显重复或冲突」, 核验不成写「暂无法核验」不补零;
+    12-22 起只在有事时出声: 三项全零整条不出; 核验不成是一句话, 不补零; 有的话折叠条上只写不是零的那几项, 计数按全量
+    (duplicate_clusters 的组数、retire_candidates 去重后的候选数、conflicts 的处数, 明细截断到前 GOV_LIST_MAX 项也不改总数)。
     低于门槛 core 不带这个键, 这里一个字不出。纯服务端渲染: 没有脚本、没有内联样式、没有归档入口、没有任何写操作。
-    D-235: 冲突那一行不露 type 代号, 写 ruleaudit 给 CLI 定的那句固定中文说明; 明细开头的部位代号换成中文(_gov_detail)。"""
+    D-235: 冲突那一行不露 type 代号, 写 ruleaudit 给 CLI 定的那句固定中文说明; 明细开头的部位代号换成中文(_gov_detail)。
+    ``heads``: 编号前 8 位 → 规则开头几个字(这一页上本来就有的那几条), 编号后面跟着写出来, 不用拿编号去下面找。"""
     if not isinstance(gov, dict):
         return ""
     if not _gov_verified(gov):
-        return (f"<details class=\"gov\"><summary>{_e(GOV_SUMMARY_UNKNOWN)}</summary>"
-                f"<p class=\"hint\">{_e(GOV_UNKNOWN)}</p></details>")
-    clusters = gov["duplicate_clusters"]
-    conflicts = gov["conflicts"]
-    n = gov["total"]
+        return f"<p class=\"note\">{_e(GOV_UNKNOWN)}</p>"
+    clusters, conflicts = gov["duplicate_clusters"], gov["conflicts"]
     retire_n = len({x for x in gov["retire_candidates"] if x})          # 去重后的候选 ID 数
-    if not clusters and not conflicts and not retire_n:
-        summary = GOV_SUMMARY_NONE.format(n=n)
-    else:
-        summary = GOV_SUMMARY.format(clusters=len(clusters), retire=retire_n, conflicts=len(conflicts))
-    lines = [f"<p class=\"hint\">{_e(GOV_LEAD.format(n=n))}</p>"]
-    if clusters:
-        lines.append(f"<p>{_e(GOV_DUP.format(clusters=len(clusters), retire=retire_n))}</p><ul>")
-        for c in clusters[:GOV_LIST_MAX]:
-            keep = _gov_id(c.get("keep"))
-            retire = _gov_items(c.get("retire"))
-            rest = "、".join(_gov_id(x) for x in retire[:8])
-            more = " 等" if len(retire) > 8 else ""
-            lines.append(f"<li>保留 <code>{keep}</code>，可归档 <code>{rest}</code>{_e(more)}</li>")
-        lines.append("</ul>")
-        if len(clusters) > GOV_LIST_MAX:
-            lines.append(f"<p class=\"hint\">{_e(GOV_MORE_CLUSTERS.format(n=len(clusters) - GOV_LIST_MAX))}</p>")
+    found = [t.format(n=n) for t, n in ((GOV_CONFLICT, len(conflicts)), (GOV_DUP, len(clusters)), (GOV_RETIRE, retire_n)) if n]
+    if not found:
+        return ""
+
+    def _ids(values) -> str:
+        shown = []
+        for x in values:
+            head = (heads or {}).get(str(x or "")[:8])
+            shown.append(f"<code>{_gov_id(x)}</code>" + (f"「{_e(head)}」" if head else ""))
+        return "、".join(shown)
+    lines = []
     if conflicts:
         from . import ruleaudit                     # 冲突类型的中文说明和 CLI 用同一份(只在有冲突时才用得上)
-        lines.append(f"<p>{_e(GOV_CONFLICT.format(n=len(conflicts)))}</p><ul>")
         for c in conflicts[:GOV_LIST_MAX]:
-            ids = "、".join(_gov_id(x) for x in _gov_items(c.get("rule_ids"))[:4])
             kind = ruleaudit.public_conflict(c)["description"]     # 写手看不懂 max_len_conflict 这类代号
-            detail = _gov_detail(c.get("detail"))
-            lines.append(f"<li>{_e(kind)}（<code>{ids}</code>）：{_e(detail[:160])}</li>")
-        lines.append("</ul>")
+            lines.append(f"<li>{_e(kind)}（{_ids(_gov_items(c.get('rule_ids'))[:4])}）：{_e(_gov_detail(c.get('detail'))[:160])}</li>")
         if len(conflicts) > GOV_LIST_MAX:
-            lines.append(f"<p class=\"hint\">{_e(GOV_MORE_CONFLICTS.format(n=len(conflicts) - GOV_LIST_MAX))}</p>")
-    if not clusters and not conflicts and not retire_n:
-        lines.append(f"<p class=\"empty\">{_e(GOV_NONE)}</p>")
-    return (f"<details class=\"gov\"><summary>{_e(summary)}</summary>"
-            + "".join(lines) + "</details>")
+            lines.append(f"<li>{_e(GOV_MORE_CONFLICTS.format(n=len(conflicts) - GOV_LIST_MAX))}</li>")
+    for c in clusters[:GOV_LIST_MAX]:
+        retire = _gov_items(c.get("retire"))
+        lines.append(f"<li>保留 {_ids([c.get('keep')])}" + (f"，可归档 {_ids(retire[:8])}" if retire else "")
+                     + (" 等" if len(retire) > 8 else "") + "</li>")
+    if len(clusters) > GOV_LIST_MAX:
+        lines.append(f"<li>{_e(GOV_MORE_CLUSTERS.format(n=len(clusters) - GOV_LIST_MAX))}</li>")
+    return (f"<details class=\"gov\"><summary>{_e(' · '.join(found))}</summary>"
+            + (f"<ul>{''.join(lines)}</ul>" if lines else "") + "</details>")
 
 
-def render_rules(page: dict, nonce: str | None = None) -> str:
+def _notes(page: dict, *, editing: bool, days: int, use: dict, use_on: bool, fresh: dict | None) -> str:
+    """页尾那一个默认关着的「口径和怎么改」: 原来散在页头和每块标题下面的说明都在这里, 只在这里写一次。"""
+    tags = page.get("tags")
+    managed = isinstance(tags, dict) and not tags.get("unmanaged")
+    items = [("怎么改", _e((EDIT_FOOT if editing else VIEW_FOOT) + _valid(page.get("expires_at")))), ("小标签", _e(_RULE_STATE_HINT))]
+    if use_on:
+        items.append(("用没用上", _e(USE_HINT.format(cap=int(use.get("cap") or 0), days=days))))
+    gov = page.get("governance")
+    if isinstance(gov, dict):
+        clean = _gov_verified(gov) and not (gov["duplicate_clusters"] or gov["conflicts"] or any(gov["retire_candidates"]))
+        items.append(("重复和冲突", _e(GOV_NOTE + (GOV_CLEAN.format(n=gov["total"]) if clean else ""))))
+    if editing and isinstance(page.get("recent"), dict):
+        items.append((RECENT_TITLE, _e(RECENT_HINT)))
+    if editing and page.get("card"):
+        version = page["card"].get("version") if isinstance(page["card"], dict) else None
+        items.append(("我的背景卡", _e((f"团队的原卡现在是第 {version} 版。" if version else "") + CARD_HINT)))
+    items += [("话题", _e(TAGS_HINT if managed else "这个项目的交付模板不管话题: 话题照上面的规则写。" if isinstance(tags, dict)
+                        else "这个项目没有交付模板: 话题照上面的规则写。")),
+              ("评论", _e(("" if page.get("comments") else "这个项目没有另外定评论的条数和配比。")
+                        + "要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。")),
+              ("项目总要求", _e("负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着, 这里只列开头; 要改找负责人。"))]
+    body = "".join(f"<dt>{_e(k)}</dt><dd>{v}</dd>" for k, v in items)
+    if fresh is not None:
+        card = page.get("card") if editing else None
+        body += "<dt>这个项目现在</dt>" + _fresh_line(fresh, card_here=isinstance(card, dict) and not card.get("unavailable"))
+    return f"<details class=\"more\"><summary>{_e(MORE_SUMMARY)}</summary><dl>{body}</dl></details>"
+
+
+TAGS_HINT = ("每篇带几个话题、固定带哪几个, 交付稿按这里的设置拼; 上面的规则里写了别的个数或固定话题的, 以这里为准。话题该写什么"
+             "内容照规则。要改个数和固定带的, 在写作台的对话里直接说(比如「这个项目以后每篇写 4 个话题」); 带锁的是负责人锁的, "
+             "对话里去不掉, 它和按条件加的都找负责人。")
+CARD_FULL = "已经满五行了, 删掉一行才能再加"
+CARD_HINT = ("改动只用于你自己的写作, 不影响运营和同事。红线必须保留, 只能改建议说法; 事实里的数字要和原文一致。"
+             "团队换过原文的那几处, 对照新的内容再决定要不要重新改。我的补充最多五行, 每行 60 字; 评论工具不用这里的内容。")
+
+
+def render_rules(page: dict, nonce: str | None = None, *, now: float | None = None) -> str:
     """「本项目的规定」那一页的数据(``core.rules_page_data`` 的结果) → 一整份 HTML。没有脚本。没有 ``edit`` 的(v2 / v3
-    令牌)只读: 没有表单、没有按钮(字在 2026-12-13 WD-3 改过一次, 见下)。带 ``edit`` 的(v4, 2026-12-10)多: 顶上那一行换成能在这里改、
-    别转给别人, ``edit.result`` 是认识的代号时出一句结果, 能改的那几条下面是停用 / 恢复的表单, 页脚换一句; 带 ``recent``
-    的(2026-12-11)在软规则后面、话题前面多「最近改过的」一块。带 ``freshness`` 的(2026-12-11, §3.54)页头下面多「多久没
-    更新」那一行(_fresh_line)和它的样式; 不带的一个字不变。2026-12-13(WD-3): 页头下面只留一句 USE_LEAD, 状态和「用没用上」
-    的两段长说明收进软规则后面一个默认关着的 <details>。``nonce`` 同 ``render``。库里来的字全部转义。"""
+    令牌)只读: 没有表单、没有按钮。带 ``edit`` 的(v4, 2026-12-10)多: 页头下面一句别转给别人, ``edit.result`` 是认识的代号时
+    出一句结果, 能改的那几条右边是开关; 带 ``recent`` 的(2026-12-11)在软规则后面多「最近改过的」一块, 带 ``card`` 的多写手
+    自己的背景卡。怎么排见上面那段注释(12-22, TV D-277)。``nonce`` 同 ``render``, ``now`` 只管「链接快到期」那一格。
+    库里来的字全部转义。"""
     nonce = nonce or secrets.token_urlsafe(16)
     project = str(page.get("project") or "").strip() or "写作台"
     rules = [r for r in page.get("rules") or [] if isinstance(r, dict)]
+    fresh = page.get("freshness") if isinstance(page.get("freshness"), dict) else None
+    lifted = False
+    if fresh and fresh.get("weekly_direction"):
+        rules, lifted = _lift_weekly(rules)
     hard = [r for r in rules if r.get("severity") == "hard"]
     soft = [r for r in rules if r.get("severity") != "hard"]
-    until = _beijing(page.get("expires_at"))
     edit = page.get("edit") if isinstance(page.get("edit"), dict) else None
     editing = edit is not None
-    mute_until = (edit or {}).get("mute_until")
-    sub = (list(EDIT_SUB) if editing else ["只能看, 不能在这里改"]) \
-        + ([f"链接到 {until.month} 月 {until.day} 日前有效"] if until else [])
     result_code = str((edit or {}).get("result") or "")
     result = EDIT_RESULTS.get(result_code) if editing else None
     result_class = ("result ok" if result_code in RESULT_OK else "result err" if result_code in RESULT_ERR
@@ -1200,57 +1472,41 @@ def render_rules(page: dict, nonce: str | None = None) -> str:
     chars = int(base.get("chars") or 0)
     use = page.get("use") if isinstance(page.get("use"), dict) else {}
     days = int(use.get("days") or 30)
-    # 「用没用上」怎么算, 整页说一次(只在有规则带着这一行时说): 页头下面一句 USE_LEAD, 长的 USE_HINT 收进两块规则后面
-    # 那个默认关着的「这些说法是什么意思」(WD-3), 和状态那段说明放在一起
     use_on = bool(use) and any(isinstance(r.get("use"), dict) for r in rules)
-    use_lead = f"<p class=\"hint\">{_e(USE_LEAD.format(days=days))}</p>" if use_on else ""
-    use_hint = (f"<p class=\"hint\">{_e(USE_HINT.format(cap=int(use.get('cap') or 0), days=days))}</p>"
-                if use_on else "")
-    more = (f"<details class=\"sheet blk more\"><summary>{_e(MORE_SUMMARY)}</summary>"
-            f"<p class=\"hint\">{_e(_RULE_STATE_HINT)}</p>{use_hint}</details>")
-    fresh = page.get("freshness") if isinstance(page.get("freshness"), dict) else None
-    governance = _governance_block(page.get("governance"))
-    body = ["<main class=\"wrap single rules\">",
-            f"<header class=\"top\"><span class=\"pill\">{_e(project)}</span><h1>本项目的规定</h1>",
-            "<p class=\"sub\">" + "".join(f"<span>{_e(x)}</span>" for x in sub) + "</p></header>"
-            + (_fresh_line(fresh) if fresh is not None else "")
-            + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "") + use_lead
-            + governance,
-            _rules_block("硬约束", HARD_HINT, hard, days, editing=editing, mute_until=mute_until),
-            _rules_block("软规则", SOFT_HINT, soft, days, editing=editing, mute_until=mute_until),
-            more]
+    # 录入日写不写年份照链接是哪天发的算, 不看服务器的钟: 同一份数据出同一页
+    until = _beijing(page.get("expires_at"))
+    sent = until - timedelta(days=RULES_VALID_DAYS) if until else None
+    issues = _fresh_issues(fresh, any_rule=bool(rules)) if fresh is not None else []
+    if fresh is not None and not lifted and fresh.get("weekly_direction") not in (None, "", WEEKLY_IN_CARD):
+        issues.append((FRESH_DIRECTION + str(fresh["weekly_direction"]).strip(), False))     # 不在规则里的: 照数据写出来
+    if isinstance(page.get("baseline"), dict) and not chars:
+        issues.append(("没有项目总要求", False))
+    heads = {_rule_id8(r): _head(r.get("content")) for r in rules if _rule_id8(r)}
+    kw = {"editing": editing, "mute_until": (edit or {}).get("mute_until"), "sent": sent}
+    body = ["<main class=\"wrap rules\">",
+            f"<header class=\"top\"><h1>{_e(project)}<span class=\"n\">的规定</span></h1><div class=\"now\">"
+            + _due(page.get("expires_at"), now)
+            + "".join(f"<span class=\"stale\">{_e(t)}</span>" if warn else f"<span class=\"lack\">{_e(t)}</span>" for t, warn in issues)
+            + "</div></header>"
+            + (f"<p class=\"keep\">{_e(EDIT_KEEP)}</p>" if editing else "")
+            + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "")
+            + _unread_note(rules, days) + _governance_block(page.get("governance"), heads)]
+    if rules:
+        body += [_rules_block("硬约束", "hard", hard, days, **kw), _rules_block("软规则", "soft", soft, days, **kw)]
+    else:
+        body.append("<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
+                    "</p></div></section>")
     if editing and isinstance(page.get("recent"), dict):
         body.append(_recent_block(page["recent"]))
     if editing and page.get("card"):
         body.append(_writer_card(page["card"]))
-    body += [_tags_block(page.get("tags")),
-             "<section class=\"sheet blk\"><h2>评论</h2>"
-             + ("<ul class=\"kv\">" + "".join(f"<li>{_e(x)}</li>" for x in comments) + "</ul>" if comments
-                else "<p class=\"empty\">这个项目没有另外定评论的条数和配比。</p>")
-             + "<p class=\"hint\">要改一组评论里提品牌、中性、短评各占几成, 在写作台的对话里直接说。</p></section>",
-             "<section class=\"sheet blk\"><h2>项目总要求</h2>"
-             "<p class=\"hint\">负责人建项目时写下的整体要求(不是一条规则), 每次写稿都带着; 要改找负责人。</p>"
-             + (f"<ul class=\"kv\"><li><b>有内容</b>共 {chars} 字</li><li><b>开头</b>"
-                f"{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</li></ul>" if chars
-                else "<p class=\"empty\">没有内容。</p>") + "</section>",
-             (f"<p class=\"foot\">{_e(EDIT_FOOT)}</p>" if editing else
-              "<p class=\"foot\">这一页只能看。要改哪一条, 把它下面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。</p>")
-             + "</main>"]
-    css = _RULES_CSS + _RULES_EDIT_CSS if editing else _RULES_CSS
-    if governance:
-        css += _GOV_CSS
-    if editing and page.get("card"):
-        css += """
-        .writer-card details {border-bottom:1px solid var(--line);padding:.8rem 0}
-        .writer-card summary {cursor:pointer;overflow-wrap:anywhere}
-        .writer-card select {max-width:100%;font:inherit;min-height:34px;padding:4px 8px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text)}
-        .writer-card p {overflow-wrap:anywhere}
-        .writer-card .act {display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0}
-        .writer-card textarea {width:100%;box-sizing:border-box;padding:.6rem;font:inherit;
-            border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);resize:vertical}
-        """
-    return _doc(f"{project} · 本项目的规定", "\n".join(body), nonce, script=False,
-                css=css + _FRESH_CSS if fresh is not None else css)
+    body += [_tags_block(page.get("tags")), _comments_block(comments)]
+    if chars:
+        body.append(f"<section class=\"blk\"><div class=\"hd\"><h2>项目总要求<span class=\"n\">{chars} 字</span></h2></div>"
+                    f"<div class=\"pane\"><p class=\"head\">{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</p></div></section>")
+    body += [_notes(page, editing=editing, days=days, use=use, use_on=use_on, fresh=fresh), "</main>"]
+    css = _RULES_CSS + (_RULES_EDIT_CSS if editing else "") + (_CARD_CSS if editing and page.get("card") else "")
+    return _doc(f"{project} · 本项目的规定", "\n".join(x for x in body if x), nonce, script=False, css=css)
 
 
 ERROR_STATUS = 404
@@ -1261,18 +1517,19 @@ def error_page(nonce: str | None = None) -> str:
     """链接不对 / 过期 / 找不到那一批: 都是这一页、同一个状态码(``ERROR_STATUS``), 不说是哪一种。
 
     页面上叫写手做的两件事都是做得到的: 链接没贴全的, 对话里原来那一行还在, 重新复制; 过期了的, 写作台没有「给旧稿子
-    补发一个链接」这一步(链接只在存稿的回包里发), 改任意一篇之后的回包里有新的。"""
-    return _doc("链接打不开", "<main class=\"msg\"><h1>这个链接打不开了</h1>"
-                "<p>链接可能不完整, 或者已经过期。先回到写作台, 把原来那一行链接完整地再复制一次; 还是打不开, 多半是"
-                "过期了: 稿子都还在, 让写作台改其中任意一篇, 改好的那次会带一个新的链接。打不开的是项目规定那一页的话, "
-                "在写作台里再问一次这个项目有哪些规定, 回答里会带一个新的链接。</p></main>",
+    补发一个链接」这一步(链接只在存稿的回包里发), 改任意一篇之后的回包里有新的。先做哪件、后做哪件靠编号, 是哪种页面靠左边那一列。"""
+    return _doc("链接打不开", "<main class=\"msg\"><h1>这个链接打不开了</h1><ol>"
+                "<li>回写作台, 把那一行链接完整地再复制一次。</li>"
+                "<li>还打不开就是过期了, 稿子都还在。要一个新的链接:<dl>"
+                "<dt>稿子</dt><dd>让写作台改其中任意一篇, 回话里就带着</dd>"
+                "<dt>规定</dt><dd>再问一次这个项目有哪些规定</dd></dl></li></ol></main>",
                 nonce or secrets.token_urlsafe(16), script=False)
 
 
 def busy_page(nonce: str | None = None) -> str:
     """读库慢了 / 读不出来(``BUSY_STATUS``): 链接本身没问题, 过一会儿再开。批次页和规定页共用这一页, 字不提「稿子」。"""
     return _doc("页面暂时打不开", "<main class=\"msg\"><h1>页面暂时打不开</h1>"
-                "<p>内容都还在, 只是这会儿没读出来。过一会儿刷新一下。</p></main>",
+                "<p>内容都还在, 过一会儿刷新一下。</p></main>",
                 nonce or secrets.token_urlsafe(16), script=False)
 
 
@@ -1291,44 +1548,89 @@ def headers(nonce: str, *, forms: bool = False) -> dict[str, str]:
     }
 
 
-def _writer_card(data: dict) -> str:
-    """v4 only. All changes use the existing signed POST path without script."""
-    parts = ['<section class="sheet blk writer-card"><h2>背景卡（只对你）</h2>']
-    if data.get("unavailable"):
-        return parts[0] + '<p class="hint">这次没读到背景卡，请稍后刷新。</p></section>'
+_CARD_CSS = """
+.writer-card .pane{padding:0 20px}
+.writer-card details{border-bottom:1px solid var(--line);padding:10px 0}
+.writer-card details:last-of-type{border-bottom:0}
+.writer-card summary{position:relative;display:grid;grid-template-columns:104px minmax(0,1fr) auto;padding-right:26px;gap:0 16px;cursor:pointer;overflow-wrap:anywhere;list-style:none}
+.writer-card summary::-webkit-details-marker{display:none}
+.writer-card summary::after{content:"";position:absolute;right:4px;top:9px;width:6px;height:6px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);opacity:.75}
+.writer-card details[open] summary::after{top:12px;transform:rotate(-135deg)}
+.writer-card .k{color:var(--sub);font-size:14px;line-height:28px}
+.writer-card .chip{align-self:start;margin:3px 0 0}
+.writer-card .red .k{color:var(--mark)}
+.writer-card .gone .v{color:var(--faint);text-decoration:line-through}
+.writer-card .fix{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:8px 0 4px 120px}
+.writer-card .fix .act:has(textarea,select){flex:1 0 100%}
+.writer-card .fix p{flex:1 0 100%;margin:0;color:var(--sub);font-size:14px}
+.writer-card textarea{flex:1 1 220px;padding:.6rem;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);font:inherit;line-height:1.5;resize:vertical}
+.writer-card textarea::placeholder{color:var(--faint);opacity:1}
+.writer-card select{max-width:100%;min-height:40px;padding:0 .6rem;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);font:inherit}
+.writer-card .own{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 0;border-top:1px solid var(--line)}
+.writer-card .own p{margin:0;overflow-wrap:anywhere}
+.writer-card .own .was{color:var(--sub)}
+.writer-card h3{margin:20px 0 8px;font-size:16px}
+.writer-card .own:first-child{border-top:0}
+.writer-card .add{padding:10px 0 12px;border-top:1px solid var(--line)}
+.writer-card .add:first-child{border-top:0}
+@media (max-width:620px){.writer-card .pane{padding:0 16px}.writer-card .fix{margin-left:0}.writer-card summary{grid-template-columns:minmax(0,1fr) auto}.writer-card .k{grid-column:1/-1;line-height:1.5}}""".rstrip()
 
-    def form(op, label, key="", value="", cap=0, choices=()):
+
+def _writer_card(data: dict) -> str:
+    """v4 only. All changes use the existing signed POST path without script.
+
+    一行一样: 左边一列是哪一样(连着几行同一样的只写第一次), 中间是现在的字; 改过的、停用的才有小标签; 点开那一行才出现改的地方。"""
+    head = "<section class=\"blk writer-card\"><div class=\"hd\"><h2>我的背景卡</h2>"
+    if data.get("unavailable"):
+        return head + '</div><p class="note">这次没读到背景卡，请稍后刷新。</p></section>'
+    parts = [head + "</div><div class=\"pane\">"]
+
+    def form(op, label, key="", value="", cap=0, choices=(), example="", name=""):
         fields = {"op": op, "line": key, "stamp": data["stamp"]}
         hidden = "".join(f'<input type="hidden" name="{k}" value="{_e(v)}">' for k, v in fields.items())
-        area = (f'<textarea name="text" rows="2" maxlength="{cap}" aria-label="{_e(label)}" required>'
-                f'{_e(value)}</textarea>') if cap else ""
+        area = (f'<textarea name="text" rows="{1 if example else 2}" maxlength="{cap}" aria-label="{_e(name or label)}"'
+                + (f' placeholder="{_e(example)}"' if example else "") + f' required>{_e(value)}</textarea>') if cap else ""
         if choices:
             options = "".join(f'<option value="{_e(code)}"{" selected" if code == value else ""}>{_e(title)}</option>'
                               for code, title in choices)
-            area = f'<select name="text" aria-label="{_e(label)}">{options}</select>'
+            area = f'<select name="text" aria-label="{_e(name or label)}">{options}</select>'
         return f'<form method="post" class="act">{hidden}{area}<button type="submit">{_e(label)}</button></form>'
 
-    parts.append(f'<p class="hint">团队第 {_e(data["version"])} 版。修改只用于你自己的写作，不影响运营和同事。'
-                 '红线必须保留，只能改建议说法。事实中的数字要与原文一致。</p>')
+    before = None
     for row in data["rows"]:
-        key = row["key"]
-        status = " · 已停用" if row["off"] else " · 已改" if row["changed"] else ""
+        key, label = row["key"], str(row["label"])
+        chip = "已停用" if row["off"] else "已改" if row["changed"] else ""
         display = dict(row["choices"]).get(row["text"], row["text"])
-        parts.append(f'<details><summary>{_e(row["label"])}{status} · {_e(display)}</summary>')
+        # 红线的名字里带着整条红线(「红线 · 不写… → 换成」): 左边只留「红线」, 那条红线挪到中间, 接着它换成的说法
+        kind, _, rest = label.partition(" · ") if row["locked"] else (label, "", "")
+        shown = f"{rest} {display}".strip()
+        cls = " ".join(x for x in ("red" if row["locked"] else "", "gone" if row["off"] else "") if x)
+        parts.append(f'<details{f" class={chr(34)}{cls}{chr(34)}" if cls else ""}><summary><span class="k">'
+                     + (_e(kind) if kind != before else f'<span class="same" aria-label="{_e(kind)}" role="img"></span>')
+                     + f'</span><span class="v">{_e(shown)}</span>'
+                     + (f'<span class="chip{"" if row["off"] else " mine"}">{chip}</span>' if chip else "") + '</summary><div class="fix">')
+        before = kind
         if not row["off"]:
-            parts.append(form("card_change", "改字", key, row["text"], row["cap"], row["choices"]))
+            parts.append(form("card_change", "改字", key, row["text"], row["cap"], row["choices"], name=label))
+            if label.startswith("事实"):
+                parts.append("<p>数字要和原文一致</p>")
         if not row["locked"]:
             parts.append(form("card_on" if row["off"] else "card_off", "恢复" if row["off"] else "停用", key))
         if row["changed"]:
             parts.append(form("card_reset", "改回团队的", key))
-        parts.append("</details>")
+        parts.append("</div></details>")
+    parts.append("</div>")
     if data["stale"]:
-        parts.append("<h3>团队这一版改了的</h3><p>这些旧改动已不生效。请对照新内容，再决定要不要重新改。</p>")
+        parts.append('<h3>团队换过原文，这几处旧改动不再生效</h3><div class="pane">')
         for key, old, new in data["stale"]:
-            parts.append(f'<p>{_e(old)} → {_e(new or "已停用")}</p>' + form("card_reset", "移除旧改动", key))
-    parts.append('<h3>我的补充</h3><p class="hint">最多五行，每行 60 字。评论工具不使用这里的内容。</p>')
+            parts.append(f'<div class="own"><p class="was">{_e(old)} → {_e(new or "已停用")}</p>'
+                         + form("card_reset", "移除旧改动", key) + "</div>")
+        parts.append("</div>")
+    parts.append('<h3>我的补充</h3><div class="pane">')
     for key, text in data["extras"]:
-        parts.append(f'<p>{_e(text)}</p>' + form("card_delete", "删掉", key))
+        parts.append(f'<div class="own"><p>{_e(text)}</p>' + form("card_delete", "删掉", key) + "</div>")
     if data["remaining"]:
-        parts.append(form("card_add", "加一行", cap=data["max_text"]))
-    return "".join(parts) + "</section>"
+        parts.append('<div class="add">' + form("card_add", "加一行", cap=data["max_text"], example="比如：少写参数，多写手感") + "</div>")
+    else:                                           # 加的地方不见了, 不说一句会以为是坏了
+        parts.append(f'<div class="own"><p class="was">{CARD_FULL}</p></div>')
+    return "".join(parts) + "</div></section>"
