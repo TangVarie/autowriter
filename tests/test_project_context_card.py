@@ -415,7 +415,7 @@ def _longest_card(n_facts: int = 12) -> dict:
 
 def test_the_longest_red_lines_still_leave_the_first_facts_on_both_levels():
     """12-22: 原来精简版 500 字, 红线一多就把事实挤没了(整理那一头为了塞进 500 字把事实整条删掉, 完整版里也没有)。现在红线
-    和前 3 条事实都是必带的, 八条红线条条写到上限也放得下: 不用删事实、也不用删红线。"""
+    和前 3 条事实都是必带的, 十二条红线(12-24, 原来八条)条条写到上限也放得下: 不用删事实、也不用删红线。"""
     big = _longest_card()
     assert C.validate(big) == [], C.validate(big)
     for lv in (C.FULL, C.COMPACT):
@@ -453,6 +453,44 @@ def test_a_typical_regulated_card_shows_every_fact_in_the_compact_view():
     assert text.count("规" * 28 + " → ") == 8
 
 
+def _red(n: int) -> list[dict]:
+    return [{"rule": "规" * 28, "basis": "law" if i < 5 else "client", "instead": "换" * 18} for i in range(n)]
+
+
+def test_red_lines_past_the_eighth_bring_their_own_room():
+    """12-24: 红线从最多 8 条放到 12 条。多出来的那几条另算字数, 原来放得下的事实一条不少; 8 条以内的卡一个字不变。"""
+    facts = [{"id": f"F{i}", "text": f"第{'一二三四五六七八九十'[i - 1]}条" + "事" * 22, "sayable": "yes"} for i in range(1, 11)]
+    for f in facts:
+        f["quote"] = f["text"]
+    c = {n: card(facts=facts, red_lines=_red(n), directions=[]) for n in (8, 9, 12)}
+    for lv in (C.FULL, C.COMPACT):
+        text = {n: C.render(x, lv, version=1) for n, x in c.items()}
+        line = "\n· " + "规" * 28 + " → " + "换" * 18
+        assert text[12] == text[8].replace(line * 8, line * 12) and text[9] == text[8].replace(line * 8, line * 9), lv
+        assert C._fill(C._sections(c[8], lv), lv) == C.FILL[lv] and len(text[8]) <= C.FILL[lv]
+        assert C.FILL[lv] < C._fill(C._sections(c[12], lv), lv) <= C.CAPS[lv]
+    assert C._fill(C._sections(c[12], C.SHOW), C.SHOW) == C.CAPS[C.SHOW], "给人看的那份照旧 4000 字封顶"
+
+
+def test_a_thirteenth_red_line_is_refused():
+    assert C.validate(card(red_lines=_red(12), directions=[])) == []
+    assert any(p.startswith("red_lines") for p in C.validate(card(red_lines=_red(13), directions=[])))
+
+
+def test_personal_edits_do_not_lose_facts_to_the_extra_red_lines():
+    """改过自己那份卡的人走 cardprefs 的渲染: 同一套字数, 不会因为多了几条红线就少看几条事实。"""
+    from deskcore import cardprefs
+    facts = [{"id": f"F{i}", "text": f"第{'一二三四五六七八'[i - 1]}条" + "事" * 22, "quote": "事", "sayable": "yes"}
+             for i in range(1, 9)]
+    for f in facts:
+        f["quote"] = f["text"]
+    body = card(facts=facts, red_lines=_red(12), directions=[])
+    state = {"v": 1, "ready_at": None, "card": body, "personalized": True, "additions": ["我自己的一条"]}
+    for lv in (C.FULL, C.COMPACT):
+        text = cardprefs.render(state, lv)
+        assert text and all(f["text"] in text for f in facts) and text.count("规" * 28) == 12 and "我自己的一条" in text
+
+
 def test_a_card_made_for_the_old_budget_still_renders():
     """旧卡(按 500 字压过、事实已经删掉的)进新写作台: 照样合格、照样渲染。"""
     old = card(facts=[], red_lines=[{"rule": "规" * 28, "basis": "law", "instead": "换" * 18} for _ in range(7)],
@@ -480,7 +518,7 @@ def test_random_cards_never_exceed_a_cap_and_never_drop_a_red_line():
         nf = rng.randint(0, 12)
         facts = [_fact(i, rng.randint(1, 80)) for i in range(1, nf + 1)]
         reds = [{"rule": "规" * rng.randint(1, 60), "basis": rng.choice(C.RED_LINE_BASES),
-                 "instead": "换" * rng.randint(1, 40)} for _ in range(rng.randint(0, 8))]
+                 "instead": "换" * rng.randint(1, 40)} for _ in range(rng.randint(0, C.RED_LINES_MAX))]
         ids = [f["id"] for f in facts]
         dirs = [{"name": "名" * rng.randint(1, 16), "angle": "角" * rng.randint(1, 80),
                  "fact_ids": rng.sample(ids, min(len(ids), rng.randint(0, 3)))} for _ in range(rng.randint(0, 4))]
@@ -508,8 +546,8 @@ def test_random_cards_never_exceed_a_cap_and_never_drop_a_red_line():
                 assert f"{r['rule']} → {r['instead']}" in text
             for f in facts if lv == C.SHOW else facts[:C.FACTS_FLOOR]:
                 assert (f"· {f['text']}" if lv == C.COMPACT else f"{f['id']} {f['text']}") in text, "前 3 条事实一条不丢"
-            if len(text) > C.FILL[lv]:
-                assert text == C._assemble(c, lv, version=12, day="12-09", must_only=True), "超过 FILL 的只有必带的那部分"
+            if len(text) > C._fill(C._sections(c, lv), lv):
+                assert text == C._assemble(c, lv, version=12, day="12-09", must_only=True), "超过这一档字数的只有必带的那部分"
     assert valid > 100, "随机卡里合格的太少, 这条测不到东西"
 
 
@@ -563,7 +601,7 @@ def test_a_thin_card_is_category_and_gaps_only():
 
 # 三省六部仓 context_card/desk_contract/context.py 是本文件的逐字节副本(那边落 ready 前用它的 validate / _assemble 把关)。
 # 改了 deskcore/context.py: 把新文件原样拷过去、改那边的 AW_COMMIT 和 CONTEXT_SHA256, 再把这里的值换成新的 sha。
-SSLL_COPY_SHA256 = "356598c7cbad58090358171f02ed62c0cef26719b1357cb412e2e4760547a6a9"
+SSLL_COPY_SHA256 = "c6f64689573fc5f2a1455c41cfeaedde39daea039eccc49deb9a6cc920bd0ac3"
 
 
 def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():

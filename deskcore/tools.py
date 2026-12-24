@@ -1095,6 +1095,8 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         hard_rules、comment_rules、style、comment_set、用户这次说的不一样时以它们为准; 卡上没写的别编
       · domain_knowledge(有) —— 行业知识库里对得上这条帖子的几条: 答疑、比较、给建议的评论拿它当素材写具体; 只用写到的规定和
         数字, 照 ``note`` 用。要查别的知识点调 domain_knowledge
+      · knowledge_gap(有) —— 行业知识没人核、没核完, 或者一条能用的都没有: message 原样放在回复开头(评论的代码块外面), 这个对话里
+        放过就不再放, 照它的 ``action`` 做
       · next_step —— 接下来怎么写、怎么交(给你的指示, 不是念给用户的原话)。最后可能多一句这个项目读者平时怎么写评论的参考: 只有
         几个数, 只是参考、不是要求, 也不是要写到的目标, 和上面几样、用户这次的要求不一样时以它们为准, 判过的评论不用为它重写
     写完整组交给 ``score_comments``。评论不进 check_drafts / score_drafts, 也不存库。

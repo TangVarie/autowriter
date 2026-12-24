@@ -7,7 +7,7 @@
   · 匹配不调模型: 纯 ASCII 别名要整词, 中文按字找(中间多个空格也算); 只对上标签的不算; 结果是确定的;
   · 渲染按出口的预算量(indent=2 的 JSON), 放不下先少放后面的要点、再去掉 caution; 出处和核对人不给写手模型;
   · 导入: 内容没变不写、不升 revision; 文件里没有的不动; 一批里每行的键一样; 只有「已核」的给写手模型;
-  · 三个出口: 开关关着时一个字不变、**不读库**; 项目没订包时 comments_for 一个字不变、不读知识库; 读挂了只少这一块(日志只有
+  · 三个出口: 开关关着时一个字不变、**不读库**; 项目没订包时 comments_for 只多 knowledge_gap 那一句、不读知识库; 读挂了只少这一块(日志只有
     异常类型);
   · open_project 的 knowledge_gap(12-23): 订的包没人核、还有没核完的、一条能用的都没有, 各说一句; 都核过了没有这个键;
     **没读到的时候绝不说「一条都没有」**; 和 knowledge 合起来只读一次库;
@@ -686,7 +686,7 @@ def test_a_failed_read_never_becomes_nothing_there(monkeypatch, caplog):
             caplog.clear()
             assert _gap(c) is None
             assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == \
-                ["open_project knowledge gap skipped (RuntimeError)"]
+                ["knowledge gap skipped (RuntimeError)"]
     assert _gap(c)["status"] == "unreviewed", "没读到的那一次不记进备忘"
 
 
@@ -731,7 +731,11 @@ def test_the_gap_is_short_one_line_and_says_what_to_do():
         assert "\n" not in a and len(a) <= 120
         for must in ("message 原样放进开场", "edit_digest 之后", "只放一次", "照常写", "别编"):
             assert must in a, must
-    assert "只用用户给的资料" in knowledge.GAP_ACTION
+    for a in (knowledge.GAP_COMMENTS_ACTION, knowledge.GAP_COMMENTS_PARTLY_ACTION):
+        assert "\n" not in a and len(a) <= 120
+        for must in ("message 原样放在回复开头", "代码块外面", "放过就不再放", "照常写", "别编"):
+            assert must in a, must
+    assert "只用用户给的资料" in knowledge.GAP_ACTION and "只用用户给的资料" in knowledge.GAP_COMMENTS_ACTION
     assert "domain_knowledge" in knowledge.GAP_PARTLY_ACTION, "有核过的: 和 knowledge.note 说的一样, 先查"
 
 
@@ -828,19 +832,54 @@ def _comments(c) -> dict:
     return calllog.collecting(sink, core.comments_for, c, user_id=READER_ME, link=LINK)
 
 
-def test_comments_for_unchanged_when_off_or_not_subscribed(reader, monkeypatch):
-    base = _comments(reader)
-    assert "domain_knowledge" not in base
-    _subscribe(reader, ["demo_career"])
+def _less(out: dict, *keys: str) -> dict:
+    return {k: v for k, v in out.items() if k not in keys}
+
+
+def test_comments_for_unchanged_when_off_and_one_sentence_when_not_subscribed(reader, monkeypatch):
     monkeypatch.setenv(knowledge.KNOWLEDGE_ENV, "0")
+    base = _comments(reader)
+    assert "domain_knowledge" not in base and "knowledge_gap" not in base
+    _subscribe(reader, ["demo_career"])
     reader.calls.clear()
     assert _comments(reader) == base, "订了包、开关关着: 一个字不变"
     assert _kcalls(reader) == [], "开关关着一次库都不为它读"
     monkeypatch.setenv(knowledge.KNOWLEDGE_ENV, "1")
     _subscribe(reader, [])
     reader.calls.clear()
-    assert _comments(reader) == base, "开关开着、没订: 一个字不变"
+    out = _comments(reader)
+    assert _less(out, "knowledge_gap") == base, "开关开着、没订: 只多 knowledge_gap 那一句, 别的一个字不变"
+    assert out["knowledge_gap"] == {"status": "none", "message": knowledge.GAP_NOT_SUBSCRIBED_MSG,
+                                    "action": knowledge.GAP_COMMENTS_ACTION}
     assert _kcalls(reader) == []
+
+
+def test_comments_for_says_the_same_sentence_as_the_opening(reader):
+    """写评论不用先开项目(12-24): 没人核、没核完、全核过三种, 和 open_project 念的是同一句, 只有怎么放不一样。"""
+    _subscribe(reader, ["demo_career"])
+    row = next(r for r in reader.rows["projects"] if r["id"] == READER_PROJ)
+    out = _comments(reader)
+    assert out["domain_knowledge"] and out["knowledge_gap"] == {
+        "status": "unreviewed", "message": "行业知识：「求职示例」还有 1 条没人核，现在只用核过的 3 条。",
+        "action": knowledge.GAP_COMMENTS_PARTLY_ACTION}
+    assert out["knowledge_gap"]["message"] == knowledge.gap_notice(reader, row)["message"]
+    keys = list(out)
+    assert keys.index("knowledge_gap") == keys.index("domain_knowledge") + 1
+    _assert_writer_safe(out["knowledge_gap"], "comments_for.knowledge_gap")
+    entries = reader.rows[knowledge.ENTRIES_TABLE]
+    for r in entries:
+        r["status"] = "draft"
+    out = _comments(reader)
+    assert "domain_knowledge" not in out and "4 条还没人核，这个项目现在用不上" in out["knowledge_gap"]["message"]
+    for r in entries:
+        r["status"] = "reviewed"
+    assert "knowledge_gap" not in _comments(reader), "全核过: 不说"
+
+
+def test_comments_for_stays_quiet_when_the_params_are_unreadable(reader):
+    next(r for r in reader.rows["projects"] if r["id"] == READER_PROJ)["default_params"] = "{broken"
+    out = _comments(reader)
+    assert out["resolved"] is True and "knowledge_gap" not in out, "没读到就不说, 评论照写"
 
 
 def test_comments_for_carries_matching_knowledge_and_nothing_else_changes(reader, monkeypatch):
@@ -849,7 +888,7 @@ def test_comments_for_carries_matching_knowledge_and_nothing_else_changes(reader
     out = _comments(reader)
     block = out["domain_knowledge"]
     assert block["packs"] == ["求职示例"] and [v["key"] for v in block["entries"]] == ["resume.first-line"]
-    assert {k: v for k, v in out.items() if k != "domain_knowledge"} == base
+    assert _less(out, "domain_knowledge", "knowledge_gap") == _less(base, "knowledge_gap")
     assert out["next_step"].rstrip().endswith(base["next_step"].rstrip()[-20:]), "next_step 一个字不碰"
     assert HEAD in out["next_step"], "读者数那一句照旧在"
     text = json.dumps(block, ensure_ascii=False)
@@ -902,7 +941,8 @@ def test_comments_for_survives_a_broken_knowledge_layer(reader, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(knowledge, "_indexes", boom)
-    assert _comments(reader) == base
+    monkeypatch.setattr(knowledge, "_pack_index", boom)
+    assert _comments(reader) == _less(base, "knowledge_gap")
 
 
 def _brief_client():
@@ -1024,6 +1064,14 @@ def test_the_opening_puts_the_gap_last_in_every_place_that_says_so():
     order = [opening.index(k) for k in ("`project_name`", "`skill_update`", "`project_now`", "`edit_digest`",
                                         "`knowledge_gap`")]
     assert order == sorted(order)
+
+
+def test_the_comment_step_says_it_too_in_every_place():
+    line = next(ln for ln in (T.comments_for.__doc__ or "").split("·") if ln.strip().startswith("knowledge_gap(有)"))
+    assert "message" in line and "回复开头" in line and "不再放" in line and "action" in line
+    body = T.protocol_text()[0]
+    step = body[body.index("1. **`comments_for`**"):body.index("2. **按评论位写**")]
+    assert "有 `knowledge_gap` 时，把它的 `message` 原样放在回复开头，这个对话里放过就不再放" in step
 
 
 def test_protocol_version_does_not_move():
@@ -1156,7 +1204,7 @@ def test_new_files_have_no_uuid_looking_strings(rel):
 # 三省六部仓 context_card/desk_contract/knowledge.py 是本文件的逐字节副本(知识起草的 worker 用它校验、写库; 那边也钉着同一个
 # sha)。只钉那边的话, 这边改了没人知道: worker 照旧用老的校验往同一张表里写。改了 deskcore/knowledge.py: 把新文件原样拷过去、
 # 改那边的 KNOWLEDGE_AW_COMMIT 和 KNOWLEDGE_SHA256, 再把这里的值换成新的 sha(同 test_project_context_card.py 钉 context.py)。
-SSLL_COPY_SHA256 = "02ba256b755c05d7b4b65fe25f7c6f704ccff37cdeb9d1101b2eec04148a2b98"
+SSLL_COPY_SHA256 = "9dff1894bf6631909401d8b3782d34adaf6b8b8131311c0c15d5fef26c354a34"
 
 
 def test_the_sanshengliubu_copy_is_refreshed_when_this_file_changes():

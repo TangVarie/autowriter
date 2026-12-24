@@ -46,18 +46,21 @@ FULL = "full"
 COMPACT = "compact"
 SHOW = "show"
 LEVELS = (FULL, COMPACT, SHOW)
-# FILL: 必带之外的往里放到多少字为止(平时一张卡就这么长)。CAPS: 硬上限, 只有红线特别多、特别长时必带的那部分才会超过 FILL。
+# FILL: 必带之外的往里放到多少字为止(平时一张卡就这么长); 红线多于 RED_LINES_BASE 条时多出来的那几条另算字数(_fill), 不挤事实。
+# CAPS: 硬上限, 只有红线特别多、特别长时必带的那部分才会超过 FILL。
 # 900 怎么来的(12-22): 受监管品类的 5 条底线已经占 290 字, 加 3 条客户红线约 480 字, 原来的 500 字留不下事实; 900 字放得下
 # 8 条红线加十条上下的事实。上头的约束是桌面插件 DSH: 会话用到约 80% 才把超过 8192 字的旧工具回包裁成头 4096 + 尾 1024
 # (没到那一步一个字都不裁), 裁的时候 1200 字的 full 卡也整张在头 4096 里, 900 字更在。多出来的 400 字对回包也几乎没影响:
 # 近 7 天有卡项目的 31 次 open_project, 21 次本来就过了 8192, 只有 1 次会因此跨过去。
 FILL = {FULL: 1200, COMPACT: 900, SHOW: 4000}
-CAPS = {FULL: 1300, COMPACT: 1300, SHOW: 4000}
+# CAPS 1750(12-24, 原来 1300): 12 条红线条条写到上限 + 前 3 条事实约 1,700 字。8 条以内的卡渲染出来一个字不变。
+CAPS = {FULL: 1750, COMPACT: 1750, SHOW: 4000}
 # 红线再多也带上的前几条事实(整理那一头照要紧的先后排)。
 FACTS_FLOOR = 3
 # 这份预算规矩是第几版。写作台存资料时写进 parts 每一段的 ``card_fit``(store._context_join), 三省六部整理时看到是这一版的才把
 # 事实全留在卡上; 没写的是旧写作台收的资料, 照旧写作台的 500 / 1200 字出卡 —— 两个仓谁先部署都读得到卡。
-CARD_FIT = 2
+# 3(12-24): 红线收得下 RED_LINES_MAX 条; 看到 2 的照旧最多出 RED_LINES_BASE 条。
+CARD_FIT = 3
 # 项目自己的规则(scope=project, 硬的软的都算)到这么多条, 简报里的卡换成精简版: 规则多的项目回包本来就长, 会话快满时
 # DSH 裁过的回包只剩头 4096 + 尾 1024(见上), 卡太长会把 p0 往后挤。
 COMPACT_MIN_PROJECT_RULES = 10
@@ -85,7 +88,9 @@ TRIGGER_MAX = 60
 FACTS_MAX = 12
 FACT_TEXT_MAX = 80
 FACT_QUOTE_MAX = 120
-RED_LINES_MAX = 8
+# 12 条(2026-12-24, 原来 8 条): 教育、处方药这类光法规底线就占 5 条, 客户自己列的只剩 3 个位置, 有客户列了 9 条严禁。
+RED_LINES_MAX = 12
+RED_LINES_BASE = 8
 RULE_MAX = 60
 INSTEAD_MAX = 40
 DIRECTIONS_MAX = 4
@@ -528,6 +533,12 @@ def _text(header: str, sections: list[_Section], chosen: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
+def _fill(sections: list[_Section], level: str) -> int:
+    """这张卡往里放到多少字为止: FILL, 加上 RED_LINES_BASE 条以外的那几条红线自己占的字(「· 」和换行也算), 不超过 CAPS。"""
+    extra = sum(len(x) + 3 for s in sections if s.key == "red_lines" for x in s.items[RED_LINES_BASE:])
+    return min(CAPS[level], FILL[level] + extra)
+
+
 def _assemble(card: dict, level: str, *, version, day: str, must_only: bool = False) -> str:
     """按预算拼出那段话。必带的先放; 别的按 prio 一条一条往里放到 FILL, 一段里放不下某一条就不再往这一段放(保住「前几条」
     的意思), 接着放下一段。段落的输出顺序固定。``must_only`` 只拼必带的那部分(validate 用来量预算)。"""
@@ -536,7 +547,7 @@ def _assemble(card: dict, level: str, *, version, day: str, must_only: bool = Fa
     chosen = {s.key: min(s.must, len(s.items)) for s in sections}
     if must_only:
         return _text(header, sections, chosen)
-    cap = FILL[level]
+    cap = _fill(sections, level)
     for s in sorted((s for s in sections if len(s.items) > s.must), key=lambda s: s.prio):
         for n in range(chosen[s.key] + 1, len(s.items) + 1):
             trial = dict(chosen, **{s.key: n})

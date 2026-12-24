@@ -1,5 +1,5 @@
 {
- "protocol_version": "796714054a6e",
+ "protocol_version": "d9213fdfee95",
  "tools": {
   "ack_edit_digest": {
    "description_sha256": "ad416e350addcec91e0ec24beec2567e4ccbce2c2b8a95eaa597370dcf6f5556",
@@ -145,7 +145,7 @@
    ]
   },
   "comments_for": {
-   "description_sha256": "4433b163ea0534a11977c9a3f3f4828623cad33a2d2782bdf3775201ee471350",
+   "description_sha256": "0de2b5b8ff9a2f77fa72f4c9ef968191676966de572b6530959720699810fd7c",
    "needs_user": true,
    "params": [
     {

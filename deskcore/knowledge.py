@@ -17,7 +17,8 @@
   · **写作台一次模型都不调**: 匹配是按别名和标签找字(NFKC、小写; 纯 ASCII 的别名要整词), 不花钱。
   · **出口**(都在 core / tools 里接, 这里只给数据): ``comments_for`` 按帖子标题和正文自动带几条(``comment_block``);
     ``open_project`` 给一句提示(``brief_hint``); 新工具 ``domain_knowledge`` 按需查(``lookup``)。写笔记、标题、评论、
-    答疑都能用, 不绑定哪一个环节。用不上的时候(没人核、没订、包是空的)``open_project`` 另给一句, 开场念给写手(``gap_notice``)。
+    答疑都能用, 不绑定哪一个环节。用不上的时候(没人核、没订、包是空的)``open_project`` 和
+    ``comments_for`` 另给一句, 念给写手(``gap_notice``)。
 
 **日常在运营面板上改**(linkcheck 的 /ops/knowledge 页, 打 ``GET`` / ``POST /ops/knowledge``, 见 ``knowledge_ops.py``):
 新建、改、核过、退役, 改完写作台下一次就用上, 每一版谁改的都记下(``knowledge_revisions``)。**自动起草**(12-18 续):
@@ -27,7 +28,7 @@
 仓里只放格式和合成的例子, 真条目只在库里(``autowriter.knowledge_entries``, migrations/029)和工作树外的文件里。
 
 **开关** ``DESKCORE_KNOWLEDGE``(默认关): 关着时三个出口一个字都不变、不读库; 开着而项目没订包时不读知识库, 只有
-``open_project`` 多 ``gap_notice`` 那一句。
+``open_project`` 和 ``comments_for`` 多 ``gap_notice`` 那一句。
 """
 
 from __future__ import annotations
@@ -111,14 +112,21 @@ INDEX_NOTE = "index 是这个项目订的知识库的目录(条目太多时只�
 NOT_SUBSCRIBED_NOTE = "这个项目没有订行业知识库。专业知识照常只用用户给的资料, 别编; 要订找负责人。"
 OFF_NOTE = "行业知识库还没对写手打开。专业知识照常只用用户给的资料, 别编。"
 UNAVAILABLE_NOTE = "这次没读到行业知识库, 照常写: 专业知识只用用户给的资料, 别编。"
-# open_project 的 knowledge_gap(gap_notice): *_MSG 是开场念给写手的, *_ACTION 是给模型的
+# open_project / comments_for 的 knowledge_gap(gap_notice): *_MSG 是念给写手的, *_ACTION 是给模型的
 GAP_UNREVIEWED_MSG = "行业知识：{packs}{n} 条还没人核，这个项目现在用不上。运营在面板「行业知识」里核过就能用。"
 GAP_PARTLY_MSG = "行业知识：{packs}还有 {n} 条没人核，现在只用核过的 {ok} 条。"
 GAP_NOT_SUBSCRIBED_MSG = "行业知识：这个项目一条都没有，现在用不上。要用，请运营在面板「行业知识」里给它订上。"
 GAP_EMPTY_MSG = "行业知识：这个项目订的包里没有能用的，现在用不上。要用，请运营在面板「行业知识」里补上。"
 _GAP_SAY = "把 message 原样放进开场(edit_digest 之后), 同一个对话只放一次, 然后照常写、不用等; 写到专业知识(规定、数字、区别)"
-GAP_ACTION = _GAP_SAY + "只用用户给的资料, 别编。"
-GAP_PARTLY_ACTION = _GAP_SAY + "先调 domain_knowledge 查, 只用查到的和用户给的资料, 别编。"
+_GAP_ONLY = "只用用户给的资料, 别编。"
+_GAP_LOOKUP = "先调 domain_knowledge 查, 只用查到的和用户给的资料, 别编。"
+GAP_ACTION = _GAP_SAY + _GAP_ONLY
+GAP_PARTLY_ACTION = _GAP_SAY + _GAP_LOOKUP
+# 写评论那边(2026-12-24): 写评论不用先开项目, 所以回包里也带; 一场里写好几条帖子的评论只念一次
+_GAP_SAY_COMMENTS = ("把 message 原样放在回复开头(评论的代码块外面), 这个对话里放过就不再放, 然后照常写、不用等; "
+                     "写到专业知识(规定、数字、区别)")
+GAP_COMMENTS_ACTION = _GAP_SAY_COMMENTS + _GAP_ONLY
+GAP_COMMENTS_PARTLY_ACTION = _GAP_SAY_COMMENTS + _GAP_LOOKUP
 
 
 def knowledge_on() -> bool:
@@ -951,37 +959,39 @@ def _pack_names(titles: list[str]) -> str:
     return "".join(f"「{t}」" for t in titles) if len(titles) <= 2 else f"「{titles[0]}」等 {len(titles)} 个包"
 
 
-def gap_notice(sb, project: dict | None) -> dict | None:
-    """``open_project`` 回包里的 ``knowledge_gap``(2026-12-23): 行业知识这个项目用不上、或者还没核完时, 开场念给写手的一句
-    ``{"status": "unreviewed" | "none", "message", "action"}``; 都核过了、开关关着回 None。
+def gap_notice(sb, project: dict | None, *, comments: bool = False) -> dict | None:
+    """``open_project`` 和 ``comments_for`` 回包里的 ``knowledge_gap``(2026-12-23 / 12-24): 行业知识这个项目用不上、或者还没核完时,
+    念给写手的一句 ``{"status": "unreviewed" | "none", "message", "action"}``; 都核过了、开关关着回 None。``comments`` 只换
+    ``action``(写评论没有开场, 放在回复开头), 念的那句一样。
 
     条数按写手看不看得到算: 核过、可是校验不合格的不算能用, 也不说成没人核。没订包时不读知识库; 订了的和 ``brief_hint`` 共用
     一份备忘。**没读到就不说**(项目行、``default_params``、知识库哪一样没读到都回 None), 不会把一次故障说成「一条都没有」。
     **不抛**。"""
     if not knowledge_on() or not project:
         return None
+    only, partly = (GAP_COMMENTS_ACTION, GAP_COMMENTS_PARTLY_ACTION) if comments else (GAP_ACTION, GAP_PARTLY_ACTION)
     subscribed = _packs_if_readable(project)
     if subscribed is None:
         return None
     if not subscribed:
-        return {"status": "none", "message": GAP_NOT_SUBSCRIBED_MSG, "action": GAP_ACTION}
+        return {"status": "none", "message": GAP_NOT_SUBSCRIBED_MSG, "action": only}
     try:
         packs = [p for p in (_pack_index(sb, pack) for pack in subscribed) if p is not None]
     except Exception as exc:                            # noqa: BLE001 — 只是少一句提醒
-        logger.warning("open_project knowledge gap skipped (%s)", type(exc).__name__)
+        logger.warning("knowledge gap skipped (%s)", type(exc).__name__)
         return None
     ok = sum(len(p.index.entries) for p in packs)
     names = [p.title for p in packs if p.waiting]
     n = sum(p.waiting for p in packs)
     if n and ok:
         return {"status": "unreviewed", "message": GAP_PARTLY_MSG.format(packs=_pack_names(names), n=n, ok=ok),
-                "action": GAP_PARTLY_ACTION}
+                "action": partly}
     if n:
         who = _pack_names(names) + ("共 " if len(names) > 1 else "")
-        return {"status": "unreviewed", "message": GAP_UNREVIEWED_MSG.format(packs=who, n=n), "action": GAP_ACTION}
+        return {"status": "unreviewed", "message": GAP_UNREVIEWED_MSG.format(packs=who, n=n), "action": only}
     if ok:
         return None
-    return {"status": "none", "message": GAP_EMPTY_MSG, "action": GAP_ACTION}
+    return {"status": "none", "message": GAP_EMPTY_MSG, "action": only}
 
 
 def lookup(sb, project: dict | None, query: str = "", keys: list[str] | None = None) -> dict:

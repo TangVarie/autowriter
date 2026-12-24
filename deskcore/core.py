@@ -740,7 +740,7 @@ def _ctx_brief_block(client, project: dict, project_rule_count: int, *, user_id=
 # 只拿 direction 和红线两样, 不改 context.py(三省六部那边有一份按字节钉住的拷贝)。
 COMMENT_CARD_NOTE = ("项目背景卡里的策略方向和红线：评论一样要守；和 hard_rules、comment_rules、style、用户这次说的不一样时，"
                      "以它们为准；卡上没写的别编")
-COMMENT_CARD_RED_LINES_MAX = 8
+COMMENT_CARD_RED_LINES_MAX = context.RED_LINES_MAX
 
 
 def _one_line(value) -> str:
@@ -6384,6 +6384,9 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
     know_block = knowledge.comment_block(client, project, f"{title or ''}\n{body or ''}")
     if know_block:
         out["domain_knowledge"] = know_block
+    gap = knowledge.gap_notice(client, project, comments=True)  # 12-24: 写评论不用先开项目, 开场那一句在这里也说
+    if gap:
+        out["knowledge_gap"] = gap
     out["next_step"] += COMMENTS_FOR_DELIVERY           # 默认交付的样子(2026-12-21); 读者数那一句仍在最后
     _reader_numbers_step(client, project, out)          # W-62 ③: next_step 的最后一句(有的话), 别的键一个不碰
     if comment_rules or hard_rules:
