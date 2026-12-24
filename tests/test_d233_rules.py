@@ -319,14 +319,14 @@ def test_the_personal_card_editor_reads_in_both_themes():
         assert css.count(name) >= 2, name
     assert "@media (prefers-color-scheme:dark)" in css
     # 编辑框照旧可读: 有内距、有圆角、能拉高
-    assert "padding:.6rem" in area and "border-radius:8px" in area and "resize:vertical" in area
+    assert "padding:.6rem" in area and "border-radius:var(--radius-control)" in area and "resize:vertical" in area
     assert "<textarea" in out, "个人卡的编辑框还在"
 
 
 def test_the_code_chip_in_the_governance_block_has_the_specified_metrics():
     css = _css(viewpage.render_rules(_card_page(), NONCE))
     code = _rule_of(css, ".gov code")
-    assert "padding:1px 6px" in code and "border-radius:4px" in code and "background:var(--head-bg)" in code
+    assert "padding:1px 6px" in code and "border-radius:calc(var(--radius-control) - 4px)" in code and "background:var(--head-bg)" in code
     assert not re.search(r"#[0-9a-fA-F]{3,8}", code)
 
 
@@ -339,8 +339,9 @@ def test_the_page_keeps_its_body_type_and_the_hard_soft_layers():
     layers = _css(viewpage.render_rules({**_card_page(), "rules": [dict(one, severity="soft"), dict(one, severity="hard")]}, NONCE))
     both = viewpage.render_rules({**_card_page(), "rules": [dict(one, severity="soft"), dict(one, severity="hard")]}, NONCE)
     assert both.index("<h2>硬约束") < both.index("<h2>软规则"), "硬约束在前"
-    # 轻重不靠标题下面的一句话, 靠样子: 硬约束左边一道红、字加粗, 软规则没有
-    assert "var(--mark)" in _rule_of(layers, ".hard .list") and "font-weight:600" in _rule_of(layers, ".hard .body")
+    # 轻重不靠标题下面的一句话, 靠样子: 硬约束字大一号、加粗, 软规则没有(2026-12-24 起不画左边那道红: 红留给出错)
+    hard = _rule_of(layers, ".hard .body")
+    assert "font-size:18px" in hard and "font-weight:700" in hard
     assert "<section class=\"blk hard" in both and "<section class=\"blk soft" in both and ".soft " not in layers
     assert "硬约束是不能违反的要求" in plain and "软规则是调性和习惯上的偏好" in plain, "两种各是什么意思, 页尾说一次"
     assert not re.search(r"\.writer-card details\s*\{", _css(plain)), "只有带个人卡的页才多这一段样式"

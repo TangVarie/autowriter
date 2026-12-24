@@ -408,7 +408,7 @@ def test_header_badge_title_tags_and_counts():
     assert doc.named("html")[0] == {"lang": "zh-CN"} and "prefers-color-scheme:dark" in out and "max-width:960px" in out
     # 三栏按比例分: 稿子那一栏写死宽度的话, 961 到 1100 宽的窗口里评论只剩一百来像素, 一行放不下几个字
     css = out.split("<style", 1)[1].split("</style>", 1)[0]
-    assert ".row{display:grid;grid-template-columns:152px minmax(0,1.8fr) minmax(0,1fr);" in css
+    assert ".row{display:grid;grid-template-columns:200px minmax(0,1.8fr) minmax(0,1fr);" in css
     assert "align-self:start" in re.search(r"\n\.post\{([^}]*)\}", css).group(1), "评论比稿子长时, 稿子那张卡不跟着拉长"
 
 
@@ -458,12 +458,79 @@ def test_a_hand_selection_takes_only_the_post():
     doc = _Doc(out)
     words = [text for tag, text in doc.text if tag not in ("style", "script", "button", "title")]
     assert not any(re.fullmatch(r"\d+ 字", w) or w == "作者" or "复制" in w for w in words), words
-    assert sorted(set(doc.drawn())) == ["21 字", "7 字", "作者"]
+    assert sorted(set(doc.drawn())) == ["1", "2", "21 字", "7 字", "←", "→", "作者"], "顶上那排跳转的数和箭头也是画的, 全选带不走"
     # 反过来: 不画在页面上的「【标题】」「读者：」「作者回复：」字得在, 拖选才带得走 —— 不许藏成 display:none 那种拿不到的
     assert "【标题】" in words and "读者：" in words and "作者回复：" in words
     for cls in (".mk,.badge i{", ".who{"):
         rule = next(r for r in css.split("}") if r.strip().startswith(cls))
         assert "display:inline-block" in rule and "width:0" not in rule and "absolute" not in rule, rule
+
+
+def test_each_post_has_buttons_for_the_title_the_body_and_the_tags():
+    """2026-12-24: 发布时标题、正文、话题是分开贴的, 原来只能复制整篇再删。整篇那一颗复制出去的一个字不变。"""
+    page = _page(None, _drafts(2))
+    doc = _Doc(viewpage.render(page))
+    assert [b["data-copy"] for b in doc.buttons("title")] == ["合成标题第0篇", "合成标题第1篇"]
+    assert [b["data-copy"] for b in doc.buttons("body")] == [f"第{i}篇的第一段。\n\n第{i}篇的第二段。[捂脸R]" for i in range(2)], "空行照留"
+    assert [b["data-copy"] for b in doc.buttons("tags")] == [f"#话题{i}甲 #话题{i}乙" for i in range(2)]
+    assert [b["data-copy"] for b in doc.buttons("post")] == [p["copy_post"] for p in page["posts"]]
+    assert [b["aria-label"] for b in doc.buttons("title") + doc.buttons("body") + doc.buttons("tags")] == [
+        "复制第1篇的标题", "复制第2篇的标题", "复制第1篇的正文", "复制第2篇的正文", "复制第1篇的话题", "复制第2篇的话题"]
+    # 正文末尾自己带着一行话题的, 只拿正文时不带那一行(整篇那一份照旧)
+    tail = _page(None, [{"title": "标题", "body": "一段话。\n\n#甲 #乙", "tags": ["甲", "乙"]}])
+    assert _Doc(viewpage.render(tail)).buttons("body")[0]["data-copy"] == "一段话。"
+    # 没有话题的不出那颗按钮, 不留一颗复制出空字的
+    bare = _Doc(viewpage.render(_page(None, [{"title": "标题", "body": "正文"}])))
+    assert not bare.buttons("tags") and len(bare.buttons("title")) == len(bare.buttons("body")) == 1
+    assert all(b["data-copy"] for kind in ("title", "body", "post") for b in bare.buttons(kind))
+
+
+def test_one_comment_can_be_copied_without_its_label():
+    """评论是一条一条发的: 每条后面一颗小的, 只带那一条的字, 不带「读者：」「作者回复：」。"""
+    page = _page(None, _drafts(1))
+    doc = _Doc(viewpage.render(page))
+    assert [b["data-copy"] for b in doc.buttons("one")] == ["第0篇的读者评论", "作者的回复"]
+    assert all(b["aria-label"].startswith("复制") for b in doc.buttons("one"))
+    assert doc.buttons("comments")[0]["data-copy"] == page["posts"][0]["copy_comments"]
+
+
+def test_the_jump_strip_and_the_refresh_button():
+    """几篇以上顶上有一排数, 点哪个到哪篇; 只有一篇时不出。它们是按钮不是链接: 页面不许有第二个 href。没有脚本时不露出来。"""
+    out = viewpage.render(_page(None, _drafts(3)))
+    doc = _Doc(out)
+    jumps = [b for b in doc.named("button") if "data-go" in b]
+    assert [(b["data-go"], b["data-t"], b["aria-label"]) for b in jumps] == [
+        ("0", "1", "到第1篇"), ("1", "2", "到第2篇"), ("2", "3", "到第3篇")]
+    assert [b["aria-label"] for b in doc.named("button") if "data-step" in b] == ["上一篇", "下一篇"]
+    assert out.count("href=") == 1 and ".go{display:none;" in out and ".js .go{display:flex}" in out
+    assert sum(1 for b in doc.named("button") if b.get("data-key") == "R") == 1
+    one = viewpage.render(_page(None, _drafts(1)))
+    assert not [b for b in _Doc(one).named("button") if "data-go" in b or "data-step" in b]
+    assert "data-key=\"R\"" in one, "一篇时也要能刷新"
+
+
+def test_shortcut_letters_are_unique_within_one_post_and_never_fire_with_a_modifier():
+    doc = _Doc(viewpage.render(_page(None, _drafts(1))))
+    keys = [b["data-key"] for b in doc.named("button") if b.get("data-key")]
+    assert sorted(keys) == sorted(set(keys)) == ["B", "C", "H", "P", "R", "Z"]
+    for guard in ("e.ctrlKey", "e.metaKey", "e.altKey", "e.shiftKey", "e.isComposing", "input,textarea,select"):
+        assert guard in viewpage._JS, guard
+
+
+def test_current_post_follows_the_writers_own_scroll_and_the_browser_keeps_its_place_after_reload():
+    """两处滚动: 跳过去的路上「现在这一篇」不变, 写手自己一滚就重新认(不然按 C 复制到刚才那一篇);
+    改的是第一篇时也要把滚动位置还给浏览器记, 不然以后每次刷新都回页顶(TV D-284)。"""
+    js = viewpage._JS
+    assert "['wheel','touchmove','pointerdown','keydown']" in js and "hold=0},{passive:true,capture:true}" in js
+    assert "t<hold&&t<end" in js, "不认的时间要有个头"
+    assert "if(first>=0)w.addEventListener('load'" in js, "manual 只要设过就要还"
+    assert js.count("scrollRestoration='manual'") == js.count("scrollRestoration='auto'") == 1
+
+
+def test_the_changed_mark_does_not_shift_when_a_post_is_added_or_removed():
+    """刷新后标「刚改过」: 看刷新前有没有一模一样的这一篇, 不按第几篇比 —— 中间删掉一篇, 后面没改的全都往前挪了一位。"""
+    js = viewpage._JS
+    assert "if(was.indexOf(h)>=0)return;" in js and "was[i]" not in js
 
 
 def test_the_badge_is_spelled_like_the_default_layout_line():
