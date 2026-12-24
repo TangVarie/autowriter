@@ -1,5 +1,5 @@
 {
-  "_note": "这是 Railway 服务设置的抄本。Railway 不读它，线上以服务设置为准。改设置时先在 Railway 改（update-service 或网页后台），再改这里，然后用 get-service-config 读回核对。这份放在 docs/ 下，改它不会触发部署；不要改名成 railway.json 或 railway.toml。2026-12-10 读回（S-27）：autowriter 是写作台（deskcore），读回后清掉了它的 railwayConfigFile、删了 deskcore/railway.json；victorious-delight 是 tv-sync 每日 cron，读回时就没指配置文件（构建器是 RAILPACK，和已删的 deskcore/railway.cron.json 里写的 NIXPACKS 不一样，以线上为准）。autowriter 的 restartPolicyType 读回时不显示，ON_FAILURE 是 Railway 的默认值（12-10 清配置文件时显式设过一次）。tests/test_railway_watch_patterns.py 读这里的 watchPatterns。",
+  "_note": "这是 Railway 服务设置的抄本。Railway 不读它，线上以服务设置为准。改设置时先在 Railway 改（update-service 或网页后台），再改这里，然后用 get-service-config 读回核对。这份放在 docs/ 下，改它不会触发部署；不要改名成 railway.json 或 railway.toml。2026-12-10 读回（S-27）：autowriter 是写作台（deskcore），读回后清掉了它的 railwayConfigFile、删了 deskcore/railway.json；victorious-delight 是 tv-sync 每日 cron，读回时就没指配置文件（构建器是 RAILPACK，和已删的 deskcore/railway.cron.json 里写的 NIXPACKS 不一样，以线上为准）。autowriter 的 restartPolicyType 读回时不显示，ON_FAILURE 是 Railway 的默认值（12-10 清配置文件时显式设过一次）。2026-12-24 写作台设了停机宽限 drainingSeconds=30：部署时旧实例有 30 秒把手上的调用回完，从设好以后的下一次部署起生效。tests/test_railway_watch_patterns.py 读这里的 watchPatterns。",
   "autowriter": {
     "build": {
       "builder": "NIXPACKS",
@@ -26,6 +26,7 @@
       "healthcheckPath": "/health",
       "restartPolicyType": "ON_FAILURE",
       "restartPolicyMaxRetries": 3,
+      "drainingSeconds": 30,
       "runtime": "V2",
       "useLegacyStacker": false,
       "ipv6EgressEnabled": false
