@@ -639,7 +639,9 @@ _COVER_CSS = """
 # 最后那段(2026-12-24)是「现在在哪一篇」: 滚到哪篇, 哪篇的复制按钮是墨底的、顶上那个数是青底的; 点那个数、按 ← → 换一篇;
 # 按钮上画着的那个字母就是它的快捷键, 只管现在这一篇。和 Ctrl / ⌘ 一起按的、在输入框里打的都不管。
 # 刷新之后哪几篇和刷新前不一样, 靠 history.state 里那几个数认(只有数, 没有稿子的字; 关掉标签页就没了), 标一个亮橘的点,
-# 页面停到第一篇改过的。
+# 页面停到第一篇改过的(改的就是第一篇时回到页顶), 停好了把滚动位置还给浏览器记。
+# 点数字、按 ← → 跳过去的那一路上「现在这一篇」不变(hold), 不然会一篇篇闪过去; 写手自己一滚(滚轮、手指、拖滚动条、
+# 翻页键)就马上重新认, 不然按 C 会复制到刚才那一篇。end 是兜底: 最多不认 1.6 秒。
 _JS = """
 (function(){var d=document,w=window;d.documentElement.className+=' js';
 function all(q,r){return [].slice.call((r||d).querySelectorAll(q))}
@@ -650,15 +652,17 @@ function put(t){if(navigator.clipboard&&w.isSecureContext){return navigator.clip
 function say(b,s,c){if(!b._n)b._n=b.getAttribute('aria-label');b.style.minWidth=c&&b._w?b._w+'px':'';b.classList.toggle('done',!!c);b.classList.toggle('bad',!c);
 b.textContent=s;b.setAttribute('aria-label',s);clearTimeout(b._t);
 b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.setAttribute('aria-label',b._n);b.style.minWidth='';b.classList.remove('done','bad')},1800)}
-var rows=all('.row'),nums=all('.nums button'),cur=-1,hold=0,line=0;
+var rows=all('.row'),nums=all('.nums button'),cur=-1,hold=0,end=0,line=0;
 function on(i){if(i===cur||!rows[i])return;cur=i;rows.forEach(function(r,k){r.classList.toggle('on',k===i)});
 nums.forEach(function(b,k){if(k===i)b.setAttribute('aria-current','true');else b.removeAttribute('aria-current')});
 var b=nums[i],p=b&&b.parentNode;if(p)p.scrollLeft=b.offsetLeft-(p.clientWidth-b.offsetWidth)/2}
-function go(i){if(!rows[i])return;on(i);hold=Date.now()+400;rows[i].scrollIntoView({block:'start',behavior:w.matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'})}
-function see(){line=0;if(Date.now()<hold){hold=Date.now()+200;return}
+function go(i){if(!rows[i])return;on(i);hold=Date.now()+400;end=hold+1200;rows[i].scrollIntoView({block:'start',behavior:w.matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'})}
+function see(){line=0;var t=Date.now();if(t<hold&&t<end){hold=t+200;return}
 var h=w.innerHeight,left=d.documentElement.scrollHeight-h-w.pageYOffset,y=Math.max(h*.35,h-left),k=0;
 if(w.pageYOffset<8)y=0;rows.forEach(function(r,i){if(r.getBoundingClientRect().top<=y)k=i});on(k)}
 w.addEventListener('scroll',function(){if(!line)line=w.requestAnimationFrame(see)},{passive:true});
+['wheel','touchmove','pointerdown','keydown'].forEach(function(n){w.addEventListener(n,function(e){
+if(n==='pointerdown'?e.target===d.documentElement:n!=='keydown'||/^(Arrow(Up|Down)|Page(Up|Down)|Home|End| )$/.test(e.key))hold=0},{passive:true,capture:true})});
 d.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('button'):null;if(!b)return;
 if(b.hasAttribute('data-go'))return go(+b.getAttribute('data-go'));
 if(b.hasAttribute('data-step'))return go(cur+ +b.getAttribute('data-step'));
@@ -679,7 +683,7 @@ for(var i=0;i<t.length;i++)h=(h*33^t.charCodeAt(i))>>>0;return h}),first=-1;
 if(was&&was.length)now.forEach(function(h,i){if(h===was[i])return;if(first<0)first=i;rows[i].classList.add('new');
 if(nums[i]){nums[i].classList.add('new');nums[i].setAttribute('aria-label',nums[i].getAttribute('aria-label')+'(刚改过)')}});
 try{if(first>=0)w.history.scrollRestoration='manual';w.history.replaceState({drafts:now},'')}catch(e){}
-see();if(first>0)w.addEventListener('load',function(){setTimeout(function(){go(first);w.history.scrollRestoration='auto'},0)})})();
+see();if(first>=0)w.addEventListener('load',function(){setTimeout(function(){if(first)go(first);else w.scrollTo(0,0);w.history.scrollRestoration='auto'},0)})})();
 """.strip()
 
 

@@ -517,6 +517,16 @@ def test_shortcut_letters_are_unique_within_one_post_and_never_fire_with_a_modif
         assert guard in viewpage._JS, guard
 
 
+def test_current_post_follows_the_writers_own_scroll_and_the_browser_keeps_its_place_after_reload():
+    """两处滚动: 跳过去的路上「现在这一篇」不变, 写手自己一滚就重新认(不然按 C 复制到刚才那一篇);
+    改的是第一篇时也要把滚动位置还给浏览器记, 不然以后每次刷新都回页顶(TV D-284)。"""
+    js = viewpage._JS
+    assert "['wheel','touchmove','pointerdown','keydown']" in js and "hold=0},{passive:true,capture:true}" in js
+    assert "t<hold&&t<end" in js, "不认的时间要有个头"
+    assert "if(first>=0)w.addEventListener('load'" in js, "manual 只要设过就要还"
+    assert js.count("scrollRestoration='manual'") == js.count("scrollRestoration='auto'") == 1
+
+
 def test_the_badge_is_spelled_like_the_default_layout_line():
     """对话里那一行是「第N篇 · 场景」(core.PLAIN_LAYOUT_NEXT_STEP), 页面的小标签写法一样: 拿「第2篇」在页面上查找查得到(PAGE-4)。"""
     from deskcore import core
