@@ -680,7 +680,7 @@ var q=d.createRange();q.setStart(h,0);q.setEnd(r.startContainer,r.startOffset);v
 if(!g||g===m.textContent){q.setEnd(r.endContainer,r.endOffset);s.removeAllRanges();s.addRange(q)}});
 var was=(w.history.state||{}).drafts,now=rows.map(function(r){var t=all('[data-kind=post],[data-kind=comments],[data-kind=cover]',r).map(function(b){return b.getAttribute('data-copy')}).join('\\n'),h=5381;
 for(var i=0;i<t.length;i++)h=(h*33^t.charCodeAt(i))>>>0;return h}),first=-1;
-if(was&&was.length)now.forEach(function(h,i){if(h===was[i])return;if(first<0)first=i;rows[i].classList.add('new');
+if(was&&was.length)now.forEach(function(h,i){if(was.indexOf(h)>=0)return;if(first<0)first=i;rows[i].classList.add('new');
 if(nums[i]){nums[i].classList.add('new');nums[i].setAttribute('aria-label',nums[i].getAttribute('aria-label')+'(刚改过)')}});
 try{if(first>=0)w.history.scrollRestoration='manual';w.history.replaceState({drafts:now},'')}catch(e){}
 see();if(first>=0)w.addEventListener('load',function(){setTimeout(function(){if(first)go(first);else w.scrollTo(0,0);w.history.scrollRestoration='auto'},0)})})();

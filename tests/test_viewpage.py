@@ -527,6 +527,12 @@ def test_current_post_follows_the_writers_own_scroll_and_the_browser_keeps_its_p
     assert js.count("scrollRestoration='manual'") == js.count("scrollRestoration='auto'") == 1
 
 
+def test_the_changed_mark_does_not_shift_when_a_post_is_added_or_removed():
+    """刷新后标「刚改过」: 看刷新前有没有一模一样的这一篇, 不按第几篇比 —— 中间删掉一篇, 后面没改的全都往前挪了一位。"""
+    js = viewpage._JS
+    assert "if(was.indexOf(h)>=0)return;" in js and "was[i]" not in js
+
+
 def test_the_badge_is_spelled_like_the_default_layout_line():
     """对话里那一行是「第N篇 · 场景」(core.PLAIN_LAYOUT_NEXT_STEP), 页面的小标签写法一样: 拿「第2篇」在页面上查找查得到(PAGE-4)。"""
     from deskcore import core
