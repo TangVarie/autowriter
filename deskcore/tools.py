@@ -385,8 +385,10 @@ def project_context(project_id: str, materials: str = "", direction: str = "",
 
 
 def _with_knowledge_hint(out: Any, client, project_id: str) -> Any:
-    """open_project 回包加 ``knowledge``(§3.60, D-238): 开关开着、项目订了包、包里有核过的条目才加; 别的情况一个字不变、
-    开关关着时连项目行都不读。加在封面那两栏挪到最后之前、背景卡量长度之前(量的时候算上它)。不抛。"""
+    """open_project 回包加 ``knowledge``(§3.60, D-238: 项目订了包、包里有核过的条目才有)和 ``knowledge_gap``(2026-12-23: 没人核、
+    没核完、一条能用的都没有时才有, 开场念的一句)。开关关着时一个字不变、连项目行都不读; 开着项目行只读一次。
+    加在封面那两栏挪到最后之前、背景卡量长度之前(量的时候算上它): 和 edit_digest / skill_update 一样在回包尾巴上, 不把 p0 往后挤,
+    knowledge_gap 排在 knowledge 后面, 裁长回包时更靠近留下来的那一段。不抛。"""
     if not knowledge.knowledge_on() or not isinstance(out, dict):
         return out
     try:
@@ -397,6 +399,9 @@ def _with_knowledge_hint(out: Any, client, project_id: str) -> Any:
     hint = knowledge.brief_hint(client, project)
     if hint:
         out["knowledge"] = hint
+    gap = knowledge.gap_notice(client, project)
+    if gap:
+        out["knowledge_gap"] = gap
     return out
 
 
@@ -594,6 +599,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
         确认一句。
       · knowledge(有) —— 这个项目订了行业知识库。写到具体的专业知识之前先调 domain_knowledge 查, 查不到的别编; 照 ``knowledge.note``
         做, 不用跟用户提。
+      · knowledge_gap(有) —— 行业知识没人核、没核完, 或者一条能用的都没有: message 原样放进开场(edit_digest 之后), 照它的 ``action`` 做。
       · angle_debt / angle_debt_note(counts.angle_debt 大于 0 时) —— 已经发过、还没有对应稿子的坐标, 给你挑坐标用的: 用户这次要写的
         对得上(比如要一批稿、没点具体题目), 就优先按这些坐标写, 查重时带上各自的 angle_key, 不够再调 draw_angles 补齐; 用户点了
         具体题目或角度就照用户的写。不用把这个数转告用户, 也不用问。
@@ -1089,6 +1095,8 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         hard_rules、comment_rules、style、comment_set、用户这次说的不一样时以它们为准; 卡上没写的别编
       · domain_knowledge(有) —— 行业知识库里对得上这条帖子的几条: 答疑、比较、给建议的评论拿它当素材写具体; 只用写到的规定和
         数字, 照 ``note`` 用。要查别的知识点调 domain_knowledge
+      · knowledge_gap(有) —— 行业知识没人核、没核完, 或者一条能用的都没有: message 原样放在回复开头(评论的代码块外面), 这个对话里
+        放过就不再放, 照它的 ``action`` 做
       · next_step —— 接下来怎么写、怎么交(给你的指示, 不是念给用户的原话)。最后可能多一句这个项目读者平时怎么写评论的参考: 只有
         几个数, 只是参考、不是要求, 也不是要写到的目标, 和上面几样、用户这次的要求不一样时以它们为准, 判过的评论不用为它重写
     写完整组交给 ``score_comments``。评论不进 check_drafts / score_drafts, 也不存库。

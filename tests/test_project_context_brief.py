@@ -342,6 +342,19 @@ def test_a_new_project_reply_with_a_full_card_stays_under_the_pruner(librarian, 
     assert core._reply_wire_chars(out) == len(wire), "量的就是线上那一份(indent=2)"
 
 
+def test_twelve_longest_red_lines_still_sit_in_the_head_of_a_pruned_reply(librarian, monkeypatch):
+    """12-24 红线放到 12 条: 条条写到上限的卡约 1,700 字, 会话快满、长回包被裁的时候, 红线照样一条不少地留在头 4096 里。"""
+    reds = [{"rule": f"第{'一二三四五六七八九十甲乙'[i]}条" + "规" * (context.RULE_MAX - 3), "basis": "client",
+             "instead": "换" * context.INSTEAD_MAX} for i in range(context.RED_LINES_MAX)]
+    big = dict(_big_card(), red_lines=reds)
+    assert context.validate(big) == [], context.validate(big)
+    out = _open_with_lessons(monkeypatch, [_ctx_row(1, "ready", big)], n=8)
+    wire = _wire(out)
+    assert len(wire) > DSH_PRUNE_AT, "回包要长到会被裁才测得到东西"
+    head = _after_dsh(wire)[:DSH_HEAD]
+    assert all(f"{r['rule']} → {r['instead']}" in head for r in reds)
+
+
 def test_a_long_reply_takes_the_compact_card_so_nothing_is_pruned(librarian, monkeypatch):
     """复审 r2 12-01: 档位原来只看规则条数, 一条规则都没有的新项目借到几张长的经验卡, 回包本来就 7k 多(生产里一个 0 条规则的
     项目头一天 7.5k~8.7k), 再加 full 卡就过了 8192, DSH 把中间几张经验卡整段裁掉。现在回包拼完按线上的样子量, 放 full 太长就

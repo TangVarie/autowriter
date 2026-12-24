@@ -3,7 +3,7 @@
 钉住:
   · 开关(DESKCORE_CONTEXT_CARD)关着、没有整理好的卡(攒着 / 整理中 / 失败 / 退掉的)→ 回包没有 ``project_card``,
     其余一个字不变;
-  · 有整理好的卡 → ``{version, direction, red_lines, note}``; 红线是「不能说的 → 换成」(没有换成就只写不能说的), 最多 8 条;
+  · 有整理好的卡 → ``{version, direction, red_lines, note}``; 红线是「不能说的 → 换成」(没有换成就只写不能说的), 最多 12 条(12-24, 原来 8 条);
     方向和红线都空 → 没有这个键; 卡读挂了、出了意外 → 没有这个键, comments_for 照常(日志只有异常类型);
   · 不碰 next_step: 读者数那一句(W-62 ③)仍然是 next_step 的最后一句; 单号双号都给(算项目的配置, 不是要比的那一臂);
   · 回包里没有 FORBIDDEN_WORDS; 协议版本是快照里那一版; comments_for 的工具说明里写了 project_card。
@@ -137,15 +137,14 @@ def _state(card_body, status="ready", v=3):
 
 
 def test_red_lines_without_instead_and_the_cap(monkeypatch):
-    reds = [{"rule": f"不说第{i}件事", "instead": ("换成第%d种说法" % i) if i % 2 else ""} for i in range(12)]
+    reds = [{"rule": f"不说第{i}件事", "instead": ("换成第%d种说法" % i) if i % 2 else ""} for i in range(14)]
     reds.insert(1, {"rule": "   ", "instead": "没有规矩的不算"})
     reds.insert(2, "不是对象的不算")
     monkeypatch.setattr(core, "_ctx_state", _state({"direction": "  先讲\n适合谁  ", "red_lines": reds}))
     block = core._ctx_comment_block(object(), PROJ)
     assert block["version"] == 3 and block["direction"] == "先讲 适合谁"
-    assert block["red_lines"] == ["不说第0件事", "不说第1件事 → 换成第1种说法", "不说第2件事", "不说第3件事 → 换成第3种说法",
-                                  "不说第4件事", "不说第5件事 → 换成第5种说法", "不说第6件事", "不说第7件事 → 换成第7种说法"]
-    assert len(block["red_lines"]) == core.COMMENT_CARD_RED_LINES_MAX == 8
+    assert block["red_lines"] == [f"不说第{i}件事" + (f" → 换成第{i}种说法" if i % 2 else "") for i in range(12)]
+    assert core.COMMENT_CARD_RED_LINES_MAX == core.context.RED_LINES_MAX == 12, "卡上几条评论就守几条"
 
 
 def test_direction_only_or_red_lines_only_still_count(monkeypatch):

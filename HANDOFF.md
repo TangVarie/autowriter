@@ -8,7 +8,26 @@
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
 - **老网页工作台的代码 12-22 删了**（TV D-262）：根目录的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`，还有 `memory.py`、`projects.py`、`image_handler.py` 里的网页部分和 `db.py` 那层 Streamlit 缓存。Railway 上两个服务用自己的启动命令（`uvicorn deskcore.app:app` 和每日 cron，抄本 `docs/railway-service-settings.json`），没人用它们。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。要看老代码：`git show 8cf59f2:app.py`。
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
-- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `d55e604f2184`（2026-12-22 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `d9213fdfee95`（2026-12-24 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+
+## 12-24 背景卡的红线从最多 8 条放到 12 条（TV D-282）
+
+怎么算字数、为什么在 `docs/deskcore.md` §3.47。没有迁移、没有新依赖、不加变量。和下面那一节一起合，**写作台只重启一次**。
+
+- 教育、处方药这类光法规底线就占 5 条，客户自己的只放得下 3 条。现在客户的最多放 7 条；多出来的几条另算字数，不挤事实。8 条以内的卡渲染出来一个字不变。写评论时带的红线也跟着放到 12 条。
+- **要先部署写作台，再部署三省六部**：资料行上的 `card_fit` 现在写 3，三省六部看到 3 才出多于 8 条的卡。反过来也不坏：旧的那边看到 3 照旧出 8 条以内的。
+- 撤回要小心：已经整理出多于 8 条红线的卡，旧写作台整张不认，那个项目的简报里就没有卡，**也不会自动退回上一版**。先用 `context-retire` 退掉这几张，再撤写作台。
+- `deskcore/context.py` 改了，三省六部那份逐字节副本要跟着换。
+
+## 12-23 行业知识用不上时，说一句（`knowledge_gap`）
+
+每一句什么时候说、怎么算、怎么撤在 `docs/deskcore.md` §3.60。没有迁移、没有新依赖、不加变量。**合并会重启写作台一次。**
+
+- 负责人要的：行业知识没人核、或者这个项目一条都没有，写作台要提醒（面板弹窗是 linkcheck 的另一个合并，先后都行）。`open_project` 回包多一个 `knowledge_gap`，模型在开场念它的 `message`，只念一次，照常写。12-24 起 `comments_for` 也带：写评论不用先开项目，只写评论的人原来听不到；同一个对话里念过就不再念。
+- 现在线上唯一的包一条都没核、没有项目订它，所以合并后**每个项目开场都会多这一句**；订上包、有人核过，就变成「还有几条没核」，全核过就没有了。
+- 没读到库、`default_params` 坏了都不说，不会把故障说成「一条都没有」。待核的内容照旧到不了写手。
+- 协议 `d55e604f2184` → `d9213fdfee95`（「开场」多第 5 项，写评论第 1 步多一句），DSH 桌面插件自己会拉新的。给卡规则、判稿口径、打分模型、分组和曝光都没碰。
+- `deskcore/knowledge.py` 改了，三省六部那份逐字节副本要跟着换（校验和写库那几段没动，晚一点换不影响起草）。
 
 ## 12-22 交稿页和规定页重排（TV D-277）
 
@@ -73,7 +92,7 @@
 
 - **新模块** `deskcore/knowledge.py`：条目校验（九种类型、包自己声明的标签维度、别名、要点、注意、出处、说法、版本、状态、核对人；只有「已核」的给写手模型）、Markdown 模板读写（读回来一字不差）、不调模型的别名匹配、按出口量预算的渲染、导入 / 导出 / 退役（都留名、每写一条存一版）。
 - **面板改** `deskcore/knowledge_ops.py` + 两个服务对服务路由 `GET` / `POST /ops/knowledge`（同 `/ops/context` 那把 `DESKCORE_OPS_TOKEN`）：看包、看条目（三种状态，谁建 / 谁改 / 谁核、有毛病的中文）、看一条的最近 10 版；新建 / 改一条、核过 / 退役 / 改回待核、建包 / 改包、按写作台代号订 / 退包。**每次改要填名字**（面板一道共用口令、不分人）；核对人就是点「核过」的人，没有总控那一道；带版本号，两个人同时改不互相盖掉（409 说是谁改的）；写完当场清备忘，写手下一次就读新的。面板那一头的页在 linkcheck（运营面板「行业知识」页，另一个 PR）。
-- **三个出口**：`comments_for` 回包多 `domain_knowledge`（帖子对得上核过的条目才有，≤ 1800 字 / 4 条）；`open_project` 回包多 `knowledge`（一句：写到专业知识前先查）；新工具 `domain_knowledge(project_id, query, keys)`。开关 `DESKCORE_KNOWLEDGE` **默认关**：关着、或项目没订包时一个字不变、不读库。**协议 `00ff79b30fcc` 不变**（新工具算协议外，说明部署即生效，写手不用重导 skill）；Jev、判分、馆员 brief、W-62 都没动（知识块单双号都给，算项目配置）。
+- **三个出口**：`comments_for` 回包多 `domain_knowledge`（帖子对得上核过的条目才有，≤ 1800 字 / 4 条）；`open_project` 回包多 `knowledge`（一句：写到专业知识前先查）；新工具 `domain_knowledge(project_id, query, keys)`。开关 `DESKCORE_KNOWLEDGE` **默认关**：关着时一个字不变、不读库；项目没订包时也不读知识库（12-23 起 `open_project` 会说一句，见上面）。**协议 `00ff79b30fcc` 不变**（新工具算协议外，说明部署即生效，写手不用重导 skill）；Jev、判分、馆员 brief、W-62 都没动（知识块单双号都给，算项目配置）。
 - **新迁移** `029_knowledge.sql`（三张表：包、条目、版本；条目和包带 `created_by` / `updated_by`；只授 `service_role`，开 RLS，幂等；基线带同一段）。本地 PostgreSQL 16 `sql_parity_check` 全过（20 种写法、重放两遍、只跑基线的库）。**生产库 12-18 已跑**（`aw_029_knowledge`，读数在 `docs/deskcore-runbook.md` §1.25）。
 - **CLI**（批量用）：`knowledge-check / import [--dry-run] [--by] / export / list / subscribe [--off] / retire [--by]`；条目文件不许在 git 工作树里（同背景卡资料）。
 - **负责人要做的两件都已办完**：跑 `029`（12-18）；设 `DESKCORE_KNOWLEDGE=1`（12-18 负责人「直接总开关打开呀」，07:59Z 部署成功；没核过的照样给不到写手）。试点包（国际课程，47 条）12-18 已导成「待核」（记「工程导入」），草稿文件在仓外，团队在面板上核。
