@@ -1425,6 +1425,7 @@ def test_v2_v3_and_a_switched_off_v4_never_read_the_edit_log(http, db, monkeypat
 # 小字改成指向那个框(见 tests/test_rules_page_use.py 的
 # test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details)
 # 2026-12-22(TV D-277)有意改过一次: 整页重排(一条规则一行、说明收进页尾一处)。
+# 2026-12-24 有意改过一次: 换成芭梧线上设计系统 v7.0 的颜色和字号, 宽屏左右两栏; 写的字一个没变。
 _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "rules": [
     {"content": "团队规则一条", "state": "生效中", "severity": "soft", "scope": "project", "layer": "team",
      "direction": "通用", "created_at": "2026-11-01T03:00:00+00:00", "muted_until": None, "said": "原话一句",
@@ -1441,13 +1442,13 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "0e93f2c2c665779c8f63ce2da22aa019d0eb5897ac71edb3ef3aa11703fa9dfa"
+_V3_SHA256 = "fee986e4ed7fd11e01c8ef25f5f8746a0daa552f65e4d752ad5b3fc7642c4a97"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)      # 不看钟: 链接快到期那天才多一格
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 17301
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22765
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001", now=0) == out

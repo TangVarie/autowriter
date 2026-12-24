@@ -41,12 +41,13 @@ window.__ModuleLoader__.load({
 
     const CSS = [
       '.wd-launch{box-sizing:border-box;display:flex;flex:1;min-height:0;align-items:center;justify-content:center;',
-      'flex-direction:column;gap:10px;padding:24px;text-align:center;',
+      'flex-direction:column;gap:16px;padding:24px;text-align:center;',
       'color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-base);}',
-      '.wd-launch-text{margin:0;font-size:13px;line-height:20px;}',
-      '.wd-launch-btn{font:inherit;font-size:12px;line-height:18px;padding:5px 10px;border-radius:8px;cursor:pointer;',
-      'border:.5px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-brand-primary);}',
-      '.wd-launch-btn:hover{background:var(--dsw-alias-interactive-bg-hover);}',
+      '.wd-launch-text{margin:0;max-width:32em;text-wrap:balance;font-size:14px;line-height:22px;}',
+      '.wd-launch-btn{box-sizing:border-box;min-width:112px;min-height:40px;padding:8px 20px;border:0;border-radius:8px;cursor:pointer;',
+      'font:inherit;font-size:14px;font-weight:600;line-height:22px;',
+      'background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base);}',
+      '.wd-launch-btn:hover{opacity:.88;}.wd-launch-btn:active{transform:scale(.98);}',
       '.wd-launch-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px;}',
     ].join('');
 
@@ -75,7 +76,8 @@ window.__ModuleLoader__.load({
 
     /**
      * 一个只负责「开对话」的面板：挂载后立刻 `startSession`，导航完成后这个面板
-     * 就被正常的 Conversation 取代。没打开时（没有工作区之类）留一句提示和重试。
+     * 就被正常的 Conversation 取代。没打开时（没有工作区之类）「正在打开」换成一句提示和一个
+     * 重试按钮，两句不同时出；重试之后还是没打开，过同样久再提示一次。
      */
     function Launcher(props) {
       const { tr, open } = props;
@@ -83,20 +85,17 @@ window.__ModuleLoader__.load({
       const [late, setLate] = React.useState(false);
 
       React.useEffect(() => {
-        let timer;
+        if (late) return undefined;
         if (!started.current) {
           started.current = true;
           open();
-          timer = window.setTimeout(() => setLate(true), FALLBACK_MS);
         }
-        return () => { if (timer) window.clearTimeout(timer); };
-      }, [open]);
+        const timer = window.setTimeout(() => setLate(true), FALLBACK_MS);
+        return () => { window.clearTimeout(timer); };
+      }, [open, late]);
 
       return h('div', { className: 'wd-launch', role: 'status', 'aria-live': 'polite' },
-        h('p', { className: 'wd-launch-text' }, tr('opening')),
-        late
-          ? h('p', { className: 'wd-launch-text' }, tr('notOpened'))
-          : null,
+        h('p', { className: 'wd-launch-text' }, tr(late ? 'notOpened' : 'opening')),
         late
           ? h('button', {
             type: 'button',

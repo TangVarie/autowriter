@@ -467,6 +467,7 @@ def build_page(project_name: str, template: dict | None, batches: list[dict], *,
                 "comments": [dict(c) for c in r["comment_items"]],
                 "copy_post": r["post"],
                 "copy_comments": r["comments"],
+                "copy_body": body.strip(),               # 只拿正文(2026-12-24): 摘掉末尾那行话题的, 段落之间的空行照留
                 **({"cover": r["cover"]} if r.get("cover") else {}),       # 封面文案(2026-12-02): 有才带
             })
     more = max(0, len(posts) - MAX_POSTS)
@@ -495,14 +496,22 @@ def _beijing(value) -> datetime | None:
     return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).astimezone(_BEIJING)
 
 
+# 2026-12-24 起是线上设计系统 v7.0 的色和尺寸(以前是一套蓝的)。四条规矩, 改样子时照着来:
+#   · 墨底白字 = 要按的那一个(暗色里是青底墨字), 一屏只有一块; 青底墨字 = 现在在这一篇 / 开着; 亮橘 = 要处理的标记。
+#   · 青不写字、不画细线; 写在浅底上的青字用 --deep, 橘字用 --warn。
+#   · 不用渐变、阴影、毛玻璃、胶囊; 不给圆角块的某一边单独加粗。圆角: 容器 12, 控件 8, 嵌一层减 4。
+#   · 字体只用系统自带的: 响应头不许加载字体(没有 font-src), 为字体去改 CSP 不值得。
 _CSS = """
-:root{--bg:#f5f6f8;--card:#fff;--line:#e3e6ec;--text:#1f2329;--sub:#5f6672;--faint:#686f7c;
---pill-bg:#e1eeff;--pill:#1456c8;--mark:#cf2f27;--tag:#1565c0;--reader:#b9c1cd;
---head-bg:#eef1f6;--btn:#fff;--btn-line:#c9cfd9;--btn-text:#3c4350;--ok:#16713f;--warn-bg:#fff3d6;--warn:#7a4f00;
---ease-out:cubic-bezier(0,0,.58,1);--err:#b3261e}
-@media (prefers-color-scheme:dark){:root{--bg:#131519;--card:#1c1f24;--line:#2f343d;--text:#e7e9ec;--sub:#a9b0bb;--faint:#8c94a1;
---pill-bg:#18305a;--pill:#a3c7ff;--mark:#ff8a82;--tag:#7db8ff;--reader:#5a6371;
---head-bg:#23272e;--btn:#262a31;--btn-line:#444b57;--btn-text:#d8dce2;--ok:#62d59b;--warn-bg:#3d2f0b;--warn:#f2c35a;--err:#ff8a82}}
+:root{--radius-container:12px;--radius-control:8px;--bg:#f4f5f5;--card:#fff;--line:rgba(20,20,20,.1);
+--text:rgba(0,0,0,.9);--sub:rgba(0,0,0,.65);--faint:rgba(0,0,0,.55);
+--primary:#141414;--on-primary:#fff;--field-brand:#7ed1cd;--on-field:#141414;--tint:#e9f7f6;--deep:#0b6b66;--hot:#ff6a2b;
+--head-bg:rgba(0,0,0,.045);--btn:#fff;--btn-line:rgba(20,20,20,.2);--reader:rgba(20,20,20,.16);
+--warn-bg:#fff0e8;--warn:#a83a0b;--err:#b02330;--ease-out:cubic-bezier(0,0,.58,1)}
+@media (prefers-color-scheme:dark){:root{--bg:#101212;--card:#1c2020;--line:rgba(255,255,255,.1);
+--text:rgba(255,255,255,.92);--sub:rgba(255,255,255,.7);--faint:rgba(255,255,255,.55);
+--primary:#7ed1cd;--on-primary:#101212;--on-field:#101212;--tint:#17302f;--deep:#9adfdb;
+--head-bg:rgba(255,255,255,.06);--btn:#1c2020;--btn-line:rgba(255,255,255,.24);--reader:rgba(255,255,255,.2);
+--warn-bg:#3a2417;--warn:#ffb08c;--err:#ff9a9e}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
 :lang(zh){text-autospace:normal;text-spacing-trim:trim-start}
@@ -510,100 +519,167 @@ button,time,.n,.badge,.chip,.say{text-autospace:no-autospace}
 h1,h2,h3{text-wrap:balance}
 p,li{text-wrap:pretty}
 body{margin:0;background:var(--bg);color:var(--text);overflow-wrap:anywhere;
-font:16px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif}
-.wrap{max-width:1200px;margin:0 auto;padding:32px 20px 72px}
-.wrap.single{max-width:840px}
-.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 24px;margin-bottom:28px}
-h1{margin:0;font-size:26px;line-height:1.35}
+font:16px/1.75 "PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",-apple-system,system-ui,sans-serif}
+.wrap{max-width:1280px;margin:0 auto;padding:40px 32px 80px}
+.wrap.single{max-width:960px}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 24px;margin-bottom:24px}
+h1{margin:0;font-size:32px;line-height:1.3;font-weight:800}
 .n{color:var(--faint);font-weight:400;font-variant-numeric:tabular-nums}
-h1 .n{margin-left:12px;font-size:18px}
-.now{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
-.stale{padding:2px 10px;border-radius:8px;background:var(--warn-bg);color:var(--warn)}
-.row{display:grid;grid-template-columns:152px minmax(0,1.8fr) minmax(0,1fr);gap:0 28px}
-.single .row{grid-template-columns:152px minmax(0,1fr)}
-.row+.row{margin-top:36px}
-.meta{position:sticky;top:20px;align-self:start;padding-top:24px}
+h1 .n{margin-left:12px;font-size:20px}
+.now{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
+.now time{margin-right:8px}
+.stale{padding:4px 12px;border-radius:var(--radius-control);background:var(--warn-bg);color:var(--warn);font-weight:600}
+.go{display:none;position:sticky;top:8px;z-index:3;gap:4px;width:fit-content;max-width:100%;margin-bottom:24px;padding:4px;border:1px solid var(--line);border-radius:var(--radius-container);background:var(--card)}
+.js .go{display:flex}
+.nums{position:relative;display:flex;gap:4px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.nums::-webkit-scrollbar{display:none}
+.go button{position:relative;flex:none;min-width:36px;height:40px;padding:0 4px;border:0;border-radius:var(--radius-control);background:none;color:var(--sub);font:inherit;font-weight:600;font-variant-numeric:tabular-nums;cursor:pointer}
+.go button::before{content:attr(data-t)}
+.go button:hover{background:var(--head-bg);color:var(--text)}
+.go button[aria-current]{background:var(--field-brand);color:var(--on-field)}
+.go .new::after{content:"";position:absolute;top:4px;right:4px;width:8px;height:8px;border-radius:50%;background:var(--hot)}
+.go button:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
+.row{display:grid;grid-template-columns:200px minmax(0,1.8fr) minmax(0,1fr);gap:0 32px;scroll-margin-top:80px}
+.single .row{grid-template-columns:200px minmax(0,1fr)}
+.row+.row{margin-top:48px}
+.meta{position:sticky;top:80px;align-self:start}
 .badge{margin:0;color:var(--sub);font-size:14px;line-height:1.6}
-.badge b{display:inline-block;width:100%;color:var(--text);font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
-.post{display:grid;grid-template-columns:minmax(0,1fr) auto;align-self:start;align-content:start;gap:0 20px;padding:24px 28px 20px;background:var(--card);border:1px solid var(--line);border-radius:16px;transition:border-color 140ms var(--ease-out)}
-h2{margin:0;font-size:21px;line-height:1.5;font-weight:700}
+.badge b{display:inline-block;width:100%;color:var(--text);font-size:20px;font-weight:700;line-height:1.4;font-variant-numeric:tabular-nums}
+.new .badge::after{content:"刚改过";display:block;width:fit-content;margin-top:8px;padding:0 8px;border-radius:calc(var(--radius-control) - 4px);background:var(--warn-bg);color:var(--warn);font-weight:600}
+.do{display:none;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:16px}
+.js .do{display:grid}
+.do [data-kind="post"]{grid-column:1/-1}
+.post{align-self:start;padding:32px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-container);transition:background-color 160ms var(--ease-out)}
+h2{margin:0;font-size:20px;line-height:1.5;font-weight:700}
+.post h2{font-size:26px;line-height:1.4;font-weight:800;text-wrap:pretty}
 .mk,.badge i{display:inline-block;width:1px;height:1em;margin-right:-1px;overflow:hidden;white-space:pre;vertical-align:top}
-.body{grid-column:1/-1;margin-top:14px}
-.body p{margin:0 0 14px}
-.end{grid-column:1/-1;display:flex;align-items:baseline;justify-content:space-between;gap:16px}
-.tags{margin:0;color:var(--tag)}
+.post .body{margin-top:16px;border-radius:var(--radius-container);font-size:18px;line-height:1.8}
+.post .body p{margin:0 0 16px}
+.post .body p:last-child{margin:0}
+.end{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin-top:16px}
+.tags{margin:0;color:var(--deep);font-weight:600}
 .count{flex:none;margin-left:auto;color:var(--faint);font-size:14px;font-weight:400;font-variant-numeric:tabular-nums}
-h2 .count{margin-left:10px}
+h2 .count{margin-left:12px}
 .count::before,.me::before{content:attr(data-t)}
-.side{padding-top:24px}
-.side>.copy{position:relative;z-index:1;float:right;margin:-3px 0 6px 12px}
-.cmt{position:relative;margin:0 0 14px;padding-left:38px;font-size:15px;line-height:1.7}
-.who{display:inline-block;width:26px;height:26px;margin:0 12px 0 -38px;overflow:hidden;border-radius:50%;vertical-align:top;text-indent:40px;white-space:nowrap;
-background:radial-gradient(circle at 50% 36%,var(--bg) 0 17%,transparent 18%),radial-gradient(ellipse 30% 20% at 50% 74%,var(--bg) 0 97%,transparent),var(--reader)}
-.cmt.author{margin-left:38px}
-.author .who{background-color:var(--sub)}
-.me{margin-right:8px;padding:1px 7px;border-radius:4px;background:var(--head-bg);color:var(--sub);font-size:12px;font-style:normal}
-.copy{display:none;flex:none;align-items:center;justify-content:center;align-self:start;-webkit-user-select:none;user-select:none;min-height:32px;padding:3px 14px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;white-space:nowrap;cursor:pointer;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.post h2,.tags{border-radius:var(--radius-control)}
+.post h2,.post .body,.tags{transition:background-color 160ms var(--ease-out)}
+.row:has(.do [data-kind="title"]:is(:focus-visible,.done)) h2,.row:has(.do [data-kind="body"]:is(:focus-visible,.done)) .post .body,.row:has(.do [data-kind="tags"]:is(:focus-visible,.done)) .tags,.row:has(.do [data-kind="post"]:is(:focus-visible,.done)) .post{background:var(--tint)}
+@media (hover:hover){.row:has(.do [data-kind="title"]:hover) h2,.row:has(.do [data-kind="body"]:hover) .post .body,.row:has(.do [data-kind="tags"]:hover) .tags,.row:has(.do [data-kind="post"]:hover) .post{background:var(--tint)}}
+.side{padding-top:4px}
+.side>.copy{position:relative;z-index:1;float:right;margin:-4px 0 8px 12px}
+.cmt{position:relative;margin:0 0 16px;padding:0 32px 0 40px;font-size:16px;line-height:1.7}
+.who{display:inline-block;position:relative;width:28px;height:28px;margin:0 12px 0 -40px;overflow:hidden;border-radius:50%;background:var(--reader);vertical-align:top;color:var(--text);text-indent:40px;white-space:nowrap}
+.who::before,.who::after{content:"";position:absolute;left:50%;border-radius:50%;background:var(--bg);transform:translateX(-50%)}
+.who::before{top:6px;width:9px;height:9px}
+.who::after{top:17px;width:18px;height:18px}
+.cmt.author{margin-left:40px}
+.author .who{background:var(--sub);color:var(--card)}
+.me{margin-right:8px;padding:0 8px;border-radius:calc(var(--radius-control) - 4px);background:var(--head-bg);color:var(--sub);font-size:12px;font-style:normal}
+.copy{display:none;flex:none;align-items:center;justify-content:center;gap:8px;-webkit-user-select:none;user-select:none;min-width:80px;min-height:40px;padding:4px 12px;border:1px solid var(--btn-line);border-radius:var(--radius-control);background:var(--btn);color:var(--text);font:inherit;font-size:14px;font-weight:600;line-height:1.5;white-space:nowrap;cursor:pointer;transition:background-color 120ms var(--ease-out)}
 .js .copy{display:inline-flex}
-.post>.copy{border-color:transparent;background:var(--pill-bg);color:var(--pill);font-weight:600}
-.copy:hover{border-color:var(--pill);color:var(--pill)}
-.copy.done{border-color:var(--ok);color:var(--ok)}
-.post:has(>.copy:hover),.post:has(>.copy:focus-visible){border-color:var(--pill)}
-.post:has(>.copy.done){border-color:var(--ok)}
-.copy:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
+.copy:hover{border-color:var(--primary)}
+.copy:active{transform:scale(.98)}
+.do .copy{min-width:0;padding:4px 8px}
+.do [data-kind="post"]{min-height:44px;font-size:16px}
+.on .do [data-kind="post"]{border-color:transparent;background:var(--primary);color:var(--on-primary)}
+.copy.done,.on .do .copy.done{border-color:transparent;background:var(--field-brand);color:var(--on-field)}
+.copy:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.one.copy{position:relative;width:44px;min-width:44px;min-height:32px;margin:-4px -44px -4px 0;padding:0;border:0;background:none;color:var(--faint);font-size:0;vertical-align:middle}
+.one::before,.one::after{content:"";position:absolute;width:10px;height:10px;border:1.5px solid currentColor;border-radius:calc(var(--radius-control) - 4px)}
+.one::before{left:14px;top:9px}
+.one::after{left:10px;top:13px;background:var(--bg)}
+.one.copy:hover{color:var(--text)}
+.one.copy.done,.one.copy.bad{font-size:12px}
+.one.copy.bad{width:auto}
+.one.done::before,.one.done::after,.one.bad::before,.one.bad::after{display:none}
 .clip{position:fixed;top:0;left:-9999px;opacity:0}
-.foot{margin:28px 0 0;text-align:center;color:var(--sub);font-size:15px}
-.msg{max-width:480px;margin:16vh auto 0;padding:28px 32px}
-.msg h1{margin:0 0 18px;font-size:24px}
-.msg p{margin:0;color:var(--sub)}
-.msg ol{margin:0;padding-left:1.4em}
-.msg li{padding-left:6px}
-.msg li+li{margin-top:14px}
-.msg dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;margin:8px 0 0}
+.foot{margin:32px 0 0;text-align:center;color:var(--sub)}
+.msg{max-width:560px;margin:16vh auto 0;padding:32px}
+.msg h1{margin:0 0 24px;font-size:40px;line-height:1.25}
+.msg p{margin:0;font-size:18px;color:var(--sub)}
+.msg ol{margin:0;padding:0;list-style:none;counter-reset:s}
+.msg li{position:relative;padding-left:48px;font-size:18px;counter-increment:s}
+.msg li::before{content:counter(s);position:absolute;left:0;top:0;width:32px;height:32px;border-radius:var(--radius-control);background:var(--field-brand);color:var(--on-field);font-weight:700;line-height:32px;text-align:center}
+.msg li+li{margin-top:24px}
+.msg dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 16px;margin:12px 0 0;font-size:16px}
 .msg dt{color:var(--sub)}
 .msg dd{margin:0}
-@media (max-width:960px){.wrap{max-width:660px;padding:20px 14px 56px}h1{font-size:22px}h1 .n{font-size:16px}.top{margin-bottom:18px}.now{flex:1 0 100%;justify-content:space-between}
-.row,.single .row{grid-template-columns:minmax(0,1fr)}.row+.row{margin-top:32px}
-.meta{position:static;padding:0 4px 8px}.badge b{width:auto}.badge i{width:auto;margin:0;font-style:normal;overflow:visible}
-.post{padding:18px 18px 16px;gap:0 12px}h2{font-size:19px}
-.side{padding:18px 4px 0}.side:not(:has(.cmt)){display:none}}
-@media (pointer:coarse){.copy{min-height:40px}.side>.copy{margin-top:-8px}}
-@supports (corner-shape:superellipse(1.25)){.post,.copy,.chip,.stale{corner-shape:superellipse(1.25)}}
+@media (hover:hover) and (min-width:961px){.on .do [data-key]:not(.done)::after,.now [data-key]::after{content:attr(data-key);color:var(--faint);font-size:12px;font-weight:600}
+.on .do [data-kind="post"]:not(.done)::after{color:inherit;opacity:.7}}
+@media (max-width:960px){.wrap,.wrap.single{max-width:680px;padding:24px 16px 32px}h1{font-size:28px}h1 .n{font-size:16px}.top{margin-bottom:12px}.now{flex:1 0 100%}.now time{margin-right:auto}
+.go{margin-bottom:16px}
+.row,.single .row{display:flex;flex-direction:column}.row+.row{margin-top:40px}
+.meta{display:contents}.badge{padding:0 0 8px}.badge b{width:auto}.badge i{width:auto;margin:0;font-style:normal;overflow:visible;vertical-align:baseline}
+.new .badge::after{display:inline-block;margin:0 0 0 8px;vertical-align:2px}
+.post{order:1;align-self:stretch;padding:24px 20px}.post h2{font-size:22px}.post .body{font-size:16px}
+.side{order:2;padding:20px 0 4px}.side:not(:has(.cmt)){display:none}
+.do{order:3;position:sticky;bottom:0;z-index:2;grid-template-columns:auto repeat(3,minmax(0,1fr)) minmax(96px,1.6fr);align-items:center;margin:12px -16px 0;padding:8px 16px calc(8px + env(safe-area-inset-bottom));background:var(--card);border-top:1px solid var(--line)}
+.do::before{content:attr(data-n);font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+.do .copy{min-height:44px;padding:4px}.do .copy:not([data-kind="post"]){border-color:transparent;background:var(--head-bg)}.do .copy.done{background:var(--field-brand)}
+.do [data-kind="post"]{grid-column:auto;order:1;min-height:52px}}
+@media (pointer:coarse){.go button{min-width:44px;height:44px}.copy,.one.copy{min-height:44px}.one.copy{margin:-12px -44px -12px 0}.one::before{top:15px}.one::after{top:19px}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important}}
 """.strip()
 
 # 封面文案(2026-12-02): 画成一张竖版封面, 一看就是封面上的大字, 不用再写「封面文案」。字由 content:attr(data-t) 画(同 .count),
 # 换行照显示; 全称在 aria-label 里
 _COVER_CSS = """
-.cover-line{position:relative;margin-top:12px}
-.cover{display:grid;place-items:center;aspect-ratio:3/4;margin:0;padding:16px 14px 52px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(165deg,var(--card),var(--head-bg) 70%);font-size:18px;font-weight:700;line-height:1.5;text-align:center;white-space:pre-line}
+.cover-line{position:relative;margin-top:16px}
+.cover{display:grid;align-content:end;aspect-ratio:3/4;margin:0;padding:16px 16px 64px;border-radius:var(--radius-container);background:var(--tint);font-size:24px;font-weight:900;line-height:1.35;white-space:pre-line}
 .cover::before{content:attr(data-t)}
-.cover-line .copy{position:absolute;right:10px;bottom:10px}
-@media (max-width:960px){.cover{aspect-ratio:16/9;padding:16px 16px 44px;font-size:22px}}""".rstrip()
+.cover-line .copy{position:absolute;right:12px;bottom:12px}
+@media (max-width:960px){.cover-line{margin:0}.cover{aspect-ratio:16/9;padding:24px 20px 68px;border-radius:var(--radius-container) var(--radius-container) 0 0;font-size:28px}.cover-line~.post,.meta:has(.cover)+.post{border-radius:0 0 var(--radius-container) var(--radius-container)}}""".rstrip()
 
 # 复制按钮。要复制的字在按钮的 data-copy 里(服务端拼的), 不从页面上看得见的排版里抠; 「复制全部笔记」把每篇那一份
 # 用一个空行连起来。先试 navigator.clipboard, 不行(老浏览器、没给权限)退回选中一个看不见的文本框再 execCommand。
 # 按钮上只写「复制」(它就贴在要复制的那一块上), 念给读屏听的全名在 aria-label, 复制完两样一起换再换回来。
-# 最后那段管拖选(写手习惯拖选一篇直接贴进飞书): 「【标题】」「读者：」不画在页面上了, 字还在, 从标题 / 评论的第一个字
+# 复制成了按钮原地变成「已复制」、底色变青, 宽度锁在原来那么宽(旁边的按钮不挪)。
+# 中间那段管拖选(写手习惯拖选一篇直接贴进飞书): 「【标题】」「读者：」不画在页面上了, 字还在, 从标题 / 评论的第一个字
 # 起手往下拖时会漏掉开头那一个 —— tv-sync 靠【标题】分标题和正文。复制那一刻把起点挪回去; 只选了标题里几个字的不动。
+# 最后那段(2026-12-24)是「现在在哪一篇」: 滚到哪篇, 哪篇的复制按钮是墨底的、顶上那个数是青底的; 点那个数、按 ← → 换一篇;
+# 按钮上画着的那个字母就是它的快捷键, 只管现在这一篇。和 Ctrl / ⌘ 一起按的、在输入框里打的都不管。
+# 刷新之后哪几篇和刷新前不一样, 靠 history.state 里那几个数认(只有数, 没有稿子的字; 关掉标签页就没了), 标一个亮橘的点,
+# 页面停到第一篇改过的。
 _JS = """
-(function(){var d=document;d.documentElement.className+=' js';
+(function(){var d=document,w=window;d.documentElement.className+=' js';
+function all(q,r){return [].slice.call((r||d).querySelectorAll(q))}
 function old(t){return new Promise(function(ok,no){var a=d.createElement('textarea');a.value=t;a.className='clip';
 a.setAttribute('readonly','');d.body.appendChild(a);a.select();var g=false;try{g=d.execCommand('copy')}catch(e){}
 d.body.removeChild(a);g?ok():no()})}
-function put(t){if(navigator.clipboard&&window.isSecureContext){return navigator.clipboard.writeText(t).catch(function(){return old(t)})}return old(t)}
-function say(b,s,c){if(!b._n)b._n=b.getAttribute('aria-label');if(c){if(b._w)b.style.minWidth=b._w+'px';b.classList.add('done')}else{b.style.minWidth='';b.classList.remove('done')}
+function put(t){if(navigator.clipboard&&w.isSecureContext){return navigator.clipboard.writeText(t).catch(function(){return old(t)})}return old(t)}
+function say(b,s,c){if(!b._n)b._n=b.getAttribute('aria-label');b.style.minWidth=c&&b._w?b._w+'px':'';b.classList.toggle('done',!!c);b.classList.toggle('bad',!c);
 b.textContent=s;b.setAttribute('aria-label',s);clearTimeout(b._t);
-b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.setAttribute('aria-label',b._n);b.style.minWidth='';b.classList.remove('done')},1800)}
-d.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('button.copy'):null;if(!b)return;
-if(!b._w&&b.offsetWidth)b._w=b.offsetWidth;
-var t=b.getAttribute('data-copy');
-if(t===null){t=[].map.call(d.querySelectorAll('button.copy[data-kind="post"]'),function(x){return x.getAttribute('data-copy')}).join('\\n\\n')}
+b._t=setTimeout(function(){b.textContent=b.getAttribute('data-label');b.setAttribute('aria-label',b._n);b.style.minWidth='';b.classList.remove('done','bad')},1800)}
+var rows=all('.row'),nums=all('.nums button'),cur=-1,hold=0,line=0;
+function on(i){if(i===cur||!rows[i])return;cur=i;rows.forEach(function(r,k){r.classList.toggle('on',k===i)});
+nums.forEach(function(b,k){if(k===i)b.setAttribute('aria-current','true');else b.removeAttribute('aria-current')});
+var b=nums[i],p=b&&b.parentNode;if(p)p.scrollLeft=b.offsetLeft-(p.clientWidth-b.offsetWidth)/2}
+function go(i){if(!rows[i])return;on(i);hold=Date.now()+400;rows[i].scrollIntoView({block:'start',behavior:w.matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'})}
+function see(){line=0;if(Date.now()<hold){hold=Date.now()+200;return}
+var h=w.innerHeight,left=d.documentElement.scrollHeight-h-w.pageYOffset,y=Math.max(h*.35,h-left),k=0;
+if(w.pageYOffset<8)y=0;rows.forEach(function(r,i){if(r.getBoundingClientRect().top<=y)k=i});on(k)}
+w.addEventListener('scroll',function(){if(!line)line=w.requestAnimationFrame(see)},{passive:true});
+d.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('button'):null;if(!b)return;
+if(b.hasAttribute('data-go'))return go(+b.getAttribute('data-go'));
+if(b.hasAttribute('data-step'))return go(cur+ +b.getAttribute('data-step'));
+if(b.getAttribute('data-key')==='R')return w.location.reload();
+var r=b.closest('.row'),t=b.getAttribute('data-copy');if(r)on(rows.indexOf(r));
+if(!b.style.minWidth)b._w=b.offsetWidth;
+if(t===null){t=all('button.copy[data-kind="post"]').map(function(x){return x.getAttribute('data-copy')}).join('\\n\\n')}
 put(t).then(function(){say(b,'已复制',1)},function(){say(b,'没复制上, 请手动选中',0)})});
+d.addEventListener('keydown',function(e){if(e.ctrlKey||e.metaKey||e.altKey||e.shiftKey||e.isComposing||e.repeat&&e.key.length===1||e.target.closest&&e.target.closest('input,textarea,select'))return;
+if(e.key==='ArrowRight'||e.key==='ArrowLeft'){var i=cur+(e.key==='ArrowRight'?1:-1);if(rows[i]){e.preventDefault();go(i)}return}
+var k=e.key.toUpperCase();all('.top [data-key]').concat(rows[cur]?all('[data-key]',rows[cur]):[]).some(function(b){if(b.getAttribute('data-key')!==k)return false;b.click();return true})});
 d.addEventListener('copy',function(){var s=d.getSelection();if(!s||!s.rangeCount)return;var r=s.getRangeAt(0),n=r.startContainer;
 n=n.nodeType===1?n:n.parentElement;var h=n&&n.closest('h2,.cmt'),m=h&&h.querySelector('.mk,.who');if(!m||h.contains(r.endContainer))return;
 var q=d.createRange();q.setStart(h,0);q.setEnd(r.startContainer,r.startOffset);var g=q.toString();
-if(!g||g===m.textContent){q.setEnd(r.endContainer,r.endOffset);s.removeAllRanges();s.addRange(q)}})})();
+if(!g||g===m.textContent){q.setEnd(r.endContainer,r.endOffset);s.removeAllRanges();s.addRange(q)}});
+var was=(w.history.state||{}).drafts,now=rows.map(function(r){var t=all('[data-kind=post],[data-kind=comments],[data-kind=cover]',r).map(function(b){return b.getAttribute('data-copy')}).join('\\n'),h=5381;
+for(var i=0;i<t.length;i++)h=(h*33^t.charCodeAt(i))>>>0;return h}),first=-1;
+if(was&&was.length)now.forEach(function(h,i){if(h===was[i])return;if(first<0)first=i;rows[i].classList.add('new');
+if(nums[i]){nums[i].classList.add('new');nums[i].setAttribute('aria-label',nums[i].getAttribute('aria-label')+'(刚改过)')}});
+try{if(first>=0)w.history.scrollRestoration='manual';w.history.replaceState({drafts:now},'')}catch(e){}
+see();if(first>0)w.addEventListener('load',function(){setTimeout(function(){go(first);w.history.scrollRestoration='auto'},0)})})();
 """.strip()
 
 
@@ -618,10 +694,11 @@ def _doc(title: str, body: str, nonce: str, script: bool, css: str = _CSS) -> st
             + (f"<script nonce=\"{n}\">{_JS}</script>\n" if script else "") + "</body></html>\n")
 
 
-def _button(label: str, kind: str, text: str | None = None, name: str = "") -> str:
-    """复制按钮。``label``: 按钮上的字; ``name``: 念给读屏听的全名(按钮上只写「复制」时要说清复制哪一样), 不给就同 label。"""
-    data = "" if text is None else f" data-copy=\"{_e(text)}\""
-    return (f"<button type=\"button\" class=\"copy\" data-kind=\"{_e(kind)}\" data-label=\"{_e(label)}\""
+def _button(label: str, kind: str, text: str | None = None, name: str = "", *, key: str = "", cls: str = "copy") -> str:
+    """复制按钮。``label``: 按钮上的字; ``name``: 念给读屏听的全名(按钮上只写「复制」时要说清复制哪一样), 不给就同 label。
+    ``key``: 快捷键那个字母, 由样式画在按钮上(只有现在这一篇的、用鼠标的宽屏才画), 见 _JS。"""
+    data = ("" if text is None else f" data-copy=\"{_e(text)}\"") + (f" data-key=\"{_e(key)}\"" if key else "")
+    return (f"<button type=\"button\" class=\"{_e(cls)}\" data-kind=\"{_e(kind)}\" data-label=\"{_e(label)}\""
             f" aria-label=\"{_e(name or label)}\"{data}>{_e(label)}</button>")
 
 
@@ -634,13 +711,23 @@ def _chrome(tag: str, cls: str, text: str, name: str = "") -> str:
 
 
 def _post_html(p: dict, two_columns: bool) -> str:
-    """一篇: 左边窄栏是第几篇、方向、封面; 中间一张白卡是稿子本身; 右边是这篇底下的评论。字段名一个不写, 靠字号和位置认。"""
+    """一篇: 中间一张白卡是稿子本身, 里面只有稿子, 像发出去的那一篇; 左边是第几篇、方向、封面和拿走它的那几个按钮(往下看长稿时
+    留在屏幕上; 手机上这几个按钮在屏幕最底下, 拇指够得着); 右边是这篇底下的评论。字段名一个不写, 靠字号和位置认。"""
     n = int(p.get("n") or 0)
     # 「第N篇」中间不空格: 和没有模板的项目默认排法(core.PLAIN_LAYOUT_NEXT_STEP)里那一行是同一个写法, 写手拿对话里看到的
     # 「第37篇」在页面上查找能查到
     about = [x for x in (str(p.get("direction") or "").strip(), str(p.get("kind") or "").strip()) if x]
     out = [f"<article class=\"row\" id=\"p{n}\"><div class=\"meta\"><p class=\"badge\"><b>第{n}篇</b>"
            + (f"<i> · </i>{_e(' · '.join(about))}" if about else "") + "</p>"]
+    # 拿走这一篇的几种拿法(2026-12-24): 整篇(贴飞书的那一格), 和发帖时一样一样贴的标题、正文、话题。哪样没有就不出那个按钮
+    tags = [str(t) for t in p.get("tags") or [] if str(t).strip()]
+    tag_line = " ".join("#" + t for t in tags)
+    out.append(f"<div class=\"do\" data-n=\"第{n}篇\">"
+               + _button("复制", "post", str(p.get("copy_post") or ""), f"复制第{n}篇笔记", key="C")
+               + "".join(_button(label, kind, text, f"复制第{n}篇的{label}", key=key) for label, kind, text, key in (
+                   ("标题", "title", str(p.get("title") or ""), "B"), ("正文", "body", str(p.get("copy_body") or ""), "Z"),
+                   ("话题", "tags", tag_line, "H")) if text)
+               + "</div>")
     # 封面文案(2026-12-02): 字由样式画(_chrome 那个道理): 拖选一篇贴进飞书时带不走 —— 它不在笔记那一格里, 跟着进了格子会被
     # tv-sync 当成正文。要用就点它上面那个按钮单独复制。「复制全部笔记」只收 data-kind="post" 的, 不带它
     cover = str(p.get("cover") or "").strip()
@@ -652,25 +739,37 @@ def _post_html(p: dict, two_columns: bool) -> str:
     # 【标题】不画出来(.mk 只有 1px 宽: 宽是 0 的话 Chromium 复制时会跳过它), 字留着: 拖选一篇贴进飞书, tv-sync 靠它分得出哪一行是标题(tvlink.parse_raw)
     out += [f"</div><div class=\"post\"><h2><span class=\"mk\" aria-hidden=\"true\">{_e(delivery.DEFAULT_MARKERS['title'])}</span>"
             f"{_e(p.get('title'))}{_chrome('span', 'count', f'{title_n} 字', f'标题 {title_n} 字')}</h2>",
-            _button("复制", "post", str(p.get("copy_post") or ""), f"复制第{n}篇笔记"),
             "<div class=\"body\">" + "".join(f"<p>{_e(x)}</p>" for x in p.get("paragraphs") or []) + "</div>"]
-    tags = [str(t) for t in p.get("tags") or [] if str(t).strip()]
-    out.append("<div class=\"end\">" + ("<p class=\"tags\">" + _e(" ".join("#" + t for t in tags)) + "</p>" if tags else "")
+    out.append("<div class=\"end\">" + (f"<p class=\"tags\">{_e(tag_line)}</p>" if tags else "")
                + _chrome("span", "count", f"{body_n} 字", f"正文 {body_n} 字") + "</div></div>")
     if two_columns:
         comments = [c for c in p.get("comments") or [] if isinstance(c, dict)]
         out.append(f"<section class=\"side\" aria-label=\"{f'评论 {len(comments)} 条' if comments else '这篇没有评论'}\">")
         if comments:
-            out.append(_button("复制", "comments", str(p.get("copy_comments") or ""), f"复制第{n}篇的评论"))
-            for c in comments:
-                # 标签(「读者：」「作者回复：」)画成头像, 字留在里面: 拖选几条评论贴走时照样带着
+            out.append(_button("复制", "comments", str(p.get("copy_comments") or ""), f"复制第{n}篇的评论", key="P"))
+            for k, c in enumerate(comments, 1):
+                # 标签(「读者：」「作者回复：」)画成头像, 字留在里面: 拖选几条评论贴走时照样带着。后面那个小图标只拿这一条的字,
+                # 不带标签: 评论是一条一条贴出去的
                 author = c.get("role") == "author"
                 label = str(c.get("label") or "")
                 out.append(f"<div class=\"cmt {'author' if author else 'reader'}\"><b class=\"who\">{_e(label)}</b>"
-                           + (_chrome("i", "me", "作者") if author else "") + f"{_e(c.get('text'))}</div>")
+                           + (_chrome("i", "me", "作者") if author else "") + _e(c.get("text"))
+                           + _button("复制", "one", str(c.get("text") or ""), f"复制第{n}篇的第 {k} 条评论", cls="copy one") + "</div>")
         out.append("</section>")
     out.append("</article>")
     return "".join(out)
+
+
+def _jump(posts: list[dict]) -> str:
+    """顶上那一排数(2026-12-24): 点哪个数就到哪一篇, 滚动时一直在; 现在这一篇是青底。只有一篇时不出。没有脚本时不出(往下滚就是)。"""
+    if len(posts) < 2:
+        return ""
+    # 数字和箭头由样式画(data-t), 不是元素里的字: 全选复制整页时带不走
+    nums = "".join(f"<button type=\"button\" data-go=\"{i}\" data-t=\"{int(p.get('n') or 0)}\" title=\"{_e(p.get('title'))}\""
+                   f" aria-label=\"到第{int(p.get('n') or 0)}篇\"></button>" for i, p in enumerate(posts))
+    return (f"<div class=\"go\" role=\"group\" aria-label=\"跳到第几篇\"><div class=\"nums\">{nums}</div>"
+            "<button type=\"button\" data-step=\"-1\" data-t=\"←\" aria-label=\"上一篇\"></button>"
+            "<button type=\"button\" data-step=\"1\" data-t=\"→\" aria-label=\"下一篇\"></button></div>")
 
 
 DUE_SOON_DAYS = 3               # 链接还剩不到这么多天才在页头写哪天到期; 平时不写
@@ -713,7 +812,9 @@ def render(page: dict, nonce: str | None = None, *, now: float | None = None) ->
             f"<header class=\"top\"><h1>{_e(project)}{count}</h1><div class=\"now\">"
             + _due(page.get("expires_at"), now) + stamp
             # 只有一篇时它和那一篇的「复制」是同一件事
-            + (_button("复制全部笔记", "all") if len(posts) > 1 else "") + "</div></header>"]
+            + (_button("复制全部笔记", "all") if len(posts) > 1 else "")
+            # 在对话里改完稿子回到这一页要刷新: 桌面插件里开的窗口没有浏览器那个刷新
+            + "<button type=\"button\" class=\"copy\" data-key=\"R\">刷新</button></div></header>" + _jump(posts)]
     body += [_post_html(p, two) for p in posts]
     if more:
         body.append(f"<p class=\"foot\">还有 {more} 篇没排上: 这一页只排前 {len(posts)} 篇。</p>")
@@ -744,102 +845,117 @@ def render(page: dict, nonce: str | None = None, *, now: float | None = None) ->
 #   · 页头右边只写缺的、旧的(_fresh_issues); 规则体检只在有重复、有冲突或者没核验成时才有一条(_governance_block)。
 #   · 原来写在每块标题下面的说明一条没丢, 都收在页尾那一个默认关着的「口径和怎么改」里(_notes)。
 #   · 库里来的每一个字(规则原文、原话、话题、留痕里的名字、项目名、总要求开头)都过 _e。
+# 2026-12-24(线上设计系统 v7.0): 宽屏分两栏 —— 左边规则, 右边是最近改过的、背景卡和交付的几样设置, 打开就看得到有哪些规则。
+#   · 规则原文在最左边、字最大, 硬约束比软规则再大一号、再粗一档(不再靠左边那道红); 录入日退到右边, 要查才看。
+#   · 全守住的只写数、不画条(.met.all); 没全守住的才有一根条, 没守住的那一段是亮橘。一眼扫下来, 有橘的那几条就是要看的。
 _RULES_CSS = _CSS + """
-.wrap.rules{max-width:920px}
-.rules .top{margin-bottom:20px}
-.rules h1 .n{margin-left:2px;font-size:inherit}
-.rules .now{gap:8px}
-.now .lack{padding:2px 10px;border-radius:8px;background:var(--head-bg)}
-.keep{margin:-8px 0 20px;color:var(--sub);font-size:14px}
-.keep::before{content:"";display:inline-block;width:7px;height:7px;margin:0 8px 2px 1px;border-radius:50%;background:var(--warn)}
-.note{margin:0 0 20px;padding:10px 16px;border-radius:12px;background:var(--warn-bg);color:var(--warn);font-size:15px}
-.blk{margin-top:32px}
-.top+.blk{margin-top:0}
-.note+.note{margin-top:-10px}
-.hd{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:0 0 10px;padding-right:20px}
-.acts-on .hd{padding-right:164px}
+:root{--held:#e3e6e6;--gap:var(--hot)}
+@media (prefers-color-scheme:dark){:root{--held:#2e3434}}
+.wrap.rules{max-width:1280px}
+.rules .top{margin-bottom:8px}
+.rules h1 .n{margin-left:4px;font-size:inherit;font-weight:400}
+.now .lack{padding:4px 12px;border-radius:var(--radius-control);background:var(--head-bg)}
+.keep{margin:0;color:var(--sub);font-size:14px}
+.note{margin:16px 0 0;padding:12px 20px;border-radius:var(--radius-container);background:var(--warn-bg);color:var(--warn);font-weight:600}
+.note+.note{margin-top:8px}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) 376px;gap:0 40px;align-items:start}
+.rules>.blk{max-width:864px}
+.blk{margin-top:40px}
+.hd{display:flex;align-items:baseline;justify-content:space-between;gap:16px;margin:0 0 12px;padding-right:92px}
+.acts-on .hd{padding-right:152px}
+.rest .hd,.rules>.blk .hd:only-child{padding-right:0}
 .hd .n{font-size:14px}
 h2 .n{margin-left:8px;font-size:16px}
-.list,.pane{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden}
-.pane{padding:18px 20px}
+.hard h2{font-size:26px;font-weight:800;line-height:1.4}
+.list,.pane{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-container);overflow:hidden}
+.pane{padding:20px}
 .pane>:first-child{margin-top:0}.pane>:last-child{margin-bottom:0}
-.empty{margin:0;color:var(--sub);font-size:15px}
-.rule{display:grid;grid-template-columns:56px minmax(0,1fr) 124px;gap:0 16px;align-items:start;padding:12px 20px;border-top:1px solid var(--line)}
-.acts-on .rule{grid-template-columns:56px minmax(0,1fr) 124px 128px}
+.empty{margin:0;color:var(--sub)}
+.rule{display:grid;grid-template-columns:minmax(0,1fr) 124px 56px;gap:0 16px;align-items:start;padding:12px 20px;border-top:1px solid var(--line)}
+.acts-on .rule{grid-template-columns:minmax(0,1fr) 124px 56px 44px}
 .rule:first-child{border-top:0}
-.hard .list{background:linear-gradient(var(--mark),var(--mark)) 0 0/4px 100% no-repeat,var(--card)}
-.hard .rule{margin-left:4px;padding-left:16px}
-.hard .body{font-weight:600}
-.rule .body{margin-right:8px}
+.rule .body{margin-right:8px;font-weight:500}
+.hard .rule{padding:16px 20px}
+.hard .body{font-size:18px;font-weight:700}
 .rule.off .body,.rule.off .met{color:var(--faint);font-weight:400}
-.rule.week{background:var(--pill-bg)}
-.rule.week .when{color:var(--sub)}
-.when{padding-top:3px;color:var(--faint);font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.rule.week{background:var(--tint)}
+.txt{grid-column:1;grid-row:1}
+.met,.rule>span:not([class]){grid-column:2;grid-row:1}
+.when{grid-column:3;grid-row:1;padding-top:2px;color:var(--faint);font-size:14px;font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.rule .act,.lock{grid-column:4;grid-row:1}
 .rule summary{list-style:none;cursor:pointer}
 .rule summary::-webkit-details-marker{display:none}
-.rule summary::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 3px 2px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);opacity:.75}
+.rule summary::after{content:"";display:inline-block;width:6px;height:6px;margin:0 -10px 3px 2px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
 .rule details[open] summary::after{margin-bottom:-1px;transform:rotate(-135deg)}
-summary:focus-visible{outline:2px solid var(--pill);outline-offset:3px;border-radius:4px}
-.chip{display:inline-block;margin-right:8px;padding:0 8px;border-radius:4px;background:var(--head-bg);color:var(--sub);font-size:13px;font-weight:400;line-height:1.7;vertical-align:1px;font-variant-numeric:tabular-nums}
-.chip.mine{background:var(--pill-bg);color:var(--pill)}
+.rule summary:hover::after{border-color:var(--text)}
+summary:focus-visible{outline:2px solid var(--primary);outline-offset:4px;border-radius:calc(var(--radius-control) - 4px)}
+.chip{display:inline-block;margin-right:8px;padding:0 8px;border-radius:calc(var(--radius-control) - 4px);background:var(--head-bg);color:var(--sub);font-size:12px;font-weight:600;line-height:20px;vertical-align:2px;font-variant-numeric:tabular-nums}
+.chip.mine{background:var(--tint);color:var(--deep)}
 .chip.low{background:var(--warn-bg);color:var(--warn)}
-.said{display:block;margin-top:2px;color:var(--sub);font-size:15px}
-.in{margin:10px 0 4px;padding-left:14px;border-left:2px solid var(--line);color:var(--sub);font-size:14px}
+.said{display:block;margin-top:4px;color:var(--sub);font-size:14px}
+.in{margin:12px 0 4px;padding:12px 16px;border-radius:var(--radius-control);background:var(--head-bg);color:var(--sub);font-size:14px}
 .in p{margin:0 0 4px}
-.in .say{margin:6px 0 2px;padding:7px 12px;border:1px dashed var(--btn-line);border-radius:8px;color:var(--text);-webkit-user-select:all;user-select:all}
-.met{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin:0;padding-top:1px;color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
-.met b{min-width:3em;font-weight:400;text-align:right;white-space:nowrap}
+.in p:last-child{margin:0}
+.in .say{margin:8px 0 0;padding:8px 12px;border-radius:calc(var(--radius-control) - 4px);background:var(--card);color:var(--text);-webkit-user-select:all;user-select:all}
+.met{display:flex;align-items:center;justify-content:flex-end;gap:12px;margin:0;padding-top:2px;color:var(--text);font-size:14px;font-variant-numeric:tabular-nums}
+.met b{min-width:3em;font-weight:700;text-align:right;white-space:nowrap}
+.met.all,.met.none{color:var(--faint)}
+.met.all b,.met.none b{font-weight:400}
+.met.all meter{display:none}
 .met .chip{margin:0}
-.met.un b{min-width:0;padding:0 10px;border-radius:4px;background:var(--warn-bg);color:var(--warn)}
-meter{-webkit-appearance:none;appearance:none;display:block;flex:0 1 64px;min-width:20px;height:6px;border:0;border-radius:3px;background:var(--gap);overflow:hidden}
-meter::-webkit-meter-bar{height:6px;border:0;border-radius:0;background:var(--gap)}
+.met.un b{min-width:0;padding:0 12px;border-radius:calc(var(--radius-control) - 4px);background:var(--warn-bg);color:var(--warn)}
+.hard .met,.hard .when{padding-top:4px}
+meter{-webkit-appearance:none;appearance:none;display:block;flex:0 1 64px;min-width:20px;height:8px;border:0;border-radius:calc(var(--radius-control) - 4px);background:var(--gap);overflow:hidden}
+meter::-webkit-meter-inner-element{height:8px}
+meter::-webkit-meter-bar{height:8px;border:0;border-radius:0;background:var(--gap)}
 meter::-webkit-meter-optimum-value{background:var(--held)}
 meter::-moz-meter-bar{background:var(--held)}
-:root{--held:#8fa3bf;--gap:#f0b45a;--sw:#1456c8;--sw-off:#868f9d}
-@media (prefers-color-scheme:dark){:root{--held:#6f86a8;--gap:#c98d31;--sw:#3a74d8;--sw-off:#737c8a}}
-.lock{justify-self:end;position:relative;width:12px;height:9px;margin:12px 14px 0 0;border-radius:2px;background:var(--faint);opacity:.7}
-.lock::before,.tag.locked::before{content:"";position:absolute;left:2px;bottom:100%;width:4px;height:5px;border:2px solid var(--faint);border-bottom:0;border-radius:4px 4px 0 0}
-.note+.gov{margin-top:-10px}
-.gov{margin:0 0 20px;border-radius:12px;background:var(--warn-bg);color:var(--text);font-size:15px}
-.gov summary{padding:10px 16px;color:var(--warn);cursor:pointer;font-weight:600}
-.gov ul{margin:0;padding:0 16px 12px 36px}
+.lock{justify-self:end;position:relative;width:12px;height:9px;margin:12px 14px 0 0;background:var(--faint)}
+.lock::before,.tag.locked::before{content:"";position:absolute;left:2px;bottom:100%;width:4px;height:5px;border:2px solid var(--faint);border-bottom:0;border-radius:calc(var(--radius-control) - 4px) calc(var(--radius-control) - 4px) 0 0}
+.gov{overflow:hidden;margin:16px 0 0;border-radius:var(--radius-container);background:var(--warn-bg);color:var(--text)}
+.note+.gov{margin-top:8px}
+.gov summary{padding:12px 20px;color:var(--warn);cursor:pointer;font-weight:600}
+.gov summary:focus-visible{outline-offset:-4px}
+.gov ul{margin:0;padding:0 20px 16px 40px;font-size:14px}
 .gov li{overflow-wrap:anywhere;margin:4px 0}
-.gov code{padding:1px 6px;border-radius:4px;background:var(--head-bg);font-variant-numeric:tabular-nums}
+.gov code{padding:1px 6px;border-radius:calc(var(--radius-control) - 4px);background:var(--head-bg);font-variant-numeric:tabular-nums}
 .tagrow{display:flex;flex-wrap:wrap;gap:8px;margin:0}
-.tag{position:relative;padding:3px 12px;border-radius:999px;background:var(--pill-bg);color:var(--tag);font-size:15px}
+.tag{position:relative;padding:4px 12px;border-radius:var(--radius-control);background:var(--tint);color:var(--deep);font-size:14px;font-weight:600}
 .tag.own{background:none;color:var(--sub);outline:1.5px dashed var(--btn-line);outline-offset:-1.5px}
 .tag.locked{padding-left:32px}
 .tag.locked::before{left:14px;top:9px;bottom:auto}
-.tag.locked::after{content:"";position:absolute;left:12px;top:15px;width:12px;height:9px;border-radius:2px;background:var(--faint)}
-.cond{margin:12px 0 0;padding:0;list-style:none;color:var(--sub);font-size:15px}
-.cond .tag{margin-left:8px}
-.log{margin:0;padding:0;list-style:none;font-size:15px}
-.log li{display:grid;grid-template-columns:92px 84px minmax(0,1fr);gap:0 14px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
-.log time,.log .who{color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
-.log .who{width:auto;height:auto;margin:0;overflow:visible;border-radius:0;background:none;text-indent:0;white-space:normal}
-.tagrow~.log{margin:16px 0 -9px}
+.tag.locked::after{content:"";position:absolute;left:12px;top:15px;width:12px;height:9px;background:var(--faint)}
+.cond{margin:16px 0 0;padding:0;list-style:none;color:var(--sub);font-size:14px}
+.cond .tag{display:inline-block;margin-left:8px}
+.log{margin:0;padding:0;list-style:none;font-size:14px}
+.log li{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:0 12px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.log time,.log .who{color:var(--faint);font-size:14px;font-variant-numeric:tabular-nums}
+.log .who{position:static;width:auto;height:auto;margin:0;overflow:visible;border-radius:0;background:none;color:var(--faint);text-indent:0;white-space:normal}
+.log .who::before,.log .who::after{display:none}
+.log .what{grid-column:1/-1;grid-row:1}
+.tagrow~.log{margin:16px 0 -12px}
 .list .log{padding:0 20px}.list .log li:first-child{border-top:0}
 .kv{margin:0;padding:0;list-style:none}
-.kv li{padding:3px 0}
-.kv b{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
-.lead{margin:0;color:var(--sub);font-size:15px}
-.lead+.kv{margin:2px 0 12px;padding-left:16px;border-left:2px solid var(--line)}
+.kv li{padding:4px 0}
+.kv b{font-size:20px;font-weight:800;font-variant-numeric:tabular-nums}
+.lead{margin:0;color:var(--sub);font-size:14px}
+.lead+.kv{margin:0 0 12px}
 .head{margin:0;color:var(--text)}
-.more{margin-top:40px;color:var(--sub);font-size:15px}
-.more summary{width:fit-content;margin:0 auto;padding:8px 12px;cursor:pointer;font-size:14px}
-.more dl{margin:12px 0 0;padding:18px 20px;border-radius:16px;background:var(--card);border:1px solid var(--line)}
+.more{margin-top:48px;color:var(--sub);font-size:14px}
+.more summary{width:fit-content;padding:8px 0;cursor:pointer;font-size:14px;font-weight:600}
+.more dl{max-width:864px;margin:12px 0 0;padding:24px;border-radius:var(--radius-container);background:var(--card);border:1px solid var(--line)}
 .more dt{color:var(--text);font-weight:600}
-.more dd{margin:0 0 14px}
+.more dd{margin:0 0 16px}
 .more dd:last-child{margin-bottom:0}
-@media (max-width:960px){.wrap.rules{max-width:720px}.rules .now{justify-content:flex-start}}
-@media (pointer:coarse){.rule summary{margin:-6px 0;padding-top:6px;padding-bottom:6px}.rule summary::after{top:16px}.more summary,.gov summary{min-height:40px}}
-@media (max-width:780px){.hd,.acts-on .hd{padding-right:0}
-.rule summary{position:relative;padding-right:22px}.rule summary::after{position:absolute;right:4px;top:10px}
-.rule,.acts-on .rule{grid-template-columns:auto minmax(0,1fr) auto;gap:6px 14px;padding:14px 16px}
-.txt{grid-column:1/-1;grid-row:1}.when{padding:0;align-self:center}.met{padding:0;align-self:center;justify-content:flex-start}.met b{text-align:left}
-.lock{align-self:center;margin:6px 10px 0 0}}
-@media (max-width:620px){.keep{margin-top:-4px}
-.log li{grid-template-columns:auto minmax(0,1fr) auto;gap:2px 12px}.log .what{grid-column:1/-1}.list .log{padding:0 16px}.pane{padding:16px}}
+@media (max-width:1160px){.wrap.rules{max-width:928px}.cols{display:block}.rules>.blk{max-width:none}}
+@media (max-width:960px){.rules .now{justify-content:flex-start}.rules .now:empty{display:none}}
+@media (pointer:coarse){.rule summary{margin:-8px 0;padding-top:8px;padding-bottom:8px}.more summary,.gov summary{min-height:44px}}
+@media (max-width:780px){.hd,.acts-on .hd{padding-right:0}.hard h2{font-size:22px}
+.rule,.acts-on .rule,.hard .rule{grid-template-columns:auto auto minmax(0,1fr);gap:8px 12px;padding:16px}
+.txt{grid-column:1/-1}.when,.met,.rule>span:not([class]),.rule .act,.lock{grid-row:2;padding:0;align-self:center}
+.met,.rule>span:not([class]){grid-column:1;justify-content:flex-start}.when{grid-column:2}.rule .act,.lock{grid-column:3;justify-self:end}
+.met b{min-width:0;text-align:left}.lock{margin:8px 14px 4px 0}
+.list .log{padding:0 16px}.pane{padding:16px}.more dl{padding:16px}}
 """.rstrip()
 
 # 下面这几段原来写在页头和每块标题下面, 12-22 起都收进页尾的「口径和怎么改」(_notes), 意思一条没丢。
@@ -911,29 +1027,34 @@ RECENT_WHAT = {"mute": "停用到 {month} 月 {day} 日", "unmute": "恢复", "r
                "promote": "改成生效", "demote": "降回试用", "severity": "改了软硬", "direction": "改了方向",
                "other": "改了", "create": "新记", "merge": "合并", "text": "改字", "delete": "删除", "restore": "找回"}
 RECENT_WHAT_NO_DAY = {"mute": "停用", "remute": "改了停用的日子"}   # 停到哪天读不出来时
-# 规则那一行的开关就是那个提交按钮: 按钮上的字(「停用 90 天」/「恢复」)鼠标移到、键盘停到这一行时才看得见, 平时只有开关;
-# 触屏上没有「移到」, 只留开关, 字给读屏听、点开那一条也写着。
+# 规则那一行的开关就是那个提交按钮: 按钮上的字(「停用 90 天」/「恢复」)鼠标移到开关上、键盘停到时才看得见, 往左铺开、盖住录入日,
+# 平时只有开关(字的宽度是 0, 不会有一块看不见却点得到的地方); 触屏上没有「移到」, 只留开关, 字给读屏听、点开那一条也写着。
 _RULES_EDIT_CSS = """
-.result{margin:0 0 20px;padding:12px 16px;background:var(--card);border:1px solid var(--pill);border-radius:12px;font-size:15px}
+.result{margin:16px 0 0;padding:12px 20px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-container);font-weight:600}
 .result.err{border-color:var(--err);color:var(--err)}
-.result.ok{border-color:var(--ok);color:var(--ok)}
+.result.ok{border-color:transparent;background:var(--tint);color:var(--deep)}
 .act{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0}
-.act button{min-height:34px;padding:3px 14px;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--btn-text);font:inherit;font-size:14px;line-height:1.6;cursor:pointer;white-space:nowrap;transition:border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
-.act button:hover{border-color:var(--pill);color:var(--pill)}
-.act button:focus-visible{outline:2px solid var(--pill);outline-offset:2px}
-.rule .act{justify-content:flex-end}
-.rule .act button{display:inline-flex;align-items:center;gap:10px;min-height:32px;margin-top:-1px;padding:0 0 0 6px;border:0;background:none;color:transparent}
-.rule .act button::after{content:"";flex:none;width:38px;height:22px;border-radius:11px;background:radial-gradient(circle at 27px 50%,#fff 0 8px,transparent 8.6px),var(--sw)}
-.rule.off .act button::after{background:radial-gradient(circle at 11px 50%,#fff 0 8px,transparent 8.6px),var(--sw-off)}
-.rule:hover .act button,.rule .act button:focus-visible{color:var(--sub)}
-.rule .act button:hover{color:var(--pill)}
-.log .act{justify-content:flex-end}
-.recent .log li{grid-template-columns:92px 84px minmax(0,auto) minmax(0,1fr) auto}
-.recent .log .what{color:var(--text)}
-.recent .log .of{color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media (hover:none){.rule .act button{gap:0;padding:0;font-size:0}}
-@media (pointer:coarse){.act button,.rule .act button{min-height:40px}}
-@media (max-width:620px){.recent .log li{grid-template-columns:auto minmax(0,1fr) auto}.recent .log .act{grid-column:3;grid-row:1/3}.recent .log .what{grid-column:1/3}.recent .log .of{grid-column:1/-1;white-space:normal}}""".rstrip()
+.act button{min-height:40px;padding:4px 16px;border:1px solid var(--btn-line);border-radius:var(--radius-control);background:var(--btn);color:var(--text);font:inherit;font-size:14px;font-weight:600;line-height:1.5;cursor:pointer;white-space:nowrap;transition:background-color 120ms var(--ease-out)}
+.act button:hover{border-color:var(--primary)}
+.act button:active{background:var(--head-bg)}
+.act button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.rule .act{flex-wrap:nowrap;justify-content:flex-end;width:44px;justify-self:end}
+.rule .act button{position:relative;display:inline-flex;flex:none;align-items:center;gap:12px;min-height:32px;margin:-2px 0 0;padding:0 2px;border:0;background:var(--card);color:var(--text);font-size:0}
+.rule.week .act button{background:none}
+.rule .act button::after{content:"";flex:none;width:40px;height:24px;margin-left:-12px;border-radius:var(--radius-control);background:var(--field-brand)}
+.rule .act button::before{content:"";position:absolute;right:6px;top:50%;width:16px;height:16px;border-radius:calc(var(--radius-control) - 4px);background:var(--on-field);transform:translateY(-50%)}
+.rule.off .act button::after{background:var(--faint)}
+.rule.off .act button::before{background:var(--card);transform:translate(-16px,-50%)}
+@media (hover:hover){.rule .act button:hover{padding-left:12px;font-size:14px}.rule .act button:hover::after{margin-left:0}}
+.rule .act button:focus-visible{padding-left:12px;font-size:14px}.rule .act button:focus-visible::after{margin-left:0}
+.recent .log li{gap:0 12px}
+.recent .log .what{grid-column:1/3;font-weight:600}
+.recent .log .of{grid-column:1/3;grid-row:2;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recent .log time,.recent .log .who{grid-row:3}
+.recent .log .act{grid-column:3;grid-row:1/4}
+@media (hover:none){.rule .act button,.rule .act button:focus-visible{padding:0 2px;font-size:0}.rule .act button:focus-visible::after{margin-left:-12px}}
+@media (pointer:coarse){.act button,.rule .act button{min-height:44px}}
+@media (max-width:780px){.recent .log .of{white-space:normal}}""".rstrip()
 
 # 「用没用上」那一行(core._rules_page_use 的代号 → 字)
 # 停着的不说「下一批不带」(复审): 停到几点就到几点, 过了点开的那一批照带(简报每次现读), 只说到期之前的不带。
@@ -1090,11 +1211,12 @@ def _use_cell(use, days: int) -> str:
     said = _use_bits(use, days)[1]
     done, held = check.get("checked"), check.get("held")
     if isinstance(done, int) and isinstance(held, int) and done > 0:
+        full = " all" if held >= done else ""        # 全守住的不画条, 只写数
         part = "<span class=\"chip\">部分</span>" if check.get("partial") else ""
-        return (f"<p class=\"met\" title=\"{_e(said)}\">{part}<meter min=\"0\" max=\"{done}\" value=\"{held}\" aria-label=\"{_e(said)}\">"
+        return (f"<p class=\"met{full}\" title=\"{_e(said)}\">{part}<meter min=\"0\" max=\"{done}\" value=\"{held}\" aria-label=\"{_e(said)}\">"
                 f"</meter><b>{held}/{done}</b></p>")
     known = bool(check.get("none")) or isinstance(done, int)
-    return f"<p class=\"met{'' if known else ' un'}\" title=\"{_e(said)}\"><b role=\"img\" aria-label=\"{_e(said)}\">—</b></p>"
+    return f"<p class=\"met{' none' if known else ' un'}\" title=\"{_e(said)}\"><b role=\"img\" aria-label=\"{_e(said)}\">—</b></p>"
 
 
 def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=None,
@@ -1492,18 +1614,20 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
             + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "")
             + _unread_note(rules, days) + _governance_block(page.get("governance"), heads)]
     if rules:
-        body += [_rules_block("硬约束", "hard", hard, days, **kw), _rules_block("软规则", "soft", soft, days, **kw)]
+        main = [_rules_block("硬约束", "hard", hard, days, **kw), _rules_block("软规则", "soft", soft, days, **kw)]
     else:
-        body.append("<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
-                    "</p></div></section>")
-    if editing and isinstance(page.get("recent"), dict):
-        body.append(_recent_block(page["recent"]))
-    if editing and page.get("card"):
-        body.append(_writer_card(page["card"]))
-    body += [_tags_block(page.get("tags")), _comments_block(comments)]
-    if chars:
-        body.append(f"<section class=\"blk\"><div class=\"hd\"><h2>项目总要求<span class=\"n\">{chars} 字</span></h2></div>"
-                    f"<div class=\"pane\"><p class=\"head\">{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</p></div></section>")
+        main = ["<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
+                "</p></div></section>"]
+    rest = [_recent_block(page["recent"]) if editing and isinstance(page.get("recent"), dict) else "",
+            _writer_card(page["card"]) if editing and page.get("card") else "",
+            _tags_block(page.get("tags")), _comments_block(comments),
+            f"<section class=\"blk\"><div class=\"hd\"><h2>项目总要求<span class=\"n\">{chars} 字</span></h2></div>"
+            f"<div class=\"pane\"><p class=\"head\">{_e(str(base.get('head') or '') + ('…' if base.get('more') else ''))}</p></div></section>"
+            if chars else ""]
+    if any(rest):                                   # 右边那一栏什么都没有时不分栏
+        body += ["<section class=\"cols\"><div>", *main, "</div><div class=\"rest\">", *rest, "</div></section>"]
+    else:
+        body += main
     body += [_notes(page, editing=editing, days=days, use=use, use_on=use_on, fresh=fresh), "</main>"]
     css = _RULES_CSS + (_RULES_EDIT_CSS if editing else "") + (_CARD_CSS if editing and page.get("card") else "")
     return _doc(f"{project} · 本项目的规定", "\n".join(x for x in body if x), nonce, script=False, css=css)
@@ -1550,30 +1674,33 @@ def headers(nonce: str, *, forms: bool = False) -> dict[str, str]:
 
 _CARD_CSS = """
 .writer-card .pane{padding:0 20px}
-.writer-card details{border-bottom:1px solid var(--line);padding:10px 0}
+.writer-card details{border-bottom:1px solid var(--line);padding:12px 0}
 .writer-card details:last-of-type{border-bottom:0}
-.writer-card summary{position:relative;display:grid;grid-template-columns:104px minmax(0,1fr) auto;padding-right:26px;gap:0 16px;cursor:pointer;overflow-wrap:anywhere;list-style:none}
+.writer-card summary{position:relative;display:grid;grid-template-columns:40px minmax(0,1fr) auto;padding-right:24px;gap:0 12px;cursor:pointer;overflow-wrap:anywhere;list-style:none}
 .writer-card summary::-webkit-details-marker{display:none}
-.writer-card summary::after{content:"";position:absolute;right:4px;top:9px;width:6px;height:6px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);opacity:.75}
+.writer-card summary::after{content:"";position:absolute;right:4px;top:9px;width:6px;height:6px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
 .writer-card details[open] summary::after{top:12px;transform:rotate(-135deg)}
+.writer-card summary:hover::after{border-color:var(--text)}
 .writer-card .k{color:var(--sub);font-size:14px;line-height:28px}
-.writer-card .chip{align-self:start;margin:3px 0 0}
-.writer-card .red .k{color:var(--mark)}
+.writer-card .chip{align-self:start;margin:4px 0 0}
+.writer-card .red .k{color:var(--err);font-weight:600}
 .writer-card .gone .v{color:var(--faint);text-decoration:line-through}
-.writer-card .fix{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:8px 0 4px 120px}
+.writer-card .fix{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:12px 0 4px}
 .writer-card .fix .act:has(textarea,select){flex:1 0 100%}
 .writer-card .fix p{flex:1 0 100%;margin:0;color:var(--sub);font-size:14px}
-.writer-card textarea{flex:1 1 220px;padding:.6rem;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);font:inherit;line-height:1.5;resize:vertical}
+.writer-card textarea{flex:1 1 200px;padding:.6rem;border:1px solid var(--btn-line);border-radius:var(--radius-control);background:var(--btn);color:var(--text);font:inherit;line-height:1.5;resize:vertical}
 .writer-card textarea::placeholder{color:var(--faint);opacity:1}
-.writer-card select{max-width:100%;min-height:40px;padding:0 .6rem;border:1px solid var(--btn-line);border-radius:8px;background:var(--btn);color:var(--text);font:inherit}
-.writer-card .own{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 0;border-top:1px solid var(--line)}
+.writer-card select{max-width:100%;min-height:44px;padding:0 12px;border:1px solid var(--btn-line);border-radius:var(--radius-control);background:var(--btn);color:var(--text);font:inherit}
+.writer-card :is(textarea,select):focus-visible{outline:2px solid var(--primary);outline-offset:-1px}
+.writer-card .own{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid var(--line)}
 .writer-card .own p{margin:0;overflow-wrap:anywhere}
 .writer-card .own .was{color:var(--sub)}
-.writer-card h3{margin:20px 0 8px;font-size:16px}
+.writer-card h3{margin:24px 0 8px;font-size:16px}
 .writer-card .own:first-child{border-top:0}
-.writer-card .add{padding:10px 0 12px;border-top:1px solid var(--line)}
+.writer-card .add{padding:12px 0;border-top:1px solid var(--line)}
 .writer-card .add:first-child{border-top:0}
-@media (max-width:620px){.writer-card .pane{padding:0 16px}.writer-card .fix{margin-left:0}.writer-card summary{grid-template-columns:minmax(0,1fr) auto}.writer-card .k{grid-column:1/-1;line-height:1.5}}""".rstrip()
+@media (pointer:coarse){.writer-card summary{margin:-8px 0;padding-top:8px;padding-bottom:8px}.writer-card summary::after{top:17px}.writer-card details[open] summary::after{top:20px}}
+@media (max-width:780px){.writer-card .pane{padding:0 16px}}""".rstrip()
 
 
 def _writer_card(data: dict) -> str:
