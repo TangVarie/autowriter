@@ -142,6 +142,7 @@ def test_recorded_settings_match_what_was_read_back():
     assert d["deploy"]["startCommand"] == "uvicorn deskcore.app:app --host 0.0.0.0 --port $PORT"
     assert d["deploy"]["healthcheckPath"] == "/health"
     assert (d["deploy"]["restartPolicyType"], d["deploy"]["restartPolicyMaxRetries"]) == ("ON_FAILURE", 3)
+    assert d["deploy"]["drainingSeconds"] == 30, "没有停机宽限，部署会掐断写手正在等的那次调用"
     cron = rec[CRON_SERVICE]
     assert cron["build"]["buildCommand"] == d["build"]["buildCommand"], "cron 和写作台装同一份依赖"
     assert cron["deploy"]["startCommand"] == "python -m deskcore.cli tv-sync --all --write-tv"
