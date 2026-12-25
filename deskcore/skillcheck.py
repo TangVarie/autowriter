@@ -10,8 +10,9 @@ skill 自己核版本 (get_protocol) 靠模型愿不愿意调, 更老的 skill �
     **不改协议、不改 skill 文件**, 写手不用为这个再导一次。
   · **提醒只看这一次调用报上来的版本** (2026-10-30 发布收尾): 最新 → 不提醒; 旧版 → 返回值带 ``skill_update``;
     没报 (或报的是「无」「none」这类占位) → 只记一笔给计数, 不提醒。其它工具不带提醒。
-  · ``skill_update.message`` 末尾两行是升级入口 (仓库里 skill 的地址 + WorkBuddy 的「更新技能/bywood-writing-desk」),
-    模型照抄给写手。
+  · ``skill_update.message`` 末尾两行是升级入口, 模型照抄给写手。默认是仓库里 skill 的地址 + WorkBuddy 的
+    「更新技能/bywood-writing-desk」; 配了 ``DESKCORE_SKILL_FROM_DESK=1`` 就换成从写作台下载、在 WorkBuddy 里上传
+    (本仓转私有以后 GitHub 那个地址打不开, 12-25)。
 
 原来按写手 (key 映射到的 user_id) 记最近一次报的版本, 没报就沿用 12 小时内的记录、没有就提醒「没核到版本, 请升级」,
 其它工具再按记录抽查 (30 分钟一次)。可写作台现在是**一个团队共用一个身份** (一个 user_id): 一个人手上的旧 skill
@@ -25,14 +26,20 @@ skill 自己核版本 (get_protocol) 靠模型愿不愿意调, 更老的 skill �
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
 from typing import Optional
 
+from . import skillpkg
+
 UPDATE_URL = ("https://github.com/TangVarie/autowriter/tree/claude/xhs-content-workstation-BSEuH/"
               "skills/bywood-writing-desk")
 UPDATE_COMMAND = "更新技能/bywood-writing-desk"
+FROM_DESK_ENV = "DESKCORE_SKILL_FROM_DESK"
+# 12-25: WorkBuddy 的说明没写同名的会不会覆盖, 所以让写手先卸载旧的。
+UPLOAD_STEPS = "在浏览器里点开上面的链接下载（7 天内有效），再打开 WorkBuddy 的「专家·技能·连接器」→「技能」，先卸载旧的写作台技能，再点「添加技能」→「上传技能」选这个文件"
 # 某一版对写手来说变了什么: 一句大白话, 放在升级提醒的第一行里。**按版本号记**(复审 2026-11-13): 协议下一次改一个字版本号
 # 就变, 那一版没在这里写就只说「有新版」, 不会把上一版的这句话再说一遍。值得说的那一版, 发版时加一行(runbook §6.5)。
 WHATS_NEW: dict[str, str] = {
@@ -68,6 +75,16 @@ def normalize(raw) -> Optional[str]:
     return m.group(0) if m else text[:12]
 
 
+def update_lines(env=None) -> tuple[str, str]:
+    """升级入口那两行。开关没开、或者下载链接发不了 (写作台自己的地址定不下来等, 见 skillpkg.link), 照旧是 GitHub 那两行。"""
+    env = os.environ if env is None else env
+    if str(env.get(FROM_DESK_ENV, "") or "").strip().lower() in ("1", "true", "on", "yes"):
+        url = skillpkg.link(env)
+        if url:
+            return url, UPLOAD_STEPS
+    return UPDATE_URL, UPDATE_COMMAND
+
+
 def _key(user_id) -> str:
     return str(user_id or "anonymous")
 
@@ -92,16 +109,17 @@ def notice(local: Optional[str], current: str) -> dict:
     """旧版的升级提醒。只在这次报上来的是旧版时给 (见 probe)。"""
     whats_new = WHATS_NEW.get(current, "")
     whats_new = f"：{whats_new}" if whats_new else ""   # 不写进 f-string 的花括号里: 那种写法 3.12 才认, CI 是 3.11
+    link, how = update_lines()
     return {
         "status": OUTDATED,
         "local": local,
         "current": current,
-        # 三行: 变了什么 + 重新导入一次; 仓库里 skill 的地址; WorkBuddy 的那句。不说谁没升级, 只说有新版(2026-11-13)。
+        # 三行: 变了什么 + 重新导入一次; 去哪拿; 在 WorkBuddy 里怎么做。不说谁没升级, 只说有新版(2026-11-13)。
         "message": (f"写作台 skill 有新版{whats_new}（你手上的是 {local}，最新是 {current}）。重新导入一次就行：\n"
-                    f"{UPDATE_URL}\n{UPDATE_COMMAND}"),
+                    f"{link}\n{how}"),
         # 2026-10-30 复审: 开场顺序是 项目名 → 这条 → 改稿摘要(protocol.md 第 1 条); 原来说「放在最前面」, 会顶到项目名前面去
         "action": ("把 message 原样（三行都要）放进开场、复述项目名之后（写评论没有项目名，放在开场就行），同一条只放一次；"
-                   "然后照常继续，不另说别的升级话；不要改写链接和「更新技能」那一行。"),
+                   "然后照常继续，不另说别的升级话；不要改写链接和最后那一行。"),
     }
 
 

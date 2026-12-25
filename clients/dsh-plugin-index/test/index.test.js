@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { addVersion, compareVersions, validateIndex } from '../lib.mjs'
+import { fileURLToPath } from 'node:url'
+import { addVersion, compareVersions, npmRelease, validateIndex } from '../lib.mjs'
 
 const index = JSON.parse(readFileSync(new URL('../index.json', import.meta.url), 'utf8'))
 const plugin = () => structuredClone(index).plugins[0]
@@ -25,6 +26,7 @@ test('索引里每个版本指向的提交，装出来的就是那个版本', (t
   const shallow = git('rev-parse', '--is-shallow-repository') === 'true'
   let skipped = 0
   for (const version of plugin().versions) {
+    if (version.source.type === 'npm') continue // 测试不联网；登记时 release.mjs --npm 去 npm 上核过
     const { commit, path } = version.source
     let present = true
     try {
@@ -68,6 +70,63 @@ test('addVersion：新的排最前；重复的、不比现有新的都不收', (
   assert.throws(() => addVersion(copy, entry()), /已经在索引里/)
   assert.throws(() => addVersion(structuredClone(index), entry({ version: '0.0.1' })), /不比索引里最高的/)
   assert.throws(() => addVersion(structuredClone(index), entry({ name: 'someone-else' })), /没有 someone-else/)
+})
+
+test('npm 来源：登记得上，只写类型；registry 只许公开 npm 那两个', () => {
+  const copy = structuredClone(index)
+  addVersion(copy, { name: 'bywood-writing-desk-dsh', version: '9.0.0', npm: true, engines: '>=0.2.2-rc.2 <0.4.0-0', publishTimestamp: 1_800_000_000 })
+  assert.deepEqual(copy.plugins[0].versions[0], {
+    version: '9.0.0', publishTimestamp: 1_800_000_000, source: { type: 'npm' }, engines: { dsh: '>=0.2.2-rc.2 <0.4.0-0' },
+  })
+  const source = copy.plugins[0].versions[0].source
+  for (const registry of ['https://registry.npmjs.org/', 'https://registry.npmmirror.com/']) {
+    source.registry = registry
+    validateIndex(copy)
+  }
+  for (const registry of ['http://registry.npmjs.org/', 'https://npm.example.com/', '', null]) {
+    source.registry = registry
+    assert.throws(() => validateIndex(copy), /只用公开 npm/)
+  }
+})
+
+test('npmRelease：npm 上真有这一版、和工作区一致才给登记', () => {
+  const local = { name: 'bywood-writing-desk-dsh', version: '1.1.1', engines: { dsh: '>=0.2.2-rc.2 <0.4.0-0' } }
+  const doc = (over = {}) => ({
+    time: { '1.1.1': '2026-12-25T12:00:00.000Z' },
+    versions: { '1.1.1': { ...local, dsh: { bundle: { patch: ['./cordis.patch.yml'] } }, ...over } },
+  })
+  assert.equal(npmRelease(local, doc()).publishTimestamp, 1_798_200_000)
+  assert.throws(() => npmRelease({ ...local, version: '1.1.2' }, doc()), /还没有/)
+  assert.throws(() => npmRelease(local, {}), /还没有/)
+  assert.throws(() => npmRelease(local, doc({ engines: { dsh: '>=0.1' } })), /要的 DSH 版本/)
+  assert.throws(() => npmRelease(local, doc({ name: 'someone-else' })), /包名/)
+  assert.throws(() => npmRelease(local, doc({ deprecated: '别用' })), /弃用/)
+  assert.throws(() => npmRelease(local, doc({ dsh: undefined })), /bundle/)
+  assert.throws(() => npmRelease(local, { ...doc(), time: {} }), /发布时间/)
+})
+
+test('要发到 npm 的两个目录：发得出去，里面没有项目代号、线上地址、钥匙样子的串', () => {
+  // npm 上发过的版本撤不干净，所以发之前先在这里红。包里装什么问 npm 自己。
+  // 客户和品牌名从 skill 头上那一串触发词里现取，这里不另抄一份名单。
+  const skill = readFileSync(new URL('../../../skills/bywood-writing-desk/SKILL.md', import.meta.url), 'utf8')
+  const clients = skill.match(/只报了品牌或项目名（(.+?)或任何新品牌）/)?.[1].split('、').map(name => name.trim()).filter(Boolean) ?? []
+  assert.ok(clients.length >= 5, 'skill 头上的品牌名单换了写法，这里要跟着改')
+  for (const dir of ['dsh-plugin', 'dsh-plugin-compat-021']) {
+    const root = fileURLToPath(new URL(`../../${dir}/`, import.meta.url))
+    const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }))
+    const files = pack.files.map(file => file.path)
+    assert.ok(files.includes('README.md') && files.includes('client.js') && files.includes('lib/plugin.js'), dir)
+    assert.deepEqual(files.filter(path => /(^|\/)(test|node_modules|\.env|\.npmrc)/.test(path)), [], dir)
+    for (const path of files) {
+      const text = readFileSync(`${root}${path}`, 'utf8')
+      for (const bad of [/TUGE|LUMI|HATHERINE|SPORTSIX/, /[a-z0-9-]+\.up\.railway\.app/, /\bsb_secret_|\bsk-[A-Za-z0-9]{16}|\bgh[pousr]_|github_pat_/]) {
+        assert.doesNotMatch(text, bad, `${dir}/${path}`)
+      }
+      for (const name of clients) {
+        assert.ok(!text.toLowerCase().includes(name.toLowerCase()), `${dir}/${path} 里有客户或品牌名`)
+      }
+    }
+  }
 })
 
 test('validateIndex 拦得住写坏的索引', () => {

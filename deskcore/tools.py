@@ -166,10 +166,11 @@ def get_protocol(local_version: str | None = None,
         out["skill_header"] = header
         out["up_to_date"] = False
         # 升级提醒只有一种说法(2026-10-30 复审): skill_update.message 原样进开场, 不另编一句「重新导入一下」。
+        link, how = skillcheck.update_lines()
         out["warning"] = (
             f"本地 skill 是旧版({str(local_version).strip()[:12]}), 服务端是 "
             f"{digest}。**照本返回值里的正文执行**; skill_update.message 原样(三行)放进开场、项目名之后 —— "
-            f"重新导入的链接 {skillcheck.UPDATE_URL} 和「{skillcheck.UPDATE_COMMAND}」都在它里面, 不另说别的升级话。")
+            f"重新导入的链接 {link} 和「{how}」都在它里面, 不另说别的升级话。")
     return out
 
 

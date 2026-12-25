@@ -77,7 +77,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from logger_utils import SecretMaskingFormatter
 
 from . import (calllog, clientmark, core, dshindex, feishuexport, flowinfo, identity, knowledge, knowledge_ops, opsdoc,
-               skillcheck, tools, viewpage, vocab, writernotice)
+               skillcheck, skillpkg, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -498,7 +498,7 @@ app = FastAPI(title="deskcore · 写作台内核", version=VERSION,
 # 路径没有调用者身份, 加什么就等于对全世界公开什么。
 #
 # 2026-12-01 多一条 ``/dsh/index.json``: DeepSeek Harness 的插件索引 (deskcore/dshindex.py)。DSH 读索引不带钥匙;
-# 里面只有两个插件的公开信息 (名字、说明、图标、版本、GitHub 上的提交号), GitHub 上本来就公开, 没有业务数据。
+# 里面只有两个插件的公开信息 (名字、说明、图标、版本、从哪装), 没有业务数据。
 _UNAUTHENTICATED_PATHS = frozenset({"/health", "/ready", "", "/dsh/index.json"})
 
 # 排好版的页面(2026-11-12, viewpage.py): 写手在浏览器里点开链接, 带不了钥匙 —— 链接里那一串令牌自己就是凭据(签了名、会过期、
@@ -507,6 +507,7 @@ _UNAUTHENTICATED_PATHS = frozenset({"/health", "/ready", "", "/dsh/index.json"})
 # 2026-12-02 的「本项目的规定」那一页走的也是这一种形状(另一种令牌, 只认得一个项目), 免钥匙的路由没有多出来。
 # 2026-12-10 同一个形状多一个动词 POST(规定页上的停用 / 恢复按钮, docs/deskcore.md §3.50): 路由只认 v4 令牌, 别的令牌
 # (批的、v2、v3)一律出错页, 不读请求体、不碰库。PUT / PATCH / DELETE / HEAD 照旧要钥匙。
+# 2026-12-25 skill 包的下载也是这一种形状(v5 令牌, deskcore/skillpkg.py), 免钥匙的地址没有多出来。
 _VIEW_PATH = re.compile(r"/v/[^/]+")
 _VIEW_METHODS = ("GET", "POST")
 
@@ -1170,7 +1171,9 @@ async def view_page(token: str, r: str | None = None):
 
     2026-12-10 v4 令牌(规定页上能停用 / 恢复, docs/deskcore.md §3.50): 先按令牌里的钥匙指纹查现在的钥匙记录, 对不上就出错页,
     不碰库; 改规则的开关开着时 CSP 的 form-action 是 'self'(按钮的表单提交回这一页), 别的页面照旧 'none'。``r`` 是 POST
-    之后跳回来带的结果代号, 只有 v4 的页面看它, 认识的代号才显示。"""
+    之后跳回来带的结果代号, 只有 v4 的页面看它, 认识的代号才显示。
+
+    2026-12-25 v5 令牌(升级提醒里的下载地址, deskcore/skillpkg.py): 回 skill 包的 zip, 不碰库。"""
     started = time.monotonic()
     nonce = secrets.token_urlsafe(16)
     heads = viewpage.headers(nonce)
@@ -1206,6 +1209,9 @@ async def view_page(token: str, r: str | None = None):
                 team_rule_admin=rules["team_rule_admin"],
                 editor=editor, result=r if editor is not None else None,
             )
+    elif skillpkg.token_ok(token, key, now):
+        return Response(skillpkg.build(), media_type="application/zip", headers={
+            **heads, "Content-Disposition": f'attachment; filename="{skillpkg.NAME}.zip"'})
     else:
         return page(viewpage.error_page(nonce), viewpage.ERROR_STATUS)
     slot = _ViewSlot.claim()

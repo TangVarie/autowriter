@@ -1338,6 +1338,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 | `LIBRARIAN_URL` | 建议 | `https://truth-vault-production.up.railway.app`（已验活） |
 | `LIBRARIAN_API_KEY` | 建议 | = TV librarian 那把 key |
 | `DESKCORE_ALLOWED_HOSTS` | 可选 | 逗号分隔；设了才开 MCP 的 Host 校验。配错的表现是 **421**，看着像客户端的问题 |
+| `DESKCORE_SKILL_FROM_DESK` | 可选 | 默认关。`1` 之后，skill 的升级提醒让写手从写作台下载（一条 7 天有效的链接）、在 WorkBuddy 里上传（2026-12-25，`docs/deskcore.md` §3.67）。本仓转私有之前要打开；打开之前先有人真传一次 |
 | `DESKCORE_VIEW_PAGE` / `DESKCORE_VIEW_SECRET` / `DESKCORE_PUBLIC_URL` | 可选 | 管「排好版的页面」（`GET /v/{令牌}`，2026-11-12，`docs/deskcore.md` §3.29）。**都不配也能用**：签名的钥匙从 service_role 派生，地址用 Railway 给的公网域名（没有就用写手那次请求自己的 https 地址）。`DESKCORE_VIEW_PAGE=0` 整个关掉；`DESKCORE_VIEW_SECRET`（≥16 个字符）让链接不跟着 service_role 的轮换失效；`DESKCORE_PUBLIC_URL`（`https://主机`）只在换了自定义域名时需要。配了但用不了的不会退回默认，功能直接关着，`/health` 的 `view_page.reason` 说是哪一个。另有 `DESKCORE_PLAIN_LAYOUT=0`：不给没有交付模板的项目那句默认的排法（默认给） |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 写手新建项目时提醒负责人接判定服务（2026-11-16，`docs/deskcore.md` §3.35）。在要收提醒的飞书群里加一个「自定义机器人」，安全设置选「自定义关键词」填 `写作台`（不要选签名校验），把它给的 webhook 地址配到这里，重新部署。不配不发，写手会被请去转告负责人。收到提醒后照消息里的命令 `tv-map add`；想看还有哪些在写的项目没接，跑 `python -m deskcore.cli tv-map list`，对照表后面那一段就是 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，写手说「导出到飞书」时服务端往飞书表里建行用（2026-12-02，`docs/deskcore.md` §3.45）。两个都配才算接上，配完重新部署，`/health` 的 `config.feishu_export.configured` 变成 true；不配时那个工具回「找负责人配置」，别的不受影响。每个项目导到哪张表另用 `python -m deskcore.cli export-target` 设 |
@@ -1572,6 +1573,11 @@ WorkBuddy 支持从 GitHub 装 skill，用这条。手工复制那份**会悄悄
 改了之后没有任何东西提醒你去同步，而它管的是流程纪律（必须先 `open_project`、
 `p0` 原样带进上下文、`check_drafts` 判 reject 的不许交付），过期的代价是模型
 按老规矩写而没人发现。**又是同一种病，这次不给它机会。**
+
+**本仓转私有以后**（2026-12-25 起准备，`docs/deskcore.md` §3.67）上面那条装不了，改成：让任何一位连着写作台的人
+说「调 get_protocol，local_version 填 0，把里面的下载链接给我」（要先配 `DESKCORE_SKILL_FROM_DESK=1`；链接 7 天有效，
+里面有客户名，别发到外面），下载后在 WorkBuddy 的「专家·技能·连接器」→「技能」里
+先卸载旧的写作台技能，再「添加技能」→「上传技能」选这个文件。
 
 （CodeBuddy 的 skill 目录是 `.codebuddy/skills/`；它要是不支持从仓库装，那份
 拷贝就要自己记着同步。）
@@ -2222,7 +2228,7 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
    不发也行：谁手上是旧版，下一次开项目时开场就会出现那三行升级提醒（`skill_update.message`）。
 4. 过一两天看还有没有旧版在用：`curl -H "X-Deskcore-Key: <你的 key>" <服务地址>/skill-versions`，`writers_24h.outdated` 是 0 就都换完了；`outdated_versions` 里是还在用的旧版本号（只有计数，没有是谁）。
 
-**写手做的只有一件**：在 WorkBuddy 里说「更新技能/bywood-writing-desk」（或者从升级提醒里那个地址重新导入），然后开一个新对话。已经开着的对话里 skill 还是旧的那份。
+**写手做的只有一件**：在 WorkBuddy 里说「更新技能/bywood-writing-desk」（或者从升级提醒里那个地址重新导入），然后开一个新对话。`DESKCORE_SKILL_FROM_DESK=1` 之后换成：从提醒里的地址下载，在 WorkBuddy 里卸载旧的、上传新的（通知写手的那段话也照着改）。已经开着的对话里 skill 还是旧的那份。
 
 **没重导之前不会坏。** 旧版 skill 对新服务端：所有工具照常，入口工具多回一个 `skill_update`（升级提醒）；开场核版本时 `get_protocol` 把新正文发下去，模型照新正文执行。这一版另外两处不靠 skill：MCP `instructions` 和入口工具回包的 `desk_first`，部署完就生效。只有 skill 的 `description`（平台据它决定加载哪个 skill）和「整场都在系统提示里」这两样要等重导。
 

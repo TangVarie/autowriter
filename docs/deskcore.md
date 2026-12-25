@@ -2812,7 +2812,7 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 - 芭梧主题：服务器去 `TangVarie/dsh-bywood` 的 `index.json` 取，缓存 10 分钟；取失败之后 1 分钟内不再试，期间用上一份；一份都没取到就只给写作台，不报错。只收形状对的：插件名是 `bywood-dsh-theme`、每个版本都是 `https://github.com/TangVarie/dsh-bywood` 上 40 位提交号的 git 源，有一处不对整份不用。搬过来时去掉条目的 `metadata`（它引用芭梧索引自己顶层声明的分类，搬过来没有那些声明，DSH 会整份拒掉）和相对路径的图标（会按写作台的地址解析）。规则照 `@deepseek-ai/dsh-plugin-market-index` 0.2.2-rc.5 的源码核过。
 - `Cache-Control: public, max-age=300`。
 
-**没解决的。** 装插件的代码还是 DSH 按 `source` 去 GitHub 取（pnpm `git+https://github.com/…`）。写手那边索引读得到、安装却失败的话，下一步是把两个插件发到 npm、`source` 改成 `npm`（DSH 找 npm 包会退到 `registry.npmmirror.com`）。
+**没解决的。** 装插件的代码还是 DSH 按 `source` 去 GitHub 取（pnpm `git+https://github.com/…`）。写手那边索引读得到、安装却失败的话，下一步是把两个插件发到 npm、`source` 改成 `npm`（DSH 找 npm 包会退到 `registry.npmmirror.com`）。**（12-25 补：主题 12-10 已经发在 npm；写作台插件的路铺好了，见 §3.67。上面「每个版本都是 git 源」也从那天起放宽到公开 npm。）**
 
 **测试。** `tests/test_dsh_index.py`：不要钥匙、两条都在、写作台条目逐字相同、只开这一条路径、上游挂了只给写作台、缓存和失败重试的间隔、刚启动时会去取、七种形状不对都不转发（且确实取过）、去 `metadata` 和相对图标、同名不顶掉写作台。`tests/test_view_page_route.py` 钉的免鉴权路径多一条。
 
@@ -3849,6 +3849,29 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 
 **回归。** `tests/test_viewpage.py`、`tests/test_view_page_route.py`、`tests/test_view_reply.py`、`tests/test_cover_text.py`、`tests/test_rules_page.py`、`tests/test_rules_page_use.py`、`tests/test_rules_page_edit.py`、`tests/test_rules_page_freshness.py`、`tests/test_d233_rules.py`、`tests/test_ruleaudit.py`、`tests/test_record_rule_log.py`、`tests/test_rule_state_chat_log.py`。
 
+### 3.67 仓转私有之前：skill 从写作台下载、插件改从 npm 装（2026-12-25，TV D-294 / S-25）
+
+**起因。** 负责人 12-25 开始把五个仓转私有。本仓一转，写手手上两样东西取不到：WorkBuddy 的 skill（升级提醒里的 GitHub 地址）和桌面插件（DSH 按 `source` 去 GitHub 取代码）。这一节先把两条新路铺好，**合并当天写手看到的和以前一样**，等负责人试过再切。
+
+**skill：一条会过期的下载链接**（`deskcore/skillpkg.py`，走 `GET /v/{令牌}`，v5 令牌）。
+
+- 包里只有 `bywood-writing-desk/SKILL.md`，就是随这次部署走的那一份，所以下到的版本永远等于服务端核的版本，不用另外同步。
+- **没有不要钥匙的固定地址。** SKILL.md 的头上列着真的客户名，正文是自己的做法，谁都能下的话仓转了私有也等于没转。链接由升级提醒当场生成（那次调用带着写手钥匙），浏览器里点开不用再带钥匙，7 天后失效。免钥匙的形状还是 `/v/<一段>` 那一种，没有多；v5 和页面的那几种令牌版本号、签名标签、长度都不同，互相打不开。下载不碰库。
+- WorkBuddy 自己的说明（12-25 看的）只写了一条路：「专家·技能·连接器」→「技能」→「添加技能」→「上传技能」选本地的包；对话里装只装技能市场的。**没写收什么格式、同名的会不会覆盖**，所以那句话让写手先卸载旧的，而且**切之前要有人真传一次**。
+- 升级提醒的后两行由 `skillcheck.update_lines()` 给：默认还是 GitHub 地址 +「更新技能/bywood-writing-desk」；配 `DESKCORE_SKILL_FROM_DESK=1`（重启生效）换成下载链接 + 在 WorkBuddy 里怎么传。链接发不了时（`DESKCORE_VIEW_PAGE=0`、没有签名的秘密、公网地址定不下来，同 §3.29）退回 GitHub 那两行，不发一条打不开的链接。
+- 已经装好的 skill 照用，开关打开那天写手什么都不用做；下一次协议升版才会走新的那条路。
+- 新写手还没有 skill：让任何一位连着写作台的人说「调 get_protocol，local_version 填 0，把里面的下载链接给我」，把链接或者下好的包转给他。
+
+**插件：索引认 npm 来源。** `clients/dsh-plugin-index` 的 `lib.mjs` / `release.mjs` 多了 `--npm`：先 `npm publish`，再登记；登记前去 npm 上核这一版真的在、包名和 `engines` 对得上。发布和写手那边要做的一次性步骤在 `clients/dsh-plugin-index/README.md`。**这次没有发布，也没有登记新版本。** 要发到 npm 的目录里不许有客户和品牌名、项目代号、线上地址和钥匙，索引的测试盯着（npm 上发过的撤不干净）。
+
+**顺手修的：芭梧主题从写作台的索引里消失了。** 主题 12-10 起发在 npm 上（2.0.4），而 `deskcore/dshindex.py` 只认 git 来源，「有一处不对整份不用」，于是写手的「发现」里只剩写作台，哪里都没报错。现在公开 npm（不写 `registry`，或者写 npmjs / npmmirror）也认，别的照旧整份不用。
+
+**协议没动，写手不用重导。** 没有迁移、没有新的必配变量。
+
+**测试。** `tests/test_skill_download.py`、`tests/test_dsh_index.py`、`clients/dsh-plugin-index/test/index.test.js`。
+
+**怎么撤。** 开关：删掉 `DESKCORE_SKILL_FROM_DESK` 重启。整个撤：revert 那个提交，没有数据要管。
+
 ## 4. 接入
 
 ### 4.1 部署
@@ -3881,6 +3904,7 @@ env：
 | `DESKCORE_TOOL_CALL_LOG` | 可选 | 默认开。`0` 关掉「每次工具调用留一行只有数的记录」（§3.8 末尾）：一行不写，别的都不变 |
 | `DESKCORE_W62_HOLDOUT` | 可选 | 默认开。北京日单号给、双号不给经验卡和已验证规律（§3.44）。`0` / `false` / `off` / `no` 关：天天给，组记 `off`，评论那一句读者数也天天给 |
 | `DESKCORE_W62_READER_NUMBERS` | 可选 | 默认开。`comments_for` 的 `next_step` 末尾那一句读者数（§3.44 的 ③）。关了不读 TV 的评论、不出那一句，留痕记 `rs=off`；只关 ③ 用它 |
+| `DESKCORE_SKILL_FROM_DESK` | 可选 | 默认关。`1` = 升级提醒让写手从写作台下载 skill 包、在 WorkBuddy 里上传（§3.67）；不设 = 还是 GitHub 地址。本仓转私有之前要打开，打开之前先真传一次 |
 | `DESKCORE_VIEW_PAGE` | 可选 | 默认开。`0` 关掉「排好版的页面」（§3.29）：`score_drafts` 不再发链接，已经发出去的链接也打不开 |
 | `DESKCORE_PLAIN_LAYOUT` | 可选 | 默认开。`0` 不给没有交付模板的项目那句默认的排法（§3.29）；页面链接不受它管 |
 | `DESKCORE_VIEW_SECRET` | 可选 | 页面链接签名用的秘密，16 个字符以上。不设就从 `SUPABASE_SERVICE_ROLE_KEY` 派生（够用；只是轮换 service_role 时没到期的链接一起失效）。设了但太短 = 功能关着，`/health` 的 `view_page.reason` 是 `secret_too_short` |
@@ -4043,7 +4067,7 @@ WorkBuddy 里在「设置 → MCP」加，**全局生效**：随便开一个新�
 }
 ```
 
-skill 从本仓直接装：`TangVarie/autowriter → skills/bywood-writing-desk`（WorkBuddy 支持从 GitHub 装）。**协议正文就在那份 SKILL.md 里**（由 `deskcore/protocol.md` 经 `python -m deskcore.cli sync-skill` 生成）。改了协议要让运营重新导入一次；忘了的话，模型开场核版本时会拿到新正文并提醒他。
+skill 从本仓直接装：`TangVarie/autowriter → skills/bywood-writing-desk`（WorkBuddy 支持从 GitHub 装；本仓转私有以后改成从升级提醒里的链接下载再上传，§3.67）。**协议正文就在那份 SKILL.md 里**（由 `deskcore/protocol.md` 经 `python -m deskcore.cli sync-skill` 生成）。改了协议要让运营重新导入一次；忘了的话，模型开场核版本时会拿到新正文并提醒他。
 
 > **正文为什么在 skill 里，而不是每次从服务端取（2026-09-17）。** 09-10 曾反过来：SKILL.md 只留一根引线，正文由 `get_protocol` 每次下发，动机是"从 GitHub 装的 skill 是一次性拷贝，改了没人提醒"。09-11 起定稿入库率从 110% 掉到 22%（角度台账 vs 真入库的稿子）：34 KB 的正文作为对话开头的一次工具返回值，在模型写完十几篇稿子之后已经离得太远或被平台压缩掉，它不记得还要查重和入库，或者记得但找不到工具名——「找不到规则操作工具」就是那个状态的原话。写出去的稿子没有指纹，下一批再撞上它们时查重看不见；运营看到的"大量重复"就是这么来的。技能文件进系统提示，整场对话都在眼前，没有这个问题。
 >
