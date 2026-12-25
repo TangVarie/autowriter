@@ -109,7 +109,11 @@ def test_cached_for_ten_minutes_then_refetched_and_last_copy_kept_on_failure(mon
 @pytest.mark.parametrize("mutate", [
     lambda d: d["plugins"][0].update(name="something-else"),
     lambda d: d["plugins"][0]["versions"][0]["source"].update(url="https://github.com/evil/repo"),
-    lambda d: d["plugins"][0]["versions"][0]["source"].update(type="npm"),
+    lambda d: d["plugins"][0]["versions"][0].update(source={"type": "npm", "registry": "https://npm.example.com/"}),
+    lambda d: d["plugins"][0]["versions"][0].update(source={"type": "npm", "registry": "http://registry.npmjs.org/"}),
+    lambda d: d["plugins"][0]["versions"][0].update(source={"type": "npm", "registry": ["https://registry.npmjs.org"]}),
+    lambda d: d["plugins"][0]["versions"][0].update(source={"type": "tarball"}),
+    lambda d: d["plugins"][0]["versions"][0].update(source=None),
     lambda d: d["plugins"][0]["versions"][0]["source"].update(commit="main"),
     lambda d: d["plugins"][0].update(versions=[]),
     lambda d: d.update(format=2),
@@ -122,6 +126,18 @@ def test_unexpected_theme_shape_is_not_forwarded(monkeypatch, mutate):
     assert dshindex.theme_plugins(1.0) == []
     assert [p["name"] for p in dshindex.combined_index(1.0)["plugins"]] == ["bywood-writing-desk-dsh"]
     assert calls == [1], "真去取过一次, 是形状闸挡下的 (不是缓存没取)"
+
+
+@pytest.mark.parametrize("registry", [None, "https://registry.npmjs.org/", "https://registry.npmmirror.com"])
+def test_the_theme_published_to_npm_is_forwarded(monkeypatch, registry):
+    """芭梧 2.0.4 (12-10) 起发在 npm 上, 老版本还是 git: 混着的整份照样转发, source 原样。
+    以前只认 git, 整份被丢掉, 写手的「发现」里芭梧消失了两周, 没有任何地方报错。"""
+    doc = copy.deepcopy(THEME)
+    source = {"type": "npm", **({"registry": registry} if registry else {})}
+    doc["plugins"][0]["versions"].insert(0, {"version": "2.0.4", "publishTimestamp": 1796891459, "source": source,
+                                             "engines": {"dsh": ">=0.2.1-rc.1 <0.3.0"}})
+    _upstream(monkeypatch, doc)
+    assert dshindex.theme_plugins(1.0)[0]["versions"] == doc["plugins"][0]["versions"]
 
 
 def test_first_request_after_start_fetches_even_at_a_small_clock(monkeypatch):

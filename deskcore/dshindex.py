@@ -8,10 +8,11 @@
 (TangVarie/dsh-bywood 的 ``index.json``, 服务器自己去 GitHub 取, 缓存 10 分钟, 取不到就用上一份取到的, 一份都没有就只给写作台)。
 写手只添加一个地址, 两个插件都在「发现」里。
 
-不改的: 每个版本的 ``source`` 原样照抄 (还是 GitHub 上那次提交), 所以已经装了的机器照样认得出「有可用更新」;
-插件代码本身还是 DSH 按 ``source`` 去 GitHub 取, 这里只解决「索引读不到」。
+不改的: 每个版本的 ``source`` 原样照抄 (GitHub 上那次提交, 或 npm), 所以已经装了的机器照样认得出「有可用更新」;
+插件代码本身还是 DSH 按 ``source`` 去取, 这里只解决「索引读不到」。
 
 芭梧那一份只收形状对的: 插件名必须是 ``bywood-dsh-theme``、每个版本都得是 TangVarie/dsh-bywood 上 40 位提交号的 git 源,
+或者公开 npm 上的同名包 (芭梧 2.0.4 起, 12-10; 当时这里只认 git, 整份索引被丢掉, 「发现」里芭梧消失到 12-25 才看到)。
 有一处不对整份不用 (宁可只给写作台, 也不替上游转发认不得的东西)。
 
 合到这里要动的两样 (DSH 的索引解析 @deepseek-ai/dsh-plugin-market-index 0.2.2-rc.5 照源码核过):
@@ -36,6 +37,8 @@ DESK_INDEX_PATH = Path(__file__).resolve().parent.parent / "clients" / "dsh-plug
 THEME_INDEX_URL = "https://raw.githubusercontent.com/TangVarie/dsh-bywood/main/index.json"
 THEME_PLUGIN_NAME = "bywood-dsh-theme"
 THEME_REPO = "https://github.com/TangVarie/dsh-bywood"
+# DSH 找公开 npm 包认的那两个 (它的 plugin-market 里 PUBLIC_REGISTRIES 也是这两个); 索引里不写 registry 就用本机默认的。
+PUBLIC_REGISTRIES = frozenset({"https://registry.npmjs.org", "https://registry.npmmirror.com"})
 THEME_TTL_S = 600            # 取到之后多久再去 GitHub 取一次
 THEME_RETRY_S = 60           # 取失败之后至少隔多久再试 (免得每个请求都等一次超时)
 THEME_TIMEOUT_S = 5.0
@@ -78,11 +81,20 @@ def theme_plugins_from(doc) -> list[dict] | None:
         if not isinstance(versions, list) or not versions:
             return None
         for version in versions:
-            source = version.get("source") if isinstance(version, dict) else None
-            if (not isinstance(source, dict) or source.get("type") != "git" or source.get("url") != THEME_REPO
-                    or not _COMMIT.match(str(source.get("commit") or ""))):
+            if not isinstance(version, dict) or not _known_source(version.get("source")):
                 return None
     return [_portable(plugin) for plugin in plugins]
+
+
+def _known_source(source) -> bool:
+    """芭梧仓库里的某次提交, 或者公开 npm (包名就是插件名, 上面核过)。"""
+    if not isinstance(source, dict):
+        return False
+    if source.get("type") == "npm":
+        registry = source.get("registry")
+        return registry is None or (isinstance(registry, str) and registry.rstrip("/") in PUBLIC_REGISTRIES)
+    return (source.get("type") == "git" and source.get("url") == THEME_REPO
+            and _COMMIT.match(str(source.get("commit") or "")) is not None)
 
 
 def _portable(plugin: dict) -> dict:

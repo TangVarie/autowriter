@@ -4,10 +4,16 @@
 # 哪天某个依赖出 breaking change, 这里先红, 比 fresh deploy 后线上崩好查。
 name: ci
 
+# 只有合进默认分支的 push 才跑, 分支上的改动由 pull_request 跑。以前写的是 "**", 开着 PR 的分支每推一次跑两遍
+# 一样的 —— 仓转私有以后 Actions 按分钟收钱 (12-25, TV D-294)。同一个 PR 又推了新的, 旧的那次不用跑完。
 on:
   push:
-    branches: ["**"]
+    branches: [claude/xhs-content-workstation-BSEuH]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   smoke:
@@ -53,7 +59,8 @@ jobs:
           pip install -r requirements-dev.txt
           # -q 之外还要 -ra: strict xfail 一旦被人修好会变成 XPASS 失败,
           # 摘要里必须能一眼看到是哪条, 否则下一个人只看到"红了"。
-          python -m pytest tests/ -q -ra
+          # -n auto: 按核数分着跑, 用例一条不少 (12-25)。
+          python -m pytest tests/ -q -ra -n auto
 
       - name: 写作台 DSH 插件的单元测试 (纯 node, 不装依赖)
         run: |
@@ -2036,7 +2043,7 @@ jobs:
           # 主测试保留不装 fastapi / mcp 的导入检查; 装全依赖后再跑整个 tests/,
           # 包含 check_rules 的 REST/MCP 测试, 避免点名文件遗漏新测试(同 aw#119)。
           set -o pipefail
-          python -m pytest tests/ -q -ra | tee "$RUNNER_TEMP/pytest-full.log"
+          python -m pytest tests/ -q -ra -n auto | tee "$RUNNER_TEMP/pytest-full.log"
           if grep "could not import" "$RUNNER_TEMP/pytest-full.log"; then
             echo "::error::装了 deskcore/requirements.txt 之后仍有用例因缺依赖被跳过(见上)"
             exit 1
