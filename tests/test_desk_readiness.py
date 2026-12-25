@@ -154,6 +154,9 @@ def test_open_project_marks_nudge_ops_when_two_recent_batches_have_no_ready_card
     monkeypatch.setattr(lib, "fetch_flywheel_lessons",
                         lambda brief, *, status=None: (status.update({"state": lib.BORROW_EMPTY, "count": 0,
                                                                       "elapsed_ms": 1, "detail": ""}) or []))
+    # open_project 按真实时间数「近 14 天」, 这里钉在 NOW: 不钉的话, 12-25 起两批里旧的那批出了窗口, 这条就红
+    count = core.store.recent_batch_count
+    monkeypatch.setattr(core.store, "recent_batch_count", lambda sb, pid, *, days: count(sb, pid, days=days, now=NOW))
     c = _client()
     b = core.build_writing_brief(c, P2, user_id=OWNER, team_id=OWNER)
     assert b["counts"]["context"]["status"] == "none" and b["counts"]["context"].get("nudge_ops") is True
