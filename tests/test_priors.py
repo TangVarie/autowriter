@@ -687,8 +687,11 @@ def test_warm_is_fire_and_forget_and_fills_the_cache(fake_store, monkeypatch):
     deadline = time.monotonic() + 5
     while priors.cache_state("desk-x") != "ok" and time.monotonic() < deadline:
         time.sleep(0.02)
+    # 上面等到的只是项目块; 全局表是另一份, 同时在建。它没建完时下面的 p_question 用的是随代码走的快照(0.571), 机器一忙就红
+    # (12-25 测试并行跑时撞上)。等两份都建完再看数。
+    assert priors._POOL[0].wait_idle(10)
     prof = priors.cached_profile("desk-x")
-    assert prof is not None and prof["pp"] == "live" and prof["tv"]["current"] == "XIWU_phase2"
+    assert prof is not None and prof["ps"] == "live" and prof["pp"] == "live" and prof["tv"]["current"] == "XIWU_phase2"
     assert prof["lift"]["p_question"] == pytest.approx(0.60, abs=0.01)
 
 

@@ -38,7 +38,7 @@ UPDATE_URL = ("https://github.com/TangVarie/autowriter/tree/claude/xhs-content-w
               "skills/bywood-writing-desk")
 UPDATE_COMMAND = "更新技能/bywood-writing-desk"
 FROM_DESK_ENV = "DESKCORE_SKILL_FROM_DESK"
-# 12-25: WorkBuddy 的说明没写同名的会不会覆盖, 所以让她先卸载旧的。
+# 12-25: WorkBuddy 的说明没写同名的会不会覆盖, 所以让写手先卸载旧的。
 UPLOAD_STEPS = "在浏览器里点开上面的链接下载（7 天内有效），再打开 WorkBuddy 的「专家·技能·连接器」→「技能」，先卸载旧的写作台技能，再点「添加技能」→「上传技能」选这个文件"
 # 某一版对写手来说变了什么: 一句大白话, 放在升级提醒的第一行里。**按版本号记**(复审 2026-11-13): 协议下一次改一个字版本号
 # 就变, 那一版没在这里写就只说「有新版」, 不会把上一版的这句话再说一遍。值得说的那一版, 发版时加一行(runbook §6.5)。
