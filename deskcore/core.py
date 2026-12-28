@@ -14420,7 +14420,7 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
     else:
         merged = styleprefs.rewritten(existing, notes, meta, now)
         try:                                # 先记下哪几条是写手自己的, 再存笔记(同页面上改)
-            styleprefs.update(client, project_id, user_id, merged["protect"])
+            styleprefs.update(client, project_id, user_id, merged["change"])
         except Exception as exc:            # noqa: BLE001
             raise store.CalibrationReadError("这次没能记下哪几条是用户自己写的, 所以没有保存(笔记没改); "
                                              "稍后原样再调一次 save_my_style") from exc
@@ -14443,10 +14443,12 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
 
     def change(m: dict) -> None:
         merged["change"](m)
-        if through:
+        was = store._ts(m["learned_through"]) if m["learned_through"] else None
+        if through and (was is None or store._ts(through) > was):           # 只往前推: 同时存的另一批可能已经推得更远
             m["learned_through"] = through
     try:
-        styleprefs.update(client, project_id, user_id, change)
+        if ids:
+            styleprefs.update(client, project_id, user_id, change)
     except Exception as exc:                # noqa: BLE001 — 笔记已经存下了; 少的只是来历, 发布前那几篇下次会再给一遍
         logger.warning("save_my_style: 笔记存了, 每条的来历没记上(%s, project=%s)", type(exc).__name__, str(project_id)[:8])
     marked = saved["edits_absorbed"]

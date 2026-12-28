@@ -328,6 +328,33 @@ def test_a_rule_changed_outside_the_log_is_not_undone(db, http):
     assert _go(http, "own_undo", edit_id=_undo_ids(http)[0]) == "changed_again" and row in db.rows["memories"]
 
 
+@pytest.mark.parametrize("op", ["rule_add", "rule_save", "rule_drop_all"])
+def test_nothing_is_undone_in_a_project_that_left_the_team(db, http, op):
+    if op != "rule_drop_all":
+        _go(http, op, text="刚写的一条规则", p=[PROJ, PROJ_2], **(_own(db) if op == "rule_save" else {}))
+    else:
+        _go(http, op, **_own(db))
+    n = _undo_ids(http)[0]
+    next(p for p in db.rows["projects"] if p["id"] == PROJ_2)["owner_id"] = "10000000-0000-4000-8000-0000000000ff"
+    before = copy.deepcopy(db.rows["memories"])
+    assert _go(http, "own_undo", edit_id=n) == "moved" and db.rows["memories"] == before
+
+
+def test_a_style_edit_lands_even_if_the_line_changed_meanwhile(db, http):
+    """点了「存」, 存的那一会儿 AI 正好把原来那条改没了: 写手的字照样要进去, 不能说存好了其实没存。"""
+    form, real, hits = _style(db, "少用感叹号"), db.rpc_impl["deskcore_save_style_cas"], []
+
+    def racing(args):
+        if not hits:
+            hits.append(1)
+            row = next(r for r in db.rows["user_calibration_notes"] if (r["project_id"], r["user_id"]) == (PROJ, WRITER_B))
+            row.update(notes="别处刚写的一条", updated_at="2027-02-01T00:00:00+00:00")
+        return real(args)
+    db.rpc_impl["deskcore_save_style_cas"] = racing
+    assert _go(http, "style_save", text="一篇最多一个感叹号", p=PROJ, **form) == "own_saved"
+    assert _notes(db) == "别处刚写的一条\n一篇最多一个感叹号"
+
+
 def test_only_the_same_key_can_undo_and_only_its_own_kind(db, http):
     _go(http, "rule_drop", **_own(db))
     n = _undo_ids(http)[0]

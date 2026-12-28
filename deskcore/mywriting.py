@@ -278,7 +278,9 @@ def _style(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str,
         if p not in had and keep not in lines and len(lines) >= styleprefs.LINES_MAX:
             raise Refused("own_full")
     for p in wanted:
-        _write_style(client, who, p, op, lambda old, k=line_key if p in had else None: styleprefs.put(old, k, text, now))
+        # 存的这一会儿原来那条被别处改掉了: 当成加一条, 不能说存好了其实没存
+        _write_style(client, who, p, op, lambda old, k=line_key if p in had else None: styleprefs.put(old, k, text, now)
+                     or styleprefs.put(old, None, text, now))
     for p in had:
         if p not in wanted:
             _write_style(client, who, p, op, lambda old: styleprefs.drop(old, line_key, now))
@@ -441,9 +443,9 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
 
 
 def _state(row: dict) -> tuple:
-    """一条规则现在是什么样: 字、软硬、停没停、管哪一种贴。留痕之外改过的也认得出。"""
+    """一条规则现在是什么样: 在哪个项目、字、软硬、停没停、管哪一种贴。留痕之外改过的也认得出。"""
     until = row.get("muted_until")
-    return (row.get("content"), row.get("severity") or "soft", row.get("status"), store._ts(until) if until else None,
+    return (str(row.get("project_id") or ""), row.get("content"), row.get("severity") or "soft", row.get("status"), store._ts(until) if until else None,
             row.get("applicability") or None)
 
 
@@ -472,11 +474,11 @@ def _undo(client, who: dict, edit_id) -> dict:
     creates, updates, deletes = [], [], []
     for r in group.values():
         was, then, live = r.get("before"), r.get("after"), now.get(str(r["memory_id"]))
+        if any(x and x.get("project_id") and str(x["project_id"]) not in ours for x in (was, then, live)):
+            raise Refused("moved")                      # 项目后来归了别的团队: 那边的规则一条都不碰
         if then is None:
             if live is not None:
                 raise Refused("changed_again")
-            if was.get("project_id") and str(was["project_id"]) not in ours:
-                raise Refused("moved")
             creates.append({k: was.get(k) for k in _RULE_COLS})
             continue
         if live is None or _state(live) != _state(then):

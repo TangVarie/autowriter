@@ -288,6 +288,41 @@ def test_the_writers_own_words_are_marked_before_they_are_saved(monkeypatch):
     assert _notes(c) == "少用感叹号"
 
 
+def test_wording_replaced_in_chat_is_not_learned_back():
+    c = _client(*[_diff(n) for n in range(1, 4)], notes="标题里不要使用感叹号\n每段最多三行", meta={})
+    _save(c, "标题里可以使用感叹号\n每段最多三行")
+    out = _save(c, "标题里可以使用感叹号\n每段最多三行\n标题里不要使用感叹号", _task(c))
+    assert _notes(c) == "标题里可以使用感叹号\n每段最多三行" and out["blocked_lines"] == ["标题里不要使用感叹号"]
+    assert sp.removed_rows(_notes(c), _meta(c)) == [], "是改掉的旧说法, 不是撤掉的: 页面上不列"
+
+
+@pytest.mark.parametrize("learning", [True, False])
+def test_a_line_added_while_another_save_finishes_keeps_its_protection(monkeypatch, learning):
+    """笔记存完、来历还没写的那一会儿, 写手在页面上加了一条: 后写的来历不许把它抹掉。"""
+    c = _client(*[_diff(n) for n in range(1, 4)], notes="少用感叹号", meta={})
+    task, cas = _task(c) if learning else None, c.rpc_impl["deskcore_save_style_cas"]
+
+    def then_the_writer_adds_one(args):
+        got = cas(args)
+        if got:
+            notes, change = sp.put(_notes(c), None, "每段最多三行", datetime.now(timezone.utc))
+            sp.update(c, PID, A, change)
+            c.rows["user_calibration_notes"][0]["notes"] = notes
+        return got
+    c.rpc_impl["deskcore_save_style_cas"] = then_the_writer_adds_one
+    assert _save(c, "少用感叹号\n标题带数字", task)["saved"]
+    assert _notes(c).splitlines() == ["少用感叹号", "标题带数字", "每段最多三行"]
+    by = {r["text"]: r["by"] for r in sp.rows(_notes(c), _meta(c), NOW)}
+    assert by["每段最多三行"] == "me" and by["标题带数字"] == ("ai" if learning else "me")
+
+
+def test_old_origins_are_cleared_but_fresh_ones_never():
+    m = {**sp.empty(), "lines": {"old": {"by": "me", "at": (NOW - timedelta(days=2)).isoformat(timespec="seconds"), "from": []},
+                                 "live": {"by": "me", "at": "", "from": []}, "just": {"by": "me", "at": NOW.isoformat(timespec="seconds"), "from": []}}}
+    sp._tidy(m, {"live"}, NOW)
+    assert set(m["lines"]) == {"live", "just"}
+
+
 def test_origins_are_kept_apart_per_writer_and_project():
     ids = {sp.identity(p, u)["id"] for p in (PID, TEAM) for u in (A, B)}
     assert len(ids) == 4 and sp.identity(PID, A)["memory_type"] == "note" and sp.identity(PID, A)["layer"] == "personal"
@@ -317,7 +352,8 @@ def test_a_change_the_writer_asked_for_is_theirs_from_then_on():
     meta = _meta(c)
     assert _notes(c) == "不用感叹号\n每段最多三行" and "note" in out and "message" not in out
     assert all(meta["lines"][sp.key(x)]["by"] == "me" for x in ("不用感叹号", "每段最多三行"))
-    assert [r["text"] for r in meta["removed"]] == ["多用反问句开头", "标题带数字"], "改写的那条不算撤掉"
+    assert sorted(r["text"] for r in sp.removed_rows(_notes(c), meta)) == sorted(["多用反问句开头", "标题带数字"]), "改写的那条不算撤掉"
+    assert {r["text"] for r in meta["removed"] if r.get("reworded")} == {"少用感叹号"}, "但旧说法记着, AI 不许写回来"
     assert out["dropped_lines"] == ["标题带数字"]
     assert _task(c)["keep_lines"] == ["不用感叹号", "每段最多三行"]
 

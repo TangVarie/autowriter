@@ -175,6 +175,13 @@ def _mark(meta: dict, line: str, by: str, now: datetime, sources=()) -> None:
                                 "from": [str(t) for t in sources][:SOURCES_MAX]}
 
 
+def _tidy(meta: dict, live, now: datetime) -> None:
+    """清掉早就不在笔记里的几条的来历。只清一天以前记的: 来历和笔记是两次写, 刚记下、笔记还没存完(或者别处同时在改)的那几条
+    看着也「不在笔记里」, 清了写手的话就没人护着了。所以别处一律不删来历, 只在这里清。"""
+    old = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    meta["lines"] = {k: v for k, v in meta["lines"].items() if k in live or str(v.get("at") or "") > old}
+
+
 def _forget(meta: dict, line: str) -> None:
     """这一条又在用了: 不再算撤掉的。"""
     meta["removed"] = [r for r in meta["removed"] if key(r["text"]) != key(line)]
@@ -210,7 +217,8 @@ def learned(old: str, new: str, meta: dict, titles: list[str], now: datetime) ->
     """AI 吸收了一批改稿之后写回来的整份笔记 → ``{notes, change, added, kept, blocked}``。
 
     写手自己的那几条要是被改写或漏掉, 换回原话; 写手撤掉过的不收。``titles`` 是这一批每一对的标题(第 1 对在前),
-    新的一条标了〔几〕就只记那几篇, 没标就记整批。``change`` 是给 update 用的改来历的函数。"""
+    新的一条标了〔几〕就只记那几篇, 没标就记整批。``change`` 是给 update 用的改来历的函数, 存完笔记再写: 这中间写手自己加的、
+    改的一条不动。"""
     before = split(old)
     had = {key(x) for x in before}
     own = mine(old, meta)
@@ -238,42 +246,37 @@ def learned(old: str, new: str, meta: dict, titles: list[str], now: datetime) ->
     for line in added:
         picked = [titles[n - 1] for n in refs.get(key(line), ()) if 1 <= n <= len(titles)] or list(titles)
         sources[key(line)] = list(dict.fromkeys(t for t in picked if t))
-    keep = {key(x) for x in lines}
 
     def change(m: dict) -> None:
         for line in added:
-            _mark(m, line, "ai", now, sources[key(line)])
-        m["lines"] = {k: v for k, v in m["lines"].items() if k in keep}
+            if m["lines"].get(key(line), {}).get("by") != "me":
+                _mark(m, line, "ai", now, sources[key(line)])
+        _tidy(m, had | {key(x) for x in lines}, now)
 
     return {"notes": "\n".join(lines), "change": change, "added": added, "kept": kept, "blocked": blocked}
 
 
 def rewritten(old: str, new: str, meta: dict, now: datetime) -> dict:
-    """写手在对话里说了要怎么改、模型整份写回来(没有吸收改稿)→ ``{notes, protect, change, added, dropped}``。
+    """写手在对话里说了要怎么改、模型整份写回来(没有吸收改稿)→ ``{notes, change, added, dropped}``。
 
-    新出现的都算写手自己的; 不见了、也不是改写成别的一条的, 记成撤掉的。``dropped`` 是不见了的里面写手自己的那几条。
-    ``protect`` 要在存笔记之前写下: 先存笔记的话, 来历没记上时写手的话会被当成 AI 写的。它只加不减, 笔记没存成时多出来的
-    几笔没人看得见。"""
+    新出现的都算写手自己的; 不见了的都记成撤掉的(改写成别的一条的也记, 页面上不列, 同 put)。``dropped`` 是不见了的里面写手自己
+    的那几条。``change`` 要在存笔记之前写下: 先存笔记的话, 来历没记上时写手的话会被当成 AI 写的。它只加不减, 笔记没存成时多出来
+    的几笔没人看得见。"""
     before, after = split(old), [line for line, _ in _with_refs(new)]
     had, keep = {key(x) for x in before}, {key(x) for x in after}
     added = [x for x in after if key(x) not in had]
     lost = [x for x in before if key(x) not in keep]
-    off = [x for x in lost if _closest(x, added, _REWORDED) is None]
     own = {key(x) for x in mine(old, meta)}
 
-    def protect(m: dict) -> None:
+    def change(m: dict) -> None:
+        for line in lost:
+            _removed(m, line, now, reworded=_closest(line, added, _REWORDED) is not None)
         for line in added:
             _mark(m, line, "me", now)
             _forget(m, line)
-        for line in off:
-            _removed(m, line, now)
+        _tidy(m, had | keep, now)
 
-    def change(m: dict) -> None:
-        protect(m)
-        m["lines"] = {k: v for k, v in m["lines"].items() if k in keep}
-
-    return {"notes": "\n".join(after), "protect": protect, "change": change, "added": added,
-            "dropped": [x for x in lost if key(x) in own]}
+    return {"notes": "\n".join(after), "change": change, "added": added, "dropped": [x for x in lost if key(x) in own]}
 
 
 def put(notes: str, line_key: str | None, text: str, now: datetime):
@@ -289,7 +292,6 @@ def put(notes: str, line_key: str | None, text: str, now: datetime):
 
     def change(m: dict) -> None:
         if old is not None and key(old) != key(text):
-            m["lines"].pop(key(old), None)
             _removed(m, old, now, reworded=True)
         _mark(m, text, "me", now)
         _forget(m, text)
@@ -305,7 +307,6 @@ def drop(notes: str, line_key: str, now: datetime):
         return None
 
     def change(m: dict) -> None:
-        m["lines"].pop(line_key, None)
         _removed(m, old, now)
 
     return "\n".join(x for x in lines if key(x) != line_key), change
