@@ -54,7 +54,8 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, ruleaudit, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import cardprefs, context, identity, knowledge, priors, project_now, readernums, store, structure, tvlink, viewpage, vocab
+from . import cardprefs, context, identity, knowledge, priors, project_now, readernums, store, structure, styleprefs, tvlink
+from . import viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -1037,6 +1038,7 @@ def _brief_lane_rules_ctx(client, project: dict, project_id: str, user_id, effec
     # strict=False: 简报里这份笔记只是参考, 读不到就不带它接着出简报(和 021 之前一样), 不让一次读超时挡住开写
     my_calib, _ = (store.get_user_calibration(client, project_id, user_id, strict=False)
                    if user_id else ("", None))
+    my_calib = styleprefs.for_notes(my_calib)           # 「评论：」开头的几条只管评论, comments_for 带(§3.67)
     ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count, user_id=user_id)
     # D-232 W3: 近 14 天已真实存稿 >= 2 批仍没有 ready 背景卡 → counts.context 标 nudge_ops(只给后台/规定页看,
     # 不在写手写稿中途打断)。只在卡不是 ready 时多读一次 batches; 读不到 / 出任何错都不影响简报。
@@ -1088,9 +1090,9 @@ def _brief_lane_history(client, project: dict, project_id: str, user_id):
 
 def _brief_lane_edit_digest(client, project_id: str, user_id, team_id):
     """路 4(发布改稿摘要): 原 tools.open_project 里串行跟在后面的 core.edit_digest, 前移并入并行批次。
-    权限错误照旧上抛; 其余失败照旧 fail-open 不带这一栏。"""
+    权限错误照旧上抛; 其余失败照旧 fail-open 不带这一栏。写手有自己的身份时换成 style_learning(见 open_edit_block)。"""
     try:
-        return edit_digest(client, project_id, user_id=user_id, team_id=team_id)
+        return open_edit_block(client, project_id, user_id=user_id, team_id=team_id)
     except PermissionError:
         raise
     except Exception:                                   # noqa: BLE001
@@ -1486,7 +1488,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
         logger.exception("angle priors warm failed (project=%s)", project_id)
     # 发布前被改了什么(原 tools.open_project 的串行调用, D-232 W1 前移进路 4 并行): 有才带
     if digest:
-        out["edit_digest"] = digest
+        out["style_learning" if _personal_identity(user_id, team_id) else "edit_digest"] = digest
     if inline_edit_digest:
         out["_inline_edit_digest_done"] = True          # tools.open_project 认这个私有标记, 摘掉后不再串行查第二次
     # 封面那一栏放在回包的最后(客户端裁大结果时留的是头和尾, 见 covernote.move_last); 没有这一栏时什么都不动
@@ -6303,6 +6305,20 @@ def _comment_rules(client, project_id: str, user_id,
     return comment, hard_only
 
 
+# 写评论也带上写手自己的文风(2026-12-28, docs/deskcore.md §3.67): 以前调校笔记只进写笔记的简报, 评论写出来谁的都一个样。
+MY_COMMENT_STYLE_NOTE = ("用词、语气照这几条写, 让评论像用户本人; 和 style、comment_rules、hard_rules、comment_set、用户这次说的"
+                         "不一样时, 以它们为准")
+
+
+def _my_comment_style(client, pid, *, user_id=None) -> dict | None:
+    """comments_for 回包里的 ``my_style``: 调校笔记里只管评论的几条在前, 别的跟着。没有笔记、读不到都回 None(不拦写评论)。"""
+    if not user_id:
+        return None
+    notes, _ = store.get_user_calibration(client, pid, user_id, strict=False)
+    lines = styleprefs.for_comments(notes)
+    return {"lines": lines, "note": MY_COMMENT_STYLE_NOTE} if lines else None
+
+
 def comments_for(client, *, user_id: str | None, link: str = "", project_id: str = "",
                  post_title: str = "", post_body: str = "",
                  team_id: str | None = None) -> dict:
@@ -6368,6 +6384,9 @@ def comments_for(client, *, user_id: str | None, link: str = "", project_id: str
            "slots": [dict(s) for s in DEFAULT_COMMENT_SLOTS],
            "style": list(COMMENT_STYLE_LINES),
            "next_step": next_step}
+    mine = _my_comment_style(client, project["id"], user_id=user_id)
+    if mine:
+        out["my_style"] = mine
     cfg_lines = _comment_set_lines(cfg) if cfg else []
     if cfg_lines:                                       # 有在数的数或配了列(复审 11-11: 都没有就不带一个空的 comment_set)
         out["comment_set"] = {"lines": cfg_lines, "column": column}
@@ -10677,6 +10696,14 @@ def edit_digest(client, project_id: str, *, user_id: str | None = None,
     return out
 
 
+def open_edit_block(client, project_id: str, *, user_id: str | None = None, team_id: str | None = None) -> dict | None:
+    """open_project 带的改稿那一块。写手有自己的身份: 只说自己的改稿有没有等着学的(style_learning), 不给全项目混在一起的摘要
+    —— 2026-12-17 有三条写手的规则就是从别人改的稿里归纳出来的。全队共用一个身份: 照旧是 edit_digest。"""
+    if _personal_identity(user_id, team_id):
+        return style_learning(client, project_id, user_id=user_id, team_id=team_id)
+    return edit_digest(client, project_id, user_id=user_id, team_id=team_id)
+
+
 def ack_edit_digest(client, project_id: str, through: str, *, user_id: str | None = None,
                     team_id: str | None = None,
                     rules_recorded: int = 0) -> dict:
@@ -13918,40 +13945,129 @@ _CALIB_SYSTEM = """\
 # 输入只有这位写手本人的精修 —— 再说「写这个项目的人共用这一份」「改稿的可能不止一个人」, 模型会把一个人的偏好写成项目口径,
 # 或刻意淡化个人风格。同 build_writing_brief 的 multi_writer 分支; 单写手 / 共用一个身份时仍用上面那份, 一字不变。
 _CALIB_SYSTEM_PERSONAL = """\
-你在维护当前这位写手在这个项目上的「写作调校笔记」，只属于他本人，别的写手各有各的一份。输入是他本人对 AI 初稿做的手动精修 —— \
-左边是 AI 写的，右边是他改成的样子。
+你在维护当前这位写手在这个项目上的「写作调校笔记」，只属于他本人，别的写手各有各的一份。输入是他本人的改稿，一对一对编了号：\
+有的是他贴回来的手动精修（AI 原版和手改版），有的是系统比对出来的发布前改动（只列改过的句子）。
 
 你的任务：从这些改动里提炼出【这位写手的改稿里看得出的语感偏好】，写成可执行的短句。
 
 铁律：
-1. 只写从改动里【看得出来】的偏好。看不出来就不写，宁可少写。
+1. 只写从改动里【看得出来】的偏好。看不出来就不写，宁可少写。只在一对里出现、说不清为什么改的，不写。
 2. 不要复述具体内容（"把郁可唯改成了别的明星"没有价值）；要写模式\
-（"倾向去掉明星名，用泛指的场景代替"）。
+（"倾向去掉明星名，用泛指的场景代替"）。补产品名、换合规说法、改错别字多半是客户审稿要改的，不是偏好，不写。
 3. 每条一行，以动词开头，可以直接当写作指令用。
 4. 合并同类项。新观察和已有笔记说的是一件事，就改写已有那条让它更准，\
 不要并列两条。
 5. 与已有笔记冲突时以新观察为准（越新的改稿越代表他现在要怎么写）。
 6. 总长度控制在 20 行以内。超了就合并最弱的几条。
+7. keep_lines 是写手自己写的或改过的，一个字不改地留着，第 4、5、6 条都不许动它；\
+removed_lines 是写手撤掉的，不要写回来，换个说法也不行。
+8. 新写的和改写过的几条，在行尾用〔〕标出是从第几对看出来的，比如〔1、3〕；没动过的旧条目不标。
+9. 从评论的改动里看出来的，那一条以「评论：」开头；别的不要这样开头。
 
-只输出笔记正文，不要解释，不要 markdown 标题。
+只输出笔记正文，不要解释，不要 markdown 标题。这一批看不出新的偏好，就把 existing_notes 原样写回（本来是空的就传空字符串），\
+edit_ids 照带：不写回，下次给你的还是这一批。
 写回 save_my_style 时，除 notes、edit_ids 外，必须把本任务的 expected_revision 原样传回；\
 若保存提示快照已变，调 my_style 重取材料，基于新的 existing_notes 重新合并后再存，不要覆盖其间别的对话存进去的更新。"""
+
+# 按人学(2026-12-28, docs/deskcore.md §3.67)。写手各有各的身份时, 除了贴回来的精修, 自己名下的稿子发布前改过什么(tv-sync 每晚算好的
+# tv_edit_diffs)也直接当材料: 不用写手做任何事, 也不再把全项目几个人的改动混在一份摘要里(edit_digest 只留给共用一个身份的团队)。
+OWN_EDIT_MIN = EDIT_DIGEST_MIN_CHANGED      # 攒够几篇才学: 一两篇看不出规律
+_OWN_EDIT_PER_KIND = 4                      # 每篇删 / 加 / 改各给几句
+_OWN_EDIT_SENTENCE = 140                    # 每句最多多少字
+COMMENT_EDIT_TITLE = "〔评论〕"               # style_edits 里这一对改的是评论(标题两列放它, 正文两列放评论, 一行一条)
+STYLE_LEARNING_TASK = (
+    "这位写手最近的改稿里有还没学进个人文风的。它不挡写稿: 照常做用户要的事; 发出交付那条回复之前调一次 my_style, 照 "
+    "pending_distillation_task 提炼完, 调 save_my_style 写回(只做这一批, 剩下的下次再学), 它回了 message 就原样放在那条回复的"
+    "末尾, 没回就不提。这场不写稿, 就在办完用户这次的事之后做。")
+
+
+def _personal_identity(user_id, team_id) -> bool:
+    """这位写手有自己的身份(不是全队共用一个)。只有这样, 一篇稿子才算得到一个人头上。"""
+    team = _effective_team(user_id, team_id)
+    return bool(team and user_id and str(team) != str(user_id))
+
+
+def _own_edit_id(row: dict) -> str:
+    """一篇「发布前改过的稿子」在 edit_ids 里用的编号(和 style_edits 的 id 混在一份列表里, 形状一样)。"""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"deskcore:own-edit:{row.get('version_id') or row.get('note_id')}"))
+
+
+def _own_edits_pending(client, project_id: str, user_id: str, meta: dict) -> list[dict]:
+    """还没学过的那些(旧的在前; 同一版稿子两行都在, 水位要跨过去)。读库出错抛 StyleEditsReadError。"""
+    return store.own_edit_diffs(client, project_id, user_id, meta.get("learned_through"), min_rev=tvlink.DIFF_REV)
+
+
+def _own_edits_once(rows: list[dict]) -> list[dict]:
+    """同一版稿子只留一行。"""
+    seen: dict[str, dict] = {}
+    for r in rows:
+        seen.setdefault(_own_edit_id(r), r)
+    return list(seen.values())
+
+
+def _own_edit_block(r: dict) -> str:
+    def cut(x) -> str:
+        t = _one_line(x)
+        return t if len(t) <= _OWN_EDIT_SENTENCE else t[:_OWN_EDIT_SENTENCE] + "…"
+    out = [f"发布前改动：《{_one_line(r.get('published_title') or r.get('draft_title'))}》"]
+    if r.get("title_changed"):
+        out.append(f"  标题：{_one_line(r.get('draft_title'))} → {_one_line(r.get('published_title'))}")
+    out += [f"  删掉：{cut(x)}" for x in (r.get("removed_sentences") or [])[:_OWN_EDIT_PER_KIND]]
+    out += [f"  加上：{cut(x)}" for x in (r.get("added_sentences") or [])[:_OWN_EDIT_PER_KIND]]
+    out += [f"  改写：{cut(x[0])} → {cut(x[1])}" for x in (r.get("edited_sentences") or [])[:_OWN_EDIT_PER_KIND]
+            if isinstance(x, (list, tuple)) and len(x) == 2]
+    return "\n".join(out)
+
+
+def style_learning(client, project_id: str, *, user_id: str | None = None, team_id: str | None = None) -> dict | None:
+    """open_project 带的那一小块: 这位写手有改稿等着学时 ``{"waiting", "task"}``, 没有、或者全队共用一个身份时 None。"""
+    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    if not _personal_identity(user_id, team_id):
+        return None
+    meta = styleprefs.load_safe(client, project_id, user_id)
+    fed = store.count_pending_distillation(client, project_id, user_id)
+    own = len(_own_edits_once(_own_edits_pending(client, project_id, user_id, meta)))
+    waiting = fed + (own if own >= OWN_EDIT_MIN else 0)
+    return {"waiting": waiting, "task": STYLE_LEARNING_TASK} if waiting else None
+
+
+def _comment_texts(value) -> list[str]:
+    """评论 → 一条一行。收一段文字(按行分)或一列。"""
+    items = value.splitlines() if isinstance(value, str) else value if isinstance(value, (list, tuple)) else []
+    return [t for t in (_one_line(x) for x in items) if t]
 
 
 def record_edit(client, project_id: str, *, user_id: str,
                 team_id: str | None = None,
                 ai_title: str = "", ai_body: str = "",
                 my_title: str = "", my_body: str = "",
-                note: str | None = None, distill: bool = True) -> dict:
+                note: str | None = None, distill: bool = True,
+                ai_comments=None, my_comments=None) -> dict:
     """喂一条手动精修 diff —— 【信号 A, 最高权重】, "裂变"的入口。
 
     口径照 memory.generate_calibration_notes: 只收人真的动手改了的
     对子。没改就通过的稿子【不算教学材料】—— 那个函数里的注释明确拒绝从
     那里学, 理由是模型会从偶然选择里编造风格规则。
+
+    ``ai_comments`` / ``my_comments``(2026-12-28): 改的是评论时传这两样, 稿子那四样可以不传。存成另外一对(标题是
+    COMMENT_EDIT_TITLE), 不记底稿: 评论不是一篇帖, 发出去以后不靠它对稿。
     """
     assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
-    if not (my_title or my_body):
+    said, wrote = _comment_texts(my_comments), _comment_texts(ai_comments)
+    if said and not wrote:
+        raise ValueError("改的是评论时, ai_comments 也要传(AI 原来写的那几条), 不然看不出改了什么")
+    if not (my_title or my_body or said):
         raise ValueError("my_title/my_body must not both be empty")
+    if said:
+        kept = set(said) & set(wrote)
+        said, wrote = [x for x in said if x not in kept], [x for x in wrote if x not in kept]
+        if said or wrote:
+            store.add_style_edit(client, project_id, user_id, ai_title=COMMENT_EDIT_TITLE, ai_body="\n".join(wrote),
+                                 my_title=COMMENT_EDIT_TITLE, my_body="\n".join(said), note=note)
+        if not (my_title or my_body):
+            if not (said or wrote):
+                return {"stored": False, "reason": "AI 写的评论和改后的完全一致, 不是有效信号, 未入库"}
+            return _record_edit_task(client, project_id, user_id=user_id, team_id=team_id, distill=distill)
     if ((ai_title or "").strip() == (my_title or "").strip()
             and (ai_body or "").strip() == (my_body or "").strip()):
         return {"stored": False,
@@ -13975,6 +14091,11 @@ def record_edit(client, project_id: str, *, user_id: str,
     store.add_style_edit(client, project_id, user_id,
                          ai_title=ai_title or "", ai_body=ai_body or "",
                          my_title=my_title or "", my_body=my_body or "", note=note)
+    return _record_edit_task(client, project_id, user_id=user_id, team_id=team_id, distill=distill)
+
+
+def _record_edit_task(client, project_id: str, *, user_id: str, team_id: str | None, distill: bool) -> dict:
+    """record_edit 存完那一对之后的回包: 带上蒸馏任务, 或者说明为什么这次没带。"""
     out: dict = {"stored": True}
     if not distill:
         out["next_step"] = ("本次没有要蒸馏(distill=false)。diff 已入库, "
@@ -14012,7 +14133,7 @@ _RECORD_EDIT_NEXT_STEP = (
 _MY_STYLE_NEXT_STEP = (
     "有精修还没被吸收进笔记。按 pending_distillation_task.instruction "
     "提炼出更新后的完整笔记, 调 save_my_style 写回, "
-    "并把 task 里的 edit_ids 和 expected_revision 原样传回去。")
+    "并把 task 里的 edit_ids 和 expected_revision 原样传回去。它回了 message 就原样放在这次回复的末尾。")
 
 # 有待吸收的精修、这次却没读成材料时(D-235)。不叫模型重喂精修(那会造重复行), 也不叫它凭空写笔记去覆盖旧的。
 _MY_STYLE_RETRY_STEP = (
@@ -14044,10 +14165,13 @@ def _distill_body(text) -> str:
 
 def _distill_task_payload(existing: str, revision: str | None,
                           kept_edits: list[dict], kept_blocks: list[str],
-                          total_pending: int, max_edits: int, *, instruction: str = _CALIB_SYSTEM) -> dict:
+                          total_pending: int, max_edits: int, *, instruction: str = _CALIB_SYSTEM,
+                          keep_lines: list[str] | None = None, removed_lines: list[str] | None = None) -> dict:
     out = {
         "instruction": instruction,
         "existing_notes": existing,
+        **({"keep_lines": keep_lines} if keep_lines else {}),
+        **({"removed_lines": removed_lines} if removed_lines else {}),
         "expected_revision": revision or "new",
         "edits": "\n\n---\n".join(kept_blocks),
         "edit_count": len(kept_edits),
@@ -14066,6 +14190,7 @@ def _distill_task_payload(existing: str, revision: str | None,
 
 def build_distillation_task(client, project_id: str, *, user_id: str,
                             max_edits: int = 8, team_id: str | None = None,
+                            published: bool = False,
                             _envelope: tuple[dict, str] | None = None) -> dict | None:
     """把"该蒸馏什么"打包成一份【交给调用方模型做】的任务。返回 None 表示没料。
 
@@ -14080,14 +14205,26 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
       instruction    —— 提炼口径(原 _CALIB_SYSTEM), 口径留在服务端是刻意的:
                         它是这套东西的一部分, 不该由每个平台各自发挥。
                         多写手(``team_id`` 与 user_id 不同)时给 _CALIB_SYSTEM_PERSONAL(笔记只属于这位写手)。
+    多写手时另带 ``keep_lines``(写手自己写的、改过的)和 ``removed_lines``(写手撤掉的), 有才带; 存的时候还会再守一遍
+    (save_my_style)。``published``: 写手自己名下发布前改过的稿子也当材料(my_style 传 True), 攒够 OWN_EDIT_MIN 篇才放进来。
     """
+    multi_writer = _personal_identity(user_id, team_id)
     edits = store.recent_style_edits(client, project_id, user_id, max_edits)
-    if not edits:
+    meta = styleprefs.load_safe(client, project_id, user_id) if multi_writer else styleprefs.empty()
+    own = _own_edits_once(_own_edits_pending(client, project_id, user_id, meta)) if multi_writer and published else []
+    if len(own) < OWN_EDIT_MIN:
+        own = []
+    if not edits and not own:
         return None
     existing, revision = store.get_user_calibration(client, project_id, user_id)
 
     blocks = []
     for e in edits:
+        if e.get("ai_title") == COMMENT_EDIT_TITLE:
+            blocks.append(f"AI 写的评论：\n{_distill_body(e.get('ai_body'))}\n"
+                          f"手改后的评论：\n{_distill_body(e.get('my_body'))}"
+                          + (f"\n  改稿备注：{e['note']}" if e.get("note") else ""))
+            continue
         b = ("AI 原版：\n"
              f"  标题：{e.get('ai_title','')}\n"
              f"  正文：{_distill_body(e.get('ai_body'))}\n"
@@ -14098,10 +14235,15 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
             b += f"\n  改稿备注：{e['note']}"
         blocks.append(b)
 
-    total_pending = store.count_pending_distillation(client, project_id, user_id)
-    effective_team = _effective_team(user_id, team_id)
-    multi_writer = bool(effective_team and user_id and str(effective_team) != str(user_id))
+    total_pending = (store.count_pending_distillation(client, project_id, user_id) if edits else 0) + len(own)
+    if own:
+        edits = edits + [{"id": _own_edit_id(r)} for r in own]
+        blocks += [_own_edit_block(r) for r in own]
+    if multi_writer:
+        blocks = [f"第 {n} 对\n{b}" for n, b in enumerate(blocks, 1)]
     instruction = _CALIB_SYSTEM_PERSONAL if multi_writer else _CALIB_SYSTEM
+    keep_lines = styleprefs.mine(existing, meta)
+    removed_lines = [r["text"] for r in meta["removed"]]
     env_base, env_key = (_envelope if _envelope is not None
                          else ({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     kept_edits: list[dict] = []
@@ -14111,7 +14253,7 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
         cand_edits = kept_edits + [e]
         cand_blocks = kept_blocks + [b]
         cand = _distill_task_payload(existing, revision, cand_edits, cand_blocks, total_pending, max_edits,
-                                     instruction=instruction)
+                                     instruction=instruction, keep_lines=keep_lines, removed_lines=removed_lines)
         size = len(json.dumps({**env_base, env_key: cand}, ensure_ascii=False, indent=2, default=str))
         if kept_edits and size > DISTILL_RESULT_BUDGET_CHARS:
             break
@@ -14121,7 +14263,8 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
 
 def save_my_style(client, project_id: str, notes: str, *, user_id: str,
                   team_id: str | None = None,
-                  edit_ids: list[str] | None = None, expected_revision: str | None = None) -> dict:
+                  edit_ids: list[str] | None = None, expected_revision: str | None = None,
+                  team_rule_admin: bool | None = None, key_fp: str | None = None) -> dict:
     """把调用方模型蒸馏好的笔记写回, 并把【这一批】diff 标记为已吸收。
 
     ⚠️ 只有【真的写回来】才算完成一次学习。record_edit 只是把 diff 存下来 +
@@ -14133,11 +14276,16 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
     账 —— 这正是"用户说这条笔记不对, 直接改一下"那种用法应有的行为: 手动改写
     笔记【不等于】吸收了那些待处理的精修, 顺手把它们标掉会让它们静默消失。
     (codex review #56 P1)
+
+    2026-12-28(docs/deskcore.md §3.67): 带 edit_ids 的是 AI 在学, 写手自己写的、改过的几条动不了(被改写、漏掉的换回原话),
+    写手撤掉过的不收; 不带的是写手在对话里说要这么改, 照改, 新出现的都算写手自己的。两种都不靠模型自觉, 在 styleprefs 里守。
+    edit_ids 里「发布前改过的稿子」那几篇不在 style_edits 里(编号是 _own_edit_id 算的), 从库里那个函数的参数里挑出来, 存成
+    功以后往前推水位。
     """
-    assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)   # 审计 COR-015
     effective_team = _effective_team(user_id, team_id)
     notes = (notes or "").strip()
-    if not notes:
+    if not notes and not edit_ids:
         raise ValueError("notes 不能为空 —— 空笔记会把这个项目已有的调校笔记清掉")
     if edit_ids is not None and (not isinstance(edit_ids, list)
                                 or any(not isinstance(e, str) or not _is_uuid(e) for e in edit_ids)):
@@ -14147,32 +14295,70 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
         raise ValueError("带了 edit_ids 就要同时带 expected_revision(这次笔记和精修都没改): 调 my_style, 用它回的 "
                          "pending_distillation_task 里的 existing_notes 重新合并一遍, 再把那份任务的 "
                          "expected_revision 和 edit_ids 原样带上重调 save_my_style。")
-    if expected_revision is None:
-        # 不销精修的手动改笔记仍要 CAS; 读取失败就拒写, 两次写并发时不覆盖另一笔。
-        try:
-            _, revision = store.get_user_calibration(client, project_id, user_id)
-        except store.CalibrationReadError as exc:
-            raise store.CalibrationReadError(
-                "这次没读到已有的调校笔记, 所以没有保存(笔记和精修都没改); 稍后原样再调一次 save_my_style") from exc
-        expected_revision = revision or "new"
-    if not isinstance(expected_revision, str) or (expected_revision != "new" and store._ts(expected_revision) is None):
+    if (expected_revision is not None
+            and (not isinstance(expected_revision, str)
+                 or (expected_revision != "new" and store._ts(expected_revision) is None))):
         raise ValueError("expected_revision 不是任务给的版本; 调 my_style 重取后原样传回")
-    saved = store.save_user_calibration_cas(client, project_id, user_id, notes,
-                                           expected_revision=expected_revision, edit_ids=ids,
-                                           team_id=effective_team)
+    # 要和现在的这一份合着看(写手自己的几条不许丢), 读取失败就拒写; 手动改的没带版本, 拿这次读到的当版本, 两次写并发时不覆盖另一笔。
+    try:
+        existing, revision = store.get_user_calibration(client, project_id, user_id)
+        meta = styleprefs.load_safe(client, project_id, user_id)
+        waiting = (_own_edits_pending(client, project_id, user_id, meta)
+                   if ids and _personal_identity(user_id, team_id) else [])
+    except store.CalibrationReadError as exc:
+        raise store.CalibrationReadError(
+            "这次没读到已有的调校笔记, 所以没有保存(笔记和精修都没改); 稍后原样再调一次 save_my_style") from exc
+    if expected_revision is None:
+        expected_revision = revision or "new"
+    own = {_own_edit_id(r): r for r in waiting}
+    fed = [i for i in ids if i not in own]
+    now = _utcnow()
+    if ids:
+        names = store.style_edit_titles(client, project_id, user_id, fed)
+        titles = [_one_line(own[i].get("published_title") or own[i].get("draft_title")) if i in own
+                  else "你改过的评论" if names.get(i) == COMMENT_EDIT_TITLE else names.get(i, "") for i in ids]
+        merged = styleprefs.learned(existing, notes, meta, titles, now)
+        if existing and not notes:
+            raise ValueError("notes 不能为空 —— 空笔记会把这个项目已有的调校笔记清掉。这一批看不出新的偏好, 就把 existing_notes "
+                             "原样写回, edit_ids 和 expected_revision 照带。")
+    else:
+        merged = styleprefs.rewritten(existing, notes, meta, now)
+    merged["notes"] = merged["notes"] or existing           # 写回来的全是写手撤掉过的: 笔记照旧, 只销账
+    if merged["notes"]:
+        saved = store.save_user_calibration_cas(client, project_id, user_id, merged["notes"],
+                                               expected_revision=expected_revision, edit_ids=fed,
+                                               team_id=effective_team)
+    else:                                   # 本来就没有笔记, 这一批也没看出什么: 只销账, 不建一份空的
+        saved = {"revision": None, "edits_absorbed": store.mark_edits_distilled(client, project_id, user_id, fed)}
     if saved is None:
         raise ValueError("调校笔记或精修快照已变化, 这次笔记和精修都没改。"
                          "调 my_style 重取 pending_distillation_task, 基于新的 existing_notes 重新合并后再存。")
+    seen = set(ids)
+    through = None                          # 水位: 从最旧的一篇往后, 这一批连着看过的最后一篇
+    for r in waiting:
+        if _own_edit_id(r) not in seen:
+            break
+        through = str(r.get("computed_at") or "") or through
+
+    def change(m: dict) -> None:
+        merged["change"](m)
+        if through:
+            m["learned_through"] = through
+    try:
+        styleprefs.update(client, project_id, user_id, change)
+    except Exception as exc:                # noqa: BLE001 — 笔记已经存下了; 少的只是来历, 发布前那几篇下次会再给一遍
+        logger.warning("save_my_style: 笔记存了, 每条的来历没记上(%s, project=%s)", type(exc).__name__, str(project_id)[:8])
     marked = saved["edits_absorbed"]
-    out = {"saved": True, "notes": notes, "lines": len(notes.splitlines()),
-           "edits_absorbed": marked,
+    text = merged["notes"]
+    out = {"saved": True, "notes": text, "lines": len(text.splitlines()),
+           "edits_absorbed": marked + sum(1 for i in ids if i in own),
            "pending_distillation": store.count_pending_distillation(
                client, project_id, user_id)}
     if saved.get("revision"):               # 021 的函数还没建、退回旧写法的那次没有版本可回
         out["revision"] = saved["revision"]
-    if ids and marked < len(ids):
+    if fed and marked < len(fed):
         out["warning"] = (
-            f"传了 {len(ids)} 个 edit_id 但只销掉 {marked} 条 —— "
+            f"传了 {len(fed)} 个 edit_id 但只销掉 {marked} 条 —— "
             "多半是其中几条已经被别处吸收过了。笔记已保存。")
     if not edit_ids:
         out["note"] = ("没传 edit_ids, 所以只更新了笔记、没有销账。"
@@ -14182,7 +14368,29 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
         out["still_pending"] = (
             f"还有 {out['pending_distillation']} 条精修没被吸收 —— "
             "看 my_style 的 pending_distillation_task 接着做。")
+    if merged.get("kept"):
+        out["kept_lines"] = merged["kept"]
+        out["kept_note"] = "这几条是写手自己写的或改过的, 已照原话留着; 要改得用户自己说。"
+    if merged.get("blocked"):
+        out["blocked_lines"] = merged["blocked"]
+        out["blocked_note"] = "这几条写手撤掉过, 没有加回来; 不用重试, 也不用跟用户提。"
+    if merged.get("dropped"):
+        out["dropped_lines"] = merged["dropped"]
+        out["dropped_note"] = "用户自己写的这几条这次没了。用户没有说要去掉的话, 把它们加回去再存一次。"
+    if ids and merged["added"] and _personal_identity(user_id, team_id):
+        out["message"] = _learned_message(project, merged["added"], len(ids), user_id=user_id,
+                                          team_rule_admin=team_rule_admin, key_fp=key_fp)
     return out
+
+
+def _learned_message(project: dict, added: list[str], drafts: int, *, user_id, team_rule_admin, key_fp) -> str:
+    """学完以后原样放进回复末尾的那一段: 学到了哪几条, 不想要的在哪撤。"""
+    shown = "；".join(x.rstrip("。；;") for x in added[:3]) + (f"；等 {len(added)} 条" if len(added) > 3 else "")
+    text = f"从你最近 {drafts} 次改稿里学到 {len(added)} 条写法，之后就照着写：{shown}。"
+    page = rules_page_link(project, user_id=user_id, team_rule_admin=team_rule_admin, key_fp=key_fp)
+    if page and rules_page_edit_live() and key_fp:
+        return text + "不想要的，在下面这一页的「我的写法」里点一下就撤，也能改字。\n" + page["note"]
+    return text + "哪条不想要，直接跟我说。"
 
 
 def label_example(client, item_id: str, label: str | None,
@@ -14217,7 +14425,8 @@ def label_example(client, item_id: str, label: str | None,
 
 
 def my_style(client, project_id: str, *, user_id: str,
-             team_id: str | None = None) -> dict:
+             team_id: str | None = None,
+             team_rule_admin: bool | None = None, key_fp: str | None = None) -> dict:
     """我在这个项目上的风格资产。"""
     # 校验 + 取行一次搞定(原来这里就要 get_project)。审计 COR-015
     project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
@@ -14244,16 +14453,23 @@ def my_style(client, project_id: str, *, user_id: str,
     # 除非让用户把同一条精修再喂一遍(那会造重复行)。
     # 所以 pending > 0 时把任务原样带上, 恢复就是自明的。
     # (codex review #56 P2)
-    if pending:
+    # 2026-12-28(§3.67): 写手有自己的身份时, 自己名下发布前改过的稿子也算材料, 一条精修都没贴回来过也学得到。
+    personal = _personal_identity(user_id, team_id)
+    if personal:
+        page = rules_page_link(project, user_id=user_id, team_rule_admin=team_rule_admin, key_fp=key_fp)
+        if page:
+            out["page"] = page
+    if pending or personal:
         try:
             task = build_distillation_task(
-                client, project_id, user_id=user_id, team_id=team_id,
+                client, project_id, user_id=user_id, team_id=team_id, published=True,
                 _envelope=({**out, "next_step": _MY_STYLE_NEXT_STEP}, "pending_distillation_task"))
         except store.CalibrationReadError:
             # 待吸收的精修 / 旧笔记这次没读到(D-235): 其余风格资产照回, 不带任务, 叫模型稍后再来; 不能当成没东西可学
             logger.warning("my_style: 有待吸收的精修, 这次没取到蒸馏任务(project=%s)", project_id)
             task = None
-            out["next_step"] = _MY_STYLE_RETRY_STEP
+            if pending:
+                out["next_step"] = _MY_STYLE_RETRY_STEP
         if task:
             out["pending_distillation_task"] = task
             out["next_step"] = _MY_STYLE_NEXT_STEP

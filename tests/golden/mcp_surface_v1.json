@@ -145,7 +145,7 @@
    ]
   },
   "comments_for": {
-   "description_sha256": "0de2b5b8ff9a2f77fa72f4c9ef968191676966de572b6530959720699810fd7c",
+   "description_sha256": "b47dba7933c1c0f4445a4aa593c5145c92f2a7a410914c9fef1735597b09a3a7",
    "needs_user": true,
    "params": [
     {
@@ -523,7 +523,7 @@
    ]
   },
   "my_style": {
-   "description_sha256": "7188d4375e699195f8cfb3618362df91d3ab4a7f581dd2282375e275cd03a6d7",
+   "description_sha256": "11bb4a584ee8ddf0adf88b6ca17dca85d68d2c12e7e9d81b4ee60d69f1c0f1fd",
    "needs_user": true,
    "params": [
     {
@@ -536,7 +536,7 @@
    ]
   },
   "open_project": {
-   "description_sha256": "98d9fde7e33a23e509f968d9e0077b70590cfaa8abbc4a0ebc5da2d7b6858b45",
+   "description_sha256": "9c5fcbf321b86b522772a01e65ae15ff66dde7c79105a0c1e78a019c9f98863d",
    "needs_user": true,
    "params": [
     {
@@ -625,7 +625,7 @@
    ]
   },
   "record_edit": {
-   "description_sha256": "122c5f9aab7e7ac425b4ce7bab8ed11ffb1cab53525d437c4e02bac784d7815d",
+   "description_sha256": "d829b9ad3f83cf0e8573d4e4dcfb5b814decd11920c3326856ff75ae19d723db",
    "needs_user": true,
    "params": [
     {
@@ -637,37 +637,51 @@
     },
     {
      "annotation": "str",
-     "default": null,
+     "default": "''",
      "kind": "POSITIONAL_OR_KEYWORD",
      "name": "ai_title",
-     "required": true
+     "required": false
     },
     {
      "annotation": "str",
-     "default": null,
+     "default": "''",
      "kind": "POSITIONAL_OR_KEYWORD",
      "name": "ai_body",
-     "required": true
+     "required": false
     },
     {
      "annotation": "str",
-     "default": null,
+     "default": "''",
      "kind": "POSITIONAL_OR_KEYWORD",
      "name": "my_title",
-     "required": true
+     "required": false
     },
     {
      "annotation": "str",
-     "default": null,
+     "default": "''",
      "kind": "POSITIONAL_OR_KEYWORD",
      "name": "my_body",
-     "required": true
+     "required": false
     },
     {
      "annotation": "str",
      "default": "''",
      "kind": "POSITIONAL_OR_KEYWORD",
      "name": "note",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "ai_comments",
+     "required": false
+    },
+    {
+     "annotation": "list[str] | None",
+     "default": "None",
+     "kind": "POSITIONAL_OR_KEYWORD",
+     "name": "my_comments",
      "required": false
     }
    ]
@@ -810,7 +824,7 @@
    ]
   },
   "save_my_style": {
-   "description_sha256": "a1b0bf35e63d92ac8b75070df054223bfb782f769ae04c742aad6e82c58736cd",
+   "description_sha256": "bff2eeb040f448e59b92df438491d08628461445ae028be1a1c46c451840dd87",
    "needs_user": true,
    "params": [
     {

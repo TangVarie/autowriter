@@ -3590,6 +3590,21 @@ def save_user_calibration_cas(sb, project_id: str, user_id: str, notes: str, *,
     return row
 
 
+def clear_user_calibration_cas(sb, project_id: str, user_id: str, *, expected_revision: str) -> bool:
+    """最后一条也撤掉了: 删这位写手在这个项目的那一行(库里的函数不收空笔记)。版本对不上回 False, 什么都没删。"""
+    res = (sb.table("user_calibration_notes").delete()
+           .eq("project_id", project_id).eq("user_id", user_id).eq("updated_at", expected_revision).execute())
+    return bool(res.data)
+
+
+def user_calibrations(sb, user_id: str) -> dict[str, tuple[str, str]]:
+    """这位写手在每个项目的调校笔记: ``{project_id: (笔记, 版本)}``。读库出错原样上抛。"""
+    rows = (sb.table("user_calibration_notes").select("project_id, notes, updated_at")
+            .eq("user_id", user_id).execute()).data or []
+    return {str(r["project_id"]): ((r.get("notes") or "").strip(), str(r.get("updated_at") or ""))
+            for r in rows if r.get("project_id")}
+
+
 def add_style_edit(sb, project_id: str, user_id: str, **fields) -> None:
     row = {"project_id": project_id, "user_id": user_id}
     row.update({k: v for k, v in fields.items() if v is not None})
@@ -5586,6 +5601,46 @@ def tv_edit_diffs_since(sb, project_id: str, since: str | None, *, min_rev: int 
     resp = q.limit(1).execute()
     pairs = resp.count if isinstance(getattr(resp, "count", None), int) else len(rows)
     return {"rows": rows, "pairs": pairs, "more": more}
+
+
+# 按人分开看的那一份(docs/deskcore.md §3.67): 只取这位写手自己名下的稿子(差异 → 版本 → item 的 user_id)。
+# 分团队 / 个人两层(12-09)以前的稿子都挂在团队的编号下面, 所以不会算到哪一个人头上。
+OWN_EDIT_ROWS = 60
+_OWN_EDIT_COLS = ("note_id, version_id, title_changed, draft_title, published_title, removed_sentences, added_sentences, "
+                  "edited_sentences, computed_at")
+
+
+def own_edit_diffs(sb, project_id: str, user_id: str, since: str | None, *, min_rev: int = 0,
+                   limit: int = OWN_EDIT_ROWS) -> list[dict]:
+    """这位写手在这个项目里、``since`` 之后算出来的「发布前改过」的稿子, 旧的在前, 最多 ``limit`` 篇。
+
+    同一版稿子挂在两个 TV 项目下会有两行, 都给(水位要跨过两行); 去重由调用方按 ``version_id`` 做。
+    读库出错抛 StyleEditsReadError, 不冒充「没有改过」。"""
+    try:
+        q = (sb.table("tv_edit_diffs")
+             .select(_OWN_EDIT_COLS + ", versions!inner(items!inner(user_id))")
+             .eq("project_id", project_id).eq("changed", True).gte("diff_rev", min_rev)
+             .eq("versions.items.user_id", user_id))
+        if since:
+            q = q.gt("computed_at", since)
+        rows = q.order("computed_at").order("note_id").limit(int(limit)).execute().data or []
+    except Exception as exc:
+        logger.exception("read own edit diffs failed")
+        raise StyleEditsReadError("这次没读到发布前改过的稿子, 所以没有生成蒸馏任务; 稍后再调 my_style") from exc
+    return [{k: v for k, v in r.items() if k != "versions"} for r in rows]
+
+
+def style_edit_titles(sb, project_id: str, user_id: str, edit_ids: list[str]) -> dict[str, str]:
+    """这几对精修的标题(手改版的, 没有就 AI 那版的): 标「出自哪几篇」用。读不到回空, 只是少标来源。"""
+    if not edit_ids:
+        return {}
+    try:
+        rows = (sb.table("style_edits").select("id, my_title, ai_title")
+                .eq("project_id", project_id).eq("user_id", user_id).in_("id", list(edit_ids)).execute()).data or []
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("read style edit titles failed (%s)", type(exc).__name__)
+        return {}
+    return {str(r["id"]): (r.get("my_title") or r.get("ai_title") or "").strip() for r in rows if r.get("id")}
 
 
 def tv_edit_diff_at(sb, project_id: str, at: datetime) -> bool:

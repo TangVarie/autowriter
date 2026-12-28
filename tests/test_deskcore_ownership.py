@@ -325,6 +325,11 @@ UNGATED_WITH_REASON = {
     "_brief_lane_examples":   "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 读本项目的正反例池, 只读",
     "_brief_lane_history":    "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 角度债 / 最近标题 / 最近结构, 只读本项目",
     "_brief_lane_edit_digest": "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 调 edit_digest(它自己按归属读本项目), 只读",
+    # 按人学改稿(2026-12-28, docs/deskcore.md §3.67)
+    "open_edit_block":        "只在 style_learning 和 edit_digest 之间挑一个调, 两个开头都自己过 assert_project_access; 自己不碰库",
+    "_own_edits_pending":     "只被已过闸的 style_learning / build_distillation_task(经 record_edit / my_style)/ save_my_style 调: 读这个"
+                              "项目里这位写手自己名下的改稿差异(store.own_edit_diffs 按 project_id 和 user_id 两样过滤), 只读",
+    "_record_edit_task":      "只被 record_edit(开头过了 assert_project_access)调: 存完之后拼回包",
     "_read_brief_lanes":      "只被已过 assert_project_access 的 build_writing_brief 调: 4 路只读查库并行, 项目行是闸返回的那一行",
     "_judge_project_context_read": "只被 _judge_project_context 调(其调用方 _judge_committed / check_rules 都先过了 assert_project_access): "
                               "读 tv_project_map + TV 品类, 只读; 10 分钟进程缓存包在 _judge_project_context",
