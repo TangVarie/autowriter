@@ -2811,12 +2811,14 @@ batch 且转正是 `unknown`、CLI 下的补录是 `server_job`、标记串和�
 **做了什么。** `deskcore/dshindex.py` + `app.py` 一条 `GET /dsh/index.json`，**不要钥匙**（`_UNAUTHENTICATED_PATHS` 多这一条；DSH 读索引不带钥匙，里面只有两个插件在 GitHub 上本来就公开的信息，没有业务数据）。回的是一份合起来的 format 1 索引：
 
 - 写作台插件：本仓 `clients/dsh-plugin-index/index.json`，随部署走、每次请求现读，条目原样（版本、`source`、`engines` 一个字不改：DSH 判「有可用更新」靠 `source` 和安装时一致）。那份索引顶层的 `metadata` 原样带上。
-- 芭梧主题：服务器去 `TangVarie/dsh-bywood` 的 `index.json` 取，缓存 10 分钟；取失败之后 1 分钟内不再试，期间用上一份；一份都没取到就只给写作台，不报错。只收形状对的：插件名是 `bywood-dsh-theme`、每个版本都是 `https://github.com/TangVarie/dsh-bywood` 上 40 位提交号的 git 源，有一处不对整份不用。搬过来时去掉条目的 `metadata`（它引用芭梧索引自己顶层声明的分类，搬过来没有那些声明，DSH 会整份拒掉）和相对路径的图标（会按写作台的地址解析）。规则照 `@deepseek-ai/dsh-plugin-market-index` 0.2.2-rc.5 的源码核过。
+- 芭梧主题：服务器去 `TangVarie/dsh-bywood` 的 `index.json` 取，缓存 10 分钟；取失败之后 1 分钟内不再试，期间用上一份；一份都没取到就只给写作台，不报错。只收形状对的：插件名是 `bywood-dsh-theme`、每个版本要么是 `https://github.com/TangVarie/dsh-bywood` 上 40 位提交号的 git 源，要么是官方 npm 注册表（或者不写注册表）上写死的一版（12-28 起），有一处不对整份不用，日志写明是哪一处。搬过来时去掉条目的 `metadata`（它引用芭梧索引自己顶层声明的分类，搬过来没有那些声明，DSH 会整份拒掉）和相对路径的图标（会按写作台的地址解析）。规则照 `@deepseek-ai/dsh-plugin-market-index` 0.2.2-rc.5 的源码核过。
 - `Cache-Control: public, max-age=300`。
 
 **没解决的。** 装插件的代码还是 DSH 按 `source` 去 GitHub 取（pnpm `git+https://github.com/…`）。写手那边索引读得到、安装却失败的话，下一步是把两个插件发到 npm、`source` 改成 `npm`（DSH 找 npm 包会退到 `registry.npmmirror.com`）。
 
-**测试。** `tests/test_dsh_index.py`：不要钥匙、两条都在、写作台条目逐字相同、只开这一条路径、上游挂了只给写作台、缓存和失败重试的间隔、刚启动时会去取、七种形状不对都不转发（且确实取过）、去 `metadata` 和相对图标、同名不顶掉写作台。`tests/test_view_page_route.py` 钉的免鉴权路径多一条。
+**12-28 补：主题从「发现」里不见了，修好。** 主题 2.0.4（12-10）起改发 npm，这里原来只认 git 源，于是整份主题索引被丢掉，写手只看得到写作台插件；日志只说「形状不对」，没人看出来。现在官方 npm 上写死的一版也认，别的注册表、`latest` 这类会变的版本号照旧不认。核过：npm 上的 2.0.4 和仓库那次提交 17 个文件逐字节相同；合出来的索引用 DSH 0.2.1、0.2.2、0.4.0 三版自己的解析器都读得通。写作台插件还是 git 源，没跟着发 npm。
+
+**测试。** `tests/test_dsh_index.py`：不要钥匙、两条都在、写作台条目逐字相同、只开这一条路径、上游挂了只给写作台、缓存和失败重试的间隔、刚启动时会去取、形状不对都不转发（且确实取过）、npm 只认官方注册表上写死的一版、日志说得出是哪一处、去 `metadata` 和相对图标、同名不顶掉写作台。`tests/test_view_page_route.py` 钉的免鉴权路径多一条。
 
 **协议不动**（`00ff79b30fcc`），写手不用重导；写作台的行为没变，只多一个只读地址。
 

@@ -2,7 +2,8 @@
 
 raw.githubusercontent.com 国内常连不上 (owner 12-01 截图: Connect Timeout)。写作台地址写手连得上, 所以合一份索引放这里:
 写作台插件 (本仓) + 芭梧主题 (服务器去 GitHub 取, 缓存, 取不到用上一份)。钉住: 不要钥匙、写作台那份原样、
-版本的 source 原样 (更新判断靠它)、芭梧形状不对整份不用、取不到不报错。
+版本的 source 原样 (更新判断靠它)、芭梧形状不对整份不用而且日志说得出是哪一处、取不到不报错。
+12-28: 主题 2.0.4 起改发 npm, 只认 git 的旧判据把整份丢了 —— 官方 npm 上写死的一版也认。
 """
 
 from __future__ import annotations
@@ -32,6 +33,17 @@ THEME = {
                       "engines": {"dsh": ">=0.2.2-rc.1 <0.3.0"}}],
     }],
 }
+
+
+NPM = {"version": "2.0.4", "publishTimestamp": 1796891459, "engines": {"dsh": ">=0.2.1-rc.1 <0.3.0"},
+       "source": {"type": "npm", "registry": "https://registry.npmjs.org/"}}                # 12-10 上游登记的那一条
+
+
+def _with_npm(**source):
+    doc = copy.deepcopy(THEME)
+    doc["plugins"][0]["versions"].insert(0, copy.deepcopy(NPM))
+    doc["plugins"][0]["versions"][0]["source"].update(source)
+    return doc
 
 
 @pytest.fixture(autouse=True)
@@ -122,6 +134,43 @@ def test_unexpected_theme_shape_is_not_forwarded(monkeypatch, mutate):
     assert dshindex.theme_plugins(1.0) == []
     assert [p["name"] for p in dshindex.combined_index(1.0)["plugins"]] == ["bywood-writing-desk-dsh"]
     assert calls == [1], "真去取过一次, 是形状闸挡下的 (不是缓存没取)"
+
+
+def test_a_version_published_on_npm_is_forwarded_untouched(client, monkeypatch):
+    doc = _with_npm()
+    _upstream(monkeypatch, doc)
+    assert client.get("/dsh/index.json").json()["plugins"][1] == doc["plugins"][0]
+    del doc["plugins"][0]["versions"][0]["source"]["registry"]
+    assert dshindex.theme_plugins_from(doc), "不写注册表就是默认的那个"
+
+
+@pytest.mark.parametrize("version, source", [
+    ("2.0.4", {"registry": "https://registry.example.com/"}),
+    ("2.0.4", {"registry": "http://registry.npmjs.org/"}),
+    ("2.0.4", {"registry": ""}),
+    ("2.0.4", {"spec": "somewhere-else"}),
+    ("latest", {}), ("^2.0.0", {}), ("2.0.4 || evil", {}), ("2.0.4\n", {}), (None, {}),
+])
+def test_only_an_exact_version_on_the_official_registry_counts(monkeypatch, caplog, version, source):
+    doc = _with_npm(**source)
+    doc["plugins"][0]["versions"][0]["version"] = version
+    _upstream(monkeypatch, doc)
+    with caplog.at_level("WARNING", logger="deskcore"):
+        assert dshindex.theme_plugins(1.0) == []
+    said = caplog.records[-1].getMessage()
+    assert "plugins[0].versions[0]" in said and "source not recognised" in said and "the desk plugin only" in said
+    assert "\n" not in said
+
+
+def test_the_log_names_the_part_that_is_wrong():
+    assert dshindex.theme_problem(THEME) is None and dshindex.theme_problem(_with_npm()) is None
+    assert dshindex.theme_problem([]) == dshindex.theme_problem({**THEME, "format": 2}) == "format is not 1"
+    assert dshindex.theme_problem({**THEME, "plugins": []}) == "no plugins"
+    assert "plugins[0].name" in dshindex.theme_problem({**THEME, "plugins": [{"name": "other"}]})
+    assert "no versions" in dshindex.theme_problem({**THEME, "plugins": [{"name": dshindex.THEME_PLUGIN_NAME}]})
+    bad = copy.deepcopy(THEME)
+    bad["plugins"][0]["versions"].append("nope")
+    assert "versions[1]" in dshindex.theme_problem(bad)
 
 
 def test_first_request_after_start_fetches_even_at_a_small_clock(monkeypatch):
