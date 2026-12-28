@@ -1622,7 +1622,7 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
     if isinstance(page.get("baseline"), dict) and not chars:
         issues.append(("没有项目总要求", False))
     heads = {_rule_id8(r): _head(r.get("content")) for r in rules if _rule_id8(r)}
-    # 自己的风格和规则(§3.67)自己一块、排在最前; 没读到、没有自己身份的, 个人规则照旧和团队的排在一起
+    # 自己的风格和规则(§3.68)自己一块、排在最前; 没读到、没有自己身份的, 个人规则照旧和团队的排在一起
     mine = page.get("mine") if editing and isinstance(page.get("mine"), dict) else None
     own = [r for r in rules if r.get("own")] if mine and not mine.get("unread") else []
     if own:
@@ -1659,7 +1659,7 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
     return _doc(f"{project} · 本项目的规定", "\n".join(x for x in body if x), nonce, script=False, css=css)
 
 
-# ── 我的写法(2026-12-28, docs/deskcore.md §3.67; 只有 v4、有自己身份的写手) ──────────────────────────────────────────
+# ── 我的写法(2026-12-28, docs/deskcore.md §3.68; 只有 v4、有自己身份的写手) ──────────────────────────────────────────
 # 一条一行, 点开就在那一行里改: 字、必须守不守、用在哪几个项目。撤掉、删除不用先点开那一条确认: 撤错删错都找得回来。
 # 数据是 core 给的 ``mine``(mywriting.load) 和带 ``own`` 的那几条规则。库里来的字全部转义。
 MINE_TITLE = "我的写法"

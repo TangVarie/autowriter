@@ -1249,7 +1249,7 @@ async def view_page(token: str, r: str | None = None):
 #      不对 → 303 r=bad, 不碰库。
 #   5. 停用 / 恢复只看 op / memory_id / seen_status / seen_muted_until 四个字段; 撤销(op=undo)只看 op / edit_id 两个
 #      (edit_id 是 1 到 BIGINT 上限的十进制整数, 不带前导 0)。别的(by_name、by_key、via、user_id……)一律不看。
-#      「我的写法」(12-28, §3.67)的表单要带规则正文和几十个项目的勾, 单独放宽到 _VIEW_OWN_BODY_MAX / _VIEW_OWN_MAX_FIELDS, 只看
+#      「我的写法」(12-28, §3.68)的表单要带规则正文和几十个项目的勾, 单独放宽到 _VIEW_OWN_BODY_MAX / _VIEW_OWN_MAX_FIELDS, 只看
 #      op / key / seen / text / hard / p / edit_id; 别的 op 还是原来的上限(_edit_form 解开之后再核一遍)。
 #   6. 读库改库同 GET 那一套名额、线程额度、墙钟上限; core.rules_page_edit 回一个结果代号。超时 / 出错 → 303 r=busy
 #      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。

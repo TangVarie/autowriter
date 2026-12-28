@@ -1,4 +1,4 @@
-"""规定页上的「我的写法」(2026-12-28, docs/deskcore.md §3.67; deskcore/mywriting.py)。
+"""规定页上的「我的写法」(2026-12-28, docs/deskcore.md §3.68; deskcore/mywriting.py)。
 
 钉住:
   1. 只有自己的: 文风和个人规则都只读、只改这把钥匙的那个人的; 别人的、团队的动不了, 也不出现;

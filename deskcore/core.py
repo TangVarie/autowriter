@@ -1038,7 +1038,7 @@ def _brief_lane_rules_ctx(client, project: dict, project_id: str, user_id, effec
     # strict=False: 简报里这份笔记只是参考, 读不到就不带它接着出简报(和 021 之前一样), 不让一次读超时挡住开写
     my_calib, _ = (store.get_user_calibration(client, project_id, user_id, strict=False)
                    if user_id else ("", None))
-    my_calib = styleprefs.for_notes(my_calib)           # 「评论：」开头的几条只管评论, comments_for 带(§3.67)
+    my_calib = styleprefs.for_notes(my_calib)           # 「评论：」开头的几条只管评论, comments_for 带(§3.68)
     ctx_text, ctx_counts = _ctx_brief_block(client, project, project_rule_count, user_id=user_id)
     # D-232 W3: 近 14 天已真实存稿 >= 2 批仍没有 ready 背景卡 → counts.context 标 nudge_ops(只给后台/规定页看,
     # 不在写手写稿中途打断)。只在卡不是 ready 时多读一次 batches; 读不到 / 出任何错都不影响简报。
@@ -6305,7 +6305,7 @@ def _comment_rules(client, project_id: str, user_id,
     return comment, hard_only
 
 
-# 写评论也带上写手自己的文风(2026-12-28, docs/deskcore.md §3.67): 以前调校笔记只进写笔记的简报, 评论写出来谁的都一个样。
+# 写评论也带上写手自己的文风(2026-12-28, docs/deskcore.md §3.68): 以前调校笔记只进写笔记的简报, 评论写出来谁的都一个样。
 MY_COMMENT_STYLE_NOTE = ("用词、语气照这几条写, 让评论像用户本人; 和 style、comment_rules、hard_rules、comment_set、用户这次说的"
                          "不一样时, 以它们为准")
 
@@ -11821,7 +11821,7 @@ def _rules_page_writer_card(client, pid: str, uid: str, *, deadline: float) -> d
 
 
 def _my_writing_start(client, project: dict, editor, *, deadline: float):
-    """「我的写法」(§3.67)的两次读, 各在自己的线程里, 和页面别的几次读同时走: (那一块的数据, 「最近改过的」里自己的那几次)。
+    """「我的写法」(§3.68)的两次读, 各在自己的线程里, 和页面别的几次读同时走: (那一块的数据, 「最近改过的」里自己的那几次)。
     全队共用一个身份的回 None: 那里没有「我的」。截止已经过了的不发, 两样都当没读到。"""
     uid, pid = str(editor.user_id), str(project["id"])
     if not _personal_identity(uid, editor.team_id):
@@ -12152,7 +12152,7 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     seen = seen if isinstance(seen, dict) else {}
     try:
         since = (datetime.now(timezone.utc) - timedelta(seconds=RULES_PAGE_EDIT_WINDOW_SEC)).isoformat()
-        if op in mywriting.OPS:                 # 「我的写法」(§3.67): 一次提交可能记好几行, 自己一个限额
+        if op in mywriting.OPS:                 # 「我的写法」(§3.68): 一次提交可能记好几行, 自己一个限额
             if store.rule_edits_count_by_key(client, editor.key_fp, since, mywriting.RATE) >= mywriting.RATE:
                 return "own_rate"
             return _my_writing_edit(client, project, editor=editor, team=team, op=op, form=seen)
@@ -14052,7 +14052,7 @@ edit_ids 照带：不写回，下次给你的还是这一批。
 写回 save_my_style 时，除 notes、edit_ids 外，必须把本任务的 expected_revision 原样传回；\
 若保存提示快照已变，调 my_style 重取材料，基于新的 existing_notes 重新合并后再存，不要覆盖其间别的对话存进去的更新。"""
 
-# 按人学(2026-12-28, docs/deskcore.md §3.67)。写手各有各的身份时, 除了贴回来的精修, 自己名下的稿子发布前改过什么(tv-sync 每晚算好的
+# 按人学(2026-12-28, docs/deskcore.md §3.68)。写手各有各的身份时, 除了贴回来的精修, 自己名下的稿子发布前改过什么(tv-sync 每晚算好的
 # tv_edit_diffs)也直接当材料: 不用写手做任何事, 也不再把全项目几个人的改动混在一份摘要里(edit_digest 只留给共用一个身份的团队)。
 OWN_EDIT_MIN = EDIT_DIGEST_MIN_CHANGED      # 攒够几篇才学: 一两篇看不出规律
 _OWN_EDIT_PER_KIND = 4                      # 每篇删 / 加 / 改各给几句
@@ -14364,7 +14364,7 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
     笔记【不等于】吸收了那些待处理的精修, 顺手把它们标掉会让它们静默消失。
     (codex review #56 P1)
 
-    2026-12-28(docs/deskcore.md §3.67): 带 edit_ids 的是 AI 在学, 写手自己写的、改过的几条动不了(被改写、漏掉的换回原话),
+    2026-12-28(docs/deskcore.md §3.68): 带 edit_ids 的是 AI 在学, 写手自己写的、改过的几条动不了(被改写、漏掉的换回原话),
     写手撤掉过的不收; 不带的是写手在对话里说要这么改, 照改, 新出现的都算写手自己的。两种都不靠模型自觉, 在 styleprefs 里守。
     edit_ids 里「发布前改过的稿子」那几篇不在 style_edits 里(编号是 _own_edit_id 算的), 从库里那个函数的参数里挑出来, 存成
     功以后往前推水位。
@@ -14540,7 +14540,7 @@ def my_style(client, project_id: str, *, user_id: str,
     # 除非让用户把同一条精修再喂一遍(那会造重复行)。
     # 所以 pending > 0 时把任务原样带上, 恢复就是自明的。
     # (codex review #56 P2)
-    # 2026-12-28(§3.67): 写手有自己的身份时, 自己名下发布前改过的稿子也算材料, 一条精修都没贴回来过也学得到。
+    # 2026-12-28(§3.68): 写手有自己的身份时, 自己名下发布前改过的稿子也算材料, 一条精修都没贴回来过也学得到。
     personal = _personal_identity(user_id, team_id)
     if personal:
         page = rules_page_link(project, user_id=user_id, team_rule_admin=team_rule_admin, key_fp=key_fp)

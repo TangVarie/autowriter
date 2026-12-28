@@ -1,4 +1,4 @@
-"""每个写手自己的文风(2026-12-28, docs/deskcore.md §3.67)。
+"""每个写手自己的文风(2026-12-28, docs/deskcore.md §3.68)。
 
 钉住:
   1. 有自己身份的写手: open_project 不再带全项目混在一起的 edit_digest, 换成 style_learning; 共用一个身份的照旧;

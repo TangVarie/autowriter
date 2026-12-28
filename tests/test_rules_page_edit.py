@@ -538,7 +538,7 @@ def test_only_v4_pages_allow_posting_back_and_the_markup_stays_inert(http, db):
     assert "action=" not in r4.text and "formaction" not in r4.text.lower()
     assert not [k for _tag, attrs in doc.tags for k in attrs if k.startswith("on")]
     assert {(a.get("type"), a.get("name")) for a in doc.named("input") if a.get("type") != "hidden"} == {("checkbox", "hard")}, \
-        "看得见的只有「我的写法」里的勾(§3.67; 只有一个项目可选时不列项目)"
+        "看得见的只有「我的写法」里的勾(§3.68; 只有一个项目可选时不列项目)"
     for h in ("cache-control", "referrer-policy", "x-robots-tag"):
         assert r4.headers[h] == http.get(f"/v/{_v3()}").headers[h]
 
@@ -596,7 +596,7 @@ def test_get_only_reads_and_reads_the_edit_log_once_without_rule_text(http, db):
     ours = [c for c in reads if c["cols"] == core.mywriting._EDIT_COLS]
     assert len(reads) - len(ours) == 3, "12-11 起 v4 页面每打开一次读一次「最近改过的」"
     assert all(c["cols"] == store.RULE_EDITS_RECENT_COLS for c in reads if c not in ours)
-    # 12-28(§3.67)起再读一次自己在「我的写法」里改过的几次: 带规则原文, 所以只许按自己的钥匙取
+    # 12-28(§3.68)起再读一次自己在「我的写法」里改过的几次: 带规则原文, 所以只许按自己的钥匙取
     assert len(ours) == 3 and {dict((k, v) for op, k, v in c["filters"] if op == "eq").get("by_key") for c in ours} == {_fp(KEY_B), _fp(KEY_ADMIN)}
     assert not _set_state_calls(db) and not [n for n, _a in db.rpc_calls]
 
@@ -791,7 +791,7 @@ def test_every_result_code_is_a_message_and_only_these(db):
                                           "rate", "busy", "off", "undone", "changed_again", "outside_log",
                                           "already_undone", "moved", "unsupported",
                                           "card_saved", "card_stale", "card_invalid", "card_audit",
-                                          # 「我的写法」(2026-12-28, §3.67), 见 tests/test_my_writing.py
+                                          # 「我的写法」(2026-12-28, §3.68), 见 tests/test_my_writing.py
                                           "own_saved", "own_unchecked", "style_dropped", "rule_dropped", "own_stale", "own_none",
                                           "own_dup", "own_foreign", "own_text", "own_full", "own_rate"}
     assert viewpage.EDIT_RESULTS["muted"] == "停好了, 到期之前写稿、写评论都不带这条。点错了, 在下面「最近改过的」里撤销。"
@@ -956,7 +956,7 @@ def test_the_model_is_told_about_the_page_as_it_looks_now(http, db):
     rows = {k: x for x in arts for k in ("写手乙的个人规则", "写手乙试用的个人规则", "团队规则一条", "团队所有项目通用的规则") if f">{k}<" in x}
     assert len(rows) == 4, sorted(rows)
     assert {k for k, x in rows.items() if 'name="op" value="mute"' in x} == {"写手乙的个人规则"}
-    assert {k for k, x in rows.items() if "<button" in x} == {"写手乙的个人规则", "写手乙试用的个人规则"}, "自己的两条能改能删(§3.67)"
+    assert {k for k, x in rows.items() if "<button" in x} == {"写手乙的个人规则", "写手乙试用的个人规则"}, "自己的两条能改能删(§3.68)"
     assert {k for k, x in rows.items() if "复制回写作台的对话里" in x} == {"写手乙试用的个人规则"}
     assert "让这条规则生效(" in rows["写手乙试用的个人规则"]
     assert viewpage.TEAM_RULE_READONLY_NOTE in rows["团队规则一条"] and viewpage.GLOBAL_RULE_NOTE in rows["团队所有项目通用的规则"]
@@ -1375,7 +1375,7 @@ def test_a_stalled_read_is_let_go_at_its_budget_and_the_rest_of_the_page_still_c
     finally:
         release.set()
         assert finished.wait(5), "卡住的那一读放开之后得自己收场, 不留线程给别的用例"
-    assert started == ["rule_edits"] * 2, "这个项目的一次, 自己在「我的写法」里改过的一次(§3.67)"
+    assert started == ["rule_edits"] * 2, "这个项目的一次, 自己在「我的写法」里改过的一次(§3.68)"
     assert took < 2.0, f"等了 {took:.2f} 秒: 卡住的那一读没有到点就放下"
     assert got["recent"] == {"unread": True, "rows": []}
     assert got["rules"] == fast["rules"], "规则和「用没用上」照出, 没被这一读饿着"

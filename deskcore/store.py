@@ -5605,7 +5605,7 @@ def tv_edit_diffs_since(sb, project_id: str, since: str | None, *, min_rev: int 
     return {"rows": rows, "pairs": pairs, "more": more}
 
 
-# 按人分开看的那一份(docs/deskcore.md §3.67): 只取这位写手自己名下的稿子(差异 → 版本 → item 的 user_id)。
+# 按人分开看的那一份(docs/deskcore.md §3.68): 只取这位写手自己名下的稿子(差异 → 版本 → item 的 user_id)。
 # 分团队 / 个人两层(12-09)以前的稿子都挂在团队的编号下面, 所以不会算到哪一个人头上。
 OWN_EDIT_ROWS = 60
 _OWN_EDIT_COLS = ("note_id, version_id, title_changed, draft_title, published_title, removed_sentences, added_sentences, "
