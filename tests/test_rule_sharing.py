@@ -21,7 +21,7 @@ from deskcore import core, identity, mywriting as mw, sharing, store, styleprefs
 from tests.test_my_writing import PROJ_2, R_2, SAME, _go, _own, db                                                                # noqa: F401
 from tests.test_rule_state_chat_log import _PgError, _fake_027
 from tests.test_rules_page_edit import (ADMIN, KEY_A, KEY_ADMIN, KEY_B, NAME_B, PROJ, PROJ_ELSE, R_A, R_B, R_B_TRIAL, R_G_B, R_G_TEAM,
-                                        R_TEAM, TEAM, WRITER_A, WRITER_B, _forms, _fp, _keys, _post, _rid, _rule, _set_rule, _v4, env,
+                                        R_TEAM, TEAM, WRITER_A, WRITER_B, _forms, _fp, _keys, _post, _rid, _rule, _set_rule, _v3, _v4, env,
                                         http)                                                                        # noqa: F401
 from tests.test_writer_facing_text import FORBIDDEN
 
@@ -155,6 +155,21 @@ def test_off_for_me_changes_my_brief_only_and_leaves_no_trace(db, http):
     assert _ledger(db, WRITER_A)["state"] == core.RULE_OFF_FOR_ME and _ledger(db, WRITER_B)["state"] == "生效中"
     assert off("on_me") == "on_me" and MINE_TEXT in _brief(db, WRITER_A)
     assert len(db.rows["rule_edits"]) == n and _row(db)["muted_until"] is None
+
+
+def test_read_only_pages_also_say_it_is_turned_off(db, http, monkeypatch):
+    """只读的链接、改规则的开关关着时: 关掉的照样不带, 页面不能说成生效中; 只多读这一样, 读不到页面照出。"""
+    _share(db, http)
+    assert _go(http, "off_me", raw=KEY_A, user=WRITER_A, memory_id=R_B, seen_status="confirmed") == "off_me"
+    row = lambda page: page.split(MINE_TEXT)[1].split("</article>")[0]                                    # noqa: E731
+    v3 = lambda user: http.get(f"/v/{_v3(user=user)}").text                                               # noqa: E731
+    assert core.RULE_OFF_FOR_ME in row(v3(WRITER_A)) and core.RULE_OFF_FOR_ME not in row(v3(WRITER_B))
+    monkeypatch.setenv("DESKCORE_RULES_PAGE_EDIT", "off")
+    assert core.RULE_OFF_FOR_ME in row(_page(http)) and "<form" not in _page(http)
+    entry = {"memory_id": R_B, "content": MINE_TEXT, "state": core.RULE_OFF_FOR_ME}
+    assert core._rule_copy_line(entry).startswith("把我关掉的这条规则重新打开(编号 ")
+    monkeypatch.setattr(sp, "load", lambda *a: (_ for _ in ()).throw(RuntimeError("读不到")))
+    assert core.RULE_OFF_FOR_ME not in row(v3(WRITER_A))
 
 
 def test_a_comment_rule_turned_off_is_not_given_when_writing_comments(db, http):

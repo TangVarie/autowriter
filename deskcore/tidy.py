@@ -25,7 +25,7 @@ TASK = ("这一批交付之后再做, 不要放进开场, 也不要耽误写稿�
         "同一件事, 「可能打架」的是不是真的没法同时守, 「一直带不上」的是名额让别的规则占满了、写稿时一直没用上。确实是的, 在交付那条"
         "回复的最后用一两句大白话问用户, 比如「有两条规则说的是同一件事，只留第一条行吗？」; 你这次写稿时看到别的规则互相矛盾, 也在这里"
         "一起问。用户点了头才改: 不要的那条用 set_rule_state 的 retire(只有 can_change 是 true 的改得了); 两条都要留的, 两条各调一次 "
-        "keep, 以后不再问。看过原文不是一回事的, 不用问, 直接各调一次 keep。用户没理会就算了, 不追问, 也不用找负责人。")
+        "keep(带上这个项目的 project_id), 以后不再问。看过原文不是一回事的, 不用问, 直接各调一次 keep。用户没理会就算了, 不追问, 也不用找负责人。")
 
 
 def mark(rule: dict) -> str:
@@ -35,7 +35,7 @@ def mark(rule: dict) -> str:
 
 
 def _alike_pairs(rows: list[dict]) -> list[tuple[float, int, int]]:
-    """两两像不像(向量的余弦), 从最像的排起。没有向量的不比。"""
+    """两两像不像(向量的余弦), 从最像的排起。没有向量的不比; 方向(产品向 / 流量向)不一样的不算: 各管一边, 收掉一条那边就没有了。"""
     vectors = [(i, v) for i, r in enumerate(rows) if (v := ruleaudit._vec(r)) is not None]
     size = max((len(v) for _i, v in vectors), default=0)
     vectors = [(i, v) for i, v in vectors if len(v) == size and any(v)]
@@ -44,7 +44,8 @@ def _alike_pairs(rows: list[dict]) -> list[tuple[float, int, int]]:
     m = np.asarray([v for _i, v in vectors], dtype=np.float64)
     m /= np.linalg.norm(m, axis=1, keepdims=True)
     near = np.triu(m @ m.T, 1)
-    return sorted(((float(near[a, b]), vectors[a][0], vectors[b][0]) for a, b in zip(*np.where(near >= ALIKE))), reverse=True)
+    pairs = ((float(near[a, b]), vectors[a][0], vectors[b][0]) for a, b in zip(*np.where(near >= ALIKE)))
+    return sorted((p for p in pairs if ruleaudit._same_applicability(rows[p[1]], rows[p[2]])), reverse=True)
 
 
 def find(rows: list[dict], left_out: list[dict], *, can, kept, now: datetime) -> list[dict]:

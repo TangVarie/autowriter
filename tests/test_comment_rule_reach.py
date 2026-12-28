@@ -147,6 +147,22 @@ def test_the_post_brief_keeps_only_hard_comment_rules_and_adds_no_length_tail():
         assert tail not in out["p0"] + out["p1"]
 
 
+@pytest.mark.parametrize("content, apart", [
+    ("评论区：示例牌不用代称", True),
+    ("评论区：示例牌不用代称。帖子里问什么答什么；开头别几条一样，不带标签", True),      # 说评论的规矩里常带这几个词
+    ("评论不用句号。正文结尾不要升华", False),
+    ("评论不用句号；标题带一个数字", False),
+    ("评论别冷淡！封面不放价格", False),
+    ("评论区：1. 先答问题\n2. 稿子里不留联系方式", False),
+    ("评论像随手回的。示例牌只在评论区提", False),
+    ("不写求评论的句子", False),
+])
+def test_a_rule_with_any_part_for_the_post_stays_whole_in_the_post_brief(content, apart):
+    """只挪从头到尾都在说评论的: 后面有一句说笔记, 整条照旧带着。"""
+    out = core.build_writing_brief(desk_client(memories=[_rule(1, content=content, severity="soft")]), PROJ, user_id=ME)
+    assert (content.split("\n")[0] not in out["p1"]) is apart and (core.COMMENT_RULES_APART.format(n=1) in out["p1"]) is apart
+
+
 def test_a_post_rule_that_mentions_comments_later_still_gets_the_length_tail():
     rows = [_rule(1, content="正文不超过三百字，评论另算", severity="hard")]
     out = core.build_writing_brief(desk_client(memories=rows), PROJ, user_id=ME)

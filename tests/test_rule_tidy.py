@@ -53,6 +53,12 @@ def test_near_duplicates_come_closest_first_and_never_without_vectors():
     assert not _find([rows[0], _r(8, "坏向量", [float("nan"), 1.0]), _r(9, "维度不同", [1.0, 0.0, 0.0])])
 
 
+def test_the_same_words_for_two_directions_are_not_duplicates():
+    a, b = _r(1, "结尾收住", [1.0, 0.0], applicability="产品向"), _r(2, "结尾收住", [1.0, 0.0], applicability="流量向")
+    assert not _find([a, b]), "各管一边, 收掉一条那边就没有了"
+    assert _find([a, {**b, "applicability": "产品向"}])
+
+
 def test_at_most_three_places_at_a_time():
     rows = [_r(10 * i + j, f"第 {i} 对 {j}", [1.0 if k == i else 0.0 for k in range(6)]) for i in range(6) for j in range(2)]
     assert len(_find(rows)) == tidy.ITEMS_MAX == 3
@@ -183,7 +189,7 @@ def test_comments_for_carries_its_own(twins, monkeypatch):
 # ── 5 · 说法 ─────────────────────────────────────────────────────────────────
 
 def test_the_model_is_told_to_ask_the_writer_after_delivery():
-    for must in ("交付之后", "用户点了头才改", "先看原文判断", "retire", "keep", "不用找负责人", "不追问"):
+    for must in ("交付之后", "用户点了头才改", "先看原文判断", "retire", "keep", "project_id", "不用找负责人", "不追问"):
         assert must in tidy.TASK, must
     assert not [w for w in FORBIDDEN if w in tidy.TASK]
     assert "rule_tidy" in tools.open_project.__doc__ and "rule_tidy" in tools.comments_for.__doc__

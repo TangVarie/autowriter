@@ -455,11 +455,19 @@ COMMENT_RULES_APART = ("（这个项目另有 {n} 条只管评论的规则没列
 _COMMENT_RULE_HEAD_RE = re.compile(r"(?:写|每条|整组|一组|所有|素人|维护)?评论")
 
 
+def _later_part_for_posts(content) -> bool:
+    """第一句之后还有没有说笔记的(「评论不用句号。正文结尾不要升华」): 一条规则里两样都管的, 写内容时照旧整条带着。
+    「帖」「开头」「标签」不算: 说评论的规矩里也常带这几个词。"""
+    return any(any(w in s for w in _POST_LATER_WORDS) or _ONLY_IN_COMMENTS_RE.search(s)
+               for s in re.split("[。；;！!？?\r\n]", content)[1:])
+
+
 def _comment_rule_apart(rule: dict) -> bool:
-    """这条规则说的只是评论怎么写, 写内容用不上: 开头就在说评论(「不写求评论的句子」说的是笔记, 不算), 没点到笔记的哪一部分,
-    存着的检查也不查标题正文。"""
+    """这条规则说的只是评论怎么写, 写内容用不上: 开头就在说评论(「不写求评论的句子」说的是笔记, 不算), 从头到尾没点到笔记的
+    哪一部分, 存着的检查也不查标题正文。"""
     content = rule.get("content")
-    if not _COMMENT_RULE_HEAD_RE.match(_rule_head(content)) or not _comment_only_text(content):
+    if (not _COMMENT_RULE_HEAD_RE.match(_rule_head(content)) or not _comment_only_text(content)
+            or _later_part_for_posts(content)):
         return False
     spec = rulecheck.spec_of(rule)
     return spec is None or _check_covers_comments(rule)
@@ -5055,6 +5063,7 @@ MY_RULES_COMMENT_CHECK_NOTE = "这条规则开头说的是评论, 它的 check �
 # 正文那一半被悄悄摘掉。「全文 / 文末 / 文中 / 通篇 / 文案 / 贴文」说的只能是笔记, 一并认。「话题 / 帖 / 开头 / 结尾」不放进来:
 # 说评论的规矩里也常带这几个词(「评论不提帖子」「评论开头不要…」), 线上那条的第一句后半就带着「话题」。
 _POST_TAIL_WORDS = ("正文", "标题", "笔记", "全文", "文末", "文中", "通篇", "文案", "贴文")
+_POST_LATER_WORDS = _POST_TAIL_WORDS + ("稿", "封面", "配图", "话题")          # _later_part_for_posts: 第一句之后才用
 # 「示例牌只能出现在评论区」「评论区才能提品牌」说的是这个词该待在哪儿, 不是评论该怎么写(2026-11-12 复审 X-1): 它的检查查的是
 # 标题 / 正文。没写 where 的时候照「只说评论」收窄, 就成了正文里写了不报、评论里写了(规则要它在那儿)反而报。这种说法不收窄。
 _ONLY_IN_COMMENTS_RE = re.compile(r"(?:只|仅|才)[^，,。；;]{0,8}评论|评论[^，,。；;]{0,8}才")
@@ -11275,7 +11284,8 @@ RULES_PAGE_NEXT_STEP = ("page.note 是这个项目现在全部规定排好版的
 RULES_PAGE_LOG_MAX = 10                             # 页面上列最近几次话题改动(留痕最多存 DELIVERY_TAGS_LOG_MAX 次)
 RULES_PAGE_BASELINE_CHARS = 120                     # 项目总要求只露开头这么多字
 RULES_PAGE_COPY_HEAD_CHARS = 30                     # 复制回对话的那一句里带规则开头这么多字
-_RULE_COPY_VERBS = {"生效中": "停用这条规则", "方向不符": "停用这条规则", "已停用": "恢复这条规则", "试用": "让这条规则生效"}
+_RULE_COPY_VERBS = {"生效中": "停用这条规则", "方向不符": "停用这条规则", "已停用": "恢复这条规则", "试用": "让这条规则生效",
+                    RULE_OFF_FOR_ME: "把我关掉的这条规则重新打开"}
 
 
 def rules_page_link(project: dict, *, user_id: str | None = None,
@@ -11970,6 +11980,19 @@ def _my_writing_start(client, project: dict, editor, *, deadline: float):
         ex.shutdown(wait=False)
 
 
+def _turned_off_start(client, pid: str, uid: str, *, deadline: float):
+    """只读的页面(v3, 或者改规则的开关关着)只读这一样: 写手只对自己关掉的那几条的编号。开关还是照样管着他的简报, 页面不能说成生效中。"""
+    if time.monotonic() >= deadline:
+        late = cf.Future()
+        late.set_exception(TimeoutError())
+        return late
+    ex = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rules-page-off")
+    try:
+        return ex.submit(contextvars.copy_context().run, lambda: set(styleprefs.load(client, pid, uid)[0]["off"]))
+    finally:
+        ex.shutdown(wait=False)
+
+
 def _my_writing_done(fut, *, deadline: float, pid: str, what: str):
     """等一次读完; 到点没回来、读挂了回 None: 页面照旧样子出, 那一块写「这次没读到」。"""
     try:
@@ -12015,6 +12038,10 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         raise ViewNotFound("editor no longer fits")
     editing = editor is not None and rules_page_edit_live()
     mine_read = _my_writing_start(client, project, editor, deadline=use_deadline) if editing else None
+    viewer = str(editor.user_id) if editor is not None else str(viewer_user_id) if viewer_user_id else None
+    off_read = (mine_read[2] if mine_read is not None else
+                _turned_off_start(client, str(project["id"]), viewer, deadline=use_deadline)
+                if sharing.multi_writer(viewer, owner) else None)
     if editor is not None:
         rows = store.rules_ledger(client, user_id=str(editor.user_id), project_id=str(project["id"]), team_id=str(owner))
         can_edit_team = bool(editor.team_rule_admin)
@@ -12025,9 +12052,8 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         raw_rows = store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"]))
         rows = [r for r in raw_rows if store.row_layer(r) == "team"]
         can_edit_team = True if team_rule_admin is None else bool(team_rule_admin)
-    off = (_my_writing_done(mine_read[2], deadline=min(use_deadline, time.monotonic() + RULES_PAGE_FRESH_BUDGET_SEC),
-                            pid=str(project["id"]), what="只对自己关掉的规则") if mine_read is not None else None) or set()
-    viewer = str(editor.user_id) if editor is not None else str(viewer_user_id) if viewer_user_id else None
+    off = (_my_writing_done(off_read, deadline=min(use_deadline, time.monotonic() + RULES_PAGE_FRESH_BUDGET_SEC),
+                            pid=str(project["id"]), what="只对自己关掉的规则") if off_read is not None else None) or set()
     entries = _ledger_entries(project, rows, uid=viewer, team=str(owner), off=off)
     # 「最近改过的」在「用没用上」之前读, 这一读也掐着钟: 在工作线程里跑, 最多等 RULES_PAGE_RECENT_BUDGET_SEC 秒、不过
     # use_deadline, 到点没回来这一块写「这次没读到」(Codex 在 autowriter#207 上指出: 前面读项目、台账已经花了几秒时, 不掐
