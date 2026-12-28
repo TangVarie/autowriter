@@ -55,6 +55,6 @@ test('压缩那三个数没动：服务端回包的预算按它算（docs/deskco
   assert.deepEqual(['thresholdChars', 'headChars', 'tailChars'].map(key => field(row('tool-result-pruner'), key)), ['8192', '4096', '1024'])
 })
 
-test('版本范围：0.2.2-rc.1 上预设起不来（没有 Office 包）所以不盖，0.4 没试过也不盖', () => {
-  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.2 <0.4.0-0')
+test('版本范围：0.2.2-rc.1 上预设起不来（没有 Office 包）所以不盖；0.4 真起过才盖，0.5 没试过不盖', () => {
+  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.2 <0.5.0-0')
 })

@@ -27,6 +27,7 @@ function fakeCtx({
   const disposers = []
   const record = { sections: [], commands: new Map(), fetches: [], warnings: [], steered: [], disposals: 0 }
   const toolUsers = new Set()
+  const agents = []
 
   const ctx = {
     logger: { warn: message => record.warnings.push(message) },
@@ -59,13 +60,13 @@ function fakeCtx({
         return toolUsers.has(agent) ? [{ name: t('list_projects') }, { name: t('open_project') }] : [{ name: 'bash' }]
       },
     },
-    agents: { list: () => [...toolUsers] },
+    agents: { list: () => [...agents] },
     agentPresets: { presetForSession: session => session?.preset ?? null },
   }
 
   const fakeAgent = (name, { preset = null, sessionId = name } = {}) => {
     const session = { id: sessionId, preset }
-    return {
+    const agent = {
       id: name,
       session,
       steer: message => record.steered.push(message),
@@ -81,6 +82,8 @@ function fakeCtx({
         },
       },
     }
+    agents.push(agent)
+    return agent
   }
 
   const fetchImpl = async (url, init) => {
@@ -135,6 +138,48 @@ test('中途从普通对话切到写作台预设：旧指路摘掉，换成协�
   assert.equal(f.record.sections[1].section.name, 'bywood-writing-desk')
   assert.equal(f.record.disposals, 1)
   assert.match(f.record.sections[1].section.text(), /protocol_version: v1/)
+  f.dispose()
+})
+
+// DSH 会把还没说话的对话换个预设接着用。等到 agent/pre-step 才换段落就晚了：第一次回答的系统提示那时已经拼好。
+test('点了「写作台」没说话又点「新会话」：换预设的当场就换回指路，不带「没连上」', async () => {
+  const f = fakeCtx({ creds: { [URL_REF]: 'https://d.example.com', [KEY_REF]: 'k-secret-123456' } })
+  const other = f.fakeAgent('s-other', { preset: PRESET_ID })
+  const agent = f.fakeAgent('s-blank', { preset: PRESET_ID })
+  f.toolUsers.add(agent)
+  install(f.ctx, f.deps)
+  await settle()
+  for (const a of [other, agent]) await f.emit('agent/created', { agent: a })
+  assert.deepEqual(f.record.sections.map(s => s.section.name), ['bywood-writing-desk', 'bywood-writing-desk'])
+
+  f.toolUsers.delete(agent)
+  agent.session.preset = 'standard'
+  await f.emit('agent-preset/selected', 's-blank', 'standard')
+  assert.equal(f.record.disposals, 1, '只摘这一个对话的，别的对话不动')
+  assert.equal(f.record.sections.length, 3)
+  assert.equal(f.record.sections[2].session, 's-blank')
+  assert.equal(f.record.sections[2].section.name, 'bywood-writing-desk-signpost')
+  f.dispose()
+})
+
+test('空白对话在模式菜单里选「写作台」：第一次回答之前就换成协议', async () => {
+  const f = fakeCtx({ creds: { [URL_REF]: 'https://d.example.com', [KEY_REF]: 'k-secret-123456' } })
+  const agent = f.fakeAgent('s-blank', { preset: 'standard' })
+  install(f.ctx, f.deps)
+  await settle()
+  await f.emit('agent/created', { agent })
+  assert.equal(f.record.sections[0].section.name, 'bywood-writing-desk-signpost')
+
+  f.toolUsers.add(agent)
+  agent.session.preset = PRESET_ID
+  await f.emit('agent-preset/selected', 's-blank', PRESET_ID)
+  assert.equal(f.record.disposals, 1)
+  assert.match(f.record.sections[1].section.text(), /protocol_version: v1/)
+
+  // 开始回答时 DSH 可能再报一次同一个预设：不重挂。
+  await f.emit('agent-preset/selected', 's-blank', PRESET_ID)
+  await f.emit('agent-preset/selected', 's-gone', PRESET_ID)
+  assert.equal(f.record.sections.length, 2)
   f.dispose()
 })
 
