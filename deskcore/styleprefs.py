@@ -1,8 +1,10 @@
 """写手自己的文风笔记, 一行一条(docs/deskcore.md §3.68)。
 
 笔记正文只有一份, 还在 ``user_calibration_notes.notes``(简报和蒸馏都读它)。这里另记每一条的来历: 是 AI 从改稿里总结的
-还是写手自己写的、什么时候、从哪几篇看出来的, 写手撤掉过哪几条, 以及「发布前改过的稿子」学到了哪一篇。来历存在
-``memories`` 里这位写手、这个项目的一行 note(和 cardprefs 同一种放法, 不用迁移)。没有这一行就是没记过; 写稿的简报不读它。
+还是写手自己写的、什么时候、从哪几篇看出来的, 写手撤掉过哪几条, 以及「发布前改过的稿子」学到了哪一篇。12-28 起
+(§3.69)同一行里还记这位写手在这个项目上只对自己关掉的团队规则(``off``)、整理规则时问过没有(``asked``)、看过要留着的
+(``kept``)。来历存在
+``memories`` 里这位写手、这个项目的一行 note(和 cardprefs 同一种放法, 不用迁移)。没有这一行就是没记过; 写稿的简报只读它的 ``off``。
 读不到是另一回事: 要写笔记、要列给写手看的地方都得停下来(不出学习任务、不存、不列), 当成没记过的话, 下面两条规矩就守不住。
 
 两条规矩, 都由这里保证, 不靠模型自觉:
@@ -27,6 +29,7 @@ LINE_MAX = 120                  # 一条最多多少字(页面上改字、加一
 LINES_MAX = 30                  # 一个项目最多几条(页面上加一条时; AI 那边的口径是 20 行以内)
 REMOVED_MAX = 40                # 撤掉的最多记几条
 SOURCES_MAX = 6                 # 一条最多记几篇来源
+MARKS_MAX = 300                 # 只对自己关掉的、看过要留着的规则, 各最多记几条
 NEW_DAYS = 14                   # AI 新总结的标「新」标几天
 COMMENT_PREFIX = "评论："        # 只管写评论的那几条这样开头
 _SAME = 0.8                     # 像到这个程度算同一条(撤掉过的不加回来)
@@ -94,7 +97,7 @@ def for_comments(notes) -> list[str]:
 # ── 来历 ─────────────────────────────────────────────────────────────────────
 
 def empty() -> dict:
-    return {"v": 1, "lines": {}, "removed": [], "learned_through": None}
+    return {"v": 1, "lines": {}, "removed": [], "learned_through": None, "off": {}, "asked": {}, "kept": {}}
 
 
 def _shaped(raw) -> dict:
@@ -111,6 +114,9 @@ def _shaped(raw) -> dict:
                        if isinstance(r, dict) and isinstance(r.get("text"), str) and r["text"].strip()][-REMOVED_MAX:]
     if isinstance(raw.get("learned_through"), str):
         meta["learned_through"] = raw["learned_through"]
+    for part in ("off", "asked", "kept"):
+        rows = raw.get(part) if isinstance(raw.get(part), dict) else {}
+        meta[part] = {str(k): v for k, v in rows.items() if isinstance(v, str)}
     return meta
 
 
@@ -151,6 +157,8 @@ def update(client, project_id, user_id, change) -> str:
         meta, rev = load(client, project_id, user_id)
         change(meta)
         meta["removed"] = meta["removed"][-REMOVED_MAX:]
+        for part in ("off", "kept"):
+            meta[part] = dict(list(meta[part].items())[-MARKS_MAX:])
         new_rev = PREFIX + uuid.uuid4().hex
         values = {"content": json.dumps(meta, ensure_ascii=False), "source_feedback": new_rev}
         table = client.table("memories")
@@ -166,6 +174,26 @@ def update(client, project_id, user_id, change) -> str:
         if saved:
             return new_rev
     raise RuntimeError("style meta kept changing")
+
+
+def set_off(client, project_id, user_id, rule_id, off: bool, now: datetime) -> bool:
+    """团队规则只对自己关掉 / 恢复。回改没改(本来就是这样回 False)。"""
+    rid = str(rule_id)
+    if (rid in load(client, project_id, user_id)[0]["off"]) == off:
+        return False
+
+    def change(m: dict) -> None:
+        m["off"].pop(rid, None)
+        if off:
+            m["off"][rid] = now.isoformat(timespec="seconds")
+
+    update(client, project_id, user_id, change)
+    return True
+
+
+def set_kept(client, project_id, user_id, mark: str, now: datetime) -> None:
+    """整理规则时看过、要留着的一条(tidy.mark)。"""
+    update(client, project_id, user_id, lambda m: m["kept"].update({mark: now.isoformat(timespec="seconds")}))
 
 
 # ── 改笔记 ───────────────────────────────────────────────────────────────────

@@ -409,7 +409,24 @@ def shared_memories(sb, project_id: str,
             r["embedding"] = db._parse_pgvector(r.get("embedding"))   # R-034, 见上
     hard = [m for m in rows if (m.get("severity") or "soft").lower() == "hard"]
     soft = [m for m in rows if (m.get("severity") or "soft").lower() != "hard"]
+    if effective_team and user_id and str(effective_team) != str(user_id):
+        soft = _without_turned_off(sb, project_id, user_id, soft, stop=stop)
     return hard, soft
+
+
+def _without_turned_off(sb, project_id, user_id, soft: list[dict], *, stop=None) -> list[dict]:
+    """去掉这位写手在这个项目上只对自己关掉的团队规则(§3.69)。只管别人名下的软规则: 硬约束关不掉, 自己的有自己的开关。
+    读不到就一条不去掉: 多带几条建议, 比整份简报出不来好。"""
+    from . import sharing, styleprefs                   # 它们要用这个模块
+    if not any(sharing.others_advice(m, user_id) for m in soft):
+        return soft
+    _halt(stop)
+    try:
+        off = styleprefs.load(sb, project_id, user_id)[0]["off"]
+    except Exception as exc:                            # noqa: BLE001 — 报错原文不进日志
+        logger.warning("turned-off rules unreadable, keeping them all (%s, project=%s)", type(exc).__name__, str(project_id)[:8])
+        return soft
+    return [m for m in soft if str(m.get("id")) not in off or not sharing.others_advice(m, user_id)]
 
 
 def rule_counts_bulk(sb, project_ids: list[str], *, user_id: str | None = None) -> dict[str, tuple[int, int]]:
@@ -1063,7 +1080,8 @@ _RULE_EDITS_RECENT_PLAIN = ("id", "memory_id", "created_at", "via", "by_name", "
 _RULE_EDITS_RECENT_PATHS = (("b_status", "before", "status"), ("a_status", "after", "status"),
                             ("b_muted", "before", "muted_until"), ("a_muted", "after", "muted_until"),
                             ("b_sev", "before", "severity"), ("a_sev", "after", "severity"),
-                            ("b_app", "before", "applicability"), ("a_app", "after", "applicability"))
+                            ("b_app", "before", "applicability"), ("a_app", "after", "applicability"),
+                            ("b_layer", "before", "layer"), ("a_layer", "after", "layer"))
 RULE_EDITS_RECENT_COLS = ", ".join(_RULE_EDITS_RECENT_PLAIN
                                    + tuple(f"{alias}:{col}->>{key}" for alias, col, key in _RULE_EDITS_RECENT_PATHS))
 _RULE_EDITS_RECENT_KEYS = _RULE_EDITS_RECENT_PLAIN + tuple(alias for alias, _c, _k in _RULE_EDITS_RECENT_PATHS)
@@ -1093,6 +1111,13 @@ def rule_edits_recent(sb, project_id: str, limit: int = RULE_EDITS_RECENT_LIMIT)
             continue
         out.append({k: row.get(k) for k in _RULE_EDITS_RECENT_KEYS})
     return out
+
+
+def rule_edit_memory_id(sb, edit_id: int, project_id: str) -> str | None:
+    """这一次改动改的是哪条规则(只认这个项目的)。"""
+    rows = (sb.table(RULE_EDITS_TABLE).select("memory_id").eq("id", int(edit_id)).eq("project_id", str(project_id)).limit(1)
+            .execute()).data or []
+    return str(rows[0]["memory_id"]) if rows and rows[0].get("memory_id") else None
 
 
 def rule_undo(sb, args: dict) -> dict:

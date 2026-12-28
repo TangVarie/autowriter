@@ -54,8 +54,8 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, ruleaudit, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import cardprefs, context, identity, knowledge, mywriting, priors, project_now, readernums, store, structure, styleprefs, tvlink
-from . import viewpage, vocab
+from . import cardprefs, context, identity, knowledge, mywriting, priors, project_now, readernums, sharing, store, structure, styleprefs
+from . import tidy, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
 
@@ -435,16 +435,60 @@ def soft_rule_cap() -> int:
     return int(getattr(config, "MAX_INJECTED_MEMORIES_PER_SCOPE", 18) or 18)
 
 
-def _cap_soft_rules(rules: list[dict], cap: int) -> list[dict]:
-    """分两类(scope 是 global 的一类, 其余一类)各按 db._rank_memories_for_injection 排、各留 ``cap`` 条。"""
-    by_scope: dict[str, list[dict]] = {"global": [], "project": []}
+def _cap_soft_rules(rules: list[dict], cap: int, own=None) -> list[dict]:
+    """分两类(scope 是 global 的一类, 其余一类)各按 db._rank_memories_for_injection 排、各留 ``cap`` 条。
+    ``own``: 有自己身份的写手的 user_id, 本项目那一类里他自己的先排 —— 同事一口气分享很多条, 也挤不掉他自己定的。"""
+    by_scope: dict[str, list[dict]] = {"global": [], "own": [], "project": []}
     for m in rules:
-        by_scope["global" if m.get("scope") == "global" else "project"].append(m)
-    return (db._rank_memories_for_injection(by_scope["global"], cap)
-            + db._rank_memories_for_injection(by_scope["project"], cap))
+        by_scope["global" if m.get("scope") == "global" else "own" if own and str(m.get("user_id") or "") == str(own)
+                 else "project"].append(m)
+    mine = db._rank_memories_for_injection(by_scope["own"], cap)
+    return (db._rank_memories_for_injection(by_scope["global"], cap) + mine
+            + (db._rank_memories_for_injection(by_scope["project"], cap - len(mine)) if len(mine) < cap else []))
 
 
-def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", cap: int | None = None,
+# 只管评论的软规则不进写内容的简报(2026-12-28, §3.69): 它们也占上面那 18 个名额, 写评论的写手记得多的项目里, 管内容的那几条
+# 反而挤不进来。写评论时 comments_for 照旧一条不少地给。只挪认得准的(说评论怎么写的; 拿不准的照旧留着), 硬约束不动。
+# 交付模板里每篇要带评论的项目不挪(写内容时就要写评论)。规则里说要带评论、模板里没配的, 靠 COMMENT_RULES_APART 那一句提醒。
+COMMENT_RULES_APART = ("（这个项目另有 {n} 条只管评论的规则没列在这里。这批稿子要连评论一起交的话, 写评论之前先带着标题、正文和 "
+                       "project_id 调 comments_for 拿。）")
+_COMMENT_RULE_HEAD_RE = re.compile(r"(?:写|每条|整组|一组|所有|素人|维护)?评论")
+
+
+def _comment_rule_apart(rule: dict) -> bool:
+    """这条规则说的只是评论怎么写, 写内容用不上: 开头就在说评论(「不写求评论的句子」说的是笔记, 不算), 没点到笔记的哪一部分,
+    存着的检查也不查标题正文。"""
+    content = rule.get("content")
+    if not _COMMENT_RULE_HEAD_RE.match(_rule_head(content)) or not _comment_only_text(content):
+        return False
+    spec = rulecheck.spec_of(rule)
+    return spec is None or _check_covers_comments(rule)
+
+
+def _posts_carry_comments(project: dict) -> bool:
+    """这个项目交稿时每篇要不要带评论(交付模板配了 comments)。模板读不出来算要: 那就一条不挪。"""
+    try:
+        tpl = delivery.template_of(project)
+    except Exception:                                   # noqa: BLE001 — 坏模板另有地方报
+        return True
+    return bool(tpl) and tpl["comments"] is not None
+
+
+def _own_id(user_id, team):
+    """写手有自己的身份时回他的 user_id; 全队共用一个身份时 None(没有「自己的」这回事)。"""
+    return user_id if sharing.multi_writer(user_id, team) else None
+
+
+def set_comment_rules_apart(project: dict, soft: list[dict]) -> tuple[list[dict], list[dict]]:
+    """软规则 → ``(写内容时挑的, 只管评论、不进简报的)``。简报和规定页都先过这一步再调 select_soft_rules。"""
+    if _posts_carry_comments(project):
+        return list(soft), []
+    apart = [r for r in soft if _comment_rule_apart(r)]
+    gone = {id(r) for r in apart}
+    return [r for r in soft if id(r) not in gone], apart
+
+
+def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", cap: int | None = None, own=None,
                       report_sink: dict | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """一批写稿带哪几条软规则: 方向闸 → 相关性(``soft_ctx`` 空着就不过) → 每类封顶。回 ``(带的, 另一个方向那一截带的,
     方向闸挡掉的全部)``。
@@ -462,7 +506,7 @@ def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", c
         else:
             kept_soft = memory.filter_soft_by_relevance(kept_soft, soft_ctx, report_sink=report_sink)
     cap = soft_rule_cap() if cap is None else cap
-    return _cap_soft_rules(kept_soft, cap), (_cap_soft_rules(other, cap) if other else []), dropped
+    return _cap_soft_rules(kept_soft, cap, own), (_cap_soft_rules(other, cap, own) if other else []), dropped
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1088,16 +1132,22 @@ def _brief_lane_history(client, project: dict, project_id: str, user_id):
     return debt, recent, shape
 
 
-def _brief_lane_edit_digest(client, project_id: str, user_id, team_id):
-    """路 4(发布改稿摘要): 原 tools.open_project 里串行跟在后面的 core.edit_digest, 前移并入并行批次。
-    权限错误照旧上抛; 其余失败照旧 fail-open 不带这一栏。写手有自己的身份时换成 style_learning(见 open_edit_block)。"""
+def _brief_lane_edit_digest(client, project_id: str, user_id, team_id) -> dict:
+    """路 4(发布改稿摘要): 原 tools.open_project 里串行跟在后面的 core.edit_digest, 前移并入并行批次。回要并进回包的那一栏。
+    权限错误照旧上抛; 其余失败照旧 fail-open 不带这一栏。写手有自己的身份时换成 style_learning(见 open_edit_block); 没有改稿
+    等着学、又到了日子的, 换成 rule_tidy(§3.69) —— 都是交付之后要做的事, 一次只给一件。"""
+    mine = _personal_identity(user_id, team_id)
     try:
-        return open_edit_block(client, project_id, user_id=user_id, team_id=team_id)
+        block = open_edit_block(client, project_id, user_id=user_id, team_id=team_id)
     except PermissionError:
         raise
     except Exception:                                   # noqa: BLE001
         logger.warning("open_project: 改动摘要查不到, 这次不带", exc_info=True)
-        return None
+        return {}
+    if block:
+        return {"style_learning" if mine else "edit_digest": block}
+    block = rule_tidy_block(client, project_id, user_id=user_id, team_id=team_id) if mine else None
+    return {"rule_tidy": block} if block else {}
 
 
 def _read_brief_lanes(client, project: dict, project_id: str, user_id, effective_team, brief: dict,
@@ -1264,12 +1314,14 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     ])).strip()
     soft_report: dict = {}
     soft_all = len(soft)
+    soft, for_comments = set_comment_rules_apart(project, soft)
     # 方向闸 → 相关性 → 排序封顶: 写在 select_soft_rules 里, 「本项目的规定」那一页算「下一批会不会带上」用的也是它
     direction = detect_direction(project.get("name") or "",
                                  brief.get("tactic") or "")
     soft_cap = soft_rule_cap()
     soft, other_dir, dropped_by_direction = select_soft_rules(soft, direction=direction, soft_ctx=soft_ctx,
-                                                              cap=soft_cap, report_sink=soft_report)
+                                                              cap=soft_cap, report_sink=soft_report,
+                                                              own=_own_id(user_id, effective_team))
 
     # 贴型(2026-11-03): 带方向的规则注明只管哪种贴的稿 —— 发牌卡上标了贴型的那几篇按卡走, 没标的照原来的口径守
     # (DIRECTION_RULE_TAIL 接在那一层末尾说清楚)。只改给模型看的这一份, 方向闸、相关性、封顶都在上面照旧
@@ -1299,6 +1351,9 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     other_block = _other_direction_block(other_dir, direction)
     if other_block:
         layers["p1"] = (layers["p1"] + "\n\n" + other_block) if layers.get("p1") else other_block
+    if for_comments:
+        apart = COMMENT_RULES_APART.format(n=len(for_comments))
+        layers["p1"] = (layers["p1"] + "\n\n" + apart) if layers.get("p1") else apart
     # 这一场规则的版本(W-62 ②, D-188): 硬约束 + 上面过完方向闸、相关性、封顶的软规则 + 另一个方向那一截, 加调校笔记。只有哈希
     # 和数, 随借卡记进这一场的曝光(lesson_exposure.rules)。规则照给, 两组一样; 这里只是记下给的是哪一版。算不出来就不带
     try:
@@ -1329,6 +1384,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
             # 自己看得见、自己能改。
             "direction": direction or "未判定",
             "soft_dropped_by_direction": len(dropped_by_direction),
+            **({"soft_rules_for_comments": len(for_comments)} if for_comments else {}),
             # 挡掉的里面, 给卡上标了另一族贴型的稿看的那几条(P1 末尾那一截; 过了相关性、封了顶)。没有就不带这个键
             **({"soft_rules_for_other_layers": len(other_dir)} if other_block else {}),
             "positive_examples": len(positives),
@@ -1487,8 +1543,7 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     except Exception:                                   # noqa: BLE001 — warm 本身不抛, 这里再兜一层
         logger.exception("angle priors warm failed (project=%s)", project_id)
     # 发布前被改了什么(原 tools.open_project 的串行调用, D-232 W1 前移进路 4 并行): 有才带
-    if digest:
-        out["style_learning" if _personal_identity(user_id, team_id) else "edit_digest"] = digest
+    out.update(digest or {})
     if inline_edit_digest:
         out["_inline_edit_digest_done"] = True          # tools.open_project 认这个私有标记, 摘掉后不再串行查第二次
     # 封面那一栏放在回包的最后(客户端裁大结果时留的是头和尾, 见 covernote.move_last); 没有这一栏时什么都不动
@@ -4943,7 +4998,8 @@ COMMENT_RULE_PREFIX = "评论区"
 #     说交付版式、过了开头那一句才提到评论的不算(那是管整份交付稿的);
 #   · 存的代码检查(rule_kind / rule_payload)的 where 里有 comments。
 # 认出来的在 comments_for 里放进 comment_rules(硬约束本来在 hard_rules 里, 现在换到 comment_rules, 两个列表合起来一条
-# 不少、也不重复); 笔记那一侧的简报不动, 这些规则照旧在 P0 / P1 里(只是不算「说到字数」, 见 _mentions_length)。
+# 不少、也不重复)。笔记那一侧的简报: 硬约束照旧在 P0 里(不算「说到字数」, 见 _mentions_length); 只管评论的软规则 12-28 起不进
+# P1(set_comment_rules_apart)。
 _COMMENT_WORD = "评论"
 _COMMENT_HEAD_CHARS = 12
 _OPEN_BRACKETS = "【[［（(「『《〔"
@@ -5169,7 +5225,8 @@ COMMENTS_FOR_DELIVERY = ("交给用户时评论放进代码块, 一行一条, �
 SET_LINE_HEAD = "整组代码查(条数是这个项目定的配比, 项目规则里说法不一样时以这里为准; 照点名的几条直接改评论, 不用问用户): "
 SET_LINE_HEAD_ALL = "整组代码查(所有项目都管; 直接改, 不用问用户): "
 RULE_SELF_SERVICE = ("用户说哪条项目规则过时了: 当场用 set_rule_state 停掉(以后都不要用 retire, 先停一阵用 mute; memory_id "
-                     "在 my_rules 里), 不用等负责人; 要换成新说法用 record_rule。")
+                     "在 my_rules 里), 不用等负责人; 团队的、同事分享的哪条, 只是他自己不想用的, 用 off_for_me 只对他关掉; 要换成新说法用 "
+                     "record_rule。")
 USER_MIX_NOTE = ("用户这次明说要别的配比(比如每条都带品牌), 这一组就照用户的写, 交付时一句话说明和项目定的配比不一样; "
                  "用户明说这个项目以后都按新的配比, 就调 set_comment_mix 把项目的数改掉, 不用找负责人。"
                  "只有用户明说才改: 不为了让这一组通过自己去改配比。")
@@ -10755,8 +10812,12 @@ def _rule_said(row) -> str | None:
     return None
 
 
-PERSONAL_COMMENT_RULE_NOTE = ("注意：这条评论规则记在了你的个人层，其他写评论的同事看不到；若需同项目全员共用，"
-                              "请用带团队规则管理权限的钥匙明说『记成团队规则』。")
+PERSONAL_COMMENT_RULE_NOTE = ("注意：这条评论规则记在了你的个人层，其他写评论的同事看不到；用户要同项目的同事也用，"
+                              "调 set_rule_state 的 share 分享给他们（只作建议）。")
+RECORD_TEAM_REFUSED = ("这条没记: 直接记进团队层(layer='team')要团队规则管理员。用户想让同项目的同事也用, 先按默认的个人层记下, "
+                       "再用 set_rule_state 的 share 分享给他们: 马上生效, 只作建议, 不用找负责人。")
+RECORD_SHARED_HARD = ("这条没改: 用户已经把它分享给同事了, 分享的只作建议, 不能必须守。用户要它必须守, 先用 set_rule_state 的 "
+                      "unshare 收回来(memory_id={mid}), 再记一次。")
 
 
 def record_rule(client, project_id: str, content: str, *, severity: str = "soft",
@@ -10807,10 +10868,7 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     if layer not in store.RULE_LAYERS:
         raise RuleInputError("layer 只能是 'personal'（只管自己）或 'team'（全队共享）")
     if layer == "team" and not _is_team_rule_admin(user_id, effective_team, team_rule_admin):
-        raise PermissionError(
-            "这条规则请求记入团队共享层（layer='team'），但当前身份没有团队规则管理权限；"
-            "已拒绝写入。如果你只想自己生效，请改用默认的个人层（layer='personal'）；"
-            "确实要改团队共享规则，请联系团队规则管理员。")
+        raise PermissionError(RECORD_TEAM_REFUSED)
     rule_check = rulecheck.normalize_check(check) if check is not None else None
     # 开头那一句只说评论的规则, check 只查评论(2026-11-11, 见 COMMENT_CHECK_NOTE 上面那段): 存下去的就是收窄之后的那一份
     # (没写 where 的也收窄; 明说了 where、里面没有 comments 的照存, 2026-11-12 复审 C1)
@@ -10854,6 +10912,18 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     rule_owner = effective_team if layer == "team" else user_id
     # 多写手模式下记个人规则时若库还没加 layer 列必须拒绝落库(不能静默混进团队层)
     strict_layer = (layer == "personal" and bool(effective_team) and str(effective_team) != str(user_id))
+    if strict_layer and scope == "project":
+        # 这句他已经分享给同事了(§3.69): 再记一次记到那一条上, 不另记一条一样的个人规则
+        try:
+            shared = mywriting.shared_copy(client, str(user_id), str(project_id), content)
+        except Exception as exc:                        # noqa: BLE001 — 库还没有 layer 列: 没有分享这回事, 下面那一写自己会拒
+            if not store._memory_layer_column_missing(exc):
+                raise
+            shared = None
+        if shared and severity == "hard":
+            raise RuleInputError(RECORD_SHARED_HARD.format(mid=shared))
+        if shared:
+            layer, strict_layer = "team", False
     row = db.upsert_memory(
         client, user_id=rule_owner, scope=scope, content=content,
         source_feedback=RULE_SAID_PREFIX + said if said else "deskcore",
@@ -10992,17 +11062,44 @@ def _record_rule_log(client, row: dict, *, user_id, by_name, by_key) -> None:
 # 天天写的那个人。把控制权交到工具层, 这套东西才谈得上自己长。
 
 _RULE_ACTIONS = ("mute", "unmute", "retire", "promote", "set_direction")
+_RULE_SHARE_ACTIONS = ("share", "unshare", "off_for_me", "on_for_me", "keep")     # §3.69: 只有写手各有自己身份时才有
+RULE_OFF_FOR_ME = "我关掉了"                     # 台账的一种状态: 团队的软规则, 这位写手在这个项目上只对自己关掉
 # 台账里试用档的规则原文照列(写手要看得见库里有什么), 可它们不进简报、也不给写评论 —— 11-10 一位写手的模型把一条试用档的旧评论
 # 规则当成了项目要求, 和负责人新定的配比对着放(2026-11-11)。回包里说清: 不生效的不用守, 和别的说法不一样不算冲突
 RULE_MUTED_NOTE = "这条规则现在是「已停用」状态, 写稿、写评论都不会给; 要它重新生效, 调 set_rule_state 的 unmute。"
 MY_RULES_STATE_NOTE = ("state 是「试用」「已停用」的现在不生效: 写稿、写评论都不用守, 和生效中的规则或 comment_set 说法不一样"
                        "也不算冲突。用户说哪条过时了, 当场用 set_rule_state 停掉, 不用等负责人。")
+MY_RULES_SHARE_NOTE = ("带 shared_by 的是同事分享的, 只作建议: 用户不想用, 用 set_rule_state 的 off_for_me 只对他自己关掉。"
+                       "state 是「我关掉了」的就是这样关掉的, 同事照常用。")
 
 
-def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
+def _rule_used_for(row: dict, project: dict) -> str:
+    """这条规则写什么的时候会带: 硬约束两边都带; 软的按 set_comment_rules_apart 和 _is_comment_rule 那两道分。"""
+    if (row.get("severity") or "soft").lower() == "hard":
+        return "写内容和写评论"
+    if not _is_comment_rule(row):
+        return "写内容"
+    return "写评论" if set_comment_rules_apart(project, [row])[1] else "写内容和写评论"
+
+
+def _turned_off(client, pid: str, uid, team, rows: list[dict]) -> set[str]:
+    """这位写手在这个项目上只对自己关掉的那几条的编号。读不到当没有: 台账和页面照出。"""
+    if not sharing.multi_writer(uid, team) or not any(sharing.others_advice(r, uid) for r in rows):
+        return set()
+    try:
+        return set(styleprefs.load(client, pid, uid)[0]["off"])
+    except Exception as exc:                            # noqa: BLE001 — 报错原文不进日志
+        logger.warning("rules ledger: turned-off rules unreadable (%s, project=%s)", type(exc).__name__, str(pid)[:8])
+        return set()
+
+
+def _ledger_entries(project: dict, rows: list[dict], *, uid=None, team=None, off=()) -> list[dict]:
     """台账里的那几行(``store.rules_ledger`` 读回来的)→ my_rules 回的 ``rules``, 排好了序。「本项目的规定」那一页
-    (rules_page_data)用的也是这一份: 每条现在是什么状态只在这里判一处。"""
+    (rules_page_data)用的也是这一份: 每条现在是什么状态只在这里判一处。
+
+    ``uid`` / ``team``: 写手有自己的身份时给(§3.69), 多出谁分享的、管写什么; ``off``: 他只对自己关掉的那几条的编号。"""
     direction = detect_direction(project.get("name") or "")
+    writers = sharing.multi_writer(uid, team)
     out = []
     for r in rows:
         muted = db.is_memory_muted_now(r.get("muted_until"))
@@ -11014,6 +11111,8 @@ def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
             state = "试用"          # 不进简报, 等升档
         elif muted:
             state = "已停用"
+        elif str(r.get("id")) in off and sharing.others_advice(r, uid):
+            state = RULE_OFF_FOR_ME
         elif blocked:
             state = "方向不符"      # 在别的方向上生效, 这个项目上不注入
         else:
@@ -11030,6 +11129,11 @@ def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
             "muted_until": r.get("muted_until"),
             "created_at": r.get("created_at"),
         })
+        if writers:
+            out[-1]["used_for"] = _rule_used_for(r, project)
+            by = sharing.sharer(r, team)
+            if by:
+                out[-1]["shared_by"] = "我" if by == str(uid) else sharing.sharer_name(by)
         # 录入时用户说的那句话(2026-12-02 起 record_rule 记的; 之前的规则当时没有记, 没有这一项)
         said = _rule_said(r)
         if said:
@@ -11043,7 +11147,7 @@ def _ledger_entries(project: dict, rows: list[dict]) -> list[dict]:
             out[-1]["check"] = spec
             if effective is not r:
                 out[-1]["check_note"] = MY_RULES_COMMENT_CHECK_NOTE
-    order = {"生效中": 0, "方向不符": 1, "试用": 2, "已停用": 3}
+    order = {"生效中": 0, "方向不符": 1, "试用": 2, RULE_OFF_FOR_ME: 3, "已停用": 4}
     out.sort(key=lambda x: (order.get(x["state"], 9), -int(x["votes"] or 1)))
     return out
 
@@ -11065,10 +11169,12 @@ def my_rules(client, project_id: str, *, user_id: str,
     is_admin = _is_team_rule_admin(user_id, effective_team, team_rule_admin)
     rows = store.rules_ledger(client, user_id=user_id, project_id=project_id, team_id=effective_team)
     direction = detect_direction(project.get("name") or "")
-    out = _ledger_entries(project, rows)
+    out = _ledger_entries(project, rows, uid=user_id, team=effective_team,
+                          off=_turned_off(client, project_id, user_id, effective_team, rows))
     counts: dict = {}
+    raw = {str(r.get("id")): r for r in rows}
     for r in out:
-        r["editable"] = (r["layer"] == "personal") or is_admin
+        r["editable"] = sharing.can_manage(raw.get(str(r["memory_id"])), user_id, effective_team, is_admin)
         counts[r["state"]] = counts.get(r["state"], 0) + 1
 
     # 缺向量的条数要露出来。没向量的规则不会报错、照样注入, 只是**不参与
@@ -11105,6 +11211,11 @@ def my_rules(client, project_id: str, *, user_id: str,
                     "set_direction(设成 产品向 / 流量向 / 通用)"),
         "state_note": MY_RULES_STATE_NOTE,
     }
+    if sharing.multi_writer(user_id, effective_team):
+        res["actions"] += (" / share(把自己的一条分享给写这个项目的同事, 只作建议) / unshare(收回来自己用) / "
+                           "off_for_me(团队的一条软规则只对用户自己关掉) / on_for_me(再打开)")
+        if any(r.get("shared_by") not in (None, "我") or r["state"] == RULE_OFF_FOR_ME for r in out):
+            res["state_note"] += MY_RULES_SHARE_NOTE
     if missing and (own_missing is not None or team_missing is not None):
         # 多写手的普通写手: 个人层叫他自己补, 团队层说清只有团队规则管理员补得了, 别让模型反复调。
         parts = []
@@ -11278,8 +11389,8 @@ RULES_PAGE_USE_MAX_VERSIONS = 5000                  # 这个项目那段时间�
 
 def _rules_page_next(client, project: dict, owner: str, *, viewer_user_id: str | None = None,
                      stop=None) -> dict[str, str]:
-    """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed}``。池子里没有的(试用、停用着的)不在里面,
-    _rules_page_use 另记 off / muted。
+    """下一批带不带: ``{memory_id: carried | squeezed | other | other_squeezed | comments}``。池子里没有的(试用、停用着的)不在
+    里面, _rules_page_use 另记 off / muted。
     池子和挑法都同简报: store.shared_memories(团队规则 + 当前查看者的个人规则) → select_soft_rules(不带 tactic、不带要写的内容,
     方向按项目名判)。读挂了上抛; ``stop`` 传给池子的每一次翻页(到点了不再发下一页, 抛 TimeoutError)。"""
     if viewer_user_id:
@@ -11289,12 +11400,14 @@ def _rules_page_next(client, project: dict, owner: str, *, viewer_user_id: str |
         hard, soft = store.shared_memories(client, str(project["id"]), str(owner), vectors=False, stop=stop)
         hard = [r for r in hard if store.row_layer(r) == "team"]
         soft = [r for r in soft if store.row_layer(r) == "team"]
-    picked, other, dropped = select_soft_rules(soft, direction=detect_direction(project.get("name") or ""))
+    soft, apart = set_comment_rules_apart(project, soft)
+    picked, other, dropped = select_soft_rules(soft, direction=detect_direction(project.get("name") or ""),
+                                               own=_own_id(viewer_user_id, owner))
     out: dict[str, str] = {}
     # 后面的盖前面的: 池子里的软规则先都算挤不进去, 再按挑出来的改。硬约束每批都带(标了另一个方向的也带, 简报 P0 里注明只管
     # 哪种贴的稿, 卡上没标贴型的照常守 —— 所以不标「只管另一种贴」)
     for rows, code in ((soft, "squeezed"), (dropped, "other_squeezed"), (other, "other"), (picked, "carried"),
-                       (hard, "carried")):
+                       (hard, "carried"), (apart, "comments")):
         for r in rows:
             out[str(r.get("id"))] = code
     return out
@@ -11570,26 +11683,28 @@ def _editor_fits(editor, viewer_user_id, owner) -> bool:
 
 
 def _page_may_edit(entry: dict, row: dict | None, pid: str, editor) -> bool:
-    """现在的钥匙记录在页面上能不能动这条规则(不看状态)。同 D-208 那张表(库里每次还会再核): 只有本项目的规则;
-    自己的个人规则, 或者团队规则且现在的钥匙是团队规则管理员; 所有项目通用的一律不能。停用 / 恢复的按钮
-    (``_page_editable``)和「最近改过的」里的撤销按钮都按这一处判。"""
+    """现在的钥匙记录在页面上能不能动这条规则(不看状态): 只有本项目的规则, 谁能动见 ``sharing.can_manage``
+    (点的时候还会再核一遍); 所有项目通用的一律不能。停用 / 恢复的按钮(``_page_switch``)和「最近改过的」里的撤销按钮都按
+    这一处判。"""
     if not isinstance(row, dict) or entry.get("scope") != "project" or str(row.get("project_id") or "") != str(pid):
         return False
-    if (entry.get("layer") or "team") == "personal":
-        return str(row.get("user_id") or "") == str(editor.user_id)
-    return bool(editor.team_rule_admin)
+    return sharing.can_manage(row, editor.user_id, _effective_team(editor.user_id, editor.team_id), bool(editor.team_rule_admin))
 
 
-def _page_editable(entry: dict, row: dict | None, pid: str, editor) -> str | None:
-    """这条规则在 v4 页面上给哪个按钮: ``mute`` / ``unmute`` / None(不给)。能不能动看 ``_page_may_edit``; 试用的没有
-    (让它生效照旧在对话里)。"""
-    if not _page_may_edit(entry, row, pid, editor):
+def _page_switch(entry: dict, row: dict | None, pid: str, editor) -> dict | None:
+    """这条规则在 v4 页面上给哪个开关, 没有是 None: ``op`` 是点了会怎样。
+      · 团队的软规则(别人分享的、原来的团队规则、所有项目通用的): 只对自己关掉 / 恢复(``off_me`` / ``on_me``, §3.69);
+        ``all``: 这位写手还能对大家停用它, 那个按钮在点开之后。
+      · 自己的规则、管理员眼里的硬约束: ``mute`` / ``unmute``, 停用是对所有用它的人。
+    试用的没有(让它生效照旧在对话里)。"""
+    if not isinstance(row, dict):
         return None
-    state = entry.get("state")
-    if state in ("生效中", "方向不符"):
-        return "mute"
-    if state == "已停用":
-        return "unmute"
+    state, may = entry.get("state"), _page_may_edit(entry, row, pid, editor)
+    live = state in ("生效中", "方向不符", RULE_OFF_FOR_ME)
+    if live and _personal_identity(editor.user_id, editor.team_id) and sharing.others_advice(row, editor.user_id):
+        return {"op": "on_me" if state == RULE_OFF_FOR_ME else "off_me", "all": may}
+    if may and (live or state == "已停用"):
+        return {"op": "mute" if live else "unmute"}
     return None
 
 
@@ -11612,6 +11727,8 @@ def _recent_what(r: dict) -> list[str]:
     """一次改动改了什么 → 代号(viewpage 照代号出字)。档位改动按 before / after 比; 停没停着按这一次自己的 ``created_at``
     那一刻算(不按现在: 一年前停到上个月的, 那一次照样是「停用」)。"""
     action = r.get("action")
+    if action == "text" and (r.get("b_layer") or "team") != (r.get("a_layer") or "team"):
+        return ["share" if r.get("a_layer") == "team" else "unshare"]
     if action != "state":
         return [_RECENT_ACTION_CODES.get(str(action or ""), "other")]
     at = db.parse_ts(r.get("created_at")) or datetime.now(timezone.utc)
@@ -11670,7 +11787,10 @@ def _rules_page_recent(client, pid: str, rows: list[dict], entries: list[dict], 
     for r in window:
         mid = str(r.get("memory_id"))
         newest[mid] = max(newest.get(mid, r["id"]), r["id"])
-    mine = sorted((r for r in window if str(r.get("memory_id")) in raw and str(r.get("memory_id")) in shown),
+    def private(r: dict) -> bool:                       # 同事分享之前自己改的那几次不给看
+        return (str(raw[str(r["memory_id"])].get("user_id") or "") != str(editor.user_id)
+                and "personal" in (r.get("a_layer"), r.get("b_layer")) and "team" not in (r.get("a_layer"), r.get("b_layer")))
+    mine = sorted((r for r in window if str(r.get("memory_id")) in raw and str(r.get("memory_id")) in shown and not private(r)),
                   key=lambda r: r["id"], reverse=True)[:RULES_PAGE_RECENT_SHOWN]
     out = []
     for r in mine:
@@ -11726,7 +11846,7 @@ def _rules_page_last_added(entries: list[dict]):
     days = []
     for e in entries:
         if (e.get("layer") or "team") != "team" or e.get("scope") != "project" \
-                or e.get("state") not in _RULES_PAGE_FRESH_STATES:
+                or e.get("state") not in (*_RULES_PAGE_FRESH_STATES, RULE_OFF_FOR_ME):
             continue
         at = db.parse_ts(e.get("created_at"))
         if at is not None:
@@ -11821,26 +11941,27 @@ def _rules_page_writer_card(client, pid: str, uid: str, *, deadline: float) -> d
 
 
 def _my_writing_start(client, project: dict, editor, *, deadline: float):
-    """「我的写法」(§3.68)的两次读, 各在自己的线程里, 和页面别的几次读同时走: (那一块的数据, 「最近改过的」里自己的那几次)。
-    全队共用一个身份的回 None: 那里没有「我的」。截止已经过了的不发, 两样都当没读到。"""
+    """「我的写法」(§3.68)的几次读, 各在自己的线程里, 和页面别的几次读同时走: (那一块的数据, 「最近改过的」里自己的那几次,
+    只对自己关掉的那几条的编号)。全队共用一个身份的回 None: 那里没有「我的」。截止已经过了的不发, 都当没读到。"""
     uid, pid = str(editor.user_id), str(project["id"])
     if not _personal_identity(uid, editor.team_id):
         return None
     if time.monotonic() >= deadline:
         late = cf.Future()
         late.set_exception(TimeoutError())
-        return late, late
+        return late, late, late
 
     def red_lines() -> list[str]:
         state = _ctx_state(client, pid) if context_card_on() else None
         card = (state or {}).get("card") if (state or {}).get("status") == "ready" else None
         return [str(r.get("rule") or "") for r in (card or {}).get("red_lines") or [] if isinstance(r, dict)]
-    ex = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rules-page-mine")
+    ex = cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix="rules-page-mine")
     try:
         return (ex.submit(contextvars.copy_context().run, lambda: mywriting.load(
                     client, pid, uid, str(_effective_team(uid, editor.team_id)), now=_utcnow(), archived=project_archived,
                     red_lines=red_lines, waiting=lambda: _style_waiting(client, pid, uid))),
-                ex.submit(contextvars.copy_context().run, mywriting.recent, client, str(editor.key_fp or ""), pid))
+                ex.submit(contextvars.copy_context().run, mywriting.recent, client, str(editor.key_fp or ""), pid),
+                ex.submit(contextvars.copy_context().run, lambda: set(styleprefs.load(client, pid, uid)[0]["off"])))
     finally:
         ex.shutdown(wait=False)
 
@@ -11900,7 +12021,10 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
         raw_rows = store.rules_ledger(client, user_id=str(owner), project_id=str(project["id"]))
         rows = [r for r in raw_rows if store.row_layer(r) == "team"]
         can_edit_team = True if team_rule_admin is None else bool(team_rule_admin)
-    entries = _ledger_entries(project, rows)
+    off = (_my_writing_done(mine_read[2], deadline=min(use_deadline, time.monotonic() + RULES_PAGE_FRESH_BUDGET_SEC),
+                            pid=str(project["id"]), what="只对自己关掉的规则") if mine_read is not None else None) or set()
+    viewer = str(editor.user_id) if editor is not None else str(viewer_user_id) if viewer_user_id else None
+    entries = _ledger_entries(project, rows, uid=viewer, team=str(owner), off=off)
     # 「最近改过的」在「用没用上」之前读, 这一读也掐着钟: 在工作线程里跑, 最多等 RULES_PAGE_RECENT_BUDGET_SEC 秒、不过
     # use_deadline, 到点没回来这一块写「这次没读到」(Codex 在 autowriter#207 上指出: 前面读项目、台账已经花了几秒时, 不掐
     # 的话这一读慢了会把整页拖过 8 秒的墙钟、变成「这会儿忙」); 「用没用上」那几次读自己掐着 use_deadline, 留给它们的时间还在
@@ -11921,28 +12045,29 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     freshness = _rules_page_freshness(client, project, entries,
                                       deadline=min(use_deadline, time.monotonic() + RULES_PAGE_FRESH_BUDGET_SEC))
     use = _rules_page_use(client, project, str(owner), rows, use_deadline, viewer_user_id=viewer_user_id)
-    raw_rows = {str(r.get("id")): r for r in rows} if editing else {}
+    raw_rows = {str(r.get("id")): r for r in rows}
     rules = []
     for e in entries:
         layer = e.get("layer") or "team"
         team_global = (e["scope"] == "global" and layer == "team")
-        readonly = (layer == "team" and e["scope"] != "global" and not can_edit_team)
+        raw = raw_rows.get(str(e["memory_id"]))
+        readonly = (layer == "team" and e["scope"] != "global" and not can_edit_team
+                    and not sharing.can_manage(raw, viewer, str(owner), False))
         item = {
             "content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
             "layer": layer,
             "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
             "said": e.get("user_said"),
             "copy": "" if (team_global or readonly) else _rule_copy_line(e),
-            "use": use.get(str(e["memory_id"])),
+            "use": use.get(str(e["memory_id"])), "shared_by": e.get("shared_by"), "used_for": e.get("used_for"),
         }
         if readonly:
             item["readonly"] = True
         if editing:
-            raw = raw_rows.get(str(e["memory_id"]))
-            op = _page_editable(e, raw, str(project["id"]), editor)
-            if op:
+            switch = _page_switch(e, raw, str(project["id"]), editor)
+            if switch:
                 # 库里原样的两个状态字段(点的时候原样交回来, deskcore_rule_set_state 拿它比对「我看到的是这样」)
-                item["edit"] = {"op": op, "memory_id": str(e["memory_id"]),
+                item["edit"] = {**switch, "memory_id": str(e["memory_id"]),
                                 "status": raw.get("status") or "", "muted_until": raw.get("muted_until") or ""}
         rules.append(item)
     try:
@@ -11992,7 +12117,9 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
 # 规定页上停用 / 恢复(2026-12-10, W-73 / W-76 PR 2 第一步; docs/deskcore.md §3.50)
 # 和「最近改过的」里的撤销(2026-12-11, PR 2 第二步; §3.51)
 # ══════════════════════════════════════════════════════════════════════
-# D-205 #2: 写手自己停用 / 恢复规则; D-208 #2: 自己的个人层随便改, 团队层只有团队规则管理员能改, 对话和规定页同一口径。
+# D-205 #2: 写手自己停用 / 恢复规则, 对话和规定页同一口径。谁能动哪一条见 sharing.can_manage(D-208 #2 原来是团队层只有团队规则
+# 管理员能改, 12-28 D-299 改了: 分享的由分享的人改, 原来那些软的谁写谁能改, 硬约束和通用的还是管理员); 库里的函数只认
+# 「是不是管理员」, 所以这里先核、核过了替他带上那一位。
 # 025 的文件头定了页面只改 status / muted_until(负责人批的是停用、恢复), 每次改动都留痕。
 #   · 只走 027 的 deskcore_rule_set_state(store.rule_set_state): 锁行、核归属和分层权限、比对页面上看到的、改、记一行
 #     rule_edits, 都在库里一个事务里。这里不 UPDATE memories、不往 rule_edits 插行。对话里的 set_rule_state 12-11 起也走这个
@@ -12011,7 +12138,8 @@ RULES_PAGE_EDIT_ENV = viewpage.EDIT_SWITCH_ENV
 RULE_MUTE_DEFAULT_DAYS = 90                         # 同对话里 set_rule_state 的默认天数
 RULES_PAGE_EDIT_RATE = 30                           # 每把钥匙每小时最多改几次(025 文件头)
 RULES_PAGE_EDIT_WINDOW_SEC = 3600
-RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo", *cardprefs.OPS, *mywriting.OPS)
+RULES_PAGE_MY_OPS = ("off_me", "on_me")             # 团队的软规则只对自己关掉 / 恢复(§3.69)
+RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo", *RULES_PAGE_MY_OPS, *cardprefs.OPS, *mywriting.OPS)
 _EDIT_ID_MAX = 9223372036854775807                  # rule_edits.id 是 BIGINT
 # 撤销被拒(PT409)时 HINT 是一个固定的词(025 文件头), 照它挑给写手的话; 别的 HINT 当没确认(busy)
 _RULE_EDIT_409_HINTS = frozenset({"stale_read", "changed_again", "outside_log", "already_undone", "moved"})
@@ -12151,6 +12279,16 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     team = str(_effective_team(editor.user_id, editor.team_id))
     seen = seen if isinstance(seen, dict) else {}
     try:
+        if op in RULES_PAGE_MY_OPS:             # 不动规则, 不进留痕, 也不占那 30 次
+            if not _personal_identity(editor.user_id, editor.team_id):
+                return "off"
+            try:
+                changed = _switch_for_me(client, pid, team, str(editor.user_id), store.memory_row(client, mid), off=op == "off_me")
+            except ProjectNotFound:
+                return "not_found"
+            except ValueError:
+                return "forbidden"
+            return op if changed else "noop"
         since = (datetime.now(timezone.utc) - timedelta(seconds=RULES_PAGE_EDIT_WINDOW_SEC)).isoformat()
         if op in mywriting.OPS:                 # 「我的写法」(§3.68): 一次提交可能记好几行, 自己一个限额
             if store.rule_edits_count_by_key(client, editor.key_fp, since, mywriting.RATE) >= mywriting.RATE:
@@ -12166,6 +12304,8 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
                     _ctx_memo.pop(pid, None)
             return result
         if op == "undo":
+            mid = None if editor.team_rule_admin else store.rule_edit_memory_id(client, edit_id, pid)
+            row = store.memory_row(client, mid) if mid else None
             got = store.rule_undo(client, {
                 "_edit_id": edit_id,
                 "_project_id": pid,
@@ -12174,7 +12314,7 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
                 "_by_name": _editor_by_name(editor),
                 "_by_key": editor.key_fp,
                 "_team_id": team,
-                "_team_rule_admin": bool(editor.team_rule_admin),
+                "_team_rule_admin": _team_edit_allowed(row, editor, team),
             })
         else:
             if op == "mute":
@@ -12182,6 +12322,10 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
                                           + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat()}
             else:
                 fields = {"muted_until": None}
+            row = None if editor.team_rule_admin else store.memory_row(client, mid)
+            expect = {"status": seen.get("status") or None, "muted_until": seen.get("muted_until") or None}
+            if row is not None and store.row_layer(row) == "team":     # 核过之后到改之间被设成硬约束的, 库里比对得出来
+                expect["severity"] = row.get("severity")
             got = store.rule_set_state(client, {
                 "_memory_id": mid,
                 "_project_id": pid,
@@ -12189,10 +12333,10 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
                 "_fields": fields,
                 "_via": "page",
                 "_by_name": _editor_by_name(editor),
-                "_expect": {"status": seen.get("status") or None, "muted_until": seen.get("muted_until") or None},
+                "_expect": expect,
                 "_by_key": editor.key_fp,
                 "_team_id": team,
-                "_team_rule_admin": bool(editor.team_rule_admin),
+                "_team_rule_admin": _team_edit_allowed(row, editor, team),
             })
     except Exception as exc:  # noqa: BLE001 — 按错误码分, 报错原文不进页面也不进日志
         raise _RuleEditFailed(_rule_edit_result(exc, op), _edit_exc_label(exc)) from None
@@ -12211,6 +12355,31 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     if str(after.get("status") or "").lower() == "confirmed":
         _kick_after_page_edit(pid, editor, team)
     return "unmuted"
+
+
+def _team_edit_allowed(row: dict | None, editor, team: str) -> bool:
+    """027 的函数按这一位放行团队层: 管理员, 或者这条是这位写手能管的(``sharing.can_manage``)。个人层它自己核, 不看这一位。"""
+    return bool(editor.team_rule_admin) or (row is not None and store.row_layer(row) == "team"
+                                            and sharing.can_manage(row, editor.user_id, team, False))
+
+
+def _rule_on_project(row: dict | None, pid: str, team: str, uid: str) -> None:
+    """这条规则这位写手在这个项目上看不看得见, 看不见抛 ProjectNotFound(别人的个人规则: 有没有都不说)。"""
+    if row is not None and db._is_rule_memory(row):
+        owner = str(row.get("user_id") or "")
+        here = owner in (team, uid) if row.get("scope") == "global" else str(row.get("project_id") or "") == pid
+        if here and (store.row_layer(row) == "team" or owner == uid):
+            return
+    raise ProjectNotFound("rule not in this project")
+
+
+def _switch_for_me(client, pid: str, team: str, uid: str, row: dict | None, *, off: bool) -> bool:
+    """团队的一条软规则在这个项目上只对这位写手关掉 / 恢复, 回改没改。不是这个项目(或这个团队通用)的抛 ProjectNotFound;
+    硬约束、自己名下的(那是整条停用的事)抛 ValueError。"""
+    _rule_on_project(row, pid, team, uid)
+    if not sharing.others_advice(row, uid):
+        raise ValueError("not a shared soft rule")
+    return styleprefs.set_off(client, pid, uid, row["id"], off, _utcnow())
 
 
 def _my_writing_edit(client, project: dict, *, editor, team: str, op: str, form: dict) -> str:
@@ -12326,6 +12495,7 @@ _RULE_BY_KEY_RE = re.compile(r"[0-9a-f]{8,16}")                          # 同 0
 RULE_CHAT_NOT_FOUND = "规则不存在: {memory_id}"
 RULE_CHAT_FORBIDDEN = "这条规则当前身份不能修改(可能刚换了归属或权限); 请用户找负责人看一下。"
 RULE_CHAT_BAD_VALUE = "这个值不能用在这条规则上, 没改。"
+RULE_CHAT_CHANGED = "这条刚被别人改过, 没改。调一次 my_rules 看看它现在的样子, 再问用户。"
 
 
 def _chat_by_name(by_name, user_id) -> str:
@@ -12341,18 +12511,110 @@ def _chat_by_key(by_key) -> str | None:
     return by_key if isinstance(by_key, str) and _RULE_BY_KEY_RE.fullmatch(by_key) else None
 
 
+RULE_NOT_YOURS = "这条是{who}分享的, 只有分享的人能改。"
+RULE_HARD_TEAM = "这条是团队的硬约束, 只有团队规则管理员能改; 请用户找负责人看一下。"
+RULE_GLOBAL_TEAM = "这条是全团队所有项目通用的规则, 只有团队规则管理员能改。"
+RULE_OFF_HINT = "用户不想用它, 可以只对他自己关掉: 用 off_for_me 再调一次{pid}, 同事照常用。"
+_SHARE_REFUSED = {
+    "own_stale": "这条不是用户自己的规则, 分享不了、也收不回来。",
+    "own_wide": "所有项目通用的规则不能分享。用户想让某个项目的同事也用, 先在那个项目里把它记成一条项目规则, 再分享。",
+    "own_trial": "这条还在试用, 不能分享。用户要用它, 先 promote 让它生效, 再 share。",
+    "own_shared": "没分享: 这几个项目里已经有一条一样的团队规则了。",
+}
+
+
+def _rule_refusal(row: dict, user_id, team) -> str:
+    """团队层的这条规则为什么这位写手改不了, 和他能做什么。"""
+    if (row.get("severity") or "soft").lower() == "hard":
+        return RULE_HARD_TEAM
+    by = sharing.sharer(row, team)
+    why = RULE_NOT_YOURS.format(who=sharing.sharer_name(by)) if by else RULE_GLOBAL_TEAM
+    return why + (RULE_OFF_HINT.format(pid="、带上 project_id" if row.get("scope") == "global" else "")
+                  if sharing.multi_writer(user_id, team) else "")
+
+
+def _share_rule(client, row: dict, action: str, *, user_id: str, team: str, by_name, by_key) -> dict:
+    """自己的一条规则分享给同事 / 收回来(§3.69)。同一句用在几个项目的一起, 同规定页。"""
+    try:
+        got = mywriting.share(client, uid=str(user_id), team=str(team), name=_chat_by_name(by_name, user_id),
+                              key_fp=_chat_by_key(by_key), memory_id=str(row["id"]), on=action == "share", now=_utcnow())
+    except mywriting.Refused as refused:
+        raise ValueError(_SHARE_REFUSED.get(refused.code, RULE_CHAT_BAD_VALUE)) from None
+    out = {"memory_id": str(row["id"]), "content": (row.get("content") or "")[:120], "action": action, "changed": got["changed"],
+           "layer": "team" if action == "share" else "personal", "projects": got["projects"]}
+    if action == "share" and got["changed"]:
+        out["note"] = ("告诉用户: 写 projects 里这几个项目的同事下一批起就会带上这条, 随时能收回来(unshare)。"
+                       + ("原来是必须守, 分享出去只作建议, 对用户自己也是。" if got["was_hard"] else ""))
+    return out
+
+
+def _switch_for_me_in_chat(client, row: dict, action: str, *, user_id: str, team: str, team_id, project_id: str) -> dict:
+    pid = str(project_id or row.get("project_id") or "")
+    if not pid:
+        raise ValueError("这条所有项目通用, 要说清是哪个项目: 带上 project_id 再调一次。")
+    assert_project_access(client, pid, user_id=user_id, team_id=team_id)
+    try:
+        if action == "keep":
+            _rule_on_project(row, pid, str(team), str(user_id))
+            styleprefs.set_kept(client, pid, user_id, tidy.mark(row), _utcnow())
+            return {"memory_id": str(row["id"]), "action": action, "project_id": pid}
+        changed = _switch_for_me(client, pid, str(team), str(user_id), row, off=action == "off_for_me")
+    except ProjectNotFound:
+        raise ValueError("这条规则不在这个项目里, 没改。") from None
+    except ValueError:
+        raise ValueError("只有团队的软规则能只对自己关掉。用户自己的规则用 mute 停用或 retire; 团队的硬约束每个人都要守。") from None
+    return {"memory_id": str(row["id"]), "content": (row.get("content") or "")[:120], "action": action, "changed": changed,
+            "layer": "team", "project_id": pid}
+
+
+def rule_tidy(client, project_id: str, *, user_id, team_id=None, comments: bool = False) -> dict | None:
+    """open_project / comments_for 带的「整理规则」那一块(§3.69): 每位写手、每个项目每 ``tidy.EVERY_DAYS`` 天挑一次, 没有要收拾的、
+    还没到日子的、全队共用一个身份的回 None。挑过就记下日子(没挑出来的也记, 免得每次开项目都重算一遍)。"""
+    team = _effective_team(user_id, team_id)
+    if not sharing.multi_writer(user_id, team):
+        return None
+    project = assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
+    now, which = _utcnow(), "comments" if comments else "post"
+    meta = styleprefs.load(client, project_id, user_id)[0]
+    last = db.parse_ts(meta["asked"].get(which))
+    if last is not None and now - last < timedelta(days=tidy.EVERY_DAYS):
+        return None
+    hard, soft = store.shared_memories(client, str(project_id), user_id, team_id=team)
+    if comments:
+        rows, left_out = [r for r in hard + soft if _is_comment_rule(r)], []
+    else:
+        soft = set_comment_rules_apart(project, soft)[0]
+        picked, _other, dropped = select_soft_rules(soft, direction=detect_direction(project.get("name") or ""), own=user_id)
+        used = {str(r.get("id")) for r in picked + dropped}
+        rows, left_out = hard + soft, [r for r in soft if str(r.get("id")) not in used]
+    items = tidy.find(rows, left_out, can=lambda r: sharing.can_manage(r, user_id, team, False), kept=meta["kept"], now=now)
+    styleprefs.update(client, project_id, user_id, lambda m: m["asked"].update({which: now.isoformat(timespec="seconds")}))
+    return {"items": items, "task": tidy.TASK} if items else None
+
+
+def rule_tidy_block(client, project_id: str, *, user_id, team_id=None, comments: bool = False) -> dict | None:
+    """同 ``rule_tidy``, 查不到就不带, 不影响写稿、写评论。"""
+    try:
+        return rule_tidy(client, project_id, user_id=user_id, team_id=team_id, comments=comments)
+    except Exception as exc:                            # noqa: BLE001 — 报错原文可能带规则, 只记类型
+        logger.warning("rule tidy skipped (%s, project=%s)", type(exc).__name__, str(project_id)[:8])
+        return None
+
+
 def set_rule_state(client, memory_id: str, action: str, *,
                    user_id: str, team_id: str | None = None,
                    team_rule_admin: bool | None = None,
-                   days: int = 90, direction: str = "",
+                   days: int = 90, direction: str = "", project_id: str = "",
                    by_name: str | None = None, by_key: str | None = None) -> dict:
     """写手自己改一条规则的档位。**不改内容** —— 改内容是 record_rule 的事。
 
     归属与层级校验(W-76 / D-208):
       · layer='personal' —— 严格要求 ``row.user_id == user_id``(project 规则同时核 assert_project_access),
                             即使 ``team_rule_admin=true`` 也不能改他人个人规则;
-      · layer='team'     —— 必须 ``team_rule_admin`` 为真(单人模式默认真), 且 global 判 ``row.user_id == effective_team``、
-                            project 判 ``assert_project_access``。
+      · layer='team'     —— ``sharing.can_manage``(§3.69: 分享的由分享的人改, 原来那些软的谁写谁能改, 硬约束和通用的要
+                            ``team_rule_admin``; 单人模式默认真), 且 global 判 ``row.user_id == effective_team``、project 判
+                            ``assert_project_access``。
+      · share / unshare / off_for_me / on_for_me(§3.69) —— 只有写手各有自己身份时才有, 见 ``_share_rule``、``_switch_for_me``。
 
     2026-12-11(§3.52): 这些检查过了之后, 改动只走 027 的 ``deskcore_rule_set_state``(``store.rule_set_state``, 10 个具名参数,
     ``_via='chat'``、``_expect`` NULL): 库里锁行、再核一遍归属和分层权限、改、记一行 ``rule_edits``, 一个事务。``by_name`` /
@@ -12361,8 +12623,8 @@ def set_rule_state(client, memory_id: str, action: str, *,
     上抛。只有函数不在(没跑 027)时退回原来的 ``store.update_memory_fields`` 直写, 记一行警告(这次改动没留痕)。
     """
     action = (action or "").strip().lower()
-    if action not in _RULE_ACTIONS:
-        raise ValueError(f"action 必须是 {list(_RULE_ACTIONS)} 之一, 收到 {action!r}")
+    if action not in _RULE_ACTIONS + _RULE_SHARE_ACTIONS:
+        raise ValueError(f"action 必须是 {list(_RULE_ACTIONS + _RULE_SHARE_ACTIONS)} 之一, 收到 {action!r}")
 
     row = store.memory_row(client, memory_id)
     if row is None:
@@ -12375,6 +12637,12 @@ def set_rule_state(client, memory_id: str, action: str, *,
     is_admin = _is_team_rule_admin(user_id, effective_team, team_rule_admin)
     layer = store.row_layer(row)
     scope = (row.get("scope") or "")
+    expect = None
+
+    if action in _RULE_SHARE_ACTIONS and not sharing.multi_writer(user_id, effective_team):
+        raise ValueError("这把钥匙是全队共用的, 没有「自己的」规则: 停用用 mute, 恢复用 unmute。")
+    if action in ("off_for_me", "on_for_me", "keep"):
+        return _switch_for_me_in_chat(client, row, action, user_id=user_id, team=effective_team, team_id=team_id, project_id=project_id)
 
     if layer == "personal":
         if str(row.get("user_id") or "") != str(user_id):
@@ -12382,9 +12650,10 @@ def set_rule_state(client, memory_id: str, action: str, *,
         if scope != "global":
             assert_project_access(client, row.get("project_id"), user_id=user_id, team_id=team_id)
     else:
-        if not is_admin:
-            raise PermissionError(
-                "这条是团队共享规则，当前身份没有团队规则管理权限，不能修改；如需调整请联系团队规则管理员。")
+        if not sharing.can_manage(row, user_id, effective_team, is_admin):
+            raise PermissionError(_rule_refusal(row, user_id, effective_team))
+        if not is_admin:                        # 核过了: 库里的函数只认「是不是管理员」这一位, 软硬让它再比对一次
+            is_admin, expect = True, {"severity": row.get("severity")}
         if scope == "global":
             if str(row.get("user_id") or "") != str(effective_team):
                 raise PermissionError(
@@ -12392,6 +12661,8 @@ def set_rule_state(client, memory_id: str, action: str, *,
         else:
             assert_project_access(client, row.get("project_id"), user_id=user_id, team_id=team_id)
 
+    if action in ("share", "unshare"):
+        return _share_rule(client, row, action, user_id=user_id, team=effective_team, by_name=by_name, by_key=by_key)
     if action == "mute":
         days = int(days or 90)
         if days < 1:
@@ -12417,7 +12688,7 @@ def set_rule_state(client, memory_id: str, action: str, *,
                              f"收到 {direction!r}")
 
     saved = _chat_rule_set_state(client, memory_id, row, fields, user_id=user_id, effective_team=effective_team,
-                                 is_admin=is_admin, by_name=by_name, by_key=by_key)
+                                 is_admin=is_admin, by_name=by_name, by_key=by_key, expect=expect)
     if (saved
             and (saved.get("status") or "").lower() == "confirmed"
             and (action in ("promote", "unmute") or (action == "set_direction"
@@ -12454,7 +12725,7 @@ def set_rule_state(client, memory_id: str, action: str, *,
 
 
 def _chat_rule_set_state(client, memory_id: str, row: dict, fields: dict, *, user_id: str, effective_team,
-                         is_admin: bool, by_name, by_key) -> dict | None:
+                         is_admin: bool, by_name, by_key, expect: dict | None = None) -> dict | None:
     """``set_rule_state`` 过了 app 这边的检查之后那一写: 调 027 的 ``deskcore_rule_set_state``(via='chat'), 回改完之后库里的
     ``status`` / ``muted_until`` / ``applicability``(函数回的 ``after``; 本来就是这样时 ``edit_id`` 为 NULL、after 就是现在的样子)。
     规则原文从不从函数的返回里拿。报错只按错误码分, 日志一行只有错误类型和码、memory_id 前 8 位。"""
@@ -12468,7 +12739,7 @@ def _chat_rule_set_state(client, memory_id: str, row: dict, fields: dict, *, use
             "_fields": fields,
             "_via": "chat",
             "_by_name": _chat_by_name(by_name, user_id),
-            "_expect": None,
+            "_expect": expect,
             "_by_key": _chat_by_key(by_key),
             "_team_id": str(effective_team),
             "_team_rule_admin": bool(is_admin),
@@ -12481,6 +12752,8 @@ def _chat_rule_set_state(client, memory_id: str, row: dict, fields: dict, *, use
             refused = PermissionError(RULE_CHAT_FORBIDDEN)
         elif code == "22023":
             refused = ValueError(RULE_CHAT_BAD_VALUE)
+        elif code == "PT409" and expect:
+            refused = ValueError(RULE_CHAT_CHANGED)
         else:
             refused = None
         if refused is not None:

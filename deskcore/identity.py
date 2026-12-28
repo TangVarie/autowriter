@@ -162,6 +162,21 @@ def _key_map() -> dict[str, dict]:
     return parsed
 
 
+def personal_names() -> dict[str, str]:
+    """有自己身份的写手(``team_id`` 和 ``user_id`` 不一样的那几把钥匙): ``{user_id: 备注名}``。钥匙表没配、坏了是空的
+    (坏了时所有请求都已经 401)。一个人有几把钥匙时取第一个有名字的。"""
+    try:
+        keys = _key_map()
+    except _MalformedKeyMap:
+        return {}
+    out: dict[str, str] = {}
+    for entry in keys.values():
+        uid, team = str(entry.get("user_id") or "").strip(), entry.get("team_id")
+        if uid and isinstance(team, str) and team.strip() and team.strip() != uid:
+            out[uid] = out.get(uid) or " ".join(str(entry.get("name") or "").split())[:40]
+    return out
+
+
 def _unusable_key_positions(keys: dict) -> list[int]:
     """第几条(从 1 数)的 key 不可能被客户端原样发上来: 带省略号、空白或非 ASCII 可见字符。
 
