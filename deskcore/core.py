@@ -11135,8 +11135,12 @@ def _ledger_entries(project: dict, rows: list[dict], *, uid=None, team=None, off
             if by:
                 out[-1]["shared_by"] = "我" if by == str(uid) else sharing.sharer_name(by)
         # 录入时用户说的那句话(2026-12-02 起 record_rule 记的; 之前的规则当时没有记, 没有这一项)
+        # 同事分享的不带: 那句话是他跟写作台说的(§3.69), 只有他自己看得到
         said = _rule_said(r)
-        if said:
+        if sharing.someone_elses(r, uid, team):         # 更早的身份名下的老规则也走这里: 本来就没记过的不说成不给看
+            if said or sharing.sharer(r, team):
+                out[-1]["user_said_private"] = True
+        elif said:
             out[-1]["user_said"] = said
         # 存档时会被代码逐篇查的那几条带上它的 check(10-20): 写手问"这条怎么没拦住"时看得见查的是什么。
         # 给的是查的时候真用的那一份(2026-11-11): 开头那一句只说评论的规则, where 按只查评论算(_comment_check_rule),
@@ -12057,7 +12061,7 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
             "content": e["content"], "state": e["state"], "severity": e["severity"], "scope": e["scope"],
             "layer": layer,
             "direction": e["direction"], "created_at": e["created_at"], "muted_until": e["muted_until"],
-            "said": e.get("user_said"),
+            "said": e.get("user_said"), "said_private": bool(e.get("user_said_private")),
             "copy": "" if (team_global or readonly) else _rule_copy_line(e),
             "use": use.get(str(e["memory_id"])), "shared_by": e.get("shared_by"), "used_for": e.get("used_for"),
         }

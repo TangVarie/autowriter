@@ -1276,7 +1276,7 @@ def _rule_html(r: dict, days: int = 30, *, editing: bool = False, mute_until=Non
     direction = str(r.get("direction") or "").strip() or "通用"
     facts = [f"{day}录入" if day else "录入日期不详", _RULE_LAYERS.get(layer, ""), f"方向: {direction}",
              _RULE_SCOPES.get(str(r.get("scope") or ""), _RULE_SCOPES["project"]), "" if state == "生效中" else state,
-             f"编号 {_rule_id8(r)}" if edit else "", "" if said else SAID_MISSING]
+             f"编号 {_rule_id8(r)}" if edit else "", "" if said or r.get("said_private") else SAID_MISSING]
     about = [f"<p>{_e(' · '.join(x for x in facts if x))}</p>"]
     if isinstance(use, dict):
         about.append(f"<p class=\"use\">{_e('; '.join(_use_bits(use, days)))}</p>")

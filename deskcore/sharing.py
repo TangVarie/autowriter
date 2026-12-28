@@ -43,6 +43,12 @@ def others_advice(row: dict, uid) -> bool:
     return store.row_layer(row) == "team" and _soft(row) and str(row.get("user_id") or "") != str(uid or "")
 
 
+def someone_elses(row: dict, uid, team) -> bool:
+    """记在别的写手个人名下的(同事分享的; 分享的人不在钥匙表里了也算)。录规则时他说的那句原话是跟写作台说的, 不给别人看。"""
+    owner = str(row.get("user_id") or "")
+    return bool(owner) and owner not in (str(uid or ""), str(team or ""))
+
+
 def can_manage(row: dict | None, uid, team, admin: bool) -> bool:
     """这位写手能不能改这一条(停用、恢复、升降档、方向)。项目归不归这个团队由调用方另外核。"""
     if not row or not uid:

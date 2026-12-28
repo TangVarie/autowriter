@@ -71,6 +71,26 @@ def test_a_shared_rule_reaches_colleagues_at_once_with_the_sharers_name(db, http
     assert MINE_TEXT in mine and '<span class="chip mine">已分享</span>' in mine, "分享了还在「我的写法」里"
 
 
+def test_what_the_writer_said_stays_with_the_writer(db, http, monkeypatch):
+    """录规则时说的那句原话: 分享之后只有他自己看得到, 台账、页面都不给别人, 也不说成「当时没有记」。"""
+    said = "这个客户上次为标题发过火"
+    _row(db)["source_feedback"] = core.RULE_SAID_PREFIX + said
+    _row(db, R_TEAM)["source_feedback"] = core.RULE_SAID_PREFIX + "负责人的原话"
+    assert _share(db, http) == "own_saved"
+    assert _ledger(db, WRITER_B)["user_said"] == said and said in _page(http, WRITER_B, KEY_B)
+    for uid, raw in ((WRITER_A, KEY_A), (ADMIN, KEY_ADMIN)):
+        got, page = _ledger(db, uid), _page(http, uid, raw)
+        assert "user_said" not in got and got["user_said_private"] is True and said not in json.dumps(got, ensure_ascii=False)
+        assert said not in page and viewpage.SAID_MISSING not in page.split(MINE_TEXT)[1].split("</article>")[0]
+        assert _ledger(db, uid, R_TEAM)["user_said"] == "负责人的原话", "原来的团队规则照旧给"
+    keys = _keys()
+    keys.pop(KEY_B)
+    monkeypatch.setenv("DESKCORE_KEYS", json.dumps(keys, ensure_ascii=False))
+    assert "user_said" not in _ledger(db, WRITER_A), "分享的人走了也不给"
+    _row(db)["source_feedback"] = "deskcore"
+    assert "user_said_private" not in _ledger(db, WRITER_A) and viewpage.SAID_MISSING in _page(http), "本来就没记的照实说"
+
+
 @pytest.mark.parametrize("text, used", [("评论里不发表情", "写评论"), ("标题带一个数字", "写内容")])
 def test_the_name_tag_says_what_the_rule_is_for(db, http, text, used):
     assert _go(http, "rule_add", text=text, aim="team", p=PROJ) == "own_saved"

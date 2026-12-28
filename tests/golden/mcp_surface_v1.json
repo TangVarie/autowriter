@@ -510,7 +510,7 @@
    ]
   },
   "my_rules": {
-   "description_sha256": "d51f31ceea91ef6a06045bdcb4d971d616f80ef25ff0da6ca91ea3a9e42e915b",
+   "description_sha256": "5735f71215a17ee6a108e4cf1fe9770348939d266337116ce1ee6ad2eb66bb76",
    "needs_user": true,
    "params": [
     {
