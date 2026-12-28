@@ -594,6 +594,8 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
       · delivery_requirements(项目有交付模板才有) —— 每篇 draft 要带几个话题、几条评论、要不要方向。照它的 ``task`` 写, 一次带齐。
       · edit_digest(有; 没 ack 就每次打开都带) —— 最近发出去的稿子在发布前被人改了什么。**它不挡写稿**: edit_digest.message 原样放进
         开场, 照常写完、交付; 改法列在交付那条回复的末尾, 发出那条回复之前调 ack_edit_digest(照 edit_digest.task 做)。
+      · style_learning(有) —— 这位写手自己最近的改稿里, 有还没学进个人文风的。不挡写稿, 开场也不用提; 照 style_learning.task 在发出
+        交付那条回复之前做一批。它和 edit_digest 只会来一个。
       · flywheel_arm —— 这场写作落在哪个对照组。存档时【原样】传给 score_drafts 的 flywheel_arm,
         别改、别跟用户提。
       · archived(有) —— 这个项目标成了暂时不用。用户点名要写它的就照常写, 不用提; 是你自己挑的这个项目, 照 archived_note 先跟用户
@@ -627,14 +629,14 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
     if not inline_checked and isinstance(out, dict):
         # 兜底 / 测试替身直接替换了 build_writing_brief 时: 还照原来那样串行查一次; 查不到 fail-open
         try:
-            digest = core.edit_digest(client, project_id, user_id=_user_id, team_id=_team_id)
+            digest = core.open_edit_block(client, project_id, user_id=_user_id, team_id=_team_id)
         except PermissionError:
             raise
         except Exception:  # noqa: BLE001
             logger.warning("open_project: 改动摘要查不到, 这次不带", exc_info=True)
             digest = None
         if digest:
-            out["edit_digest"] = digest
+            out["style_learning" if core._personal_identity(_user_id, _team_id) else "edit_digest"] = digest
     # 2026-10-30 发布收尾: 不再带 desk_gap(同 list_projects)。
     # 服务端版本探针 (skillcheck): 只看这次传的 skill_version —— 一个团队共用一个身份, 别人的旧版、重启后没核到都不算到这一场头上。
     out = _attach_skill_update(out, "open_project", _user_id, skill_version)
@@ -1081,6 +1083,8 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         方言语气词; 不提帖子(帖子、这帖、本帖、原帖、帖里都不写, 直接说那件事); 不用「X那栏」「X那次」这类含糊指代; 不为凑字数加话;
         大家都知道的事不写成新发现(常识别用「原来」「才知道」「没想到」去接); 整组里以品牌评价收尾的最多四分之一, 同一个说法只用
         一次, 开头别几条一样
+      · my_style(有) —— 用户自己的写法: 用词、语气照 ``lines`` 写, 让评论像他本人; 和上面几样、comment_set、用户这次说的不一样时以它们
+        为准。用户改了评论贴回来, 调 record_edit(ai_comments / my_comments), 下次就照他改的写
       · comment_set(有) —— 项目定的一组评论的配比: ``lines`` 是按项目的数写好的几句(提品牌的最多几成、至少几成中性、至少几成
         一句话短评), 和 style 一样要守: 项目规则里或前面对话里见过的规则原文说法不一样的以它为准,
         不算冲突, 不用问用户, 也不用报给负责人。用户这次明说要别的配比(比如每条都带品牌), 这一组就照用户的写, 交付时一句话说明和
@@ -1608,8 +1612,9 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
     return out
 
 
-def record_edit(project_id: str, ai_title: str, ai_body: str,
-                my_title: str, my_body: str, note: str = "",
+def record_edit(project_id: str, ai_title: str = "", ai_body: str = "",
+                my_title: str = "", my_body: str = "", note: str = "",
+                ai_comments: list[str] | None = None, my_comments: list[str] | None = None,
                 _user_id: str | None = None, _team_id: str | None = None) -> dict:
     """用户手动改了稿子时调这个 —— 这是让文风变得像本人的【最强信号】。传 AI 原版和用户改成的样子; 调校笔记只影响你自己(和项目共享
     基线冲突时以你的个人笔记为准)。note 可选, 传用户自己说的原因(比如"太夸张了")会让提炼更准。
@@ -1617,6 +1622,9 @@ def record_edit(project_id: str, ai_title: str, ai_body: str,
     用户改成的那一版(my_title / my_body; 没改标题就是 AI 原版的标题)写作台也会记下来: 他把这一版发出去以后, 写作台能按内容把帖
     对回来 —— 所以 ai_* / my_* 都传整篇(标题和全文): 他只贴回改过的那一段, 就把那一段换进 AI 原版里拼成整篇再传。那一版是他自己
     写的, 不用先过 check_drafts。他要你在他那版上接着改的, 你改出来的那一版照常先过 check_drafts。
+
+    他改的是评论时: ``ai_comments`` 传你写的那几条, ``my_comments`` 传他改后的那几条(一条一个字符串, 按原来的顺序; 没改的带不带都行),
+    ai_* / my_* 那四样不用传。学到的写法下次写评论时在 comments_for 的 my_style 里。
 
     ⚠️⚠️ **这是两步里的第一步, 调完还没结束。** 返回值里的 distillation_task 是【交给你做】的: 按 instruction 的口径, 拿
     existing_notes 和 edits 提炼出【更新后的完整笔记】, 然后调 save_my_style 写回去。不写回去的话这次精修等于白喂, 而且没有任何
@@ -1630,7 +1638,7 @@ def record_edit(project_id: str, ai_title: str, ai_body: str,
         return core.record_edit(core.sb(), project_id, user_id=_user_id, team_id=_team_id,
                                 ai_title=ai_title, ai_body=ai_body,
                                 my_title=my_title, my_body=my_body,
-                                note=note or None)
+                                note=note or None, ai_comments=ai_comments, my_comments=my_comments)
 
 
 def label_example(item_id: str, label: str, _user_id: str | None = None) -> dict:
@@ -1649,22 +1657,30 @@ def label_example(item_id: str, label: str, _user_id: str | None = None) -> dict
 
 
 def my_style(project_id: str, _user_id: str | None = None,
-             _team_id: str | None = None) -> dict:
+             _team_id: str | None = None,
+             _team_rule_admin: bool | None = None,
+             _caller_key_fp: str | None = None) -> dict:
     """看这个项目上积累的风格资产: 项目共享基线(shared_calibration, 全队共用)、你自己的个人调校笔记(my_calibration)、喂过多少次
     精修、你的正负例数。也用于回答「你现在记住了我什么」这类问题。
 
-    ⚠️ 看一眼 pending_distillation。大于 0 说明有精修【还没被吸收进笔记】: 返回值里会带上 pending_distillation_task, 材料和口径都在
-    里面, 照着提炼完调 save_my_style 补上, 不需要让用户把稿子再喂一遍。
+    ⚠️ 看一眼有没有 pending_distillation_task。有就说明有改稿【还没被吸收进笔记】(用户贴回来的精修, 或者他自己的稿子发布前改过的地方,
+    后一种不用他做任何事): 材料和口径都在里面, 照着提炼完调 save_my_style 补上, 不需要让用户把稿子再喂一遍。
+
+    返回里的 ``page``(有就给用户): ``page.note`` 是一页的链接, 「我的写法」在上面 —— 每一条能改字、撤掉、自己加, 选用在哪几个项目,
+    不用经过你。用户说想看、想改自己的风格时, 把那一行原样给用户。
     """
     _require_caller(_user_id, "my_style", "调校笔记看不了")
-    return _safe(core.my_style, core.sb(), project_id, user_id=_user_id, team_id=_team_id)
+    return _safe(core.my_style, core.sb(), project_id, user_id=_user_id, team_id=_team_id,
+                 team_rule_admin=_team_rule_admin, key_fp=_caller_key_fp)
 
 
 def save_my_style(project_id: str, notes: str,
                   edit_ids: list[str] | None = None,
                   expected_revision: str | None = None,
                   _user_id: str | None = None,
-                  _team_id: str | None = None) -> dict:
+                  _team_id: str | None = None,
+                  _team_rule_admin: bool | None = None,
+                  _caller_key_fp: str | None = None) -> dict:
     """把提炼好的个人调校笔记写回去 —— record_edit 的【第二步】。只更新你自己的个人调校笔记。
 
     notes 传【完整的新笔记】, 不是增量: 它会整个替换掉旧笔记, 所以要在 existing_notes 的基础上改写(合并同类项、冲突时以新观察
@@ -1674,16 +1690,19 @@ def save_my_style(project_id: str, notes: str,
     my_style 重取 pending_distillation_task, 基于最新 existing_notes 重新合并后再存。
     两种用法:
       · 吸收精修  → 传 edit_ids(它决定哪几条精修被标记为"已吸收")
-      · 用户说这条笔记不对、直接改一下 → 不传 edit_ids: 只更新笔记, 不销账
+      · 用户说这条笔记不对、直接改一下 → 不传 edit_ids: 只更新笔记, 不销账; 你新写的几条会记成用户自己的, 以后的学习改不动它,
+        所以只写他真说了的
 
     返回值里看两样: edits_absorbed(真销掉几条)和 pending_distillation(还剩几条)。剩的不为 0 就接着做下一批。
+    带 ``message`` 的(学到了新写法)原样放在这次回复的末尾, 链接一个字不改。带 kept_lines / blocked_lines 的照旁边那句说明, 不用重试。
     """
     _require_caller(_user_id, "save_my_style", "调校笔记存不了")
     # 故意不包 _safe: 写。这是"裂变"闭环的最后一步, 静默失败 = 前面白做。
     with _core_value_errors_as_input():
         return core.save_my_style(core.sb(), project_id, notes,
                                   user_id=_user_id, team_id=_team_id,
-                                  edit_ids=edit_ids, expected_revision=expected_revision)
+                                  edit_ids=edit_ids, expected_revision=expected_revision,
+                                  team_rule_admin=_team_rule_admin, key_fp=_caller_key_fp)
 
 
 def my_rules(project_id: str, _user_id: str | None = None,

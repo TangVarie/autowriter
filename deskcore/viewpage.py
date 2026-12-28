@@ -986,6 +986,17 @@ EDIT_RESULTS = {
     "card_stale": "背景卡刚刚有更新。请看最新内容，再改一次。",
     "card_invalid": "这次没改。请核对字数、原文里的数字和红线，补充最多五行。",
     "card_audit": "个人卡的改动记录没写成，请刷新核对当前内容并截图发 owner。",
+    "own_saved": "存好了，下一批就照着写。",
+    "own_unchecked": "存好了。原来这条会逐篇自动查词；改过字的、新加到的项目里不一定还对得上，不再自动查。",
+    "style_dropped": "撤掉了，以后也不会再学回来。撤错了，在「撤掉的」里恢复。",
+    "rule_dropped": "删掉了。删错了，在「最近改过的」里撤销。",
+    "own_stale": "没改：你打开这一页之后，这条已经变过了。现在是最新的样子，看一眼再改。",
+    "own_none": "没存：至少选一个项目。不想要这条，点「撤掉」或「删除」。",
+    "own_dup": "没存：选的项目里已经有一条一样的了。",
+    "own_foreign": "没存：这条里有别的项目的品牌名或专属词，不能用在选的项目里。",
+    "own_text": "没存：风格一条最多 120 字，规则最多 400 字，不能空着，也不能带密码、密钥。",
+    "own_full": "没存：一个项目的风格最多 30 条，先撤掉几条再加。",
+    "own_rate": "这一小时改得太多了，先停一停，过一会儿再来。",
     "muted": "停好了, 到期之前写稿、写评论都不带这条。点错了, 在下面「最近改过的」里撤销。",
     "unmuted": "恢复好了, 下一批起照常用。点错了, 在下面「最近改过的」里撤销。",
     "undone": "撤销好了, 这条规则回到了那次改动之前的样子。",
@@ -1005,8 +1016,9 @@ EDIT_RESULTS = {
     "off": "这个链接现在不能改规则, 只能看。要改, 在写作台的对话里说。",
 }
 # 结果横幅左边框色按语义分三类（D-226）：成功 / 没成功或告警 / 中性（没变、已撤过）；标签与文案不变
-RESULT_OK = frozenset({"card_saved", "muted", "unmuted", "undone"})
-RESULT_ERR = frozenset({"card_stale", "card_invalid", "card_audit", "stale_read", "changed_again",
+RESULT_OK = frozenset({"card_saved", "muted", "unmuted", "undone", "own_saved", "own_unchecked", "style_dropped", "rule_dropped"})
+RESULT_ERR = frozenset({"own_stale", "own_none", "own_dup", "own_foreign", "own_text", "own_full", "own_rate",
+                        "card_stale", "card_invalid", "card_audit", "stale_read", "changed_again",
                         "outside_log", "moved", "unsupported", "not_found", "forbidden", "bad", "rate",
                         "busy", "off"})
 EDIT_KEEP = "这个链接能改你的规则, 别转给别人"
@@ -1014,7 +1026,7 @@ EDIT_MUTE_LABEL = "停用 90 天"
 EDIT_UNMUTE_LABEL = "恢复"
 EDIT_MUTE_HINT = "关掉就是停用 90 天, 写稿、写评论都不带它; 到 {month} 月 {day} 日自动恢复, 随时能打开"
 EDIT_UNMUTE_HINT = "打开后下一批起照常用"
-EDIT_FOOT = "右边的开关: 关掉一条就是停用 90 天, 再点一下恢复; 在写作台的对话里说也行。改字、删除、试用转生效、改方向只能在对话里说。改完刷新这个页面就是最新的。"
+EDIT_FOOT = "右边的开关: 关掉一条就是停用 90 天, 再点一下恢复; 在写作台的对话里说也行。团队规则改字、删除、试用转生效、改方向, 在对话里说。改完刷新这个页面就是最新的。"
 VIEW_FOOT = "这一页只能看。要改哪一条, 点开它, 把里面那一句复制回写作台的对话里; 改完刷新这个页面, 看到的就是最新的。"
 _EDIT_LABELS = {"mute": EDIT_MUTE_LABEL, "unmute": EDIT_UNMUTE_LABEL}
 # 「最近改过的」(2026-12-11, §3.51; 只有 v4、改规则的开关开着): 每次改动一行, 能撤的那几行后面一个「撤销」按钮(同上, 不带
@@ -1029,7 +1041,7 @@ RECENT_VIA = {"page": "在页面上改的", "chat": "在对话里改的"}
 # core._recent_what 的代号 → 字(停用到哪天的那两种按北京日期填)
 RECENT_WHAT = {"mute": "停用到 {month} 月 {day} 日", "unmute": "恢复", "remute": "停用改到 {month} 月 {day} 日",
                "promote": "改成生效", "demote": "降回试用", "severity": "改了软硬", "direction": "改了方向",
-               "other": "改了", "create": "新记", "merge": "合并", "text": "改字", "delete": "删除", "restore": "找回"}
+               "other": "改了", "projects": "改了用在哪些项目", "create": "新记", "merge": "合并", "text": "改字", "delete": "删除", "restore": "找回"}
 RECENT_WHAT_NO_DAY = {"mute": "停用", "remute": "改了停用的日子"}   # 停到哪天读不出来时
 # 规则那一行的开关就是那个提交按钮: 按钮上的字(「停用 90 天」/「恢复」)鼠标移到开关上、键盘停到时才看得见, 往左铺开、盖住录入日,
 # 平时只有开关(字的宽度是 0, 不会有一块看不见却点得到的地方); 触屏上没有「移到」, 只留开关, 字给读屏听、点开那一条也写着。
@@ -1146,7 +1158,7 @@ def _recent_row(r: dict) -> str:
     edit_id = r.get("edit_id")
     form = ""
     if r.get("can_undo") and isinstance(edit_id, int) and not isinstance(edit_id, bool) and edit_id > 0:
-        form = ("<form method=\"post\" class=\"act\"><input type=\"hidden\" name=\"op\" value=\"undo\">"
+        form = (f"<form method=\"post\" class=\"act\"><input type=\"hidden\" name=\"op\" value=\"{'own_undo' if r.get('own') else 'undo'}\">"
                 f"<input type=\"hidden\" name=\"edit_id\" value=\"{_e(edit_id)}\">"
                 f"<button type=\"submit\" aria-label=\"{_e(RECENT_UNDO_LABEL)}：{_e(what)}，{_e(head)}\">{_e(RECENT_UNDO_LABEL)}</button></form>")
     more = " · ".join(([via] if via else []) + [f"编号 {r.get('mid8') or ''}"])
@@ -1547,6 +1559,8 @@ def _notes(page: dict, *, editing: bool, days: int, use: dict, use_on: bool, fre
     if isinstance(gov, dict):
         clean = _gov_verified(gov) and not (gov["duplicate_clusters"] or gov["conflicts"] or any(gov["retire_candidates"]))
         items.append(("重复和冲突", _e(GOV_NOTE + (GOV_CLEAN.format(n=gov["total"]) if clean else ""))))
+    if isinstance(page.get("mine"), dict):
+        items.append((MINE_TITLE, _e(MINE_HINT)))
     if editing and isinstance(page.get("recent"), dict):
         items.append((RECENT_TITLE, _e(RECENT_HINT)))
     if editing and page.get("card"):
@@ -1608,6 +1622,11 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
     if isinstance(page.get("baseline"), dict) and not chars:
         issues.append(("没有项目总要求", False))
     heads = {_rule_id8(r): _head(r.get("content")) for r in rules if _rule_id8(r)}
+    # 自己的风格和规则(§3.68)自己一块、排在最前; 没读到、没有自己身份的, 个人规则照旧和团队的排在一起
+    mine = page.get("mine") if editing and isinstance(page.get("mine"), dict) else None
+    own = [r for r in rules if r.get("own")] if mine and not mine.get("unread") else []
+    if own:
+        hard, soft = [r for r in hard if not r.get("own")], [r for r in soft if not r.get("own")]
     kw = {"editing": editing, "mute_until": (edit or {}).get("mute_until"), "sent": sent}
     body = ["<main class=\"wrap rules\">",
             f"<header class=\"top\"><h1>{_e(project)}<span class=\"n\">的规定</span></h1><div class=\"now\">"
@@ -1617,11 +1636,13 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
             + (f"<p class=\"keep\">{_e(EDIT_KEEP)}</p>" if editing else "")
             + (f"<p class=\"{result_class}\" role=\"status\">{_e(result)}</p>" if result else "")
             + _unread_note(rules, days) + _governance_block(page.get("governance"), heads)]
-    if rules:
+    if len(rules) > len(own):
         main = [_rules_block("硬约束", "hard", hard, days, **kw), _rules_block("软规则", "soft", soft, days, **kw)]
     else:
-        main = ["<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
-                "</p></div></section>"]
+        none = "还没有团队规则。" if mine else "还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
+        main = [f"<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">{none}</p></div></section>"]
+    if mine:
+        main.insert(0, _mine_block(mine, own, days, (edit or {}).get("mute_until")))
     rest = [_recent_block(page["recent"]) if editing and isinstance(page.get("recent"), dict) else "",
             _writer_card(page["card"]) if editing and page.get("card") else "",
             _tags_block(page.get("tags")), _comments_block(comments),
@@ -1633,8 +1654,172 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
     else:
         body += main
     body += [_notes(page, editing=editing, days=days, use=use, use_on=use_on, fresh=fresh), "</main>"]
-    css = _RULES_CSS + (_RULES_EDIT_CSS if editing else "") + (_CARD_CSS if editing and page.get("card") else "")
+    css = _RULES_CSS + (_RULES_EDIT_CSS if editing else "") + (_CARD_CSS if editing and page.get("card") else "") + (_MINE_CSS if mine else "")
     return _doc(f"{project} · 本项目的规定", "\n".join(x for x in body if x), nonce, script=False, css=css)
+
+
+# ── 我的写法(2026-12-28, docs/deskcore.md §3.68; 只有 v4、有自己身份的写手) ──────────────────────────────────────────
+# 一条一行, 点开就在那一行里改: 字、必须守不守、用在哪几个项目。撤掉、删除不用先点开那一条确认: 撤错删错都找得回来。
+# 数据是 core 给的 ``mine``(mywriting.load) 和带 ``own`` 的那几条规则。库里来的字全部转义。
+MINE_TITLE = "我的写法"
+MINE_UNREAD = "「我的写法」这次没读到，刷新页面再看。"
+MINE_EMPTY = "还没有。你改过的稿攒够 3 篇，写作台会自己总结；也可以现在加一条。"
+MINE_NO_RULES = "还没有。在写作台的对话里说一句「以后都要…」，或者现在加一条。"
+MINE_WAITING = "还有 {n} 篇你改过的稿没学，下次写稿时会学。"
+MINE_CLASH = "可能和项目红线冲突："
+MINE_GLOBAL = "用在所有项目。停用、恢复在写作台的对话里说。"
+MINE_STYLE_EXAMPLE = "比如：结尾停在事情上，不升华。只管评论的，开头写「评论：」"
+MINE_RULE_EXAMPLE = "比如：标题不超过 18 个字"
+MINE_HINT = ("只有你自己写稿时用, 不影响同事。风格是写作台从你改过的稿里总结的: 你贴回来的精修, 和你的稿发布前改过的地方。你写的、"
+             "改过的几条以后学习不会动; 撤掉的不会再学回来。规则是你自己定的要求, 「必须守」的每批都带, 别的适用时用。"
+             "一条可以用在几个项目, 存一次, 选中的项目一起改, 取消的就删掉。和项目红线冲突的提示是照字面比出来的, 可能不准; "
+             "真有冲突, 以红线为准。")
+_MINE_CSS = """
+.mine h2{font-size:26px;font-weight:800;line-height:1.4}
+.mine h3{margin:24px 0 8px;font-size:16px}
+.mine .hd+h3{margin-top:0}
+.mine .list>:first-child{border-top:0}
+.own{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 16px;align-items:start;padding:12px 20px;border-top:1px solid var(--line)}
+.rule.own{grid-template-columns:minmax(0,1fr) auto}
+.own .body{margin-right:8px;font-weight:500}
+.own .txt{grid-column:1;grid-row:1}
+.rule.own .act{grid-column:2;align-self:start}
+.own summary,.more-own summary{list-style:none;cursor:pointer}
+.own summary::-webkit-details-marker,.more-own summary::-webkit-details-marker{display:none}
+.own:not(.rule) summary::after,.more-own summary::after{content:"";display:inline-block;width:6px;height:6px;margin:0 -10px 3px 6px;border:solid var(--faint);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.own:not(.rule) details[open]>summary::after,.more-own[open]>summary::after{margin-bottom:-1px;transform:rotate(-135deg)}
+.own summary:hover::after,.more-own summary:hover::after{border-color:var(--text)}
+.from{display:block;margin:4px 0 0;color:var(--sub);font-size:14px}
+.clash{position:relative;margin:4px 0 0;padding-left:16px;color:var(--warn);font-size:14px;font-weight:600}
+.clash::before{content:"";position:absolute;left:0;top:8px;width:8px;height:8px;background:var(--hot)}
+.fix{display:grid;gap:12px;margin:12px 0 4px}
+.fix textarea{width:100%;padding:12px;border:1px solid var(--btn-line);border-radius:var(--radius-control);background:var(--btn);color:var(--text);font:inherit;line-height:1.6;resize:vertical;field-sizing:content;min-height:56px}
+.fix textarea::placeholder{color:var(--faint);opacity:1}
+.fix textarea:focus-visible{outline:2px solid var(--primary);outline-offset:-1px}
+.picks{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;border:0;min-width:0}
+.picks label{position:relative;display:inline-flex;align-items:center;min-height:36px;padding:4px 12px;border-radius:var(--radius-control);background:var(--head-bg);color:var(--sub);font-size:14px;line-height:1.5;cursor:pointer}
+.picks input{position:absolute;inset:0;margin:0;opacity:0;cursor:pointer}
+.picks label:has(:checked){background:var(--field-brand);color:var(--on-field);font-weight:600}
+.picks label:has(:focus-visible){outline:2px solid var(--primary);outline-offset:2px}
+.do-own{display:flex;flex-wrap:wrap;gap:8px;margin:0}
+.do-own button,.own>.act button.off{min-height:40px;padding:4px 16px;border:1px solid var(--btn-line);border-radius:var(--radius-control);background:var(--btn);color:var(--text);font:inherit;font-size:14px;font-weight:600;line-height:1.5;cursor:pointer;white-space:nowrap}
+.do-own button:hover{border-color:var(--primary)}
+.do-own button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.do-own .save{border-color:transparent;background:var(--primary);color:var(--on-primary)}
+.do-own .gone{color:var(--err)}
+.own:not(.rule)>.act button{min-height:32px;margin:-2px 0}
+.more-own{padding:12px 20px;border-top:1px solid var(--line)}
+.more-own>summary{color:var(--sub);font-size:14px;font-weight:600}
+.more-own .own{padding:12px 0}
+.more-own .own:first-of-type{margin-top:8px}
+.more-own .own .body{color:var(--faint);font-weight:400}
+.mine .wait{margin:8px 0 0;color:var(--sub);font-size:14px}
+@media (pointer:coarse){.picks label,.do-own button,.own:not(.rule)>.act button{min-height:44px}.own summary{margin:-8px 0;padding-top:8px;padding-bottom:8px}.more-own>summary{min-height:44px;line-height:44px;margin:-12px 0}}
+@media (max-width:780px){.mine h2{font-size:22px}.own,.rule.own{grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;padding:16px}.rule.own .txt,.own .txt{grid-column:1}.rule.own .act{grid-column:2;grid-row:1}.more-own{padding:12px 16px}}""".rstrip()
+
+
+def _mine_block(mine: dict, rules: list[dict], days: int, mute_until) -> str:
+    """「我的写法」: 风格、撤掉的、自己的规则。"""
+    head = f"<section class=\"blk mine\"><div class=\"hd\"><h2>{_e(MINE_TITLE)}</h2></div>"
+    if mine.get("unread"):
+        return head + f"<p class=\"note\">{_e(MINE_UNREAD)}</p></section>"
+    names = [(str(p.get("id")), str(p.get("name") or "")) for p in mine.get("projects") or [] if isinstance(p, dict)]
+    here = str(mine.get("here") or "")
+    style = [x for x in mine.get("style") or [] if isinstance(x, dict)]
+    gone = [x for x in mine.get("removed") or [] if isinstance(x, dict)]
+    waiting = int(mine.get("waiting") or 0)
+    parts = [head, "<h3>风格</h3><div class=\"list\">"]
+    parts += [_own_style(x, names) for x in style] or [f"<p class=\"own empty\">{_e(MINE_EMPTY)}</p>"]
+    if gone:
+        parts.append(f"<details class=\"more-own\"><summary>撤掉的 {len(gone)} 条</summary>" + "".join(
+            f"<div class=\"own\"><span class=\"body\">{_e(x.get('text'))}</span>"
+            + _own_button("style_back", x.get("key"), "", "恢复", _head(x.get("text"))) + "</div>" for x in gone) + "</details>")
+    parts += [_own_add("style_add", MINE_STYLE_EXAMPLE, 120, names, here), "</div>",
+              f"<p class=\"wait\">{_e(MINE_WAITING.format(n=waiting))}</p>" if waiting else "",
+              "<h3>规则</h3><div class=\"list\">"]
+    parts += [_own_rule(r, names, here, days, mute_until) for r in rules] or [f"<p class=\"own empty\">{_e(MINE_NO_RULES)}</p>"]
+    parts += [_own_add("rule_add", MINE_RULE_EXAMPLE, 400, names, here), "</div></section>"]
+    return "".join(parts)
+
+
+def _hidden(**fields) -> str:
+    return "".join(f"<input type=\"hidden\" name=\"{_e(k)}\" value=\"{_e(v)}\">" for k, v in fields.items())
+
+
+def _own_button(op: str, key, seen, label: str, head: str) -> str:
+    """一行右边那个直接点的按钮。"""
+    return (f"<form method=\"post\" class=\"act\">{_hidden(op=op, key=key, seen=seen)}"
+            f"<button type=\"submit\" aria-label=\"{_e(label)}：{_e(head)}\">{_e(label)}</button></form>")
+
+
+def _own_fields(text: str, cap: int, names: list, chosen, *, name: str, hard=None, example: str = "", everywhere: bool = False) -> str:
+    """改一条、加一条共用的几样: 字、(规则才有的)必须守、用在哪几个项目。只有一个项目可选时不列, 直接带上。"""
+    area = (f"<textarea name=\"text\" rows=\"2\" maxlength=\"{cap}\" aria-label=\"{_e(name)}\""
+            + (f" placeholder=\"{_e(example)}\"" if example else "") + f" required>{_e(text)}</textarea>")
+    must = ("" if hard is None else "<div class=\"picks\"><label><input type=\"checkbox\" name=\"hard\" value=\"1\""
+            + (" checked" if hard else "") + ">必须守</label></div>")
+    if everywhere:
+        return area + must + f"<p class=\"from\">{_e(MINE_GLOBAL)}</p>"
+    if len(names) == 1:
+        return area + must + _hidden(p=names[0][0])
+    return (area + must + "<fieldset class=\"picks\" aria-label=\"用在哪几个项目\">" + "".join(
+        f"<label><input type=\"checkbox\" name=\"p\" value=\"{_e(pid)}\"{' checked' if pid in chosen else ''}>{_e(title)}</label>"
+        for pid, title in names) + "</fieldset>")
+
+
+def _own_add(op: str, example: str, cap: int, names: list, here: str) -> str:
+    return (f"<details class=\"more-own\"><summary>加一条</summary><form method=\"post\" class=\"fix\">"
+            + _own_fields("", cap, names, {here}, name="加一条", hard=False if op == "rule_add" else None, example=example)
+            + _own_do(op) + "</form></details>")
+
+
+def _own_do(save: str, *gone: tuple[str, str]) -> str:
+    """点开之后最下面一排: 存, 和删除、撤掉。做哪一样由点的那个按钮带(``name=op``); 删的时候字空着也让点(formnovalidate)。"""
+    return (f"<p class=\"do-own\"><button type=\"submit\" class=\"save\" name=\"op\" value=\"{save}\">存</button>" + "".join(
+        f"<button type=\"submit\" class=\"gone\" name=\"op\" value=\"{op}\" formnovalidate>{_e(label)}</button>" for op, label in gone)
+        + "</p>")
+
+
+def _clash(line) -> str:
+    return f"<p class=\"clash\">{_e(MINE_CLASH)}{_e(line)}</p>" if line else ""
+
+
+def _own_style(x: dict, names: list) -> str:
+    key, seen, text = x.get("key"), x.get("seen"), str(x.get("text") or "")
+    source = [str(t) for t in x.get("from") or []]
+    came = "看" + "、".join(t if t == "你改过的评论" else f"《{t}》" for t in source) + "学的" if source else ""
+    used = [p for p in x.get("projects") or [] if any(p == pid for pid, _n in names)]
+    new = "<span class=\"chip mine\">新</span>" if x.get("new") else ""
+    return (f"<article class=\"own\"><div class=\"txt\"><details><summary><span class=\"body\">{_e(text)}</span>{new}</summary>"
+            f"<form method=\"post\" class=\"fix\">{_hidden(key=key, seen=seen)}" + _own_fields(text, 120, names, used, name="改这一条")
+            + _own_do("style_save", *([("style_drop_all", f"{len(used)} 个项目都撤")] if len(used) > 1 else [])) + "</form>"
+            + (f"<p class=\"from\">{_e(came)}</p>" if came and not new else "") + "</details>"
+            + (f"<span class=\"from\">{_e(came)}</span>" if came and new else "") + _clash(x.get("clash")) + "</div>"
+            + _own_button("style_drop", key, seen, "撤掉", _head(text)) + "</article>")
+
+
+def _own_rule(r: dict, names: list, here: str, days: int, mute_until) -> str:
+    own = r["own"]
+    text, everywhere = str(own.get("text") or ""), bool(own.get("global"))
+    used = [p for p in own.get("projects") or [] if any(p == pid for pid, _n in names)]
+    off = r.get("state") not in ("生效中", "方向不符")
+    chips = ("<span class=\"chip mine\">必须守</span>" if own.get("hard") else "") + _rule_chips(dict(r, layer="team"))
+    edit = r.get("edit") if isinstance(r.get("edit"), dict) else None
+    day, said = _day(r.get("created_at")), str(r.get("said") or "").strip()
+    facts = [f"{day}录入" if day else "", f"原话「{said}」" if said else ""]
+    use = r.get("use")
+    facts += _use_bits(use, days) if isinstance(use, dict) else []
+    copy = str(r.get("copy") or "").strip() if r.get("state") == "试用" else ""
+    more = (f"<p>{_e(_edit_hint(edit, mute_until))}</p>" if edit else
+            f"<p>要让它生效, 把这一句复制回写作台的对话里:</p><p class=\"say\">{_e(copy)}</p>" if copy else "")
+    gone = ([("rule_drop", "只在这个项目删"), ("rule_drop_all", f"{len(used)} 个项目都删")] if len(used) > 1 else [("rule_drop", "删除")])
+    return (f"<article class=\"rule own{' off' if off else ''}\"><div class=\"txt\"><details><summary><span class=\"body\">"
+            + "<br>".join(_e(x) for x in text.split("\n")) + f"</span>{chips}</summary>"
+            f"<form method=\"post\" class=\"fix\">{_hidden(key=own['id'], seen=own.get('seen'))}"
+            + _own_fields(text, 400, names, used, name="改这一条", hard=bool(own.get("hard")), everywhere=everywhere)
+            + _own_do("rule_save", *gone) + "</form>"
+            + f"<div class=\"in\"><p>{_e(' · '.join(x for x in facts if x))}</p>{more}</div></details>" + _clash(own.get("clash")) + "</div>"
+            + (_edit_form(edit, _head(text)) if edit else "") + "</article>")
 
 
 ERROR_STATUS = 404

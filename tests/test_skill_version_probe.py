@@ -229,7 +229,7 @@ def test_over_mcp_a_null_skill_version_does_not_break_open_project():
 def test_over_mcp_the_entry_tool_reminds_and_other_tools_do_not(monkeypatch):
     out = _mcp_payload(_mcp_call("open_project", {"project_id": "p", "skill_version": OLD}))
     assert out["skill_update"]["status"] == "outdated", "MCP 这条路入口工具照样提醒"
-    monkeypatch.setattr(core, "my_style", lambda client, pid, *, user_id=None, team_id=None: {"notes": ""})
+    monkeypatch.setattr(core, "my_style", lambda client, pid, **_who: {"notes": ""})
     out = _mcp_payload(_mcp_call("my_style", {"project_id": "p"}))
     assert out == {"notes": ""}, "其它工具原样回"
 
