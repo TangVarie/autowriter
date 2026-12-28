@@ -954,14 +954,16 @@ RULE_STATE_FIELDS = ("status", "muted_until", "severity", "applicability")
 RULE_SET_STATE_KEEP = ("status", "muted_until")         # 页面那一路只要这两样(默认)
 
 
-def rule_edits_count_by_key(sb, by_key: str, since_iso: str, cap: int) -> int:
+def rule_edits_count_by_key(sb, by_key: str, since_iso: str, cap: int, *, skip_own: bool = False) -> int:
     """这把钥匙(``by_key`` 指纹)从 ``since_iso`` 起在页面上(``via = 'page'``)记了几行, 数到 ``cap`` 为止(规定页每把钥匙
     每小时的限额用)。对话里的改动(``via = 'chat'``, 2026-12-11 起也带 by_key)不算进页面的限额。
-    只取编号: before / after 里是规则原文, 不读。"""
-    res = (sb.table(RULE_EDITS_TABLE).select("id")
-             .eq("by_key", by_key).eq("via", "page").gte("created_at", since_iso)
-             .limit(int(cap)).execute())
-    return len(getattr(res, "data", None) or [])
+    只取编号: before / after 里是规则原文, 不读。``skip_own``: 「我的写法」里的改动(自己的规则和文风, deskcore/mywriting.py)
+    不数, 它们另有一个限额 —— 一条规则用在四个项目, 改一次就是四行。"""
+    query = (sb.table(RULE_EDITS_TABLE).select("id")
+               .eq("by_key", by_key).eq("via", "page").gte("created_at", since_iso))
+    if skip_own:
+        query = query.is_("before->>_op", "null").is_("after->>_op", "null").is_("after->>style_op", "null")
+    return len(getattr(query.limit(int(cap)).execute(), "data", None) or [])
 
 
 # record_rule 新记 / 合并的那一行(2026-12-11, docs/deskcore.md §3.53): 只许这几个键, id / created_at 用默认值, undoes 不带

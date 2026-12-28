@@ -54,7 +54,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, ruleaudit, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import cardprefs, context, identity, knowledge, priors, project_now, readernums, store, structure, styleprefs, tvlink
+from . import cardprefs, context, identity, knowledge, mywriting, priors, project_now, readernums, store, structure, styleprefs, tvlink
 from . import viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
@@ -11820,6 +11820,41 @@ def _rules_page_writer_card(client, pid: str, uid: str, *, deadline: float) -> d
         ex.shutdown(wait=False, cancel_futures=True)
 
 
+def _my_writing_start(client, project: dict, editor, *, deadline: float):
+    """「我的写法」(§3.67)的两次读, 各在自己的线程里, 和页面别的几次读同时走: (那一块的数据, 「最近改过的」里自己的那几次)。
+    全队共用一个身份的回 None: 那里没有「我的」。截止已经过了的不发, 两样都当没读到。"""
+    uid, pid = str(editor.user_id), str(project["id"])
+    if not _personal_identity(uid, editor.team_id):
+        return None
+    if time.monotonic() >= deadline:
+        late = cf.Future()
+        late.set_exception(TimeoutError())
+        return late, late
+
+    def red_lines() -> list[str]:
+        state = _ctx_state(client, pid) if context_card_on() else None
+        card = (state or {}).get("card") if (state or {}).get("status") == "ready" else None
+        return [str(r.get("rule") or "") for r in (card or {}).get("red_lines") or [] if isinstance(r, dict)]
+    ex = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rules-page-mine")
+    try:
+        return (ex.submit(contextvars.copy_context().run, lambda: mywriting.load(
+                    client, pid, uid, str(_effective_team(uid, editor.team_id)), now=_utcnow(), archived=project_archived,
+                    red_lines=red_lines, waiting=lambda: _style_waiting(client, pid, uid))),
+                ex.submit(contextvars.copy_context().run, mywriting.recent, client, str(editor.key_fp or ""), pid))
+    finally:
+        ex.shutdown(wait=False)
+
+
+def _my_writing_done(fut, *, deadline: float, pid: str, what: str):
+    """等一次读完; 到点没回来、读挂了回 None: 页面照旧样子出, 那一块写「这次没读到」。"""
+    try:
+        return fut.result(timeout=max(0.0, deadline - time.monotonic()))
+    except Exception as exc:                            # noqa: BLE001 — 报错原文不进日志
+        fut.cancel()
+        logger.warning("rules_page_data: %s没读到(%s, project=%s)", what, _edit_exc_label(exc), pid[:8])
+        return None
+
+
 def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float | None = None,
                     viewer_user_id: str | None = None, team_rule_admin: bool | None = None,
                     editor: "identity.Caller | None" = None, result: str | None = None) -> dict:
@@ -11854,6 +11889,7 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     if editor is not None and not _editor_fits(editor, viewer_user_id, owner):
         raise ViewNotFound("editor no longer fits")
     editing = editor is not None and rules_page_edit_live()
+    mine_read = _my_writing_start(client, project, editor, deadline=use_deadline) if editing else None
     if editor is not None:
         rows = store.rules_ledger(client, user_id=str(editor.user_id), project_id=str(project["id"]), team_id=str(owner))
         can_edit_team = bool(editor.team_rule_admin)
@@ -11871,6 +11907,16 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
     recent_deadline = min(use_deadline, time.monotonic() + RULES_PAGE_RECENT_BUDGET_SEC)
     recent = (_rules_page_recent(client, str(project["id"]), rows, entries, editor, deadline=recent_deadline)
               if editing else None)
+    if mine_read is not None and not recent["unread"]:
+        # 自己在「我的写法」里改的几次(一组几行算一次, 删掉的规则也在里面)并进来, 那几行原来的样子不再各列一遍; 没读到就整块
+        # 写「这次没读到」: 少了几次的一份, 会被当成没改成
+        own = _my_writing_done(mine_read[1], deadline=recent_deadline, pid=str(project["id"]), what="自己改过的几次")
+        if own is None:
+            recent = {"unread": True, "rows": []}
+        else:
+            listed = {i for g in own for i in g["ids"]}
+            recent["rows"] = sorted([r for r in recent["rows"] if r["edit_id"] not in listed] + own,
+                                    key=lambda r: r["edit_id"], reverse=True)[:RULES_PAGE_RECENT_SHOWN]
     # 「多久没更新」那一行(§3.54): 只多读一次背景卡, 同样掐着钟(最多 RULES_PAGE_FRESH_BUDGET_SEC 秒、不过 use_deadline)
     freshness = _rules_page_freshness(client, project, entries,
                                       deadline=min(use_deadline, time.monotonic() + RULES_PAGE_FRESH_BUDGET_SEC))
@@ -11929,6 +11975,12 @@ def rules_page_data(client, project_id: str, expires_at: int, *, deadline: float
                         "mute_until": (datetime.now(timezone.utc)
                                        + timedelta(days=RULE_MUTE_DEFAULT_DAYS)).isoformat(timespec="seconds")}
         page["recent"] = recent
+        if mine_read is not None:
+            page["mine"] = mine = _my_writing_done(mine_read[0], deadline=use_deadline, pid=str(project["id"]),
+                                                   what="「我的写法」") or {"unread": True}
+            for item, e in zip(rules, entries):
+                if (mine.get("rules") or {}).get(str(e["memory_id"])):
+                    item["own"] = mine["rules"][str(e["memory_id"])]
         if context_card_on():
             card = _rules_page_writer_card(client, str(project["id"]), editor.user_id, deadline=use_deadline)
             if card is not None:
@@ -11959,7 +12011,7 @@ RULES_PAGE_EDIT_ENV = viewpage.EDIT_SWITCH_ENV
 RULE_MUTE_DEFAULT_DAYS = 90                         # 同对话里 set_rule_state 的默认天数
 RULES_PAGE_EDIT_RATE = 30                           # 每把钥匙每小时最多改几次(025 文件头)
 RULES_PAGE_EDIT_WINDOW_SEC = 3600
-RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo", *cardprefs.OPS)
+RULES_PAGE_EDIT_OPS = ("mute", "unmute", "undo", *cardprefs.OPS, *mywriting.OPS)
 _EDIT_ID_MAX = 9223372036854775807                  # rule_edits.id 是 BIGINT
 # 撤销被拒(PT409)时 HINT 是一个固定的词(025 文件头), 照它挑给写手的话; 别的 HINT 当没确认(busy)
 _RULE_EDIT_409_HINTS = frozenset({"stale_read", "changed_again", "outside_log", "already_undone", "moved"})
@@ -12085,6 +12137,8 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     if op in cardprefs.OPS:
         if not context_card_on():
             return "off"
+    elif op in mywriting.OPS:
+        pass                                    # 改哪一条、哪几个项目在表单里, mywriting.edit 自己核
     elif op == "undo":
         if not isinstance(edit_id, int) or isinstance(edit_id, bool) or not 1 <= edit_id <= _EDIT_ID_MAX:
             return "bad"
@@ -12098,7 +12152,12 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     seen = seen if isinstance(seen, dict) else {}
     try:
         since = (datetime.now(timezone.utc) - timedelta(seconds=RULES_PAGE_EDIT_WINDOW_SEC)).isoformat()
-        if store.rule_edits_count_by_key(client, editor.key_fp, since, RULES_PAGE_EDIT_RATE) >= RULES_PAGE_EDIT_RATE:
+        if op in mywriting.OPS:                 # 「我的写法」(§3.67): 一次提交可能记好几行, 自己一个限额
+            if store.rule_edits_count_by_key(client, editor.key_fp, since, mywriting.RATE) >= mywriting.RATE:
+                return "own_rate"
+            return _my_writing_edit(client, project, editor=editor, team=team, op=op, form=seen)
+        if store.rule_edits_count_by_key(client, editor.key_fp, since, RULES_PAGE_EDIT_RATE,
+                                         skip_own=True) >= RULES_PAGE_EDIT_RATE:
             return "rate"
         if op in cardprefs.OPS:
             result = cardprefs.edit(client, pid, editor, _editor_by_name(editor), _ctx_read(client, pid), op, seen)
@@ -12152,6 +12211,30 @@ def _rules_page_edit(client, project: dict, *, editor, op: str, memory_id: str |
     if str(after.get("status") or "").lower() == "confirmed":
         _kick_after_page_edit(pid, editor, team)
     return "unmuted"
+
+
+def _my_writing_edit(client, project: dict, *, editor, team: str, op: str, form: dict) -> str:
+    """「我的写法」里改一次(mywriting.edit), 规则变了的几个项目在后台补编、补算向量。"""
+    if not _personal_identity(editor.user_id, editor.team_id):
+        return "off"
+    try:
+        got = mywriting.edit(client, project, uid=str(editor.user_id), team=team, name=_editor_by_name(editor),
+                             key_fp=editor.key_fp, op=op, form=form, now=_utcnow())
+    except mywriting.Refused as refused:
+        return refused.code
+    for pid in got["projects"]:
+        _kick_after_page_edit(pid, editor, team)
+    if got["projects"]:
+        threading.Thread(target=_embed_own_rules, args=(str(editor.user_id),), daemon=True, name="own-rule-embed").start()
+    return got["code"]
+
+
+def _embed_own_rules(uid: str) -> None:
+    """改过字、新记的个人规则补上向量。没补成不碍事: 没有向量的规则照样带, 只是不参加「和这批相不相干」那一道筛。"""
+    try:
+        db.backfill_memory_embeddings(sb(), uid, max_rows=20)
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("own rules: embedding refill failed (%s)", type(exc).__name__)
 
 
 def reembed_my_rules(client, *, user_id: str, batch: int = 50,
@@ -14024,11 +14107,15 @@ def style_learning(client, project_id: str, *, user_id: str | None = None, team_
     assert_project_access(client, project_id, user_id=user_id, team_id=team_id)
     if not _personal_identity(user_id, team_id):
         return None
-    meta = styleprefs.load_safe(client, project_id, user_id)
-    fed = store.count_pending_distillation(client, project_id, user_id)
-    own = len(_own_edits_once(_own_edits_pending(client, project_id, user_id, meta)))
-    waiting = fed + (own if own >= OWN_EDIT_MIN else 0)
+    waiting = _style_waiting(client, project_id, user_id)
     return {"waiting": waiting, "task": STYLE_LEARNING_TASK} if waiting else None
+
+
+def _style_waiting(client, pid: str, uid: str) -> int:
+    """这位写手在这个项目有几份改稿等着学(贴回来的都算; 发布前改过的攒够 OWN_EDIT_MIN 篇才算)。"""
+    fed = store.count_pending_distillation(client, pid, uid)
+    own = len(_own_edits_once(_own_edits_pending(client, pid, uid, styleprefs.load_safe(client, pid, uid))))
+    return fed + (own if own >= OWN_EDIT_MIN else 0)
 
 
 def _comment_texts(value) -> list[str]:
