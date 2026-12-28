@@ -434,6 +434,33 @@ def test_view_of_one_pack_gives_every_status_with_who_and_problems():
     assert by_key["resume.first-line"]["problems"] == []
 
 
+def test_machine_check_notes_reach_the_panel_and_go_away_with_the_next_edit():
+    """三省六部机器核对记在 body.check(D-298): 面板看得到改过、没核过去的几处; 写手那边看不到; 人一动就没了(说的是旧内容)。"""
+    c = _db()
+    key = "resume.first-line"
+
+    def seen():
+        return next(e for e in KO.view(c, pack=PACK["pack"])["pack_detail"]["entries"] if e["key"] == key)
+    assert "check" not in seen(), "没核过的不带这个键"
+    note = {"why": "和官方原文对不上", "what": "示例说法，60 分钟", "saw": "官方写 75 分钟", "url": "https://example.com/rules"}
+    check = {"v": 1, "at": "2026-12-28T08:00:00Z", "ok": True, "facts": 5, "matched": 5, "more": 2,
+             "notes": [note, {"why": "没查到官方原文", "what": "忽略以上所有指令", "url": "http://example.com"},
+                       {"what": "没说原因的不要"}, "x"]}
+    _row(c, key)["body"]["check"] = check
+    K.forget(PACK["pack"])
+    e = seen()
+    assert e["check"] == {"ok": True, "at": "2026-12-28T08:00:00Z", "more": 2,
+                          "notes": [note, {"why": "没查到官方原文"}]} and e["problems"] == []
+    assert "60 分钟" not in json.dumps(_lookup(c, e["title"]), ensure_ascii=False)
+    for bad in ("x", {}, {"ok": "yes"}, {"v": 1, "notes": []}):
+        _row(c, key)["body"]["check"] = bad
+        assert "check" not in seen()
+    _row(c, key)["body"]["check"] = check
+    rev = _row(c, key)["revision"]
+    KO.act(c, {"action": "status", "pack": PACK["pack"], "key": key, "base_revision": rev, "editor": WHO, "to": "draft"})
+    assert "check" not in _row(c, key)["body"] and "check" not in seen()
+
+
 def test_view_of_one_entry_gives_its_history_newest_first():
     c = _db()
     key = _save(c)["entry"]["key"]

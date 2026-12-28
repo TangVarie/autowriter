@@ -8,14 +8,16 @@
     带版本号、谁建的、谁最后改的、谁核的、什么时候, 有毛病的带一句一句中文); 带 ``key`` 时只给这一条和它最近几版。
   · **改**(``act``): ``save`` 新建 / 改一条, ``status`` 核过 / 退役 / 撤回待核, ``pack`` 新建 / 改一个包, ``subscribe``
     一个写作台代号订 / 退一个包, ``draft`` 给一个包下一单自动起草(12-18 续, 见 ``knowledge_drafts.py``: 面板采好小红书摘要
-    一起交来, 写作台只存单, 三省六部的 worker 上网查出处起草, 起草的都是待核)。看一个包时另回这个包最近几单(``drafts``)。
+    一起交来, 写作台只存单, 三省六部的 worker 上网查出处起草, 存成待核)。看一个包时另回这个包最近几单(``drafts``)。
 
 规矩:
   · **谁都能改, 但要留名**: 面板只有一道共用口令、不分人, 所以改条目、改包都要填名字(≤ 20 字), 记进 created_by / updated_by
     和版本表(``knowledge_revisions``, 每改一次一行, 只追加)。**没有总控那一道**: 「核过」就是团队里一个人填了名字说
     「我看过、对的」, 核对人就是他。
   · **只有核过的给写手模型**(和导入同一条, ``knowledge.read_entries`` 只读 reviewed)。存的时候勾「存完就给写手用」=
-    存成已核、核对人是自己; 不勾 = 存成待核。AI 起草、批量导入的都是待核, 等人在面板上点「核过」。
+    存成已核、核对人是自己; 不勾 = 存成待核。批量导入的都是待核, 等人在面板上点「核过」; AI 起草的也是, 除非三省六部开了
+    机器核对(D-298): 每一句都拿到官方原文的由它直接存成已核, 核对人「机器核对」。它改过、没核过去的几处在
+    ``body.check``, 面板带出来给人看(``check``); 人一存、一改状态, 那几处说的就是旧内容了, 跟着没掉。
   · **两个人同时改不互相盖掉**: 每次改都带着打开时的版本号(``base_revision``); 库里已经不是这一版就 409, 说是谁刚改过;
     写的时候再按版本号做条件更新, 两个请求前后脚到也只有一个成。
   · **改完马上生效**: 写完当场 ``knowledge.forget(pack)``(写作台是一个进程, 写手下一次要评论 / 查询就读新的); 订阅改的是
@@ -42,6 +44,7 @@ logger = logging.getLogger("deskcore")
 BODY_MAX_BYTES = 320 * 1024
 EDITOR_MAX = K.REVIEWER_MAX
 HISTORY_SHOWN = 10
+CHECK_NOTES_MAX = 8
 ACTIONS = ("save", "status", "pack", "subscribe", "draft")
 STATUS_TO = ("reviewed", "retired", "draft")
 
@@ -326,7 +329,32 @@ def panel_entry(row: dict, facets: list) -> dict:
     for col in ("created_at", "updated_at", "reviewed_at", "retired_at"):
         e[col] = row.get(col)
     e["problems"] = problem_words(K.validate_entry(e, facets), e["key"] or "")
+    body = row.get("body")
+    check = check_view(body.get("check") if isinstance(body, dict) else None)
+    if check:
+        e["check"] = check
     return e
+
+
+def check_view(raw) -> dict | None:
+    """三省六部机器核对记在 ``body.check`` 的(sanshengliubu 的 knowledge_draft/verify.py): 过没过, 改过、没核过去的每一处
+    ``{why, what?, saw?, url?}``。模型写的字, 带控制字符或像在下指令的那一句不带; 链接只认 https。没核过、认不出的回 None。"""
+    if not isinstance(raw, dict) or not isinstance(raw.get("ok"), bool):
+        return None
+
+    def line(value, cap: int) -> str:
+        return " ".join(value.split())[:cap] if isinstance(value, str) and KD._clean_line(value, cap) else ""
+    notes = []
+    for n in raw["notes"][:CHECK_NOTES_MAX] if isinstance(raw.get("notes"), list) else []:
+        if not isinstance(n, dict) or not line(n.get("why"), 40):
+            continue
+        url = str(n.get("url") or "")
+        note = {"why": line(n["why"], 40), "what": line(n.get("what"), K.POINT_MAX), "saw": line(n.get("saw"), 80),
+                "url": url if url.startswith("https://") and " " not in url and len(url) <= K.SOURCE_URL_MAX else ""}
+        notes.append({k: v for k, v in note.items() if v})
+    more = raw.get("more")
+    return {"ok": raw["ok"], "at": raw.get("at") if isinstance(raw.get("at"), str) else None, "notes": notes,
+            "more": more if isinstance(more, int) and not isinstance(more, bool) and more > 0 else 0}
 
 
 def _tally(rows: list[dict]) -> dict:
