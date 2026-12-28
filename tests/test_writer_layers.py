@@ -322,30 +322,34 @@ def test_viewpage_v3_token_and_rules_page_isolation():
          "user_id": WRITER_B, "layer": "personal", "memory_type": "rule", "status": "confirmed",
          "rule_kind": "soft", "content": "写手 B 私密个人规则", "created_at": "2026-10-03T00:00:00+00:00"},
     ])
+    c.rows["memories"].append({**c.rows["memories"][0], "id": "11111111-0000-4000-8000-0000000000ff", "severity": "hard",
+                               "content": "团队硬约束一条"})
     # v3 以写手 B 查看: 只看到团队 + B 个人
     page_b = core.rules_page_data(c, PROJ, exp, viewer_user_id=WRITER_B, team_rule_admin=False)
     texts_b = {r["content"] for r in page_b["rules"]}
-    assert texts_b == {"团队共用规则一条", "写手 B 私密个人规则"}
+    assert texts_b == {"团队共用规则一条", "团队硬约束一条", "写手 B 私密个人规则"}
     by_text_b = {r["content"]: r for r in page_b["rules"]}
-    assert by_text_b["团队共用规则一条"]["copy"] == "" and by_text_b["团队共用规则一条"].get("readonly") is True
+    assert by_text_b["团队硬约束一条"]["copy"] == "" and by_text_b["团队硬约束一条"].get("readonly") is True
+    assert by_text_b["团队共用规则一条"]["copy"] and "readonly" not in by_text_b["团队共用规则一条"], "软的写手自己就能停(§3.69)"
     assert by_text_b["写手 B 私密个人规则"]["copy"], "本人个人规则可复制改动句"
 
     # v2 旧链接(viewer_user_id=None): 只看到团队层, 不泄露任何写手个人规则
     page_v2 = core.rules_page_data(c, PROJ, exp, viewer_user_id=None, team_rule_admin=False)
     texts_v2 = {r["content"] for r in page_v2["rules"]}
-    assert texts_v2 == {"团队共用规则一条"}
+    assert texts_v2 == {"团队共用规则一条", "团队硬约束一条"}
 
-    # v4 以写手 B 查看(现在的钥匙记录: 不是团队规则管理员): 看到的同 v3, 只有自己的个人规则有按钮, 团队规则只读
+    # v4 以写手 B 查看(现在的钥匙记录: 不是团队规则管理员): 看到的同 v3, 团队的硬约束只读, 软的只对自己关掉
     writer_b = identity.Caller(WRITER_B, "写手乙", True, team_id=TEAM, team_rule_admin=False, key_fp="0123456789abcdef")
     page_b4 = core.rules_page_data(c, PROJ, exp, viewer_user_id=WRITER_B, editor=writer_b)
     by_text_b4 = {r["content"]: r for r in page_b4["rules"]}
     assert set(by_text_b4) == texts_b
     assert by_text_b4["写手 B 私密个人规则"]["edit"]["op"] == "mute"
-    assert "edit" not in by_text_b4["团队共用规则一条"] and by_text_b4["团队共用规则一条"].get("readonly") is True
+    assert "edit" not in by_text_b4["团队硬约束一条"] and by_text_b4["团队硬约束一条"].get("readonly") is True
+    assert by_text_b4["团队共用规则一条"]["edit"]["op"] == "off_me"
     # 同一个人的钥匙记录变成团队规则管理员: 团队规则也有按钮(看现在的记录, 不看令牌)
     admin_b = identity.Caller(WRITER_B, "写手乙", True, team_id=TEAM, team_rule_admin=True, key_fp="0123456789abcdef")
     page_admin = core.rules_page_data(c, PROJ, exp, viewer_user_id=WRITER_B, editor=admin_b)
-    assert {r["content"]: r for r in page_admin["rules"]}["团队共用规则一条"]["edit"]["op"] == "mute"
+    assert {r["content"]: r for r in page_admin["rules"]}["团队硬约束一条"]["edit"]["op"] == "mute"
     # 钥匙记录已经换到别的团队: 同一张出错页
     moved = identity.Caller(WRITER_B, "写手乙", True, team_id=OUTSIDER, team_rule_admin=True, key_fp="0123456789abcdef")
     with pytest.raises(core.ViewNotFound):

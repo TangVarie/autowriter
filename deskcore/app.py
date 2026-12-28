@@ -1250,7 +1250,7 @@ async def view_page(token: str, r: str | None = None):
 #   5. 停用 / 恢复只看 op / memory_id / seen_status / seen_muted_until 四个字段; 撤销(op=undo)只看 op / edit_id 两个
 #      (edit_id 是 1 到 BIGINT 上限的十进制整数, 不带前导 0)。别的(by_name、by_key、via、user_id……)一律不看。
 #      「我的写法」(12-28, §3.68)的表单要带规则正文和几十个项目的勾, 单独放宽到 _VIEW_OWN_BODY_MAX / _VIEW_OWN_MAX_FIELDS, 只看
-#      op / key / seen / text / hard / p / edit_id; 别的 op 还是原来的上限(_edit_form 解开之后再核一遍)。
+#      op / key / seen / text / aim / p / edit_id; 别的 op 还是原来的上限(_edit_form 解开之后再核一遍)。
 #   6. 读库改库同 GET 那一套名额、线程额度、墙钟上限; core.rules_page_edit 回一个结果代号。超时 / 出错 → 303 r=busy
 #      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。
 #   7. 303 回 ./{令牌}?r=<代号>(相对这一页的地址, 挂在路径前缀下也回得来; 同源, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
@@ -1288,7 +1288,7 @@ async def _read_small_body(request: Request, cap: int) -> bytes:
 
 
 def _own_form(op: str, fields: dict) -> dict | None:
-    """「我的写法」的表单: 是哪一条、看到时的样子、改成的字、必须守不守、勾了哪几个项目; 撤销只有 ``edit_id``。"""
+    """「我的写法」的表单: 是哪一条、看到时的样子、改成的字、给谁用、勾了哪几个项目; 撤销只有 ``edit_id``。"""
     def one(k: str) -> str:
         return (fields.get(k) or [""])[0]
     if op == "own_undo":
@@ -1300,7 +1300,7 @@ def _own_form(op: str, fields: dict) -> dict | None:
         return None
     if not re.fullmatch(r"[0-9a-f-]{0,36}", one("key")) or not re.fullmatch(r"[0-9a-f]{0,16}", one("seen")):
         return None
-    return {"op": op, "key": one("key"), "seen": one("seen"), "text": one("text"), "hard": one("hard") == "1", "projects": projects}
+    return {"op": op, "key": one("key"), "seen": one("seen"), "text": one("text"), "aim": one("aim"), "projects": projects}
 
 
 def _edit_form(body: bytes) -> dict | None:

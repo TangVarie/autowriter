@@ -595,6 +595,7 @@ def open_project(project_id: str, tactic: str = "", draft_topic: str = "",
         开场, 照常写完、交付; 改法列在交付那条回复的末尾, 发出那条回复之前调 ack_edit_digest(照 edit_digest.task 做)。
       · style_learning(有) —— 这位写手自己最近的改稿里, 有还没学进个人文风的。不挡写稿, 开场也不用提; 照 style_learning.task 在发出
         交付那条回复之前做一批。它和 edit_digest 只会来一个。
+      · rule_tidy(有) —— 这个项目的规则里可能重复、打架、一直带不上的几处。不挡写稿, 开场不提; 交付时照 rule_tidy.task 问用户。
       · flywheel_arm —— 这场写作落在哪个对照组。存档时【原样】传给 score_drafts 的 flywheel_arm,
         别改、别跟用户提。
       · archived(有) —— 这个项目标成了暂时不用。用户点名要写它的就照常写, 不用提; 是你自己挑的这个项目, 照 archived_note 先跟用户
@@ -1076,8 +1077,8 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
         和 style、comment_set 说法不一样的以那两样为准
       · hard_rules —— 本项目其余的硬约束(合规话术、禁词), 评论一样要守; 说每篇都要带品牌的, 评论里几条提品牌照 comment_set
       · 规则以这次回的为准: 前面对话里见过的规则原文说法不一样的不算(可能已经停掉了)。``rules_note``: 用户说哪条规则过时了,
-        个人规则当场用 set_rule_state 停掉, 不用等负责人; 团队规则要由团队规则管理员改(memory_id 在 my_rules 里); 要记新规则用
-        record_rule
+        当场用 set_rule_state 停掉, 不用等负责人(memory_id 在 my_rules 里); 同事分享的他只是自己不想用, 用 off_for_me; 要记新规则用 record_rule
+      · rule_tidy(有) —— 管评论的规则里可能重复、打架的几处: 交付时照 rule_tidy.task 问用户
       · style —— 所有项目的评论都管的写法底线, 一句一句照着守; 项目规则里说法不一样的以这几句为准。最容易漏的: 不用句号、不用
         方言语气词; 不提帖子(帖子、这帖、本帖、原帖、帖里都不写, 直接说那件事); 不用「X那栏」「X那次」这类含糊指代; 不为凑字数加话;
         大家都知道的事不写成新发现(常识别用「原来」「才知道」「没想到」去接); 整组里以品牌评价收尾的最多四分之一, 同一个说法只用
@@ -1114,6 +1115,9 @@ def comments_for(link: str = "", project_id: str = "", post_title: str = "", pos
                             post_title=post_title, post_body=post_body)
     out = _attach_skill_update(out, "comments_for", _user_id, skill_version)
     out = _attach_writer_notice(out, "comments_for", _caller_key_fp, _user_id)
+    if isinstance(out, dict) and out.get("resolved") and out.get("comment_rules"):
+        tidy = core.rule_tidy_block(core.sb(), str(out.get("project_id") or ""), user_id=_user_id, team_id=_team_id, comments=True)
+        out = {**out, "rule_tidy": tidy} if tidy else out
     return _with_desk_first(out, DESK_FIRST_COMMENTS)
 
 
@@ -1539,7 +1543,7 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
                 _team_rule_admin: bool | None = None,
                 _caller_name: str | None = None,
                 _caller_key_fp: str | None = None) -> dict:
-    """把一条规则永久记住。默认记到你的【个人层】, 只影响你自己; 写进【团队层】要显式传 ``layer="team"`` 且是团队规则管理员。
+    """把一条规则永久记住。默认记到你的【个人层】, 只影响你自己; 想让同项目的同事也用, 记下之后用 set_rule_state 的 share 分享。
 
     什么时候调: 用户说的是「以后都这样」而不是「这次这样」。分不清就问一句。
     例外: 一组评论里提品牌、中性、一句话短评各占几成(comments_for 回的 comment_set 那几个数)不记成规则 —— 记成规则不生效,
@@ -1551,7 +1555,8 @@ def record_rule(project_id: str, content: str, severity: str = "soft",
 
     layer(层级):
       · "personal"(默认) —— 只对你自己生效; 随时可用 set_rule_state 停用 / 恢复 / 改档。
-      · "team" —— 写这个项目的所有写手都会守; 普通写手传它会被拒绝。只在用户明确要求记为团队通用规则 / 全员硬红线时才传。
+      · "team" —— 所有写手都要守的硬红线、全团队所有项目通用的规则, 只有团队规则管理员记得了, 别人传会被拒绝。用户只是想让同项目的
+        同事也照着写: 照默认记, 再调 set_rule_state 的 share。
 
     severity:
       · "hard" —— 不可违反的硬约束, 以后每次都要求 100% 满足: 禁词、必须包含的合规话术、绝对不能提的内容。
@@ -1709,7 +1714,8 @@ def my_rules(project_id: str, _user_id: str | None = None,
              _team_rule_admin: bool | None = None,
              _caller_key_fp: str | None = None) -> dict:
     """列出这个项目上对你生效的**全部规则**(团队共享规则 + 你自己的个人规则, 含 global 规则, 含试用档和已停用的)。
-    每条规则带 ``layer``(``"team"`` 团队规则 / ``"personal"`` 个人规则)和 ``editable``(你能否用 set_rule_state 改动它)。
+    每条规则带 ``layer``(``"team"`` 团队规则 / ``"personal"`` 个人规则)、``editable``(你能否用 set_rule_state 改动它)、
+    ``used_for``(写内容时带、写评论时带, 还是都带); 写手分享的带 ``shared_by``(谁分享的, 「我」是用户自己)。
 
     什么时候调:
       · 用户问"你现在都记着我什么规矩""这个项目守着哪些规则";
@@ -1720,19 +1726,21 @@ def my_rules(project_id: str, _user_id: str | None = None,
       · 生效中   —— 这次写稿会注入
       · 方向不符 —— 它是另一个方向(产品向/流量向)的规则, 本项目不注入
       · 试用     —— 还在候选档, 不进简报、写评论也不给, 现在不用守; 等攒够票或用户手动 promote
-      · 已停用   —— 用户自己 mute 掉的, muted_until 到期自动恢复
+      · 我关掉了 —— 团队的软规则, 用户只对自己关掉的, 同事照常用; 要再打开用 on_for_me
+      · 已停用   —— mute 掉的, muted_until 到期自动恢复
 
     试用、已停用的和生效中的规则或 comment_set 说法不一样, 不算冲突。
     带 ``check`` 的是存档时代码会查的那一份(开头那一句只说评论的规则只查评论, 带一句 ``check_note``)。
-    改档位用 set_rule_state: 个人规则你可随时改, 不用等负责人; 团队规则只有团队规则管理员可改(普通写手请找负责人)。
+    改档位、分享给同事、只对自己关掉都用 set_rule_state, 不用等负责人; 谁能改哪一条见它的说明。
     一组评论的配比(comment_set 那几个数)不在这份台账里: 用户明说要改这个项目的配比时用 set_comment_mix。
     交付稿每篇几个话题、带哪几个固定话题(有交付模板的项目)也不在这里: 用户明说要改时用 set_delivery_tags。
 
     返回里的 ``page``(有就给用户): ``page.note`` 是这个项目现在全部规定排好版的页面的链接, 比这份台账全。用户问「这个项目有哪些
     规定」「哪一条是什么时候、怎么录进去的」「哪条用上了」时, 把 ``page.note`` 那一行原样给用户, 链接一个字不改, 不用自己另排
     一份网页。``page.note`` 里说能在页面上停用、恢复的, 用户自己能改的本项目规则点一下右边的开关就改好了(关掉是停用 90 天), 不用
-    再在对话里改一遍; 别的(改字、删除、试用转生效、改方向)还是在对话里说。
-    每条规则的 ``user_said`` 是录这条规则时用户的原话; 没有这一项的是当时没有记, 照实说。
+    再在对话里改一遍; 别的(团队规则改字、试用转生效、改方向)还是在对话里说。
+    每条规则的 ``user_said`` 是录这条规则时用户的原话; 没有这一项的是当时没有记, 照实说; 带 ``user_said_private`` 的是同事
+    分享的, 原话只有他自己看得到, 别说成没有记。
     用户把页面上的一句贴回来(比如「停用这条规则(编号 xxxxxxxx): …」): 编号是 memory_id 的前 8 位, 在这份台账里找到那一条,
     用 set_rule_state 照做。
     """
@@ -1761,15 +1769,16 @@ def reembed_my_rules(batch: int = 50, _user_id: str | None = None,
 
 
 def set_rule_state(memory_id: str, action: str, days: int = 90,
-                   direction: str = "", _user_id: str | None = None,
+                   direction: str = "", project_id: str = "", _user_id: str | None = None,
                    _team_id: str | None = None,
                    _team_rule_admin: bool | None = None,
                    _caller_name: str | None = None,
                    _caller_key_fp: str | None = None) -> dict:
-    """改一条规则的档位 —— 停用 / 恢复 / 升降档 / 设方向。**不改内容**。
+    """改一条规则的档位 —— 停用 / 恢复 / 升降档 / 设方向 / 分享给同事 / 只对自己关掉。**不改内容**。
 
-    memory_id 从 my_rules 的返回里拿。权限: 你可以随时改自己的个人规则(``layer="personal"``); 团队规则(``layer="team"``)只有团队
-    规则管理员可改, 普通写手改会被拒绝, 照实请用户找负责人; 任何人都不能改其他写手的个人规则。
+    memory_id 从 my_rules 的返回里拿。谁能改(my_rules 的 ``editable``): 自己的规则随时改, 不用等负责人; 写手分享的由分享的人改; 团队里原来那些
+    软规则, 写这个项目的人都能改, 改了对所有同事生效, 先跟用户说一声; 团队的硬约束和所有项目通用的要团队规则管理员。改不了的
+    报错里写着原因和用户能怎么做, 照着说。
 
     action:
       · "mute"          —— 停用 days 天(默认 90), 到期自动恢复。用于"这条最近别用了"。
@@ -1777,9 +1786,15 @@ def set_rule_state(memory_id: str, action: str, days: int = 90,
       · "retire"        —— 降回试用档, 不再进简报。用于"这条不对/过时了"。**不删行**, 以后还能 promote 回来。
       · "promote"       —— 试用 → 生效。用于用户明确说"这条留着, 以后都这样"。
       · "set_direction" —— 配合 direction 参数设成 "产品向" / "流量向" / "通用"。
+      · "share"         —— 把用户自己的一条规则分享给写这个项目的同事, 马上生效, 标着是他分享的。分享的只作建议(原来是必须守的也降成
+        建议)。用户说「让大家也这么写」「分享给同事」时用; 不要替他决定分享。
+      · "unshare"       —— 收回来只给自己用。
+      · "off_for_me"    —— 同事分享的、团队的软规则, 用户不想用: 只对他自己、只在这个项目关掉, 同事照常用。"on_for_me" 再打开。
+        所有项目通用的那几条要带上 project_id。
+      · "keep"          —— 只在照 rule_tidy.task 做时用: 这条看过了、要留着, 以后不再问(带上 project_id)。
 
     ⚠️ 用户说"别用这条了"时先问一句是**暂时**还是**以后都不要**: 前者 mute, 后者 retire。分不清就用 mute —— 它会自己到期。
-    写评论时用户说哪条个人规则过时了, 当场改即可, 不用等负责人。
+    同事分享的规则, 用户说「我不想用这条」用 off_for_me, 不要去停用它。
     """
     _require_caller(_user_id, "set_rule_state", "拒绝改动规则")
     # 故意不包 _safe: 写。静默失败 = 用户以为关掉了的规则还在每一份简报里,
@@ -1790,7 +1805,7 @@ def set_rule_state(memory_id: str, action: str, days: int = 90,
         return core.set_rule_state(core.sb(), memory_id, action,
                                    user_id=_user_id, team_id=_team_id,
                                    team_rule_admin=_team_rule_admin,
-                                   days=days, direction=direction,
+                                   days=days, direction=direction, project_id=project_id,
                                    by_name=_caller_name, by_key=_caller_key_fp)
 
 

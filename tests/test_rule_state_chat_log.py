@@ -52,6 +52,7 @@ def _rid(i: int) -> str:
 
 
 R_B, R_B_MUTED, R_B_TRIAL, R_B_DIR, R_TEAM, R_A, R_G_TEAM, R_G_B, R_ELSE, R_NOTE = (_rid(i) for i in range(1, 11))
+R_HARD, R_SHARED = _rid(11), _rid(12)
 
 
 def _rule(rid: str, content: str, *, user_id=TEAM, layer="team", **kw) -> dict:
@@ -74,6 +75,8 @@ def _rows() -> list[dict]:
         _rule(R_G_B, "写手乙所有项目通用的规则", user_id=WRITER_B, layer="personal", scope="global", project_id=None),
         _rule(R_ELSE, "写手乙记在别的团队项目里的规则", project_id=PROJ_ELSE, user_id=WRITER_B, layer="personal"),
         _rule(R_NOTE, "一条会话笔记", user_id=WRITER_B, layer="personal", memory_type="session"),
+        _rule(R_HARD, "团队的硬约束", severity="hard"),
+        _rule(R_SHARED, "写手甲分享的规则", user_id=WRITER_A),
     ]
 
 
@@ -457,7 +460,8 @@ def test_the_three_sentences_pass_the_writer_facing_checks():
 
 @pytest.mark.parametrize("rid,action,kw,exc_type", [
     (R_A, "mute", {}, PermissionError),                       # 别的写手的个人规则
-    (R_TEAM, "mute", {}, PermissionError),                    # 团队规则, 没有管理员标记
+    (R_HARD, "mute", {}, PermissionError),                    # 团队的硬约束, 没有管理员标记
+    (R_SHARED, "mute", {}, PermissionError),                  # 同事分享的: 只能对自己关掉
     (R_G_TEAM, "promote", {}, PermissionError),               # 团队所有项目通用的, 没有管理员标记
     (R_ELSE, "mute", {}, PermissionError),                    # 别的团队的项目
     (R_NOTE, "mute", {}, ValueError),                         # 不是规则
@@ -465,9 +469,10 @@ def test_the_three_sentences_pass_the_writer_facing_checks():
     (R_B, "delete", {}, ValueError),                          # 不认识的 action
     (R_B, "mute", {"days": -1}, ValueError),
     (R_B, "set_direction", {"direction": "产品"}, ValueError),  # 半个方向词
-], ids=["other-writer", "team", "global-team", "other-team-project", "not-a-rule", "missing", "action", "days",
+], ids=["other-writer", "team-hard", "shared-by-another", "global-team", "other-team-project", "not-a-rule", "missing", "action", "days",
         "direction"])
-def test_app_side_checks_refuse_before_any_function_call(rid, action, kw, exc_type, direct_writes):
+def test_app_side_checks_refuse_before_any_function_call(rid, action, kw, exc_type, direct_writes, monkeypatch):
+    monkeypatch.setenv("DESKCORE_KEYS", json.dumps({"k-writer-a-000000": {"user_id": WRITER_A, "name": "写手甲", "team_id": TEAM}}))
     c = _db()
     with pytest.raises(exc_type):
         _as_b(c, rid, action, **kw)
@@ -542,7 +547,8 @@ def test_a_global_rule_kicks_on_the_teams_mapped_project(kicks):
 _SCHEMA = {"properties": {"action": {"title": "Action", "type": "string"},
                           "days": {"default": 90, "title": "Days", "type": "integer"},
                           "direction": {"default": "", "title": "Direction", "type": "string"},
-                          "memory_id": {"title": "Memory Id", "type": "string"}},
+                          "memory_id": {"title": "Memory Id", "type": "string"},
+                          "project_id": {"default": "", "title": "Project Id", "type": "string"}},
            "required": ["memory_id", "action"], "title": "set_rule_stateArguments", "type": "object"}
 
 

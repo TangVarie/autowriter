@@ -156,6 +156,7 @@ def test_every_project_scoped_entrypoint_calls_the_gate():
 # 这份名单的方向跟上面那份相反: 上面是"列进来才检查", 这里是"不列进来就必须
 # 检查"。前者漏登记 = 静默放行, 后者漏登记 = 当场红。
 UNGATED_WITH_REASON = {
+    "rule_tidy_block": "只包一层 rule_tidy(它自己过归属闸), 查不到就不带; 被 _brief_lane_edit_digest 和 tools.comments_for 调",
     "flywheel_arm": "纯函数: 对 (project_id, user_id, 北京日期) 取哈希定飞轮臂, 不读写库; 调用方 borrow_lessons / build_writing_brief / commit_drafts 都已过归属闸",
     "_borrow_arm": "借卡时定臂并记进进程内存 (不读写库), 只被 _borrow_for_brief 调, 其调用方 borrow_lessons / build_writing_brief 已过归属闸",
     "batch_arm": "入库时取借卡那次的臂 (进程内存, 不读写库), 只被 commit_drafts 和 _record_snapshots (W-38, check_drafts 过了闸之后; record_edit 那一路不取臂) 调",

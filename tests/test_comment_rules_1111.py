@@ -152,7 +152,8 @@ def test_set_next_step_text():
                                   "配比不一样; 用户明说这个项目以后都按新的配比, 就调 set_comment_mix 把项目的数改掉, "
                                   "不用找负责人。只有用户明说才改: 不为了让这一组通过自己去改配比。")
     assert core.RULE_SELF_SERVICE == ("用户说哪条项目规则过时了: 当场用 set_rule_state 停掉(以后都不要用 retire, 先停一阵用 "
-                                      "mute; memory_id 在 my_rules 里), 不用等负责人; 要换成新说法用 record_rule。")
+                                      "mute; memory_id 在 my_rules 里), 不用等负责人; 团队的、同事分享的哪条, 只是他自己不想用的, 用 "
+                                      "off_for_me 只对他关掉; 要换成新说法用 record_rule。")
 
 
 def test_brand_excess_also_carries_the_set_next_step(wired):
