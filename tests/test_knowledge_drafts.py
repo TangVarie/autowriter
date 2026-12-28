@@ -363,13 +363,13 @@ def test_viewing_a_pack_lists_recent_jobs_newest_first_without_material():
     first = c.rows[KD.TABLE][0]
     first.update({"status": "done", "created_at": "2026-12-18T01:00:00Z", "finished_at": "2026-12-18T01:20:00Z",
                   "result": {"added": 12, "existing": 2, "dropped": 3, "topics": 15, "searches": 30,
-                             "cost_usd": 0.42, "raw": "不该给面板"}})
+                             "cost_usd": 0.42, "passed": 9, "fixed": 4, "held": 3, "raw": "不该给面板"}})
     _order(c, scope="第二单")
     c.rows[KD.TABLE][1]["created_at"] = "2026-12-18T02:00:00Z"
     drafts = KO.view(c, pack=PACK["pack"])["pack_detail"]["drafts"]
     assert [d["scope"] for d in drafts] == ["第二单", "面试各环节怎么准备"]
     assert drafts[1]["result"] == {"added": 12, "existing": 2, "dropped": 3, "topics": 15, "searches": 30,
-                                   "cost_usd": 0.42}
+                                   "cost_usd": 0.42, "passed": 9, "fixed": 4, "held": 3}
     assert all("material" not in d for d in drafts) and len(drafts[0]["id"]) == 8
     material_reads = [x for x in c.calls if x["table"] == KD.TABLE and x["op"] == "select"
                       and "material," in (x["cols"] or "") + ","]
