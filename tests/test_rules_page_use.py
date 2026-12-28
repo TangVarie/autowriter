@@ -529,7 +529,8 @@ def test_a_failed_compile_read_blanks_every_count(monkeypatch):
     monkeypatch.setattr(store, "rule_compiles_for", _boom)
     db = checks_client()
     assert all(u["check"] == {"unread": True} for u in uses(db).values())
-    assert all(u["next"] == "carried" for u in uses(db).values())
+    assert {k: u["next"] for k, u in uses(db).items() if u["next"] != "carried"} == {R_COMMENT["content"]: "comments"}, \
+        "只管评论的那条写内容时不带(§3.69), 别的照旧"
 
 
 def test_a_failed_pool_read_blanks_only_the_next_batch_item(monkeypatch):

@@ -1,7 +1,8 @@
 """规定页上的「我的写法」: 写手自己的文风和自己的规则, 自己改(docs/deskcore.md §3.68)。
 
-**只碰调用者自己的**: 文风是他在各个项目的调校笔记, 规则是他名下的个人规则(layer='personal')。团队规则、别人的一条都不读、
-不改, 归属闸和现在的钥匙记录由 core.rules_page_edit 先核过。
+**只碰调用者自己的**: 文风是他在各个项目的调校笔记, 规则是他名下的那几条: 自己用的(layer='personal'), 和他分享给同事的
+(layer='team', 只作建议, 见 sharing.py、§3.69)。别的团队规则、别人的一条都不改, 归属闸和现在的钥匙记录由 core.rules_page_edit
+先核过。
 
 同一句话用在几个项目, 库里是几行(每个项目一行规则、或者各自笔记里的一条), 页面上是一条带几个项目的勾: 存一次, 勾着的都改成
 这样, 没有的补上, 去掉勾的删掉。原来同样一句要在四个项目里各记一遍, 改也要改四遍。
@@ -29,6 +30,8 @@ logger = logging.getLogger(__name__)
 STYLE_OPS = ("style_add", "style_save", "style_drop", "style_drop_all", "style_back")
 RULE_OPS = ("rule_add", "rule_save", "rule_drop", "rule_drop_all", "own_undo")
 OPS = STYLE_OPS + RULE_OPS
+CHAT_OPS = ("rule_share", "rule_unshare")       # 对话里的 set_rule_state(share / unshare)
+FOR_ME, FOR_ME_HARD, FOR_ALL = "me", "must", "team"     # 一条规则: 自己用 / 自己用、必须守 / 分享给同事
 RULE_MAX = 400                  # 一条规则最多多少字(生产库最长的个人规则 232 字)
 RATE = 200                      # 每把钥匙每小时最多记几行改动(一条规则用在四个项目, 改一次是四行)
 _SAME_MAX = 500                 # 写之前核原文对不对得上, 原文放在网址里: 再长的核前这么多字(页面存的都比它短, 改过就对不上)
@@ -40,6 +43,9 @@ DONE = frozenset({"own_saved", "own_unchecked", "style_dropped", "rule_dropped",
 _RULE_COLS = ("id", "scope", "project_id", "content", "source_feedback", "frequency", "status", "user_id", "created_at",
               "memory_type", "source_batch_id", "expires_at", "severity", "applicability", "muted_until", "rule_kind",
               "rule_payload", "layer")
+
+
+_EDITED = ("content", "severity", "rule_kind", "rule_payload", "layer")     # 存一次可能改的几列
 
 
 class Refused(Exception):
@@ -85,11 +91,27 @@ def clash(text: str, red_lines: list[str]) -> str | None:
 # ── 读 ───────────────────────────────────────────────────────────────────────
 
 def _own_rules(client, uid: str) -> list[dict]:
-    """这位写手名下的全部个人规则(各个项目的 + 所有项目通用的), 整行, 不带 embedding。"""
-    rows = (client.table("memories").select(", ".join(_RULE_COLS)).eq("user_id", str(uid)).eq("layer", "personal")
+    """这位写手名下的全部规则(各个项目的 + 所有项目通用的 + 分享给同事的), 整行, 不带 embedding。"""
+    rows = (client.table("memories").select(", ".join(_RULE_COLS)).eq("user_id", str(uid))
             .or_("memory_type.is.null,memory_type.eq.rule").order("created_at").order("id").limit(1000)
             .execute()).data or []
-    return [r for r in rows if (r.get("memory_type") or "rule") == "rule" and str(r.get("content") or "").strip()]
+    return [r for r in rows if (r.get("memory_type") or "rule") == "rule" and str(r.get("content") or "").strip()
+            and (store.row_layer(r) == "personal" or _shared(r))]
+
+
+def _shared(row: dict) -> bool:
+    """自己名下的这一行分享给同事了没有。调用的地方都有自己的身份(core 核过), 所以团队层里记在他名下的就是。"""
+    return store.row_layer(row) == "team" and row.get("scope") == "project" and (row.get("severity") or "soft") != "hard"
+
+
+def _aim(row: dict) -> str:
+    """这一行现在给谁用。"""
+    return FOR_ALL if _shared(row) else FOR_ME_HARD if (row.get("severity") or "soft") == "hard" else FOR_ME
+
+
+def _aimed(aim: str) -> dict:
+    """给谁用 → 库里那两列。分享出去的只作建议, 不能是必须守。"""
+    return {"layer": "team" if aim == FOR_ALL else "personal", "severity": "hard" if aim == FOR_ME_HARD else "soft"}
 
 
 def _wrote_in(client, uid: str, now: datetime) -> set[str]:
@@ -114,7 +136,7 @@ def _digest(obj) -> str:
 
 
 def _seen_rules(group: list[dict]) -> str:
-    return _digest(sorted([str(r["id"]), r["content"], r.get("severity") or "soft"] for r in group))
+    return _digest(sorted([str(r["id"]), r["content"], _aim(r)] for r in group))
 
 
 def _seen_style(line_key: str, pids) -> str:
@@ -151,7 +173,7 @@ def load(client, pid: str, uid: str, team: str, *, now: datetime, archived, red_
             continue
         group = _same(rules, r, ours)
         own[str(r["id"])] = {"id": str(r["id"]), "seen": _seen_rules(group), "text": r["content"], "global": r.get("scope") == "global",
-                             "hard": (r.get("severity") or "soft") == "hard", "clash": clash(r["content"], got["red"]),
+                             "aim": _aim(r), "clash": clash(r["content"], got["red"]),
                              "projects": sorted({str(x["project_id"]) for x in group if x.get("project_id")})}
     return {"here": str(pid), "projects": names, "style": style, "removed": styleprefs.removed_rows(here, got["meta"]),
             "waiting": got["waiting"], "rules": own}
@@ -160,7 +182,8 @@ def load(client, pid: str, uid: str, team: str, *, now: datetime, archived, red_
 # ── 「最近改过的」里自己的那几次 ─────────────────────────────────────────────
 
 _EDIT_COLS = ("id, created_at, action, undoes, memory_id, project_id, by_name, a_op:after->>_op, b_op:before->>_op, "
-              "a_text:after->>content, b_text:before->>content, a_sev:after->>severity, b_sev:before->>severity")
+              "a_text:after->>content, b_text:before->>content, a_sev:after->>severity, b_sev:before->>severity, "
+              "a_layer:after->>layer, b_layer:before->>layer, via")
 
 
 def recent(client, key_fp: str, pid: str) -> list[dict]:
@@ -176,7 +199,7 @@ def _groups(rows: list[dict], pid: str) -> list[dict]:
     groups: dict[str, list[dict]] = {}
     for r in rows:
         op = r.get("a_op") or r.get("b_op")
-        if op and op.split(":", 1)[0] in RULE_OPS:
+        if op and op.split(":", 1)[0] in RULE_OPS + CHAT_OPS:
             groups.setdefault(op, []).append(r)
     undone = {r["undoes"] for r in rows if r.get("undoes") is not None}
     newest: dict[str, int] = {}                         # 每条规则最后一次改动(rows 新的在前)
@@ -188,7 +211,7 @@ def _groups(rows: list[dict], pid: str) -> list[dict]:
         if any(r.get("project_id") in (None, pid) for r in group):
             text = " ".join(str(next((r.get("a_text") or r.get("b_text") for r in group), "") or "").split())
             out.append({"edit_id": max(r["id"] for r in group), "ids": [r["id"] for r in group], "when": group[0].get("created_at"),
-                        "by": group[0].get("by_name"), "via": "page", "head": text[:30], "more": len(text) > 30,
+                        "by": group[0].get("by_name"), "via": group[0].get("via"), "head": text[:30], "more": len(text) > 30,
                         "mid8": str(group[0]["memory_id"])[:8], "undo_row": name == "own_undo", "what": _what(name, group),
                         "mute_to": None, "own": True,
                         "can_undo": name != "own_undo" and not any(r["id"] in undone or newest[str(r["memory_id"])] != r["id"]
@@ -197,9 +220,11 @@ def _groups(rows: list[dict], pid: str) -> list[dict]:
 
 
 def _what(name: str, group: list[dict]) -> list[str]:
+    moved = [r for r in group if r["action"] == "text" and (r.get("a_layer") or "team") != (r.get("b_layer") or "team")]
     if name == "own_undo":                              # 撤销的是反过来的那一步: 删掉的撤回来叫「撤销 · 删除」
         back = {"text": "text", "delete": "create", "restore": "delete"}
-        return list(dict.fromkeys(back.get(r["action"], "other") for r in group))
+        return list(dict.fromkeys(("unshare" if r["a_layer"] == "team" else "share") if r in moved else back.get(r["action"], "other")
+                                  for r in group))
     if name == "rule_add":
         return ["create"]
     if name.startswith("rule_drop"):
@@ -207,7 +232,9 @@ def _what(name: str, group: list[dict]) -> list[str]:
     out = []
     if any(r["action"] == "text" and r.get("a_text") != r.get("b_text") for r in group):
         out.append("text")
-    if any(r["action"] == "text" and r.get("a_sev") != r.get("b_sev") for r in group):
+    if moved:
+        out.append("share" if moved[0].get("a_layer") == "team" else "unshare")
+    elif any(r["action"] == "text" and r.get("a_sev") != r.get("b_sev") for r in group):
         out.append("severity")
     if any(r["action"] in ("create", "delete") for r in group):
         out.append("projects")
@@ -218,7 +245,7 @@ def _what(name: str, group: list[dict]) -> list[str]:
 
 def edit(client, project: dict, *, uid: str, team: str, name: str, key_fp: str, op: str, form: dict, now: datetime) -> dict:
     """改一次。回 ``{"code", "projects"}``: 结果代号, 和规则变了的那几个项目(core 拿去补编)。不改的抛 Refused。"""
-    who = {"uid": str(uid), "team": str(team), "name": name, "key": key_fp, "now": now}
+    who = {"uid": str(uid), "team": str(team), "name": name, "key": key_fp, "now": now, "via": "page"}
     if op == "own_undo":
         return _undo(client, who, form.get("edit_id"))
     text = _text(form.get("text"), op) if op in ("style_add", "style_save", "rule_add", "rule_save") else ""
@@ -364,7 +391,6 @@ def _copy_for(like: dict, check: tuple, text: str, target: dict, projects: list[
 
 def _rule(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str, form: dict, text: str) -> dict:
     rows = [r for r in _own_rules(client, who["uid"]) if r.get("scope") == "global" or str(r.get("project_id")) in by_id]
-    severity = "hard" if form.get("hard") else "soft"
     creates, updates, deletes, source = [], [], [], None
     group: list[dict] = []
     if op != "rule_add":
@@ -381,17 +407,26 @@ def _rule(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str, 
     if not wanted and not everywhere:
         raise Refused("own_none")
     _fits(text, wanted, by_id, everywhere=everywhere)
+    aim = form.get("aim")
+    if aim not in (FOR_ME, FOR_ME_HARD, FOR_ALL):
+        raise Refused("bad")
+    if aim == FOR_ALL and everywhere:                   # 团队层的通用规则管全队所有项目, 不由哪一位写手定
+        raise Refused("own_wide")
     mine = {str(r["id"]) for r in group}
     if any(styleprefs.key(r["content"]) == styleprefs.key(text) and str(r["id"]) not in mine
            and (r.get("scope") == "global" if everywhere else str(r.get("project_id")) in wanted) for r in rows):
         raise Refused("own_dup")
+    if aim == FOR_ALL:
+        if any(r.get("status") != "confirmed" for r in group):
+            raise Refused("own_trial")
+        _not_shared_yet(client, text, wanted, mine)
     had = {str(r["project_id"]) for r in group if r.get("project_id")}
     for r in group:
         if not everywhere and str(r["project_id"]) not in wanted:
             deletes.append(r)
             continue
         kind, payload = _check_for(r, text)
-        new = {**r, "content": text, "severity": severity, "rule_kind": kind, "rule_payload": payload}
+        new = {**r, "content": text, **_aimed(aim), "rule_kind": kind, "rule_payload": payload}
         if new != r:
             updates.append((r, new))
     like = source or {}
@@ -404,8 +439,8 @@ def _rule(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str, 
                 rid = str(uuid.uuid5(uuid.NAMESPACE_URL, rid))
             creates.append({**dict.fromkeys(_RULE_COLS), "id": rid, "scope": "project",
                             "project_id": p, "content": text, "frequency": 1, "status": "confirmed", "user_id": who["uid"],
-                            "created_at": who["now"].isoformat(), "memory_type": "rule", "severity": severity,
-                            "applicability": like.get("applicability"), "layer": "personal",
+                            "created_at": who["now"].isoformat(), "memory_type": "rule", **_aimed(aim),
+                            "applicability": like.get("applicability"),
                             **_copy_for(like, check, text, by_id[p], list(by_id.values()))})
     if not (creates or updates or deletes):
         raise Refused("noop")
@@ -419,6 +454,49 @@ def _rule(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str, 
                for b, a in updates + [(like, x) for x in creates])
     return {"code": "own_unchecked" if lost else "own_saved",
             "projects": _pids(creates + [a for _b, a in updates] + deletes, pid)}
+
+
+def _not_shared_yet(client, text: str, pids: list[str], mine: set[str]) -> None:
+    """要分享的这句, 那几个项目里还没有一条一样的团队规则(不管是谁记的、谁分享的)。"""
+    if not pids:
+        return
+    rows = (client.table("memories").select("id, content, memory_type, status").in_("project_id", pids).eq("scope", "project")
+            .eq("layer", "team").order("id").limit(1000).execute()).data or []
+    if any((r.get("memory_type") or "rule") == "rule" and r.get("status") == "confirmed" and str(r["id"]) not in mine
+           and styleprefs.key(r.get("content")) == styleprefs.key(text) for r in rows):
+        raise Refused("own_shared")
+
+
+def shared_copy(client, uid: str, pid: str, content: str) -> str | None:
+    """这位写手在这个项目里已经分享给同事的、一字不差的那一条的编号。"""
+    rows = (client.table("memories").select("id, scope, severity, layer, memory_type").eq("user_id", uid).eq("project_id", pid)
+            .eq("layer", "team").eq("content", content).limit(5).execute()).data or []
+    return next((str(r["id"]) for r in rows if (r.get("memory_type") or "rule") == "rule" and _shared(r)), None)
+
+
+def share(client, *, uid: str, team: str, name: str, key_fp, memory_id: str, on: bool, now: datetime) -> dict:
+    """对话里把自己的一条规则分享给同事 / 收回来。同一句用在几个项目的一起(同页面)。回 ``{"changed", "projects", "was_hard"}``,
+    ``projects`` 是这几个项目的名字。"""
+    who = {"uid": str(uid), "team": str(team), "name": name, "key": key_fp, "now": now, "via": "chat"}
+    ours = {str(p["id"]): str(p.get("name") or "") for p in store.isolation_projects(client, owner_id=str(team))}
+    rows = [r for r in _own_rules(client, uid) if r.get("scope") == "global" or str(r.get("project_id")) in ours]
+    source = next((r for r in rows if str(r["id"]) == str(memory_id)), None)
+    if source is None:
+        raise Refused("own_stale")
+    if source.get("scope") == "global":
+        raise Refused("own_wide")
+    group = _same(rows, source, set(ours))
+    where = [ours[p] for p in _pids(group, "")]
+    if not on and not _shared(source):                  # 本来就是自己的: 不把「必须守」顺手改掉
+        return {"changed": False, "projects": where, "was_hard": False}
+    updates = [(r, {**r, **_aimed(FOR_ALL if on else FOR_ME)}) for r in group if _shared(r) != on]
+    if on:
+        if any(r.get("status") != "confirmed" for r in group):
+            raise Refused("own_trial")
+        _not_shared_yet(client, source["content"], [str(r["project_id"]) for r in group], {str(r["id"]) for r in group})
+    if updates:
+        _apply(client, who, "rule_share" if on else "rule_unshare", updates=updates)
+    return {"changed": bool(updates), "projects": where, "was_hard": any(_aim(b) == FOR_ME_HARD for b, _a in updates)}
 
 
 def _pids(rows: list[dict], pid: str) -> list[str]:
@@ -436,17 +514,17 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
     def note(action, row, before, after):
         return {"project_id": row.get("project_id"), "memory_id": str(row["id"]), "target": "rule", "action": action,
                 "before": {**before, OP_KEY: stamp} if before else None, "after": {**after, OP_KEY: stamp} if after else None,
-                "via": "page", "by_name": who["name"], "by_key": who["key"], "undoes": undoes.get(str(row["id"]))}
+                "via": who["via"], "by_name": who["name"], "by_key": who["key"], "undoes": undoes.get(str(row["id"]))}
 
     def same(q, row):
-        q = q.eq("id", row["id"]).eq("user_id", who["uid"]).eq("layer", "personal")
+        q = q.eq("id", row["id"]).eq("user_id", who["uid"]).eq("layer", store.row_layer(row))
         q = q.is_("severity", "null") if row.get("severity") is None else q.eq("severity", row["severity"])
         if len(row["content"]) <= _SAME_MAX:
             return q.eq("content", row["content"])
         return q.ilike("content", re.sub(r"([\\%_])", r"\\\1", row["content"][:_SAME_MAX]) + "%")
 
     def write(row, new):
-        fields = {k: new.get(k) for k in ("content", "severity", "rule_kind", "rule_payload") if new.get(k) != row.get(k)}
+        fields = {k: new.get(k) for k in _EDITED if new.get(k) != row.get(k)}
         if "content" in fields:
             fields["embedding"] = None                  # 字变了, 旧向量不能留; core 在后台补算
         return same(table().update(fields), row).execute().data
@@ -477,16 +555,16 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
 
 
 def _state(row: dict) -> tuple:
-    """一条规则现在是什么样: 在哪个项目、字、软硬、停没停、管哪一种贴。留痕之外改过的也认得出。"""
+    """一条规则现在是什么样: 在哪个项目、字、软硬、停没停、管哪一种贴、给谁用。留痕之外改过的也认得出。"""
     until = row.get("muted_until")
     return (str(row.get("project_id") or ""), row.get("content"), row.get("severity") or "soft", row.get("status"), store._ts(until) if until else None,
-            row.get("applicability") or None)
+            row.get("applicability") or None, store.row_layer(row))
 
 
 def _undo(client, who: dict, edit_id) -> dict:
     """撤销自己的一次提交(一组几行一起)。之后又改过的不撤。"""
     edits = lambda: client.table(store.RULE_EDITS_TABLE)     # noqa: E731
-    first = (edits().select("*").eq("id", edit_id).eq("by_key", who["key"]).eq("via", "page").limit(1).execute()).data or []
+    first = (edits().select("*").eq("id", edit_id).eq("by_key", who["key"]).limit(1).execute()).data or []
     stamp = ((first[0].get("after") or first[0].get("before") or {}) if first else {}).get(OP_KEY)
     if not stamp:
         raise Refused("not_found")
@@ -520,7 +598,7 @@ def _undo(client, who: dict, edit_id) -> dict:
         if was is None:
             deletes.append(live)
         else:
-            updates.append((live, {**live, **{k: was.get(k) for k in ("content", "severity", "rule_kind", "rule_payload")}}))
+            updates.append((live, {**live, **{k: was.get(k) for k in _EDITED}}))
     try:
         _apply(client, who, "own_undo", creates=creates, updates=updates, deletes=deletes,
                undoes={str(r["memory_id"]): r["id"] for r in group.values()})

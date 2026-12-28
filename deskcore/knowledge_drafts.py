@@ -20,7 +20,9 @@ owner 12-18: 「一个知识包基础知识从哪里来？能不能直接从网�
         圈内说法, 依据是摘要里编号对得上的笔记和 / 或那次搜到的帖子; 出处多一行「小红书用户说法(搜「词」, N 篇笔记)」
         (没有链接, 摘要本来就不带笔记号); 一律「小心说」, 注意前面固定一句「这是用户的说法和体验, 不是官方结论」。
     用 ``knowledge.add_drafts`` 只新增待核条目(名字记「自动起草」); 结果写回单子(``result`` / ``error_class``)。
-  · **起草的一律是待核**: 写手看不到; 团队在面板上看过、改过、填名字点「核过」才给写手。没核过的永远不进写手的资料。
+  · **没核过的永远不进写手的资料**: 起草的先存成待核, 写手看不到; 团队在面板上看过、改过、填名字点「核过」才给写手。
+    worker 开了机器核对(D-298)以后, 它另起一次请求逐句拿官方原文核, 每一句都对得上的直接存成已核(核对人「机器核对」),
+    其余的照旧待核。单子的 ``result`` 多三个数: ``passed``(核过的)、其中 ``fixed``(改过几处的)、``held``(留给人的)。
 
 **摘要**(``material``, v1)—— 面板写、worker 读, 形状只在这里定义一次::
 
@@ -84,7 +86,8 @@ ERROR_WORDS = {
 
 _JOB_COLS = ("id, pack, status, scope, seeds, want, material_notes, requested_by, attempts, created_at, claimed_at, "
              "heartbeat_at, finished_at, result, error_class")
-_RESULT_KEYS = ("added", "existing", "invalid", "dropped", "over_cap", "topics", "searches", "cost_usd")
+_RESULT_KEYS = ("added", "existing", "invalid", "dropped", "over_cap", "topics", "searches", "cost_usd",
+                "passed", "fixed", "held")
 
 
 def table_missing(exc: Exception) -> bool:

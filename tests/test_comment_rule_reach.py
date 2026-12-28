@@ -5,7 +5,8 @@
   1. ``_is_comment_rule``: 「评论区」开头(开头有一个开括号也认)、开头那一句(到第一个标点)的前 12 个字里有「评论」、
      或者存的检查的 where 带 comments, 三样有一样就算; 说交付版式、过了开头那一句才提到评论的不算;
   2. comments_for: 认出来的 soft 规则进 comment_rules; hard 的从 hard_rules 换到 comment_rules, 两个列表合起来一条不少、
-     也不重复; 笔记那一侧的简报里这些规则照旧在(P0 / P1), 只是不算「说到字数」;
+     也不重复; 笔记那一侧的简报里 hard 的照旧在(P0), 只是不算「说到字数」; soft 的、原文开头就在说评论的
+     2026-12-28(§3.69)起不带: 一批最多带 18 条软规则, 生产里有项目 13 条是管评论的, 把管内容的挤掉了 4 条;
   3. record_rule 回 ``given_when_writing_comments``; 开头那一句只说评论的, check 的 where 存成只查评论、回一句;
      开头也点到正文 / 标题 / 笔记的不收窄;
   4. 库里已经存着的那种(where 带着 body)读的时候按同一个判据算: score_drafts 不拿它查正文, my_rules 给的是真用的那一份。
@@ -130,8 +131,8 @@ def test_hard_comment_rules_move_lists_and_nothing_is_lost_or_doubled():
         "生效的硬约束和管评论的软规则各在一个列表里, 一条不少; 正文偏好不带"
 
 
-def test_the_post_brief_still_carries_comment_rules_but_not_the_length_tail():
-    """笔记那一侧不动: 管评论的硬约束照旧在 P0(不从写笔记的人眼前拿走), 只是它说到的字数不给笔记补那一句。"""
+def test_the_post_brief_keeps_only_hard_comment_rules_and_adds_no_length_tail():
+    """管评论的硬约束照旧在 P0(不从写笔记的人眼前拿走), 只是它说到的字数不给笔记补那一句; 软的这边不带(§3.69)。"""
     rows = [_rule(1, content="评论每条不超过三十字", severity="hard"),
             _rule(2, content="【评论区】评论 20 字以内", severity="soft"),
             _rule(3, content="称呼读者一律用「你」", severity="soft", rule_kind="forbidden_word",
@@ -139,9 +140,27 @@ def test_the_post_brief_still_carries_comment_rules_but_not_the_length_tail():
             _rule(4, content="不能承诺效果", severity="hard")]
     rows[2]["content"] += "，字数不限"
     out = core.build_writing_brief(desk_client(memories=rows), PROJ, user_id=ME)
-    assert "评论每条不超过三十字" in out["p0"] and "【评论区】评论 20 字以内" in out["p1"]
+    assert "评论每条不超过三十字" in out["p0"] and "不能承诺效果" in out["p0"]
+    assert "【评论区】评论 20 字以内" not in out["p1"] and core.COMMENT_RULES_APART.format(n=1) in out["p1"]
+    assert "称呼读者一律用「你」" in out["p1"], "原文没说只管评论的留着: 只挪认得准的"
     for tail in (core.LENGTH_RULE_TAIL_HARD, core.LENGTH_RULE_TAIL):
         assert tail not in out["p0"] + out["p1"]
+
+
+@pytest.mark.parametrize("content, apart", [
+    ("评论区：示例牌不用代称", True),
+    ("评论区：示例牌不用代称。帖子里问什么答什么；开头别几条一样，不带标签", True),      # 说评论的规矩里常带这几个词
+    ("评论不用句号。正文结尾不要升华", False),
+    ("评论不用句号；标题带一个数字", False),
+    ("评论别冷淡！封面不放价格", False),
+    ("评论区：1. 先答问题\n2. 稿子里不留联系方式", False),
+    ("评论像随手回的。示例牌只在评论区提", False),
+    ("不写求评论的句子", False),
+])
+def test_a_rule_with_any_part_for_the_post_stays_whole_in_the_post_brief(content, apart):
+    """只挪从头到尾都在说评论的: 后面有一句说笔记, 整条照旧带着。"""
+    out = core.build_writing_brief(desk_client(memories=[_rule(1, content=content, severity="soft")]), PROJ, user_id=ME)
+    assert (content.split("\n")[0] not in out["p1"]) is apart and (core.COMMENT_RULES_APART.format(n=1) in out["p1"]) is apart
 
 
 def test_a_post_rule_that_mentions_comments_later_still_gets_the_length_tail():

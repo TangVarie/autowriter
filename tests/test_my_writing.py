@@ -58,6 +58,8 @@ class _Live(_Db):
             return type("R", (), {"data": [], "count": 0})()
         if q.table_name == "memories" and q.op == "insert":
             ids = {r["id"] for r in self.rows["memories"]}
+            for r in q.payload if isinstance(q.payload, list) else [q.payload]:
+                r.setdefault("id", str(uuid.uuid4()))                        # 库里的默认值
             if any(r["id"] in ids for r in (q.payload if isinstance(q.payload, list) else [q.payload])):
                 raise _PgError("23505", "合成的报错原文")
         return super()._execute(q)
@@ -105,6 +107,8 @@ def _mine(db, raw=KEY_B, user=WRITER_B, project=PROJ) -> dict:
 
 
 def _go(http, op, *, raw=KEY_B, user=WRITER_B, project=PROJ, **form) -> str:
+    if op in ("rule_add", "rule_save"):
+        form.setdefault("aim", "me")                          # 页面上那一格默认点着「自己用」
     return _post(http, _v4(user=user, raw=raw, project=project), op=op, **form).headers["location"].split("?r=")[1]
 
 
@@ -223,7 +227,7 @@ def test_a_note_saved_elsewhere_in_between_is_not_overwritten(db, http):
 # ── 3 · 规则 ─────────────────────────────────────────────────────────────────
 
 def test_one_save_changes_every_copy_adds_the_new_and_drops_the_unticked(db, http, env):
-    assert _go(http, "rule_save", text=SAME, hard="1", p=[PROJ, PROJ_3], **_own(db)) == "own_saved"
+    assert _go(http, "rule_save", text=SAME, aim="must", p=[PROJ, PROJ_3], **_own(db)) == "own_saved"
     got = _rules(db)
     assert SAME in got[PROJ] and got[PROJ_3] == [SAME] and PROJ_2 not in got
     new = next(r for r in db.rows["memories"] if r["project_id"] == PROJ_3 and r["content"] == SAME)
@@ -257,7 +261,7 @@ def test_a_rule_for_all_projects_changes_words_and_strength_only(db, http):
 def test_a_muted_copy_stays_muted_when_its_words_change(db, http):
     until = "2099-01-05T00:00:00+00:00"
     next(r for r in db.rows["memories"] if r["id"] == R_B)["muted_until"] = until
-    _go(http, "rule_save", text=SAME, hard="1", p=[PROJ, PROJ_2], **_own(db))
+    _go(http, "rule_save", text=SAME, aim="must", p=[PROJ, PROJ_2], **_own(db))
     assert next(r for r in db.rows["memories"] if r["id"] == R_B)["muted_until"] == until
 
 
@@ -268,7 +272,7 @@ def test_a_muted_copy_stays_muted_when_its_words_change(db, http):
 def test_the_word_check_follows_the_new_words(db, http, text, words, code):
     row = next(r for r in db.rows["memories"] if r["id"] == R_B)
     row.update(content="禁止使用「小娃娃」「宝贝」", rule_kind="forbidden_word", rule_payload={"words": ["小娃娃", "宝贝"], "where": ["title", "body"]})
-    assert _go(http, "rule_save", text=text, hard="1", p=PROJ, **_own(db)) == code
+    assert _go(http, "rule_save", text=text, aim="must", p=PROJ, **_own(db)) == code
     row = next(r for r in db.rows["memories"] if r["id"] == R_B)
     assert (row["rule_payload"] or {}).get("words") == words and (row["rule_kind"] is None) == (words is None)
 
@@ -281,7 +285,7 @@ def _undo_ids(http) -> list[str]:
 
 def test_one_undo_takes_back_the_whole_save(db, http):
     before = copy.deepcopy(db.rows["memories"])
-    _go(http, "rule_save", text=SAME, hard="", p=[PROJ, PROJ_3], **_own(db))
+    _go(http, "rule_save", text=SAME, aim="me", p=[PROJ, PROJ_3], **_own(db))
     assert sorted(r["action"] for r in _log(db)) == ["create", "delete", "text"] and len({(r["after"] or r["before"])[mw.OP_KEY] for r in _log(db)}) == 1
     assert {(r["by_name"], r["by_key"], r["via"]) for r in _log(db)} == {(NAME_B, _fp(KEY_B), "page")}
     ids = _undo_ids(http)
@@ -306,9 +310,9 @@ def test_a_dropped_rule_shows_in_the_recent_list_and_comes_back(db, http):
 
 
 def test_a_later_change_blocks_the_undo_and_then_unblocks_nothing_else(db, http):
-    _go(http, "rule_save", text=SAME, hard="1", p=[PROJ, PROJ_2], **_own(db))
+    _go(http, "rule_save", text=SAME, aim="must", p=[PROJ, PROJ_2], **_own(db))
     first = _undo_ids(http)[0]
-    _go(http, "rule_save", text="又改了一次的规则", hard="1", p=[PROJ, PROJ_2], **_own(db))
+    _go(http, "rule_save", text="又改了一次的规则", aim="must", p=[PROJ, PROJ_2], **_own(db))
     assert first not in _undo_ids(http) and len(_undo_ids(http)) == 1
     assert _go(http, "own_undo", edit_id=first) == "changed_again"
 
@@ -316,7 +320,7 @@ def test_a_later_change_blocks_the_undo_and_then_unblocks_nothing_else(db, http)
 @pytest.mark.parametrize("op, form", [("rule_add", {}), ("rule_save", {})])
 def test_a_rule_switched_off_since_is_not_undone(db, http, op, form):
     """新加(或改字)之后又停用了: 撤销会把停用一起抹掉, 所以不撤, 页面上也不再给「撤销」(同 deskcore_rule_undo)。"""
-    _go(http, op, text="刚写的一条规则", hard="1", p=[PROJ, PROJ_2], **(_own(db) if op == "rule_save" else {}))
+    _go(http, op, text="刚写的一条规则", aim="must", p=[PROJ, PROJ_2], **(_own(db) if op == "rule_save" else {}))
     rid = next(r["id"] for r in db.rows["memories"] if r["content"] == "刚写的一条规则" and r["project_id"] == PROJ)
     n = _undo_ids(http)[0]
     assert _post(http, _v4(), op="mute", memory_id=rid, seen_status="confirmed", seen_muted_until="").headers["location"].endswith("r=muted")
@@ -418,7 +422,7 @@ def test_a_half_done_save_is_rolled_back(db, http, caplog, fail):
     before, form = copy.deepcopy(db.rows["memories"]), _own(db)
     db.fail_on = fail
     with caplog.at_level(logging.DEBUG):
-        assert _go(http, "rule_save", text=SAME, hard="1", p=[PROJ, PROJ_3], **form) == "busy"
+        assert _go(http, "rule_save", text=SAME, aim="must", p=[PROJ, PROJ_3], **form) == "busy"
     assert {(r["id"], r["content"]) for r in db.rows["memories"]} == {(r["id"], r["content"]) for r in before}
     assert not _log(db) and SAME not in caplog.text and "合成的报错原文" not in caplog.text
 
@@ -444,7 +448,7 @@ def test_style_changes_are_counted_but_their_words_are_not_logged(db, http):
 
 def test_a_page_opened_before_the_change_does_not_overwrite_it(db, http):
     old_rule, old_style = _own(db), _style(db, "少用感叹号")
-    _go(http, "rule_save", text=SAME, hard="1", p=[PROJ, PROJ_2], **old_rule)
+    _go(http, "rule_save", text=SAME, aim="must", p=[PROJ, PROJ_2], **old_rule)
     _go(http, "style_save", text="少用感叹号", p=[PROJ, PROJ_2], **old_style)
     for op, form in (("rule_save", old_rule), ("rule_drop", old_rule), ("style_save", old_style), ("style_drop", old_style)):
         assert _go(http, op, text="过期的提交", p=PROJ, **form) == "own_stale", op
@@ -460,14 +464,14 @@ def test_what_is_refused_and_why(db, http):
     assert _go(http, "rule_add", text="写手乙，停着的个人规则！", p=PROJ) == "own_dup"
     for op, cap in (("rule_add", mw.RULE_MAX), ("style_add", sp.LINE_MAX)):
         assert _go(http, op, text="长" * (cap + 1), p=PROJ) == "own_text" == _go(http, op, text="  \n ", p=PROJ)
-    assert _go(http, "rule_save", text="写手乙的个人规则", hard="1", p=PROJ_ELSE, **rule) == "own_none"
+    assert _go(http, "rule_save", text="写手乙的个人规则", aim="must", p=PROJ_ELSE, **rule) == "own_none"
     assert (db.rows["memories"], db.rows["user_calibration_notes"]) == before and not db.rows["rule_edits"]
 
 
 def test_the_longest_rule_with_every_project_ticked_fits_in_the_form(db, http):
     more = [str(uuid.UUID(int=5000 + i)) for i in range(40)]
     db.rows["projects"] += [{"id": p, "name": f"甲乙丙丁{i}号", "brand": "", "owner_id": TEAM, "default_params": "{}"} for i, p in enumerate(more)]
-    assert _go(http, "rule_add", text="长" * mw.RULE_MAX, hard="1", p=[PROJ, *more]) == "own_saved"
+    assert _go(http, "rule_add", text="长" * mw.RULE_MAX, aim="must", p=[PROJ, *more]) == "own_saved"
     assert _post(http, _v4(), op="rule_add", text="长" * 1200, p=PROJ).headers["location"].endswith("r=bad")
     assert _post(http, _v4(), op="rule_add", text="甲", p="不是编号").headers["location"].endswith("r=bad")
 

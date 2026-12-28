@@ -75,7 +75,7 @@ def test_personal_comment_rule_gets_layer_reminder_but_team_rule_does_not():
     out = core.record_rule(db, PROJ, "评论区：不要带外链", user_id=ME)
     assert out["layer"] == "personal"
     assert "个人层" in out["warning"] and "其他写评论的同事看不到" in out["warning"]
-    assert "记成团队规则" in out["warning"]
+    assert "share 分享给他们" in out["warning"], "想让同事也用, 自己分享, 不找负责人(§3.69)"
     team = core.record_rule(db, PROJ, "评论区：不要刷屏", user_id=ME, layer="team")
     assert "warning" not in team or "个人层" not in str(team.get("warning"))
     plain = core.record_rule(db, PROJ, "标题不超过二十字", user_id=ME)

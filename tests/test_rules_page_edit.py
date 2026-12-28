@@ -72,6 +72,7 @@ def _rid(i: int) -> str:
 
 
 R_TEAM, R_TEAM_MUTED, R_B, R_B_MUTED, R_B_TRIAL, R_B_DIR, R_A, R_G_TEAM, R_G_B, R_ELSE = (_rid(i) for i in range(1, 11))
+R_SHARED = _rid(41)                              # 写手甲分享给同事的(要用的测试自己放进库)
 FAR = "2099-01-05T00:00:00+00:00"
 
 
@@ -272,7 +273,7 @@ def http(db):
 
 
 def _forms(text: str) -> dict[str, dict]:
-    """页面上每个表单 → {memory_id: {隐藏字段..., "button": 按钮上的字}}。"""
+    """页面上每条规则右边的开关 → {memory_id: {隐藏字段..., "button": 按钮上的字}}(点开之后那个「对大家停用」在开关前面, 不算)。"""
     out, cur = {}, None
     doc = _Doc(text)
     for tag, attrs in doc.tags:
@@ -289,6 +290,10 @@ def _forms(text: str) -> dict[str, dict]:
         assert name.startswith(label + "："), "读屏的名字先念按钮上的字, 再念是哪一条"
         out[mid]["button"], out[mid]["name"] = label, name
     return out
+
+
+MINE = {R_B, R_B_MUTED, R_B_DIR}                 # 写手乙自己的: 停用 / 恢复
+OTHERS = {R_TEAM, R_TEAM_MUTED, R_G_TEAM}        # 团队的软规则: 只对自己关掉; 停着的恢复
 
 
 def _post(http, token, **form):
@@ -399,7 +404,7 @@ def test_my_rules_hands_out_v4_only_with_the_callers_fingerprint(db, http):
     assert out["page"]["note"] == viewpage.RULES_EDIT_NOTE.format(url=out["page"]["url"])
     assert "停用 90 天" in out["page_next_step"] and "不用再在对话里改一遍" in out["page_next_step"]
     r = http.get(out["page"]["url"][len(BASE):])
-    assert r.status_code == 200 and set(_forms(r.text)) == {R_B, R_B_MUTED, R_B_DIR}
+    assert r.status_code == 200 and set(_forms(r.text)) == MINE | OTHERS
     plain = core.my_rules(db, PROJ, user_id=WRITER_B, team_id=TEAM, team_rule_admin=False)
     assert viewpage.open_rules_viewer_token(plain["page"]["url"].rsplit("/", 1)[1], KEY, time.time())["version"] == 3
 
@@ -475,11 +480,16 @@ def test_key_fp_keyed_needs_one_of_the_two_server_secrets(monkeypatch):
 
 # ── 3. GET v4 ────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_writer_gets_buttons_only_on_their_own_rules_of_this_project(http, db):
+def test_a_writer_gets_a_switch_on_their_own_rules_and_on_the_teams_soft_ones(http, db):
+    """12-28(§3.69)起团队的软规则也有开关: 关掉只对自己。原来那些软的(不是哪位写手分享的)停着时, 谁都能恢复。"""
     r = http.get(f"/v/{_v4()}")
     assert r.status_code == 200
     forms = _forms(r.text)
-    assert set(forms) == {R_B, R_B_MUTED, R_B_DIR}, "团队规则只读; 所有项目通用的、试用的没有按钮"
+    assert set(forms) == MINE | OTHERS, "自己所有项目通用的、试用的没有开关"
+    assert {i: forms[i]["op"] for i in OTHERS} == {R_TEAM: "off_me", R_TEAM_MUTED: "unmute", R_G_TEAM: "off_me"}
+    assert forms[R_TEAM]["name"] == "只对我关掉：团队规则一条"
+    assert re.findall(r'<form method="post" class="do-own">.*?value="mute".*?value="([^"]+)".*?>([^<]+)</button>', r.text) == \
+        [(R_TEAM, viewpage.EDIT_MUTE_ALL_LABEL)], "对大家停用在点开之后; 所有项目通用的没有"
     assert forms[R_B] == {"op": "mute", "memory_id": R_B, "seen_status": "confirmed", "seen_muted_until": "",
                           "button": "停用 90 天", "name": "停用 90 天：写手乙的个人规则"}
     assert forms[R_B_MUTED] == {"op": "unmute", "memory_id": R_B_MUTED, "seen_status": "confirmed",
@@ -487,36 +497,39 @@ def test_a_writer_gets_buttons_only_on_their_own_rules_of_this_project(http, db)
     assert forms[R_B_DIR]["op"] == "mute"
     words = r.text
     assert "写手甲的私密个人规则" not in words and "别的项目的规则" not in words
-    assert viewpage.TEAM_RULE_READONLY_NOTE in words and viewpage.GLOBAL_RULE_NOTE in words
+    assert viewpage.TEAM_RULE_READONLY_NOTE not in words and viewpage.EDIT_OFF_ME_HINT in words
     # 12-22(TV D-277): 页头只留「别转给别人」那一句; 开关怎么用在页尾说一次, 点了会怎样在点开那一条之后
-    assert words.count(viewpage.EDIT_KEEP) == 1 == words.count(viewpage.EDIT_FOOT) and viewpage.EDIT_UNMUTE_HINT in words
+    assert words.count(viewpage.EDIT_KEEP) == 1 == words.count(viewpage.EDIT_FOOT_MINE) and viewpage.EDIT_UNMUTE_HINT in words
     assert f'<p class="keep">{viewpage.EDIT_KEEP}</p>' in words and "别转给别人" in viewpage.EDIT_KEEP
     assert viewpage.VIEW_FOOT not in words
     # 有的行能点、有的不能: 不能点的那几行右边是一把锁, 为什么在它的名字里
     locks = re.findall(r'<span class="lock" role="img" aria-label="([^"]+)" title="([^"]+)"></span></article>', words)
-    assert {a for a, b in locks if a == b} == {viewpage.TEAM_RULE_READONLY_NOTE, viewpage.GLOBAL_RULE_NOTE} | (
-        {viewpage.PERSONAL_GLOBAL_NOTE} if viewpage.PERSONAL_GLOBAL_NOTE in words else set())
+    assert {a for a, b in locks if a == b} == ({viewpage.PERSONAL_GLOBAL_NOTE} if viewpage.PERSONAL_GLOBAL_NOTE in words else set())
     until = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))) + timedelta(days=90)
     assert viewpage.EDIT_MUTE_HINT.format(month=until.month, day=until.day) in words or \
         viewpage.EDIT_MUTE_HINT.format(month=(until - timedelta(days=1)).month, day=(until - timedelta(days=1)).day) in words
 
 
-def test_a_team_rule_admin_gets_buttons_on_team_rules_from_the_live_record(http, db, monkeypatch):
+def test_a_team_rule_admin_can_also_switch_hard_team_rules_from_the_live_record(http, db, monkeypatch):
+    hard = {R_TEAM, R_TEAM_MUTED}
+    for rid in hard:
+        _set_rule(db, rid, severity="hard")
     r = http.get(f"/v/{_v4(ADMIN, KEY_ADMIN)}")
     forms = _forms(r.text)
-    assert set(forms) == {R_TEAM, R_TEAM_MUTED}
-    assert forms[R_TEAM]["op"] == "mute" and forms[R_TEAM_MUTED]["op"] == "unmute"
+    assert set(forms) == hard | {R_G_TEAM}
+    assert forms[R_TEAM]["op"] == "mute" and forms[R_TEAM_MUTED]["op"] == "unmute" and forms[R_G_TEAM]["op"] == "off_me"
     assert "写手乙的个人规则" not in r.text
     # 同一把钥匙在现在的 DESKCORE_KEYS 里不再是管理员: 同一个链接, 团队规则的按钮没了
     monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_ADMIN: {"user_id": ADMIN, "name": NAME_ADMIN,
                                                                         "team_id": TEAM, "team_rule_admin": False}}),
                                                    ensure_ascii=False))
-    assert _forms(http.get(f"/v/{_v4(ADMIN, KEY_ADMIN)}").text) == {}
+    r = http.get(f"/v/{_v4(ADMIN, KEY_ADMIN)}")
+    assert set(_forms(r.text)) == {R_G_TEAM} and viewpage.TEAM_RULE_READONLY_NOTE in r.text
     # 反过来: 写手乙的钥匙现在是管理员了 → 团队规则也有按钮(令牌里没有管理员标记, 只看现在的记录)
     monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_B: {"user_id": WRITER_B, "name": NAME_B,
                                                                     "team_id": TEAM, "team_rule_admin": True}}),
                                                    ensure_ascii=False))
-    assert set(_forms(http.get(f"/v/{_v4()}").text)) == {R_TEAM, R_TEAM_MUTED, R_B, R_B_MUTED, R_B_DIR}
+    assert set(_forms(http.get(f"/v/{_v4()}").text)) == MINE | OTHERS
 
 
 def test_only_v4_pages_allow_posting_back_and_the_markup_stays_inert(http, db):
@@ -537,8 +550,8 @@ def test_only_v4_pages_allow_posting_back_and_the_markup_stays_inert(http, db):
     assert forms and all(set(f) == {"method", "class"} and f["method"] == "post" for f in forms)
     assert "action=" not in r4.text and "formaction" not in r4.text.lower()
     assert not [k for _tag, attrs in doc.tags for k in attrs if k.startswith("on")]
-    assert {(a.get("type"), a.get("name")) for a in doc.named("input") if a.get("type") != "hidden"} == {("checkbox", "hard")}, \
-        "看得见的只有「我的写法」里的勾(§3.68; 只有一个项目可选时不列项目)"
+    assert {(a.get("type"), a.get("name")) for a in doc.named("input") if a.get("type") != "hidden"} == {("radio", "aim")}, \
+        "看得见的只有「我的写法」里那一格给谁用(§3.69; 只有一个项目可选时不列项目)"
     for h in ("cache-control", "referrer-policy", "x-robots-tag"):
         assert r4.headers[h] == http.get(f"/v/{_v3()}").headers[h]
 
@@ -754,7 +767,9 @@ def test_the_admin_flag_and_name_come_from_the_live_record_not_the_token(http, d
 
 
 def test_a_writer_cannot_edit_another_writers_rule_by_posting_its_id(http, db):
-    """页面上没有按钮, 硬发过来: 库里那一关拒(42501 → forbidden), 页面照实说。"""
+    """页面上没有按钮, 硬发过来: 库里那一关拒(42501 → forbidden), 页面照实说。替写手带上「管理员」那一位的只有他真能管的几条。"""
+    _set_rule(db, R_TEAM, severity="hard")
+    db.rows["memories"].append(_rule(R_SHARED, "写手甲分享的规则", user_id=WRITER_A))
     def guarded(args):
         row = next(r for r in db.rows["memories"] if r["id"] == args["_memory_id"])
         if row["layer"] == "personal" and row["user_id"] != args["_user_id"]:
@@ -763,10 +778,15 @@ def test_a_writer_cannot_edit_another_writers_rule_by_posting_its_id(http, db):
             raise _PgError("42501", "team rule requires team_rule_admin")
         return _fake_set_state(db)(args)
     db.rpc_impl["deskcore_rule_set_state"] = guarded
-    for rid in (R_A, R_TEAM):
+    for rid in (R_A, R_TEAM, R_SHARED):
         r = _post(http, _v4(), op="mute", memory_id=rid, seen_status="confirmed")
         assert r.headers["location"].endswith("?r=forbidden"), rid
     assert all(r["muted_until"] in (None, FAR) for r in db.rows["memories"])
+    # 原来那些软的团队规则: 谁都能对大家停用, 看到时的软硬一起交给库里比对
+    _set_rule(db, R_TEAM, severity="soft")
+    assert _post(http, _v4(), op="mute", memory_id=R_TEAM, seen_status="confirmed").headers["location"].endswith("?r=muted")
+    args = _set_state_calls(db)[-1]
+    assert args["_team_rule_admin"] is True and args["_expect"] == {"status": "confirmed", "muted_until": None, "severity": "soft"}
 
 
 # ── 6. 报错 → 结果代号 ───────────────────────────────────────────────────────────────────────────
@@ -793,7 +813,9 @@ def test_every_result_code_is_a_message_and_only_these(db):
                                           "card_saved", "card_stale", "card_invalid", "card_audit",
                                           # 「我的写法」(2026-12-28, §3.68), 见 tests/test_my_writing.py
                                           "own_saved", "own_unchecked", "style_dropped", "rule_dropped", "own_stale", "own_none",
-                                          "own_dup", "own_foreign", "own_text", "own_full", "own_rate"}
+                                          "own_dup", "own_foreign", "own_text", "own_full", "own_rate",
+                                          # 分享、只对自己关掉(§3.69), 见 tests/test_rule_sharing.py
+                                          "own_shared", "own_wide", "own_trial", "off_me", "on_me"}
     assert viewpage.EDIT_RESULTS["muted"] == "停好了, 到期之前写稿、写评论都不带这条。点错了, 在下面「最近改过的」里撤销。"
     assert viewpage.EDIT_RESULTS["unmuted"] == "恢复好了, 下一批起照常用。点错了, 在下面「最近改过的」里撤销。"
 
@@ -955,11 +977,14 @@ def test_the_model_is_told_about_the_page_as_it_looks_now(http, db):
     arts = re.findall(r"<article.*?</article>", http.get(f"/v/{_v4()}").text, re.S)
     rows = {k: x for x in arts for k in ("写手乙的个人规则", "写手乙试用的个人规则", "团队规则一条", "团队所有项目通用的规则") if f">{k}<" in x}
     assert len(rows) == 4, sorted(rows)
-    assert {k for k, x in rows.items() if 'name="op" value="mute"' in x} == {"写手乙的个人规则"}
-    assert {k for k, x in rows.items() if "<button" in x} == {"写手乙的个人规则", "写手乙试用的个人规则"}, "自己的两条能改能删(§3.68)"
+    assert {k for k, x in rows.items() if 'name="op" value="mute"' in x} == {"写手乙的个人规则", "团队规则一条"}
+    assert {k for k, x in rows.items() if 'name="op" value="off_me"' in x} == {"团队规则一条", "团队所有项目通用的规则"}
     assert {k for k, x in rows.items() if "复制回写作台的对话里" in x} == {"写手乙试用的个人规则"}
     assert "让这条规则生效(" in rows["写手乙试用的个人规则"]
-    assert viewpage.TEAM_RULE_READONLY_NOTE in rows["团队规则一条"] and viewpage.GLOBAL_RULE_NOTE in rows["团队所有项目通用的规则"]
+    _set_rule(db, R_TEAM, severity="hard")
+    _set_rule(db, R_G_TEAM, severity="hard")
+    text = http.get(f"/v/{_v4()}").text
+    assert viewpage.TEAM_RULE_READONLY_NOTE in text and viewpage.GLOBAL_RULE_NOTE in text, "硬约束关不掉, 写着为什么"
 
 
 def test_every_new_writer_facing_string_passes_the_forbidden_list():
@@ -1105,10 +1130,11 @@ def _recent_cells(r: dict) -> tuple[str, ...]:
 PLAIN = ["id", "memory_id", "created_at", "via", "by_name", "undoes", "target", "action"]
 PATHS = ["b_status:before->>status", "a_status:after->>status", "b_muted:before->>muted_until",
          "a_muted:after->>muted_until", "b_sev:before->>severity", "a_sev:after->>severity",
-         "b_app:before->>applicability", "a_app:after->>applicability"]
+         "b_app:before->>applicability", "a_app:after->>applicability",
+         "b_layer:before->>layer", "a_layer:after->>layer"]
 
 
-def test_the_recent_read_selects_eight_columns_and_eight_json_paths_never_whole_snapshots():
+def test_the_recent_read_selects_eight_columns_and_ten_json_paths_never_whole_snapshots():
     cols = [c.strip() for c in store.RULE_EDITS_RECENT_COLS.split(",")]
     assert cols == PLAIN + PATHS
     for bare in ("before", "after", "by_key", "*", "project_id"):
@@ -1291,16 +1317,19 @@ def test_the_undo_button_needs_each_of_the_six_conditions(db):
     assert _can(db) == {1: False}
     db.rows["rule_edits"] = [_edit(1, R_B, before={"applicability": None}, after={"applicability": "流量向"})]
     assert _can(db) == {1: False}
-    # 6. 现在的钥匙不能动这条: 团队规则 + 普通写手; 所有项目通用的规则(改动记在这个项目下, 后来挪成了通用的)
+    # 6. 现在的钥匙不能动这条: 团队的硬约束 + 普通写手; 所有项目通用的规则(改动记在这个项目下, 后来挪成了通用的)
     db.rows["rule_edits"] = [_mute_edit(1, R_TEAM)]
+    assert _can(db) == {1: True}, "原来那些软的团队规则谁都能停, 也就能撤(§3.69)"
+    _set_rule(db, R_TEAM, severity="hard")
     assert _can(db) == {1: False}
     db.rows["rule_edits"] = [_mute_edit(1, R_G_B)]
     assert _can(db) == {1: False}
 
 
-def test_team_rule_edits_get_a_button_only_with_an_admin_key_and_state_does_not_matter(db, monkeypatch):
+def test_hard_team_rule_edits_get_a_button_only_with_an_admin_key_and_state_does_not_matter(db, monkeypatch):
     db.rows["rule_edits"] = [_mute_edit(1, R_TEAM), _edit(2, R_B_TRIAL, before={"status": "confirmed"},
                                                           after={"status": "candidate"})]
+    _set_rule(db, R_TEAM, severity="hard")
     assert _can(db) == {1: False, 2: True}, "试用的规则也能撤(撤的是那次降回试用)"
     assert _can(db, KEY_ADMIN, ADMIN) == {1: True}, "管理员看得到团队规则、看不到写手乙的个人规则"
     monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_ADMIN: {"user_id": ADMIN, "name": NAME_ADMIN,
@@ -1329,7 +1358,7 @@ def test_a_failed_read_shows_the_page_with_the_unread_line_and_no_buttons(http, 
         r = http.get(f"/v/{_v4()}")
     assert r.status_code == 200 and viewpage.RECENT_UNREAD in r.text and viewpage.RECENT_TITLE in r.text
     assert not _undo_forms(r.text)
-    assert set(_forms(r.text)) == {R_B, R_B_MUTED, R_B_DIR}, "停用 / 恢复的按钮照旧"
+    assert set(_forms(r.text)) == MINE | OTHERS, "停用 / 恢复的按钮照旧"
     lines = [rec.getMessage() for rec in caplog.records if "最近改过的" in rec.getMessage()]
     code = getattr(err, "code", None)
     assert lines == [f"rules_page_data: 读最近改过的失败({type(err).__name__}{f' code={code}' if code else ''}, "
@@ -1450,13 +1479,14 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "fee986e4ed7fd11e01c8ef25f5f8746a0daa552f65e4d752ad5b3fc7642c4a97"
+_V3_SHA256 = "1aa47a89859a084cecbcd17fe8424a293538628b9447b67c00bed99be7fef015"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
+    # 2026-12-28(§3.69)重钉过一次: 只差锁着的团队规则下面那一句(TEAM_RULE_READONLY_NOTE), 原来写的「仅管理员可修改」不对了
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)      # 不看钟: 链接快到期那天才多一格
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22765
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22781
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001", now=0) == out
@@ -1503,9 +1533,9 @@ def test_undo_name_and_admin_flag_come_from_the_live_record(http, db, monkeypatc
     (args,) = _undo_calls(db)
     assert args["_by_name"] == f"user {ADMIN[:8]}" and args["_team_rule_admin"] is True
     assert args["_by_key"] == _fp(KEY_ADMIN) and args["_user_id"] == ADMIN
-    # 同一把钥匙现在不是管理员了: 传 False, 库里拒(42501 → forbidden)
+    # 同一把钥匙现在不是管理员了: 硬约束传 False, 库里拒(42501 → forbidden)
     db.rows["rule_edits"] = [_mute_edit(1, R_TEAM)]
-    _set_rule(db, R_TEAM, muted_until=LATER)
+    _set_rule(db, R_TEAM, muted_until=LATER, severity="hard")
     monkeypatch.setenv("DESKCORE_KEYS", json.dumps(_keys(**{KEY_ADMIN: {"user_id": ADMIN, "team_id": TEAM,
                                                                         "team_rule_admin": False}}), ensure_ascii=False))
     assert _post(http, token, op="undo", edit_id="1").headers["location"].endswith("?r=forbidden")
@@ -1772,7 +1802,7 @@ def test_the_recent_block_sits_after_soft_rules_and_its_forms_are_inert(http, db
     doc = _Doc(page)
     assert not doc.named("script") and not doc.named("a") and not doc.named("img")
     # 页脚照旧
-    assert viewpage.EDIT_FOOT in page
+    assert viewpage.EDIT_FOOT_MINE in page
 
 
 def test_names_and_rule_heads_in_the_list_are_escaped(http, db):

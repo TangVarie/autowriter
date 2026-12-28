@@ -8,12 +8,14 @@
 (TangVarie/dsh-bywood 的 ``index.json``, 服务器自己去 GitHub 取, 缓存 10 分钟, 取不到就用上一份取到的, 一份都没有就只给写作台)。
 写手只添加一个地址, 两个插件都在「发现」里。
 
-不改的: 每个版本的 ``source`` 原样照抄 (GitHub 上那次提交, 或 npm), 所以已经装了的机器照样认得出「有可用更新」;
-插件代码本身还是 DSH 按 ``source`` 去取, 这里只解决「索引读不到」。
+不改的: 每个版本的 ``source`` 原样照抄 (还是 GitHub 上那次提交), 所以已经装了的机器照样认得出「有可用更新」;
+插件代码本身还是 DSH 按 ``source`` 去 GitHub 或 npm 取, 这里只解决「索引读不到」。
 
-芭梧那一份只收形状对的: 插件名必须是 ``bywood-dsh-theme``、每个版本都得是 TangVarie/dsh-bywood 上 40 位提交号的 git 源,
-或者公开 npm 上的同名包 (芭梧 2.0.4 起, 12-10; 当时这里只认 git, 整份索引被丢掉, 「发现」里芭梧消失到 12-25 才看到)。
-有一处不对整份不用 (宁可只给写作台, 也不替上游转发认不得的东西)。
+芭梧那一份只收形状对的: 插件名必须是 ``bywood-dsh-theme``, 每个版本的来源只认两种, 有一处不对整份不用 (宁可只给写作台, 也不替
+上游转发认不得的东西), 日志里写明是哪一处:
+- git: TangVarie/dsh-bywood 上 40 位提交号;
+- npm: 官方注册表 (或者不写), 版本号是写死的一版。DSH 装的是 ``包名@版本``, 包名就是上面那个。2.0.4 (12-10) 起主题改发 npm,
+  这里原来只认 git, 整份被丢掉, 「发现」里没了主题, 到 12-28 才查出来。
 
 合到这里要动的两样 (DSH 的索引解析 @deepseek-ai/dsh-plugin-market-index 0.2.2-rc.5 照源码核过):
 - 插件条目的 ``metadata`` 引用的是**它自己那份索引**顶层声明的分类 / 标签, 搬过来没有那些声明, 整份索引会被拒
@@ -37,8 +39,6 @@ DESK_INDEX_PATH = Path(__file__).resolve().parent.parent / "clients" / "dsh-plug
 THEME_INDEX_URL = "https://raw.githubusercontent.com/TangVarie/dsh-bywood/main/index.json"
 THEME_PLUGIN_NAME = "bywood-dsh-theme"
 THEME_REPO = "https://github.com/TangVarie/dsh-bywood"
-# DSH 找公开 npm 包认的那两个 (它的 plugin-market 里 PUBLIC_REGISTRIES 也是这两个); 索引里不写 registry 就用本机默认的。
-PUBLIC_REGISTRIES = frozenset({"https://registry.npmjs.org", "https://registry.npmmirror.com"})
 THEME_TTL_S = 600            # 取到之后多久再去 GitHub 取一次
 THEME_RETRY_S = 60           # 取失败之后至少隔多久再试 (免得每个请求都等一次超时)
 THEME_TIMEOUT_S = 5.0
@@ -50,7 +50,9 @@ DESCRIPTION = {
     "zh": "写作台插件和芭梧主题。这份索引从写作台的地址上给，国内连得上。",
 }
 
-_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_EXACT_VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")          # 写死的一版: 「latest」「^2.0.0」都不算
+_NPM_REGISTRIES = (None, "https://registry.npmjs.org", "https://registry.npmjs.org/")
 _lock = threading.Lock()
 _theme: dict = {"plugins": None, "fetched_at": float("-inf"), "tried_at": float("-inf")}   # 还没取过
 
@@ -67,34 +69,38 @@ def _fetch_theme_index() -> dict:
         return resp.json()
 
 
-def theme_plugins_from(doc) -> list[dict] | None:
-    """芭梧索引里能转发的插件条目; 形状不对返回 None (整份不用)。"""
-    if not isinstance(doc, dict) or doc.get("format") != 1 or not isinstance(doc.get("plugins"), list):
-        return None
-    plugins = doc["plugins"]
-    if not plugins:
-        return None
-    for plugin in plugins:
-        if not isinstance(plugin, dict) or plugin.get("name") != THEME_PLUGIN_NAME:
-            return None
-        versions = plugin.get("versions")
-        if not isinstance(versions, list) or not versions:
-            return None
-        for version in versions:
-            if not isinstance(version, dict) or not _known_source(version.get("source")):
-                return None
-    return [_portable(plugin) for plugin in plugins]
-
-
-def _known_source(source) -> bool:
-    """芭梧仓库里的某次提交, 或者公开 npm (包名就是插件名, 上面核过)。"""
+def _source_ok(version: dict) -> bool:
+    """这个版本的来源认不认得: 主题仓库的一次提交, 或者官方 npm 上写死的一版 (规则见文件开头)。"""
+    source = version.get("source")
     if not isinstance(source, dict):
         return False
-    if source.get("type") == "npm":
-        registry = source.get("registry")
-        return registry is None or (isinstance(registry, str) and registry.rstrip("/") in PUBLIC_REGISTRIES)
-    return (source.get("type") == "git" and source.get("url") == THEME_REPO
-            and _COMMIT.match(str(source.get("commit") or "")) is not None)
+    if source.get("type") == "git":
+        return source.get("url") == THEME_REPO and bool(_COMMIT.fullmatch(str(source.get("commit") or "")))
+    return (source.get("type") == "npm" and set(source) <= {"type", "registry"} and source.get("registry") in _NPM_REGISTRIES
+            and bool(_EXACT_VERSION.fullmatch(str(version.get("version") or ""))))
+
+
+def theme_problem(doc) -> str | None:
+    """芭梧索引哪一处认不得 (给日志看的一句); 都认得返回 None。"""
+    if not isinstance(doc, dict) or doc.get("format") != 1:
+        return "format is not 1"
+    if not isinstance(doc.get("plugins"), list) or not doc["plugins"]:
+        return "no plugins"
+    for i, plugin in enumerate(doc["plugins"]):
+        if not isinstance(plugin, dict) or plugin.get("name") != THEME_PLUGIN_NAME:
+            return f"plugins[{i}].name is not {THEME_PLUGIN_NAME}"
+        if not isinstance(plugin.get("versions"), list) or not plugin["versions"]:
+            return f"plugins[{i}] has no versions"
+        for k, version in enumerate(plugin["versions"]):
+            if not isinstance(version, dict) or not _source_ok(version):
+                entry = version if isinstance(version, dict) else {}
+                return f"plugins[{i}].versions[{k}] (version {str(entry.get('version'))[:40]!r}): source not recognised"
+    return None
+
+
+def theme_plugins_from(doc) -> list[dict] | None:
+    """芭梧索引里能转发的插件条目; 有一处认不得返回 None (整份不用)。"""
+    return None if theme_problem(doc) else [_portable(plugin) for plugin in doc["plugins"]]
 
 
 def _portable(plugin: dict) -> dict:
@@ -116,13 +122,14 @@ def theme_plugins(now: float | None = None) -> list[dict]:
             return list(_theme["plugins"] or [])
         _theme["tried_at"] = now
         try:
-            plugins = theme_plugins_from(_fetch_theme_index())
+            doc = _fetch_theme_index()
+            plugins = theme_plugins_from(doc)
         except Exception as exc:  # noqa: BLE001 — 取不到就用上一份, 记一行
             logger.warning("dsh index: theme index fetch failed (%s); serving %s", type(exc).__name__,
                            "the last copy" if _theme["plugins"] is not None else "the desk plugin only")
             return list(_theme["plugins"] or [])
         if plugins is None:
-            logger.warning("dsh index: theme index has an unexpected shape; serving %s",
+            logger.warning("dsh index: theme index not used, %s; serving %s", theme_problem(doc),
                            "the last copy" if _theme["plugins"] is not None else "the desk plugin only")
             return list(_theme["plugins"] or [])
         _theme["plugins"] = plugins
