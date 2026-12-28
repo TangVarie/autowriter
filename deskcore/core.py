@@ -14339,7 +14339,7 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
         blocks = [f"第 {n} 对\n{b}" for n, b in enumerate(blocks, 1)]
     instruction = _CALIB_SYSTEM_PERSONAL if multi_writer else _CALIB_SYSTEM
     keep_lines = styleprefs.mine(existing, meta)
-    removed_lines = [r["text"] for r in meta["removed"]]
+    removed_lines = styleprefs.gone(existing, meta)
     env_base, env_key = (_envelope if _envelope is not None
                          else ({"stored": True, "next_step": _RECORD_EDIT_NEXT_STEP}, "distillation_task"))
     kept_edits: list[dict] = []

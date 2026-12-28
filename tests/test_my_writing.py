@@ -56,6 +56,10 @@ class _Live(_Db):
                 rows.append({"undoes": None, "created_at": datetime.now(timezone.utc).isoformat(), **copy.deepcopy(row),
                              "id": max((r["id"] for r in rows), default=0) + 1})
             return type("R", (), {"data": [], "count": 0})()
+        if q.table_name == "memories" and q.op == "insert":
+            ids = {r["id"] for r in self.rows["memories"]}
+            if any(r["id"] in ids for r in (q.payload if isinstance(q.payload, list) else [q.payload])):
+                raise _PgError("23505", "合成的报错原文")
         return super()._execute(q)
 
 
@@ -340,6 +344,52 @@ def test_nothing_is_undone_in_a_project_that_left_the_team(db, http, op):
     assert _go(http, "own_undo", edit_id=n) == "moved" and db.rows["memories"] == before
 
 
+@pytest.mark.parametrize("long", [False, True])
+@pytest.mark.parametrize("op", ["rule_save", "rule_drop", "rule_drop_all"])
+def test_two_saves_at_once_never_overwrite_each_other(db, http, monkeypatch, op, long):
+    """两次提交都在对方写之前读完: 后写的那次不许盖掉、删掉先写的, 也不许多留一行痕(不然先写的那次撤不了)。"""
+    if long:
+        next(r for r in db.rows["memories"] if r["id"] == R_B)["content"] = "很长的100%_规则\\" + "一二三四五" * 150
+    form, read = _own(db), copy.deepcopy(mw._own_rules(db, WRITER_B))
+    assert _go(http, "rule_save", text="先存的这一句", p=[PROJ], **form) == "own_saved"
+    rules, log = copy.deepcopy(db.rows["memories"]), copy.deepcopy(_log(db))
+    with monkeypatch.context() as m:
+        m.setattr(mw, "_own_rules", lambda *_a: copy.deepcopy(read))
+        assert _go(http, op, text="后存的那一句", p=[PROJ, PROJ_3], **form) == "own_stale"
+    assert db.rows["memories"] == rules and _log(db) == log
+    assert _go(http, "own_undo", edit_id=_undo_ids(http)[0]) == "undone"
+
+
+def test_pressing_save_twice_makes_one_rule(db, http, monkeypatch):
+    read = copy.deepcopy(mw._own_rules(db, WRITER_B))
+    assert _go(http, "rule_add", text="连点两下的一条", p=[PROJ, PROJ_2]) == "own_saved"
+    with monkeypatch.context() as m:
+        m.setattr(mw, "_own_rules", lambda *_a: copy.deepcopy(read))
+        assert _go(http, "rule_add", text="连点两下的一条", p=[PROJ, PROJ_2]) == "own_dup"
+    assert all(_rules(db)[p].count("连点两下的一条") == 1 for p in (PROJ, PROJ_2))
+    # 改成别的话以后, 原来那句还能再加一条
+    mid = next(r["id"] for r in db.rows["memories"] if r["content"] == "连点两下的一条" and r["project_id"] == PROJ)
+    assert _go(http, "rule_save", text="改成了另一句", p=[PROJ, PROJ_2], **_own(db, mid)) == "own_saved"
+    assert _go(http, "rule_add", text="连点两下的一条", p=[PROJ]) == "own_saved"
+    assert {"连点两下的一条", "改成了另一句"} <= set(_rules(db)[PROJ])
+
+
+@pytest.mark.parametrize("text,kind,payload,copied,code", [
+    ("正文必须提及完整产品名", "required_phrase", {"any": ["甲牌面霜"]}, None, "own_unchecked"),
+    ("正文必须提及完整产品名", "required_phrase", {"target": "甲牌面霜"}, None, "own_unchecked"),
+    ("正文必须写「早晚各一次」", "required_phrase", {"any": ["早晚各一次"]}, "required_phrase", "own_saved"),
+    ("正文必须写「早晚各一次」", "required_phrase", {"any": ["早晚各一次", "甲牌面霜"]}, None, "own_unchecked"),
+    ("不许写「绝对」", "forbidden_word", {"words": ["绝对"]}, "forbidden_word", "own_saved")])
+def test_a_copy_never_carries_another_projects_words_unseen(db, http, text, kind, payload, copied, code):
+    row = next(r for r in db.rows["memories"] if r["id"] == R_B)
+    row.update(content=text, rule_kind=kind, rule_payload=payload, source_feedback=core.RULE_SAID_PREFIX + "示例项目一都要写全名")
+    assert _go(http, "rule_save", text=text, p=[PROJ, PROJ_3], **_own(db)) == code
+    new = next(r for r in db.rows["memories"] if r["project_id"] == PROJ_3 and r["content"] == text)
+    assert new["rule_kind"] == copied and new["rule_payload"] == (payload if copied else None)
+    assert new["source_feedback"] == "deskcore", "原话里有别的项目的名字, 不带过去"
+    assert row["rule_kind"] == kind and row["rule_payload"] == payload, "原来那个项目的照旧"
+
+
 def test_a_style_edit_lands_even_if_the_line_changed_meanwhile(db, http):
     """点了「存」, 存的那一会儿 AI 正好把原来那条改没了: 写手的字照样要进去, 不能说存好了其实没存。"""
     form, real, hits = _style(db, "少用感叹号"), db.rpc_impl["deskcore_save_style_cas"], []
@@ -380,7 +430,7 @@ def test_nothing_is_deleted_before_the_record_that_can_bring_it_back(db, http):
     db.calls.clear()
     _go(http, "rule_drop_all", **_own(db))
     writes = [(c["table"], c["op"]) for c in db.calls if c["op"] != "select"]
-    assert writes == [("rule_edits", "insert"), ("memories", "delete")]
+    assert writes == [("rule_edits", "insert"), ("memories", "delete"), ("memories", "delete")]
 
 
 def test_style_changes_are_counted_but_their_words_are_not_logged(db, http):

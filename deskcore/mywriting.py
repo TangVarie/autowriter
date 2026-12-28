@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 
 from logger_utils import mask_secrets
 
-from . import store, styleprefs
+from . import rulecheck, store, styleprefs
 from .isolation import foreign_markers
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ RULE_OPS = ("rule_add", "rule_save", "rule_drop", "rule_drop_all", "own_undo")
 OPS = STYLE_OPS + RULE_OPS
 RULE_MAX = 400                  # 一条规则最多多少字(生产库最长的个人规则 232 字)
 RATE = 200                      # 每把钥匙每小时最多记几行改动(一条规则用在四个项目, 改一次是四行)
+_SAME_MAX = 500                 # 写之前核原文对不对得上, 原文放在网址里: 再长的核前这么多字(页面存的都比它短, 改过就对不上)
 PROJECT_DAYS = 60               # 「用在哪几个项目」列最近这么多天写过稿的
 RECENT_ROWS = 120               # 「最近改过的」往回看几行自己的改动
 OP_KEY = "_op"                  # 快照里记这次提交的编号: 「动作:编号」
@@ -348,6 +349,19 @@ def _check_for(row: dict, text: str) -> tuple:
     return (kind, {**payload, slot: stay}) if any(w in text for w in stay) else (None, None)
 
 
+def _copy_for(like: dict, check: tuple, text: str, target: dict, projects: list[dict]) -> dict:
+    """一条规则新用到另一个项目: 跟过去的词表和原话页面上看不见, 不许把这个项目的产品名带过去(同 record_rule 那道隔离)。
+    「必须出现」的话只有写在规则里、写手看得见的才跟过去(规则的字过过 _fits)。原话里有别的项目的专属词就不带。"""
+    kind, payload = check
+    if kind == "required_phrase":
+        found = rulecheck.spec_of({"rule_kind": kind, "rule_payload": payload}) or {}
+        if not found.get("any") or any(w not in text for w in found["any"]):
+            kind, payload = None, None
+    said = like.get("source_feedback") or "deskcore"
+    return {"rule_kind": kind, "rule_payload": payload,
+            "source_feedback": "deskcore" if foreign_markers(said, target, projects) else said}
+
+
 def _rule(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str, form: dict, text: str) -> dict:
     rows = [r for r in _own_rules(client, who["uid"]) if r.get("scope") == "global" or str(r.get("project_id")) in by_id]
     severity = "hard" if form.get("hard") else "soft"
@@ -381,18 +395,28 @@ def _rule(client, who: dict, pid: str, by_id: dict, wanted: list[str], op: str, 
         if new != r:
             updates.append((r, new))
     like = source or {}
-    kind, payload = _check_for(like, text) if like else (None, None)
+    check, taken = _check_for(like, text) if like else (None, None), {str(r["id"]) for r in rows}
     for p in [] if everywhere else wanted:
         if p not in had:
-            creates.append({**dict.fromkeys(_RULE_COLS), "id": str(uuid.uuid4()), "scope": "project", "project_id": p,
-                            "content": text, "source_feedback": like.get("source_feedback") or "deskcore", "frequency": 1,
-                            "status": "confirmed", "user_id": who["uid"], "created_at": who["now"].isoformat(),
-                            "memory_type": "rule", "severity": severity, "applicability": like.get("applicability"),
-                            "rule_kind": kind, "rule_payload": payload, "layer": "personal"})
+            # 编号照「谁、哪个项目、哪句话」算: 连点两下「存」的第二次撞上主键, 不会记成两条
+            rid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"deskcore:own-rule:{who['uid']}:{p}:{styleprefs.key(text)}"))
+            while rid in taken:                         # 原来那条后来改成了别的话, 编号还占着
+                rid = str(uuid.uuid5(uuid.NAMESPACE_URL, rid))
+            creates.append({**dict.fromkeys(_RULE_COLS), "id": rid, "scope": "project",
+                            "project_id": p, "content": text, "frequency": 1, "status": "confirmed", "user_id": who["uid"],
+                            "created_at": who["now"].isoformat(), "memory_type": "rule", "severity": severity,
+                            "applicability": like.get("applicability"), "layer": "personal",
+                            **_copy_for(like, check, text, by_id[p], list(by_id.values()))})
     if not (creates or updates or deletes):
         raise Refused("noop")
-    _apply(client, who, op, creates=creates, updates=updates, deletes=deletes)
-    lost = any(b.get("rule_kind") not in (None, "free_text") and a.get("rule_kind") is None for b, a in updates)
+    try:
+        _apply(client, who, op, creates=creates, updates=updates, deletes=deletes)
+    except Exception as exc:
+        if str(getattr(exc, "code", "")) == "23505":
+            raise Refused("own_dup") from None
+        raise
+    lost = any((b.get("rule_kind") or "free_text") != "free_text" and a.get("rule_kind") is None
+               for b, a in updates + [(like, x) for x in creates])
     return {"code": "own_unchecked" if lost else "own_saved",
             "projects": _pids(creates + [a for _b, a in updates] + deletes, pid)}
 
@@ -404,7 +428,8 @@ def _pids(rows: list[dict], pid: str) -> list[str]:
 def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), undoes: dict | None = None) -> None:
     """把一次提交写下去: 建 → 改 → 留痕 → 删。PostgREST 一次一个请求, 不是一个事务, 所以:
       · 留痕之前哪一步没成, 把已经做的退回去, 整次算没改;
-      · 删放在最后: 留痕(里面有整行, 能找回来)写成了才删。删没删成说不准时回 busy, 刷新页面看得到。"""
+      · 删放在最后: 留痕(里面有整行, 能找回来)写成了才删。删没删成说不准时回 busy, 刷新页面看得到;
+      · 改和删都带着读到的那个样子去写: 这一会儿被别处改过的对不上, 就不写, 不会盖掉另一次改动。"""
     table = lambda: client.table("memories")            # noqa: E731
     stamp, undoes = f"{op}:{uuid.uuid4().hex[:12]}", undoes or {}
 
@@ -413,11 +438,18 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
                 "before": {**before, OP_KEY: stamp} if before else None, "after": {**after, OP_KEY: stamp} if after else None,
                 "via": "page", "by_name": who["name"], "by_key": who["key"], "undoes": undoes.get(str(row["id"]))}
 
+    def same(q, row):
+        q = q.eq("id", row["id"]).eq("user_id", who["uid"]).eq("layer", "personal")
+        q = q.is_("severity", "null") if row.get("severity") is None else q.eq("severity", row["severity"])
+        if len(row["content"]) <= _SAME_MAX:
+            return q.eq("content", row["content"])
+        return q.ilike("content", re.sub(r"([\\%_])", r"\\\1", row["content"][:_SAME_MAX]) + "%")
+
     def write(row, new):
         fields = {k: new.get(k) for k in ("content", "severity", "rule_kind", "rule_payload") if new.get(k) != row.get(k)}
         if "content" in fields:
             fields["embedding"] = None                  # 字变了, 旧向量不能留; core 在后台补算
-        return table().update(fields).eq("id", row["id"]).eq("user_id", who["uid"]).eq("layer", "personal").execute().data
+        return same(table().update(fields), row).execute().data
 
     log = ([note("restore" if str(r["id"]) in undoes else "create", r, None, r) for r in creates]
            + [note("text", b, b, a) for b, a in updates] + [note("delete", r, r, None) for r in deletes])
@@ -430,6 +462,8 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
             if not write(before, after):
                 raise Refused("own_stale")
             done.append(lambda b=before, a=after: write(a, b))
+        if [r for r in deletes if not same(table().select("id"), r).execute().data]:
+            raise Refused("own_stale")
         client.table(store.RULE_EDITS_TABLE).insert(log, returning="minimal").execute()
     except Exception:
         for back in reversed(done):
@@ -438,8 +472,8 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
             except Exception as exc:                    # noqa: BLE001
                 logger.error("my writing: rolling back a refused edit failed (%s)", type(exc).__name__)
         raise
-    if deletes:
-        table().delete().in_("id", [str(r["id"]) for r in deletes]).eq("user_id", who["uid"]).eq("layer", "personal").execute()
+    if [r for r in deletes if not same(table().delete(), r).execute().data]:
+        raise Refused("busy")
 
 
 def _state(row: dict) -> tuple:

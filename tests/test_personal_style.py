@@ -296,6 +296,27 @@ def test_wording_replaced_in_chat_is_not_learned_back():
     assert sp.removed_rows(_notes(c), _meta(c)) == [], "是改掉的旧说法, 不是撤掉的: 页面上不列"
 
 
+def test_a_refused_save_keeps_what_the_writer_removed():
+    """带着旧版本来存, 没存成: 撤掉过的那条照样算撤掉的, AI 不许写回来。"""
+    c = _client(*[_diff(n) for n in range(1, 4)], notes="少用感叹号\n多用反问句开头", meta={})
+    _save(c, "少用感叹号")
+    with pytest.raises(ValueError):
+        _save(c, "少用感叹号\n多用反问句开头", expected_revision="2020-01-01T00:00:00+00:00")
+    assert _notes(c) == "少用感叹号" and [r["text"] for r in sp.removed_rows(_notes(c), _meta(c))] == ["多用反问句开头"]
+    task = _task(c)
+    assert task["removed_lines"] == ["多用反问句开头"]
+    assert _save(c, "少用感叹号\n多用反问句开头", task)["blocked_lines"] == ["多用反问句开头"] and _notes(c) == "少用感叹号"
+
+
+def test_a_line_brought_back_is_in_use_again():
+    c = _client(*[_diff(n) for n in range(1, 4)], notes="少用感叹号\n多用反问句开头", meta={})
+    _save(c, "少用感叹号")
+    _save(c, "少用感叹号\n多用反问句开头")
+    assert sp.removed_rows(_notes(c), _meta(c)) == [] and "removed_lines" not in _task(c)
+    assert "blocked_lines" not in _save(c, "少用感叹号\n多用反问句开头\n标题带数字", _task(c))
+    assert _notes(c).splitlines() == ["少用感叹号", "多用反问句开头", "标题带数字"]
+
+
 @pytest.mark.parametrize("learning", [True, False])
 def test_a_line_added_while_another_save_finishes_keeps_its_protection(monkeypatch, learning):
     """笔记存完、来历还没写的那一会儿, 写手在页面上加了一条: 后写的来历不许把它抹掉。"""

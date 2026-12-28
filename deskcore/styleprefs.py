@@ -182,16 +182,19 @@ def _tidy(meta: dict, live, now: datetime) -> None:
     meta["lines"] = {k: v for k, v in meta["lines"].items() if k in live or str(v.get("at") or "") > old}
 
 
-def _forget(meta: dict, line: str) -> None:
-    """这一条又在用了: 不再算撤掉的。"""
-    meta["removed"] = [r for r in meta["removed"] if key(r["text"]) != key(line)]
-
-
 def _removed(meta: dict, line: str, now: datetime, *, reworded: bool = False) -> None:
-    """记成撤掉的。``reworded``: 是写手改掉的旧说法, AI 一样不许写回来, 但页面的「撤掉的」里不列。"""
-    _forget(meta, line)
+    """记成撤掉的。``reworded``: 是写手改掉的旧说法, AI 一样不许写回来, 但页面的「撤掉的」里不列。
+
+    又加回来的不从这里去掉(来历先写、笔记后写, 笔记没存成的话就白白少了一条): 在用的由 gone 认出来, 不算撤掉的。"""
+    meta["removed"] = [r for r in meta["removed"] if key(r["text"]) != key(line)]
     meta["removed"].append({"text": line, "at": now.isoformat(timespec="seconds"),
                             **({"reworded": True} if reworded else {})})
+
+
+def gone(notes, meta: dict) -> list[str]:
+    """撤掉的、改掉的旧说法; 又在用的不算。"""
+    live = {key(x) for x in split(notes)}
+    return [r["text"] for r in meta["removed"] if key(r["text"]) not in live]
 
 
 def mine(notes, meta: dict) -> list[str]:
@@ -222,10 +225,10 @@ def learned(old: str, new: str, meta: dict, titles: list[str], now: datetime) ->
     before = split(old)
     had = {key(x) for x in before}
     own = mine(old, meta)
-    gone = [r["text"] for r in meta["removed"]]
+    off = gone(old, meta)
     lines, refs, blocked = [], {}, []
     for line, nums in _with_refs(new):
-        if key(line) not in had and _closest(line, gone, _SAME) is not None:
+        if key(line) not in had and _closest(line, off, _SAME) is not None:
             blocked.append(line)
             continue
         lines.append(line)
@@ -273,7 +276,6 @@ def rewritten(old: str, new: str, meta: dict, now: datetime) -> dict:
             _removed(m, line, now, reworded=_closest(line, added, _REWORDED) is not None)
         for line in added:
             _mark(m, line, "me", now)
-            _forget(m, line)
         _tidy(m, had | keep, now)
 
     return {"notes": "\n".join(after), "change": change, "added": added, "dropped": [x for x in lost if key(x) in own]}
@@ -294,7 +296,6 @@ def put(notes: str, line_key: str | None, text: str, now: datetime):
         if old is not None and key(old) != key(text):
             _removed(m, old, now, reworded=True)
         _mark(m, text, "me", now)
-        _forget(m, text)
 
     return "\n".join(split("\n".join(lines))), change
 
