@@ -258,7 +258,9 @@ def test_a_muted_copy_stays_muted_when_its_words_change(db, http):
 
 
 @pytest.mark.parametrize("text, words, code", [
-    ("别写小娃娃这个词", ["小娃娃"], "own_saved"), ("孩子就写妹妹", None, "own_unchecked"), ("禁止使用「小娃娃」和「宝贝」", ["小娃娃", "宝贝"], "own_saved")])
+    ("禁止使用「小娃娃」", ["小娃娃"], "own_saved"), ("禁止使用「小娃娃」和「宝贝」", ["小娃娃", "宝贝"], "own_saved"),
+    ("孩子就写妹妹", None, "own_unchecked"), ("标题必须使用「宝贝」", None, "own_unchecked"), ("标题里禁止使用「小娃娃」「宝贝」", None, "own_unchecked"),
+    ("禁止使用别的叫法，「小娃娃」「宝贝」可以", None, "own_unchecked")])
 def test_the_word_check_follows_the_new_words(db, http, text, words, code):
     row = next(r for r in db.rows["memories"] if r["id"] == R_B)
     row.update(content="禁止使用「小娃娃」「宝贝」", rule_kind="forbidden_word", rule_payload={"words": ["小娃娃", "宝贝"], "where": ["title", "body"]})
@@ -305,6 +307,25 @@ def test_a_later_change_blocks_the_undo_and_then_unblocks_nothing_else(db, http)
     _go(http, "rule_save", text="又改了一次的规则", hard="1", p=[PROJ, PROJ_2], **_own(db))
     assert first not in _undo_ids(http) and len(_undo_ids(http)) == 1
     assert _go(http, "own_undo", edit_id=first) == "changed_again"
+
+
+@pytest.mark.parametrize("op, form", [("rule_add", {}), ("rule_save", {})])
+def test_a_rule_switched_off_since_is_not_undone(db, http, op, form):
+    """新加(或改字)之后又停用了: 撤销会把停用一起抹掉, 所以不撤, 页面上也不再给「撤销」(同 deskcore_rule_undo)。"""
+    _go(http, op, text="刚写的一条规则", hard="1", p=[PROJ, PROJ_2], **(_own(db) if op == "rule_save" else {}))
+    rid = next(r["id"] for r in db.rows["memories"] if r["content"] == "刚写的一条规则" and r["project_id"] == PROJ)
+    n = _undo_ids(http)[0]
+    assert _post(http, _v4(), op="mute", memory_id=rid, seen_status="confirmed", seen_muted_until="").headers["location"].endswith("r=muted")
+    before = copy.deepcopy(db.rows["memories"])
+    assert n not in _undo_ids(http) and _go(http, "own_undo", edit_id=n) == "changed_again"
+    assert db.rows["memories"] == before
+
+
+def test_a_rule_changed_outside_the_log_is_not_undone(db, http):
+    _go(http, "rule_add", text="刚写的一条规则", p=PROJ)
+    row = next(r for r in db.rows["memories"] if r["content"] == "刚写的一条规则")
+    row["muted_until"] = "2099-01-05T00:00:00+00:00"
+    assert _go(http, "own_undo", edit_id=_undo_ids(http)[0]) == "changed_again" and row in db.rows["memories"]
 
 
 def test_only_the_same_key_can_undo_and_only_its_own_kind(db, http):
@@ -458,6 +479,40 @@ def test_when_it_cannot_be_read_the_page_falls_back_and_says_so(db, http, monkey
     page = http.get(f"/v/{_v4()}").text
     assert viewpage.MINE_UNREAD in page and "写手乙的个人规则" in page.split("<h2>硬约束", 1)[1]
     assert "合成的报错原文" not in caplog.text
+
+
+def _open_tags(page: str) -> list[str]:
+    """没配上对的标签(空 = 都闭合了, 而且没有交叉)。"""
+    from html.parser import HTMLParser
+    stack, bad = [], []
+
+    class P(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag not in ("meta", "link", "input", "br", "hr", "img", "path", "circle", "rect", "line", "use"):
+                stack.append(tag)
+
+        def handle_endtag(self, tag):
+            if tag in ("path", "circle", "rect", "line", "use"):
+                return
+            if stack and stack[-1] == tag:
+                stack.pop()
+            else:
+                bad.append(tag)
+    P().feed(page)
+    return stack + bad
+
+
+@pytest.mark.parametrize("keep", ["all", "only_mine", "only_team", "none"])
+def test_the_page_is_well_formed_whatever_rules_there_are(db, http, keep):
+    """一条团队规则都没有时少过三个闭合标签: 右边那一栏被套进左边的空框里。"""
+    mine = lambda r: r.get("user_id") == WRITER_B and r.get("layer") == "personal"      # noqa: E731
+    rule = lambda r: r.get("memory_type") == "rule"                                     # noqa: E731
+    db.rows["memories"] = [r for r in db.rows["memories"] if not rule(r) or keep == "all"
+                           or (keep == "only_mine" and mine(r)) or (keep == "only_team" and not mine(r))]
+    _go(http, "style_add", text="每段最多三行", p=PROJ)
+    page = http.get(f"/v/{_v4()}").text
+    assert _open_tags(page) == [] and "我的写法" in page
+    assert ("还没有团队规则" in page) == (keep in ("only_mine", "none"))
 
 
 def test_a_shared_identity_has_no_section_of_its_own(db, http, monkeypatch):

@@ -259,6 +259,35 @@ def test_a_broken_or_unwritable_record_of_origins_never_costs_the_notes(monkeypa
     assert "写不进去" not in caplog.text and "标题带数字" not in caplog.text
 
 
+def test_nothing_is_saved_while_the_record_of_origins_cannot_be_read(monkeypatch, caplog):
+    """读不到来历 ≠ 没记过: 当成没记过的话, 写手自己的几条会被 AI 改掉, 撤掉的会被加回来。"""
+    c = _client(*[_diff(n) for n in range(1, 4)], notes="少用感叹号\n标题带数字",
+                meta={"lines": {sp.key("标题带数字"): ME}, "removed": [{"text": "多用反问句开头", "at": ""}]})
+    task, before = _task(c), _notes(c)
+    real = c._execute
+
+    def down(q):
+        if q.table_name == "memories" and q.op == "select":
+            raise RuntimeError("合成的报错原文")
+        return real(q)
+    c._execute = down
+    for call in (lambda: _save(c, "少用感叹号\n多用反问句开头", task), lambda: _save(c, "少用感叹号"),
+                 lambda: core.build_distillation_task(c, PID, user_id=A, team_id=TEAM, published=True)):
+        with pytest.raises(store.CalibrationReadError):
+            call()
+    assert "合成的报错原文" not in caplog.text
+    c._execute = real
+    assert _notes(c) == before and _task(c)["edit_count"] == 3
+
+
+def test_the_writers_own_words_are_marked_before_they_are_saved(monkeypatch):
+    c = _client(notes="少用感叹号", meta={})
+    monkeypatch.setattr(sp, "update", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("写不进去")))
+    with pytest.raises(store.CalibrationReadError, match="没有保存"):
+        _save(c, "少用感叹号\n每段最多三行")
+    assert _notes(c) == "少用感叹号"
+
+
 def test_origins_are_kept_apart_per_writer_and_project():
     ids = {sp.identity(p, u)["id"] for p in (PID, TEAM) for u in (A, B)}
     assert len(ids) == 4 and sp.identity(PID, A)["memory_type"] == "note" and sp.identity(PID, A)["layer"] == "personal"

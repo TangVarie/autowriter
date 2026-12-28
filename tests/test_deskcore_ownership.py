@@ -327,6 +327,7 @@ UNGATED_WITH_REASON = {
     "_brief_lane_edit_digest": "只被 _read_brief_lanes(已过闸的 build_writing_brief 调)用: 调 edit_digest(它自己按归属读本项目), 只读",
     # 按人学改稿(2026-12-28, docs/deskcore.md §3.68)
     "open_edit_block":        "只在 style_learning 和 edit_digest 之间挑一个调, 两个开头都自己过 assert_project_access; 自己不碰库",
+    "_style_meta": "内部函数, 调用方(style_learning / build_distillation_task / save_my_style / 规定页)都先过了归属校验; 只读调用者自己那一行来历",
     "_own_edits_pending":     "只被已过闸的 style_learning / build_distillation_task(经 record_edit / my_style)/ save_my_style 调: 读这个"
                               "项目里这位写手自己名下的改稿差异(store.own_edit_diffs 按 project_id 和 user_id 两样过滤), 只读",
     "_record_edit_task":      "只被 record_edit(开头过了 assert_project_access)调: 存完之后拼回包",

@@ -2,8 +2,8 @@
 
 笔记正文只有一份, 还在 ``user_calibration_notes.notes``(简报和蒸馏都读它)。这里另记每一条的来历: 是 AI 从改稿里总结的
 还是写手自己写的、什么时候、从哪几篇看出来的, 写手撤掉过哪几条, 以及「发布前改过的稿子」学到了哪一篇。来历存在
-``memories`` 里这位写手、这个项目的一行 note(和 cardprefs 同一种放法, 不用迁移); 读不到、没有这一行都照常用笔记,
-只是那几条不标来历。
+``memories`` 里这位写手、这个项目的一行 note(和 cardprefs 同一种放法, 不用迁移)。没有这一行就是没记过; 写稿的简报不读它。
+读不到是另一回事: 要写笔记、要列给写手看的地方都得停下来(不出学习任务、不存、不列), 当成没记过的话, 下面两条规矩就守不住。
 
 两条规矩, 都由这里保证, 不靠模型自觉:
   · 写手自己写的、改过的, AI 吸收新改稿时动不了;
@@ -142,15 +142,6 @@ def load(client, project_id, user_id) -> tuple[dict, str]:
         return empty(), rev
 
 
-def load_safe(client, project_id, user_id) -> dict:
-    """同 load, 只要来历; 读不到就当没有(那几条不标来历)。"""
-    try:
-        return load(client, project_id, user_id)[0]
-    except Exception as exc:                            # noqa: BLE001 — 来历只是附带的
-        logger.warning("style meta unavailable (%s)", type(exc).__name__)
-        return empty()
-
-
 def update(client, project_id, user_id, change) -> str:
     """``change(meta)`` 就地改一份来历, 按版本写回; 撞上别的写入就重读再改一遍, 最多 3 次。回新版本号。
 
@@ -258,9 +249,11 @@ def learned(old: str, new: str, meta: dict, titles: list[str], now: datetime) ->
 
 
 def rewritten(old: str, new: str, meta: dict, now: datetime) -> dict:
-    """写手在对话里说了要怎么改、模型整份写回来(没有吸收改稿)→ ``{notes, change, added, dropped}``。
+    """写手在对话里说了要怎么改、模型整份写回来(没有吸收改稿)→ ``{notes, protect, change, added, dropped}``。
 
-    新出现的都算写手自己的; 不见了、也不是改写成别的一条的, 记成撤掉的。``dropped`` 是不见了的里面写手自己的那几条。"""
+    新出现的都算写手自己的; 不见了、也不是改写成别的一条的, 记成撤掉的。``dropped`` 是不见了的里面写手自己的那几条。
+    ``protect`` 要在存笔记之前写下: 先存笔记的话, 来历没记上时写手的话会被当成 AI 写的。它只加不减, 笔记没存成时多出来的
+    几笔没人看得见。"""
     before, after = split(old), [line for line, _ in _with_refs(new)]
     had, keep = {key(x) for x in before}, {key(x) for x in after}
     added = [x for x in after if key(x) not in had]
@@ -268,15 +261,19 @@ def rewritten(old: str, new: str, meta: dict, now: datetime) -> dict:
     off = [x for x in lost if _closest(x, added, _REWORDED) is None]
     own = {key(x) for x in mine(old, meta)}
 
-    def change(m: dict) -> None:
+    def protect(m: dict) -> None:
         for line in added:
             _mark(m, line, "me", now)
             _forget(m, line)
         for line in off:
             _removed(m, line, now)
+
+    def change(m: dict) -> None:
+        protect(m)
         m["lines"] = {k: v for k, v in m["lines"].items() if k in keep}
 
-    return {"notes": "\n".join(after), "change": change, "added": added, "dropped": [x for x in lost if key(x) in own]}
+    return {"notes": "\n".join(after), "protect": protect, "change": change, "added": added,
+            "dropped": [x for x in lost if key(x) in own]}
 
 
 def put(notes: str, line_key: str | None, text: str, now: datetime):

@@ -14075,6 +14075,15 @@ def _own_edit_id(row: dict) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"deskcore:own-edit:{row.get('version_id') or row.get('note_id')}"))
 
 
+def _style_meta(client, project_id: str, user_id: str) -> dict:
+    """每一条风格的来历。读不到抛 CalibrationReadError, 不当成没记过: 那样写手自己的几条没人护着, 学过的稿也会再给一遍。"""
+    try:
+        return styleprefs.load(client, project_id, user_id)[0]
+    except Exception as exc:                            # noqa: BLE001 — 报错原文不进日志
+        logger.warning("style meta unreadable (%s, project=%s)", type(exc).__name__, str(project_id)[:8])
+        raise store.CalibrationReadError("这次没读到每条风格是谁写的, 所以没有生成蒸馏任务; 稍后再调 my_style") from exc
+
+
 def _own_edits_pending(client, project_id: str, user_id: str, meta: dict) -> list[dict]:
     """还没学过的那些(旧的在前; 同一版稿子两行都在, 水位要跨过去)。读库出错抛 StyleEditsReadError。"""
     return store.own_edit_diffs(client, project_id, user_id, meta.get("learned_through"), min_rev=tvlink.DIFF_REV)
@@ -14114,7 +14123,7 @@ def style_learning(client, project_id: str, *, user_id: str | None = None, team_
 def _style_waiting(client, pid: str, uid: str) -> int:
     """这位写手在这个项目有几份改稿等着学(贴回来的都算; 发布前改过的攒够 OWN_EDIT_MIN 篇才算)。"""
     fed = store.count_pending_distillation(client, pid, uid)
-    own = len(_own_edits_once(_own_edits_pending(client, pid, uid, styleprefs.load_safe(client, pid, uid))))
+    own = len(_own_edits_once(_own_edits_pending(client, pid, uid, _style_meta(client, pid, uid))))
     return fed + (own if own >= OWN_EDIT_MIN else 0)
 
 
@@ -14297,7 +14306,7 @@ def build_distillation_task(client, project_id: str, *, user_id: str,
     """
     multi_writer = _personal_identity(user_id, team_id)
     edits = store.recent_style_edits(client, project_id, user_id, max_edits)
-    meta = styleprefs.load_safe(client, project_id, user_id) if multi_writer else styleprefs.empty()
+    meta = _style_meta(client, project_id, user_id) if multi_writer else styleprefs.empty()
     own = _own_edits_once(_own_edits_pending(client, project_id, user_id, meta)) if multi_writer and published else []
     if len(own) < OWN_EDIT_MIN:
         own = []
@@ -14389,7 +14398,7 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
     # 要和现在的这一份合着看(写手自己的几条不许丢), 读取失败就拒写; 手动改的没带版本, 拿这次读到的当版本, 两次写并发时不覆盖另一笔。
     try:
         existing, revision = store.get_user_calibration(client, project_id, user_id)
-        meta = styleprefs.load_safe(client, project_id, user_id)
+        meta = _style_meta(client, project_id, user_id)
         waiting = (_own_edits_pending(client, project_id, user_id, meta)
                    if ids and _personal_identity(user_id, team_id) else [])
     except store.CalibrationReadError as exc:
@@ -14410,6 +14419,11 @@ def save_my_style(client, project_id: str, notes: str, *, user_id: str,
                              "原样写回, edit_ids 和 expected_revision 照带。")
     else:
         merged = styleprefs.rewritten(existing, notes, meta, now)
+        try:                                # 先记下哪几条是写手自己的, 再存笔记(同页面上改)
+            styleprefs.update(client, project_id, user_id, merged["protect"])
+        except Exception as exc:            # noqa: BLE001
+            raise store.CalibrationReadError("这次没能记下哪几条是用户自己写的, 所以没有保存(笔记没改); "
+                                             "稍后原样再调一次 save_my_style") from exc
     merged["notes"] = merged["notes"] or existing           # 写回来的全是写手撤掉过的: 笔记照旧, 只销账
     if merged["notes"]:
         saved = store.save_user_calibration_cas(client, project_id, user_id, merged["notes"],

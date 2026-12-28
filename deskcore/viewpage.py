@@ -987,7 +987,7 @@ EDIT_RESULTS = {
     "card_invalid": "这次没改。请核对字数、原文里的数字和红线，补充最多五行。",
     "card_audit": "个人卡的改动记录没写成，请刷新核对当前内容并截图发 owner。",
     "own_saved": "存好了，下一批就照着写。",
-    "own_unchecked": "存好了。原来那条里会自动查的词，新写法里没有了，以后不再自动查。",
+    "own_unchecked": "存好了。原来这条会逐篇自动查词，改过以后不一定还对得上，不再自动查了。",
     "style_dropped": "撤掉了，以后也不会再学回来。撤错了，在「撤掉的」里恢复。",
     "rule_dropped": "删掉了。删错了，在「最近改过的」里撤销。",
     "own_stale": "没改：你打开这一页之后，这条已经变过了。现在是最新的样子，看一眼再改。",
@@ -1639,9 +1639,8 @@ def render_rules(page: dict, nonce: str | None = None, *, now: float | None = No
     if len(rules) > len(own):
         main = [_rules_block("硬约束", "hard", hard, days, **kw), _rules_block("软规则", "soft", soft, days, **kw)]
     else:
-        main = ["<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">还没有团队规则。" if mine else
-                "<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
-                "</p></div></section>"]
+        none = "还没有团队规则。" if mine else "还没有规则。在写作台的对话里说一句「以后都要…」, 就记在这里。"
+        main = [f"<section class=\"blk\"><div class=\"pane\"><p class=\"empty\">{none}</p></div></section>"]
     if mine:
         main.insert(0, _mine_block(mine, own, days, (edit or {}).get("mute_until")))
     rest = [_recent_block(page["recent"]) if editing and isinstance(page.get("recent"), dict) else "",

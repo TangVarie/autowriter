@@ -130,7 +130,7 @@ def load(client, pid: str, uid: str, team: str, *, now: datetime, archived, red_
     ``archived`` / ``red_lines`` / ``waiting`` 是 core 给的三个函数: 项目归档没有、这个项目卡上的红线、还有几篇没学。"""
     jobs = {"projects": lambda: store.isolation_projects(client, owner_id=team), "rules": lambda: _own_rules(client, uid),
             "notes": lambda: store.user_calibrations(client, uid), "wrote": lambda: _wrote_in(client, uid, now),
-            "meta": lambda: styleprefs.load_safe(client, pid, uid), "red": red_lines, "waiting": waiting}
+            "meta": lambda: styleprefs.load(client, pid, uid)[0], "red": red_lines, "waiting": waiting}
     with cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="my-writing") as ex:
         got = {k: f.result() for k, f in {k: ex.submit(fn) for k, fn in jobs.items()}.items()}
     ours = {str(p["id"]) for p in got["projects"]}
@@ -163,9 +163,9 @@ _EDIT_COLS = ("id, created_at, action, undoes, memory_id, project_id, by_name, a
 
 
 def recent(client, key_fp: str, pid: str) -> list[dict]:
-    """这把钥匙在页面上改自己规则的那几次(新的在前)。只读自己改的, 别人的一行不读。"""
-    rows = (client.table(store.RULE_EDITS_TABLE).select(_EDIT_COLS).eq("by_key", key_fp).eq("via", "page")
-            .in_("action", ["text", "create", "delete", "restore"]).order("id", desc=True).limit(RECENT_ROWS)
+    """这把钥匙在页面上改自己规则的那几次(新的在前)。只读自己改的, 别人的一行不读。停用、恢复的行也读: 不列, 只用来认
+    「之后又改过」。"""
+    rows = (client.table(store.RULE_EDITS_TABLE).select(_EDIT_COLS).eq("by_key", key_fp).order("id", desc=True).limit(RECENT_ROWS)
             .execute()).data or []
     return _groups(rows, str(pid))
 
@@ -178,10 +178,11 @@ def _groups(rows: list[dict], pid: str) -> list[dict]:
         if op and op.split(":", 1)[0] in RULE_OPS:
             groups.setdefault(op, []).append(r)
     undone = {r["undoes"] for r in rows if r.get("undoes") is not None}
-    later: set[str] = set()                             # 比这一组新的改动碰过的规则
+    newest: dict[str, int] = {}                         # 每条规则最后一次改动(rows 新的在前)
+    for r in rows:
+        newest.setdefault(str(r.get("memory_id")), r["id"])
     out = []
     for op, group in groups.items():
-        touched = {str(r["memory_id"]) for r in group}
         name = op.split(":", 1)[0]
         if any(r.get("project_id") in (None, pid) for r in group):
             text = " ".join(str(next((r.get("a_text") or r.get("b_text") for r in group), "") or "").split())
@@ -189,8 +190,8 @@ def _groups(rows: list[dict], pid: str) -> list[dict]:
                         "by": group[0].get("by_name"), "via": "page", "head": text[:30], "more": len(text) > 30,
                         "mid8": str(group[0]["memory_id"])[:8], "undo_row": name == "own_undo", "what": _what(name, group),
                         "mute_to": None, "own": True,
-                        "can_undo": name != "own_undo" and not touched & later and not any(r["id"] in undone for r in group)})
-        later |= touched
+                        "can_undo": name != "own_undo" and not any(r["id"] in undone or newest[str(r["memory_id"])] != r["id"]
+                                                               for r in group)})
     return out
 
 
@@ -319,8 +320,19 @@ def _log_style(client, who: dict, pid: str, op: str, before, after) -> None:
 
 # ── 规则 ─────────────────────────────────────────────────────────────────────
 
+_JOINT_RE = re.compile(r"[\s,.;:!?，。；：！？、\"'“”‘’「」『』《》()（）/和与或及]+")
+
+
+def _without(text: str, words) -> str:
+    """词表里的词换成一个占位(连着几个算一个), 去掉标点和「和、与、或、及」: 剩下的就是这条规则除了词以外说的话。"""
+    for w in sorted((str(w) for w in words if w), key=len, reverse=True):
+        text = text.replace(w, "\0")
+    return re.sub("\0+", "\0", _JOINT_RE.sub("", text))
+
+
 def _check_for(row: dict, text: str) -> tuple:
-    """改字以后, 原来那份「代码逐篇查」的词表还留不留: 说的词还在新写法里才留, 去掉了的词跟着去掉。"""
+    """改字以后, 原来那份「代码逐篇查」的词表还留不留。只有增减了词表里的词、别的字一个没动才留(去掉的词跟着去掉); 别的字动了,
+    「不许用」可能变成「必须用」、「标题里」可能变成「正文里」, 这里认不出来, 整份去掉, 页面上说一声。"""
     kind, payload = row.get("rule_kind"), row.get("rule_payload")
     if not kind or kind == "free_text" or styleprefs.key(text) == styleprefs.key(row["content"]):
         return kind, payload
@@ -328,6 +340,8 @@ def _check_for(row: dict, text: str) -> tuple:
     slot = next((k for k in ("words", "any") if isinstance(payload.get(k), list)), None)
     if slot is None:
         return None, None                               # 正则、字数: 说不清新写法还是不是那个意思
+    if _without(text, payload[slot]) != _without(row["content"], payload[slot]):
+        return None, None
     stay = [w for w in payload[slot] if w in text or w not in row["content"]]
     return (kind, {**payload, slot: stay}) if any(w in text for w in stay) else (None, None)
 
@@ -426,6 +440,13 @@ def _apply(client, who: dict, op: str, *, creates=(), updates=(), deletes=(), un
         table().delete().in_("id", [str(r["id"]) for r in deletes]).eq("user_id", who["uid"]).eq("layer", "personal").execute()
 
 
+def _state(row: dict) -> tuple:
+    """一条规则现在是什么样: 字、软硬、停没停、管哪一种贴。留痕之外改过的也认得出。"""
+    until = row.get("muted_until")
+    return (row.get("content"), row.get("severity") or "soft", row.get("status"), store._ts(until) if until else None,
+            row.get("applicability") or None)
+
+
 def _undo(client, who: dict, edit_id) -> dict:
     """撤销自己的一次提交(一组几行一起)。之后又改过的不撤。"""
     edits = lambda: client.table(store.RULE_EDITS_TABLE)     # noqa: E731
@@ -441,6 +462,11 @@ def _undo(client, who: dict, edit_id) -> dict:
         raise Refused("moved")
     if (edits().select("id").in_("undoes", list(group)).limit(1).execute()).data:
         raise Refused("already_undone")
+    # 之后又动过(停用、恢复也算, 在哪儿改的都算)的不撤, 同 deskcore_rule_undo
+    after = (edits().select("id").in_("memory_id", sorted({str(r["memory_id"]) for r in group.values()})).gt("id", min(group))
+             .limit(len(group) + 1).execute()).data or []
+    if any(r["id"] not in group for r in after):
+        raise Refused("changed_again")
     ours = {str(p["id"]) for p in store.isolation_projects(client, owner_id=who["team"])}
     now = {str(r["id"]): r for r in _own_rules(client, who["uid"])}
     creates, updates, deletes = [], [], []
@@ -453,7 +479,7 @@ def _undo(client, who: dict, edit_id) -> dict:
                 raise Refused("moved")
             creates.append({k: was.get(k) for k in _RULE_COLS})
             continue
-        if live is None or any(live.get(k) != then.get(k) for k in ("content", "severity")):
+        if live is None or _state(live) != _state(then):
             raise Refused("changed_again")
         if was is None:
             deletes.append(live)
