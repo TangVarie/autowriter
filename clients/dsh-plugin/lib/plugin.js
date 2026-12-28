@@ -132,16 +132,15 @@ export function install(ctx, { fetchImpl, refreshMs = REFRESH_MS, presetId = PRE
   /** 是不是写作台对话：预设对得上，或者（预设读不到时）这个对话真看得见 deskcore 的工具。 */
   const isDeskAgent = (agent) => presetOf(agent) === presetId || toolsVisibleTo(agent)
 
-  const anyDeskAgent = () => {
-    let agents = []
+  const liveAgents = () => {
     try {
-      agents = service('agents')?.list?.() ?? []
+      return [...(service('agents')?.list?.() ?? [])]
     } catch {
-      agents = []
+      return []
     }
-    for (const agent of agents) if (toolsVisibleTo(agent)) return true
-    return false
   }
+
+  const anyDeskAgent = () => liveAgents().some(toolsVisibleTo)
 
   /**
    * 给一个对话挂上它该有的那一段系统提示。
@@ -276,6 +275,16 @@ export function install(ctx, { fetchImpl, refreshMs = REFRESH_MS, presetId = PRE
   ctx.on('agent/created', async ({ agent }) => {
     attachSection(agent)
     if (isDeskAgent(agent) && status.configured && !status.protocol) await settled()
+  })
+
+  // 还没说话的对话会被换个预设接着用：点了「写作台」没说话又点「新会话」，或者在模式菜单里切。
+  // 换的当场就换段落；等到 agent/pre-step 才换就晚了，第一次回答的系统提示那时已经拼好。
+  ctx.on('agent-preset/selected', (id) => {
+    for (const agent of liveAgents()) {
+      if (String(agent?.session?.id ?? agent?.id ?? '') !== String(id)) continue
+      attachSection(agent)
+      if (isDeskAgent(agent) && status.configured && !status.protocol) void settled()
+    }
   })
 
   // agent 走了，它那份段落由 agent.ctx 自己收；这里把「谁挂着」记掉，
