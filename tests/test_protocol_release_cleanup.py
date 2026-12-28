@@ -464,6 +464,7 @@ def test_multi_writer_distillation_instruction_is_the_writers_own(monkeypatch):
     monkeypatch.setattr(store, "recent_style_edits", lambda *a, **k: [edit])
     monkeypatch.setattr(store, "get_user_calibration", lambda *a, **k: ("", None))
     monkeypatch.setattr(store, "count_pending_distillation", lambda *a, **k: 1)
+    monkeypatch.setattr(core.styleprefs, "load", lambda *a: (core.styleprefs.empty(), ""))
     single = core.build_distillation_task(None, "p", user_id="u")
     same = core.build_distillation_task(None, "p", user_id="u", team_id="u")
     multi = core.build_distillation_task(None, "p", user_id="u", team_id="t")

@@ -444,8 +444,9 @@ def test_with_the_card_switch_off_the_card_part_says_it_is_not_open_to_writers_y
 # ── 3. 别处一个字没动 ─────────────────────────────────────────────────────────────────────────────
 
 # b3f3f78(这一步开始前)MCP 入参的 sha256; 之后新加的工具不比。工具说明的文字 2026-12-22(§3.64)整份压短过, 从那以后只在
-# tests/golden/mcp_surface_v1.json 里钉一份, 这里不另抄。
-_MCP_SCHEMAS_SHA256 = "b7de830aa020421a5f93e910e74361700d371885e6c7bf38f3fc732baf60b8bf"
+# tests/golden/mcp_surface_v1.json 里钉一份, 这里不另抄。2026-12-28(§3.68)重钉过一次: 只有 record_edit 变了, 而且只放宽 ——
+# 原来必填的四段正文可以不给(只记评论时), 多 ai_comments / my_comments 两个可选的; 老插件照原来那样调还是对的。
+_MCP_SCHEMAS_SHA256 = "1d14a9420ec735dc94878ff30dec1b9bd5a86acbd2ed00aaf9448231763c7e47"
 
 
 _LATER_TOOLS = ("domain_knowledge",)

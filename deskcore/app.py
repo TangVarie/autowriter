@@ -1249,12 +1249,16 @@ async def view_page(token: str, r: str | None = None):
 #      不对 → 303 r=bad, 不碰库。
 #   5. 停用 / 恢复只看 op / memory_id / seen_status / seen_muted_until 四个字段; 撤销(op=undo)只看 op / edit_id 两个
 #      (edit_id 是 1 到 BIGINT 上限的十进制整数, 不带前导 0)。别的(by_name、by_key、via、user_id……)一律不看。
+#      「我的写法」(12-28, §3.68)的表单要带规则正文和几十个项目的勾, 单独放宽到 _VIEW_OWN_BODY_MAX / _VIEW_OWN_MAX_FIELDS, 只看
+#      op / key / seen / text / hard / p / edit_id; 别的 op 还是原来的上限(_edit_form 解开之后再核一遍)。
 #   6. 读库改库同 GET 那一套名额、线程额度、墙钟上限; core.rules_page_edit 回一个结果代号。超时 / 出错 → 303 r=busy
 #      (超时的那一次库里可能已经改成了, 页面上那句话照实说「没确认改没改成」)。
 #   7. 303 回 ./{令牌}?r=<代号>(相对这一页的地址, 挂在路径前缀下也回得来; 同源, 过得了 form-action 'self')。日志里没有令牌(_HideViewToken)。
 _VIEW_EDIT_BODY_MAX = 2048
 _VIEW_CARD_BODY_MAX = 4096  # 仅背景卡改字最多 300 字，表单按 UTF-8 百分号编码
 _VIEW_EDIT_MAX_FIELDS = 10
+_VIEW_OWN_BODY_MAX = 8192   # 「我的写法」: 规则最多 400 字(编码后每字 9 字节), 加上几十个项目的勾
+_VIEW_OWN_MAX_FIELDS = 80
 _VIEW_EDIT_FORM_TYPE = "application/x-www-form-urlencoded"
 _VIEW_EDIT_SEEN_STATUS = ("", "candidate", "confirmed")
 _VIEW_EDIT_SEEN_MUTED = re.compile(r"[0-9TZ:.+\- ]{0,40}")
@@ -1283,14 +1287,34 @@ async def _read_small_body(request: Request, cap: int) -> bytes:
     return bytes(buf)
 
 
+def _own_form(op: str, fields: dict) -> dict | None:
+    """「我的写法」的表单: 是哪一条、看到时的样子、改成的字、必须守不守、勾了哪几个项目; 撤销只有 ``edit_id``。"""
+    def one(k: str) -> str:
+        return (fields.get(k) or [""])[0]
+    if op == "own_undo":
+        raw = one("edit_id")
+        return {"op": op, "edit_id": int(raw)} if _VIEW_EDIT_ID.fullmatch(raw) and int(raw) <= _VIEW_EDIT_ID_MAX else None
+    try:
+        projects = [str(uuid.UUID(p)) for p in fields.get("p") or []]
+    except ValueError:
+        return None
+    if not re.fullmatch(r"[0-9a-f-]{0,36}", one("key")) or not re.fullmatch(r"[0-9a-f]{0,16}", one("seen")):
+        return None
+    return {"op": op, "key": one("key"), "seen": one("seen"), "text": one("text"), "hard": one("hard") == "1", "projects": projects}
+
+
 def _edit_form(body: bytes) -> dict | None:
     """表单 → 停用 / 恢复的四个字段, 或者撤销的 ``op`` + ``edit_id``(整数)(每个取第一个值); 形状不对回 None。别的字段不看。"""
     try:
         fields = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True,
-                                       max_num_fields=_VIEW_EDIT_MAX_FIELDS)
+                                       max_num_fields=_VIEW_OWN_MAX_FIELDS)
     except (UnicodeDecodeError, ValueError):
         return None
     op = (fields.get("op") or [""])[0]
+    if op in core.mywriting.OPS:
+        return _own_form(op, fields)
+    if len(body) > _VIEW_CARD_BODY_MAX or sum(map(len, fields.values())) > _VIEW_EDIT_MAX_FIELDS:
+        return None
     if len(body) > _VIEW_EDIT_BODY_MAX and op != "card_change":
         return None
     if op not in core.RULES_PAGE_EDIT_OPS:
@@ -1350,7 +1374,7 @@ async def view_page_edit(token: str, request: Request):
     if not ctype.startswith(_VIEW_EDIT_FORM_TYPE):
         return back("bad")
     try:
-        body = await _read_small_body(request, _VIEW_CARD_BODY_MAX)
+        body = await _read_small_body(request, _VIEW_OWN_BODY_MAX)
     except _BodyTooLarge:
         return back("bad")
     form = _edit_form(body)
@@ -1365,7 +1389,7 @@ async def view_page_edit(token: str, request: Request):
     def _run() -> str:
         slot.started = True
         try:
-            if form["op"] in core.cardprefs.OPS:
+            if form["op"] in core.cardprefs.OPS + core.mywriting.OPS:
                 return core.rules_page_edit(
                     _view_client(), rules["project_id"], viewer_user_id=rules["viewer_user_id"], editor=editor,
                     op=form["op"], seen=form)
