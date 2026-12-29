@@ -7732,11 +7732,19 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
     return meta
 
 
-FEISHU_EXPORT_NEXT_STEP_HINT = ("（本项目已配好飞书排期表导出：定稿后说「导出到飞书」即可自动建行并填撰稿人）")
+# 定稿放进飞书那一句。项目能导出、凭证也就绪时, 换成下面的 FEISHU_EXPORT_NEXT_STEP_HINT(两句一起出现会互相打架)。
+PASTE_TO_FEISHU_STEP = "定稿由用户自己贴进飞书, 发出去之后系统按内容自动对回来, 用户不用再做什么。"
+# 念给写手的那一句(2026-12-29, §3.70): 上线三周没有人导出过。原来的提示只写在给模型看的 next_step 里, 协议又叫模型「不问」,
+# 写手从头到尾没见过它。为什么要导也要说到: 稿件编号对得准, 效果才算得准。
+FEISHU_EXPORT_REMINDER = ("定下来的稿子，跟我说一声「导出到飞书」，我就在排期表里建好行，不用自己贴。"
+                          "这样每篇都带着稿件编号，发出去以后才知道哪条帖是哪篇稿写的，哪种写法效果好也才算得准。")
+FEISHU_EXPORT_NEXT_STEP_HINT = (f"这个项目能直接导出到飞书。这场对话还没提醒过、也没导出过的话, 在交付稿后面照这句提醒用户一次: "
+                                f"「{FEISHU_EXPORT_REMINDER}」只是提醒, 不用等他回答。他说要导出或者点了头才调 export_to_feishu; "
+                                "他要自己贴也行, 发出去之后系统按内容对回来。")
 
 
 def _feishu_export_hint(project: dict) -> str:
-    """已配飞书导出目标且线上飞书凭证就绪时，给 next_step 末尾补一句轻量提示；未配 / 读不了一律空串。"""
+    """已配飞书导出目标且线上飞书凭证就绪时，叫模型提醒写手一次可以直接导出、为什么要导；未配 / 读不了一律空串(next_step 一个字不变)。"""
     try:
         from . import feishuexport
         if feishuexport.credentials() is None:
@@ -8471,7 +8479,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                 out["next_step"] = (ARCHIVED_STEP_HEAD
                                     + rules_step +
                                     "用户要改哪篇: 改完那篇带 replaces_version_id 先过 check_drafts, 再调 score_drafts。"
-                                    "定稿由用户自己贴进飞书, 发出去之后系统按内容自动对回来, 用户不用再做什么。")
+                                    + PASTE_TO_FEISHU_STEP)
             # ⚠️ 这里原来是 `return out`。改成落到 with 块外面去, 是为了让下面的入库判定
             #    【不在】项目写锁里、也【不在】这个 try 里(设计审查 2026-09-23 §5):
             #    · 在 try 里: 判定一抛, 下面的 except 会把已替换稿的旧指纹无条件放回 ——
@@ -8589,7 +8597,7 @@ def commit_drafts(client, project_id: str, drafts: list[dict],
                                               revised={r["index"] for r in out.get("replaced") or []})
         hint = _feishu_export_hint(project)
         if hint:
-            out["next_step"] = out["next_step"] + hint
+            out["next_step"] = out["next_step"].replace(PASTE_TO_FEISHU_STEP, "") + hint
     # D-232 W5: 收集并发的轻量规则检查。只有两者都在 6.5s 软截止内完成、且规则题没超时/没判完, 才挂在回包上;
     # 否则不挂 rules_check、next_step 维持原样, 模型照旧单独调 check_rules 兜底。
     if inline_rules_fut is not None:
