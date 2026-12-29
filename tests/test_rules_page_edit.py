@@ -1463,6 +1463,7 @@ def test_v2_v3_and_a_switched_off_v4_never_read_the_edit_log(http, db, monkeypat
 # test_the_first_rule_comes_before_the_long_notes_which_sit_in_a_closed_details)
 # 2026-12-22(TV D-277)有意改过一次: 整页重排(一条规则一行、说明收进页尾一处)。
 # 2026-12-24 有意改过一次: 换成芭梧线上设计系统 v7.0 的颜色和字号, 宽屏左右两栏; 写的字一个没变。
+# 2026-12-29 有意改过一次: 「交付稿的话题」里的虚线框「自己写 N 个」换成一句话, 后面加一行去哪改。
 _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "rules": [
     {"content": "团队规则一条", "state": "生效中", "severity": "soft", "scope": "project", "layer": "team",
      "direction": "通用", "created_at": "2026-11-01T03:00:00+00:00", "muted_until": None, "said": "原话一句",
@@ -1479,14 +1480,14 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "1aa47a89859a084cecbcd17fe8424a293538628b9447b67c00bed99be7fef015"
+_V3_SHA256 = "8499043f900e354ab8880cb5ed029cc9c52fb1a08070573b3c381c16e8cfe95e"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     # 2026-12-28(§3.69)重钉过一次: 只差锁着的团队规则下面那一句(TEAM_RULE_READONLY_NOTE), 原来写的「仅管理员可修改」不对了
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)      # 不看钟: 链接快到期那天才多一格
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22781
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22850
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001", now=0) == out

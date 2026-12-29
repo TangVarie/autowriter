@@ -230,10 +230,12 @@ def test_the_page_has_all_four_blocks():
     assert "2026 年 11 月 1 日录入 · 团队规则 · 方向: 通用 · 只管本项目" in rows[1]["more"]
     assert "方向: 流量向 · 只管本项目 · 方向不符" in rows[3]["more"] and "所有项目通用" in rows[0]["more"]
     assert [viewpage.SAID_MISSING in r["more"] for r in rows] == [True, False, True, True, True, True], "没记过的点开写着"
-    # 话题照样子画: 自己写几个是虚线的, 固定的一个一个列, 锁住的带锁; 按条件加的、最近的改动各一行
+    # 几个是一句话(不是虚线框, 写手会当成输入框), 固定的一个一个列, 锁住的带锁, 再说去哪改; 按条件加的、最近的改动各一行
     tags = out.split("<h2>交付稿的话题</h2>", 1)[1].split("</section>", 1)[0]
-    assert ('<p class="tagrow"><span class="tag own">自己写 4 个</span><span class="tag">#甲固定</span>'
-            '<span class="tag locked" title="负责人锁的, 对话里去不掉">#锁住的话题</span></p>') in tags
+    assert ('<ul class="kv"><li>每篇 <b>4</b> 个话题，AI 写稿时按内容写</li><li>另外固定带</li></ul>'
+            '<p class="tagrow"><span class="tag">#甲固定</span>'
+            '<span class="tag locked" title="负责人锁的, 对话里去不掉">#锁住的话题</span></p>'
+            '<p class="how">要改个数或固定带的，在写作台的对话里说，比如「这个项目以后每篇写 6 个话题」。</p>') in tags
     assert '<li>标题或正文提到「示例词甲」「示例词乙」<span class="tag">#条件话题</span></li>' in tags
     assert ('<li><time title="2026 年 11 月 28 日 10:20">11-28 10:20</time><span class="who">示例写手</span>'
             '<span class="what">每篇写的话题 3 个 → 4 个; 固定话题 #甲固定、#乙固定 → #甲固定</span></li>') in tags
@@ -347,11 +349,26 @@ def test_a_template_without_a_change_log_and_one_that_leaves_tags_alone():
     params = json.loads(json.dumps(PARAMS))
     params.pop("delivery_tags_log")
     out = _html(_db(default_params=json.dumps(params, ensure_ascii=False)))
-    assert "自己写 4 个" in out and '<ul class="log">' not in out, "没人改过就没有那几行"
+    assert "每篇 <b>4</b> 个话题" in out and '<ul class="log">' not in out, "没人改过就没有那几行"
     params["delivery"]["tags"] = {}
     out = _words(_html(_db(default_params=json.dumps(params, ensure_ascii=False))))
     assert "这个项目的交付模板不管话题: 话题照上面的规则写。" in out and "0 个" not in out
     assert "交付稿的话题" not in out, "模板不管话题的, 这一块整个不出, 页尾说一句"
+
+
+@pytest.mark.parametrize("tags, said", [
+    ({"content": 9}, '<ul class="kv"><li>每篇 <b>9</b> 个话题，AI 写稿时按内容写</li></ul>'),
+    ({"fixed": ["甲"]}, '<ul class="kv"><li>每篇固定带</li></ul><p class="tagrow"><span class="tag">#甲</span></p>'),
+    ({"content": 0, "fixed": []}, '<p class="empty">不带话题。</p>'),
+    ({"conditional": [{"when_any": ["乙"], "add": "丙"}]}, ""),
+])
+def test_the_tag_count_is_a_sentence_not_something_that_looks_like_an_input(tags, said):
+    """2026-12-29: 「自己写 9 个」画在虚线框里, 写手当成输入框, 报「这里没办法输入文本」。几个、谁写写成一句话, 后面说去哪改。"""
+    out = viewpage._tags_block(tags)
+    how = viewpage.TAGS_HOW.format(n=4)
+    assert f'<div class="pane">{said}<p class="how">{how}</p>' in out
+    assert "自己写" not in out and "tag own" not in out
+    assert ".tag.own" not in viewpage._RULES_CSS and "dashed" not in viewpage._RULES_CSS.replace(viewpage._CSS, "")
 
 
 def test_only_the_latest_changes_are_listed():
