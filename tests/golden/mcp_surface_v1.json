@@ -1,5 +1,5 @@
 {
- "protocol_version": "4cb330f6f6d7",
+ "protocol_version": "ba62272d1daa",
  "tools": {
   "ack_edit_digest": {
    "description_sha256": "ad416e350addcec91e0ec24beec2567e4ccbce2c2b8a95eaa597370dcf6f5556",
@@ -322,7 +322,7 @@
    ]
   },
   "export_to_feishu": {
-   "description_sha256": "8d37651b90bfe6c436f52825354868f227ec9fc943726172edb6b7f48476bdcc",
+   "description_sha256": "3a34be06af152409459655ba94c89bf6a0bc8639c33883323359ad24819e1f61",
    "needs_user": true,
    "params": [
     {
@@ -920,7 +920,7 @@
    ]
   },
   "score_drafts": {
-   "description_sha256": "fd268d7d4577cadb23d244983c1961642939d1a761cd7f38bf11bf0481ee346b",
+   "description_sha256": "8e78e3f1487d8df66818be478dd2e1aaf346d7ba37ea20ef60762066f2cae179",
    "needs_user": true,
    "params": [
     {

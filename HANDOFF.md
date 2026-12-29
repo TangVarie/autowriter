@@ -8,7 +8,16 @@
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
 - **老网页工作台的代码 12-22 删了**（TV D-262）：根目录的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`，还有 `memory.py`、`projects.py`、`image_handler.py` 里的网页部分和 `db.py` 那层 Streamlit 缓存。Railway 上两个服务用自己的启动命令（`uvicorn deskcore.app:app` 和每日 cron，抄本 `docs/railway-service-settings.json`），没人用它们。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。要看老代码：`git show 8cf59f2:app.py`。
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
-- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `4cb330f6f6d7`（2026-12-28 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），要同事也用就自己分享，规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `ba62272d1daa`（2026-12-29 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），要同事也用就自己分享，规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+
+## 12-29 交稿后提醒写手可以直接导出到飞书（TV D-302）
+
+为什么、怎么撤在 `docs/deskcore.md` §3.70。没有迁移、没有新依赖、不加变量。**合并会重启写作台一次**，挑写手不写稿的时候合。
+
+- 导出 12-07 就上线了，一直没人用：协议叫模型「没说就不调，也不问」，写手不知道有这回事。
+- 现在交付稿后面提醒一次，说清为什么（带着稿件编号，才知道发出去的是哪篇稿）；写手说要发了还没导的，再提一次就停。写手说要导才导。没配导出目标的项目不提醒。
+- 协议 `4cb330f6f6d7` → `ba62272d1daa`。老 skill 照样能用，只是不会提醒。
+- 上线后看：第一次真导出成没成（12-14 加了对外视图的保护以后还没真导过），夜跑读没读到（TV 的 W-71、I-43）。
 
 ## 12-28 写作台插件 1.2.0：DSH 0.4 能装；「发现」里重新有芭梧主题
 
