@@ -925,7 +925,8 @@ meter::-moz-meter-bar{background:var(--held)}
 .gov code{padding:1px 6px;border-radius:calc(var(--radius-control) - 4px);background:var(--head-bg);font-variant-numeric:tabular-nums}
 .tagrow{display:flex;flex-wrap:wrap;gap:8px;margin:0}
 .tag{position:relative;padding:4px 12px;border-radius:var(--radius-control);background:var(--tint);color:var(--deep);font-size:14px;font-weight:600}
-.tag.own{background:none;color:var(--sub);outline:1.5px dashed var(--btn-line);outline-offset:-1.5px}
+.kv+.tagrow{margin-top:8px}
+.how{margin:12px 0 0;color:var(--sub);font-size:14px}
 .tag.locked{padding-left:32px}
 .tag.locked::before{left:14px;top:9px;bottom:auto}
 .tag.locked::after{content:"";position:absolute;left:12px;top:15px;width:12px;height:9px;background:var(--faint)}
@@ -937,7 +938,7 @@ meter::-moz-meter-bar{background:var(--held)}
 .log .who{position:static;width:auto;height:auto;margin:0;overflow:visible;border-radius:0;background:none;color:var(--faint);text-indent:0;white-space:normal}
 .log .who::before,.log .who::after{display:none}
 .log .what{grid-column:1/-1;grid-row:1}
-.tagrow~.log{margin:16px 0 -12px}
+.how~.log{margin:16px 0 -12px}
 .list .log{padding:0 20px}.list .log li:first-child{border-top:0}
 .kv{margin:0;padding:0;list-style:none}
 .kv li{padding:4px 0}
@@ -1445,7 +1446,8 @@ def _rules_block(title: str, cls: str, rules: list[dict], days: int = 30, *, edi
 
 
 def _tags_block(tags) -> str:
-    """每篇最后那一行话题照样子画出来: 虚线的是写手自己写几个, 实的是固定带的, 带锁的是负责人锁的; 底下是按条件加的和最近的改动。
+    """每篇最后那一行话题: 先一句话说几个、谁写, 固定带的照样子画出来(带锁的是负责人锁的), 再一句去哪改; 底下是按条件加的和
+    最近的改动。几个原来画成虚线框「自己写 9 个」, 写手当成输入框去点(2026-12-29), 所以写成普通的一句话。
     没有交付模板、模板不管话题的项目整块不出(话题照规则写, 页尾说明里有一句)。"""
     if not isinstance(tags, dict) or tags.get("unmanaged"):
         return ""
@@ -1458,17 +1460,18 @@ def _tags_block(tags) -> str:
     locked = _named(tags.get("locked"))
     fixed = _named(tags.get("fixed"))
     own = tags.get("content")
-    row = [f"<span class=\"tag own\">自己写 {_e(own)} 个</span>" if own else ""]
-    row += [f"<span class=\"tag locked\" title=\"负责人锁的, 对话里去不掉\">{_e('#' + t)}</span>" if t in locked else
-            f"<span class=\"tag\">{_e('#' + t)}</span>" for t in fixed + [t for t in locked if t not in fixed]]
+    row = [f"<span class=\"tag locked\" title=\"负责人锁的, 对话里去不掉\">{_e('#' + t)}</span>" if t in locked else
+           f"<span class=\"tag\">{_e('#' + t)}</span>" for t in fixed + [t for t in locked if t not in fixed]]
     conds = [c for c in tags.get("conditional") or [] if isinstance(c, dict)]
     cond = "".join("<li>标题或正文提到" + _e("".join(f"「{w}」" for w in c.get("when_any") or []))
                    + f"<span class=\"tag\">{_e('#' + str(c.get('add')))}</span></li>" for c in conds)
     log = "".join(f"<li>{_log_time(e.get('at'))}<span class=\"who\">{_e(str(e.get('by') or '').strip() or '不详')}</span>"
                   f"<span class=\"what\">{_e('; '.join(str(c) for c in e.get('changes') or []) or '没有记下改了什么')}</span></li>"
                   for e in tags.get("log") or [] if isinstance(e, dict))
-    tagrow = f"<p class=\"tagrow\">{''.join(row)}</p>" if any(row) else "" if cond else "<p class=\"empty\">不带话题。</p>"
-    return (head + "<div class=\"pane\">" + tagrow
+    say = ([f"每篇 <b>{_e(own)}</b> 个话题，AI 写稿时按内容写"] if own else []) + (["另外固定带" if own else "每篇固定带"] if row else [])
+    what = ("<ul class=\"kv\">" + "".join(f"<li>{x}</li>" for x in say) + "</ul>" if say else "" if cond else "<p class=\"empty\">不带话题。</p>") \
+        + (f"<p class=\"tagrow\">{''.join(row)}</p>" if row else "")
+    return (head + "<div class=\"pane\">" + what + f"<p class=\"how\">{_e(TAGS_HOW.format(n=6 if own == 4 else 4))}</p>"
             + (f"<ul class=\"cond\">{cond}</ul>" if cond else "") + (f"<ul class=\"log\">{log}</ul>" if log else "")
             + "</div></section>")
 
@@ -1608,6 +1611,7 @@ def _notes(page: dict, *, editing: bool, days: int, use: dict, use_on: bool, fre
     return f"<details class=\"more\"><summary>{_e(MORE_SUMMARY)}</summary><dl>{body}</dl></details>"
 
 
+TAGS_HOW = "要改个数或固定带的，在写作台的对话里说，比如「这个项目以后每篇写 {n} 个话题」。"      # {n}: 别和现在的个数一样
 TAGS_HINT = ("每篇带几个话题、固定带哪几个, 交付稿按这里的设置拼; 上面的规则里写了别的个数或固定话题的, 以这里为准。话题该写什么"
              "内容照规则。要改个数和固定带的, 在写作台的对话里直接说(比如「这个项目以后每篇写 4 个话题」); 带锁的是负责人锁的, "
              "对话里去不掉, 它和按条件加的都找负责人。")
