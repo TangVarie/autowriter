@@ -1,4 +1,4 @@
-"""运营面板首页工作流图要的数: ``GET /ops/flow``(2026-12-22, deskcore/flowinfo.py, migrations/032, docs/deskcore.md §3.65)。
+"""运营面板首页工作流图要的数: ``GET /ops/flow``(2026-12-22, deskcore/flowinfo.py, migrations/032、033, docs/deskcore.md §3.65)。
 
 钉住:
   1. 鉴权同 ``/ops/…`` 那几个: 没设钥匙 404、钥匙不对 401(写手钥匙也不行); 只认 GET; 不进调用留痕;
@@ -36,7 +36,9 @@ OPS = {"Authorization": "Bearer " + TOKEN}
 H = {"X-Deskcore-Key": WRITER}
 WHEN = "2026-12-22T09:50:00.123456+00:00"
 NAME, CODE, SECRET = "示例项目NAMEMARK", "DEMOCODEMARK", "sk-demo-SECRETMARK"
-SQL = (Path(__file__).resolve().parent.parent / "migrations" / "032_flow_signals.sql").read_text(encoding="utf-8")
+MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+SQL = (MIGRATIONS / "033_flow_signals_counting.sql").read_text(encoding="utf-8")               # flow_signals 最后改在这里
+SNAPSHOT_SQL = (MIGRATIONS / "032_flow_signals.sql").read_text(encoding="utf-8")               # flow_snapshot 还是 032 那一份
 
 
 def _filled(shape, leaf=3):
@@ -199,14 +201,14 @@ def test_what_a_value_may_not_be(bad):
 
 
 def _sections(part: str) -> dict[str, str]:
-    """032 里这一部分的每一段: 名字 → 那一段的 SQL。"""
+    """函数里这一部分的每一段: 名字 → 那一段的 SQL。"""
     body = SQL.split(f"IF _part = '{part}' THEN", 1)[1].split("END IF;", 1)[0]
     out = {}
     for chunk in body.split("\n    BEGIN  -- ")[1:]:
         for name in re.findall(r"'(\w+)', jsonb_build_object\('err', SQLSTATE\)", chunk):
             out[name] = re.sub(r"--[^\n]*", "", chunk)
     if "snapshot" in out:                                   # 这一段的数在它调的那个小函数里
-        out["snapshot"] += SQL.split("FUNCTION autowriter.flow_snapshot()", 1)[1].split("\n$$;", 1)[0]
+        out["snapshot"] += SNAPSHOT_SQL.split("FUNCTION autowriter.flow_snapshot()", 1)[1].split("\n$$;", 1)[0]
     return out
 
 
@@ -220,6 +222,19 @@ def test_the_white_list_and_the_function_name_the_same_sections_and_keys(part):
     for name, chunk in sections.items():
         missing = [k for k in keys(flowinfo.SHAPE[part][name]) if f"'{k}'" not in chunk]
         assert not missing, f"{part}.{name}: 白名单里有、函数里没有 {missing}"
+
+
+def test_033_only_recounts_five_numbers():
+    """033 换的是数法: 键一个没多、一个没少, 别的段(尤其借卡那段, W-62)和 032 逐字一样。"""
+    def body(text):
+        return text.split("CREATE OR REPLACE FUNCTION autowriter.flow_signals(_part text)", 1)[1].split("\n$$;", 1)[0]
+
+    def chunks(text):
+        return {c.split(":", 1)[0]: c for c in body(text).split("\n    BEGIN  -- ")[1:]}
+    old, new = chunks(SNAPSHOT_SQL), chunks(SQL)
+    assert list(old) == list(new)
+    assert {k for k in old if old[k] != new[k]} == {"embed", "links", "knowledge", "intake"}
+    assert old["borrow"] == new["borrow"]
 
 
 def test_the_function_itself_gives_borrow_three_keys_and_drops_the_withheld_first():

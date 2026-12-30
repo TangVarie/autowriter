@@ -337,6 +337,18 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.29 `033_flow_signals_counting` —— 首页工作流图：五处数法（2026-12-30，TV D-304，`docs/deskcore.md` §3.65，**生产库 12-30 05:18 UTC 跑过了，负责人当天点头**）
+
+只重建 `autowriter.flow_signals(text)`：五个数换数法，键、签名、授权不变，别的段和 `032` 逐字一样。不建表、不碰数据。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
+
+- **安全降级**：要先有 `032`；先于或后于部署都行，写作台和面板不用重新部署。没跑时首页那几格照旧误报，写手用的功能不受影响。
+- **执行**：负责人确认后用 `postgres`（SQL Editor 或 MCP `apply_migration`）整份跑合进默认分支的那一版，跑一次。不锁表，不影响正在写的人。
+- **只读核**：文件头那一句应当一行都没有。再跑 `select autowriter.flow_signals('desk')->'embed', autowriter.flow_signals('desk')->'links'->'last_diff', autowriter.flow_signals('desk')->'knowledge'->'last_done', autowriter.flow_signals('tv')->'intake'->'boost_unread';`，
+  12-30 用同样的写法在生产上只读试算过：没向量的 0 篇、`last_diff` 等于最近一次写回、`last_done` 是 12-29 那一单、`boost_unread` 是 0。最多半小时后首页换成新数。
+- **12-30 05:18 UTC 跑过了**（MCP `apply_migration`，名字 `aw_033_flow_signals_counting`）：在库里那份 032 的函数体上只换那五处，换前、换后各用 md5 和仓里的文件对，对不上就整段不做；
+  跑完函数体、属主、授权都核过，没有一段是 `err`，四个数和上面试算的一样。
+- **回滚**：把 `migrations/032_flow_signals.sql` 整份再跑一遍。
+
 ### 1.28 `032_flow_signals` —— 首页工作流图要的数（2026-12-22，TV D-274，`docs/deskcore.md` §3.65，**生产库还没跑，等负责人确认**）
 
 加两个只读函数 `autowriter.flow_signals(text)`、`autowriter.flow_snapshot()`，只授 `service_role`；不建表、不建索引、不碰数据。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
