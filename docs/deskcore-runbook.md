@@ -2219,7 +2219,7 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 1. 改 `deskcore/protocol.md` 和 / 或 `skills/bywood-writing-desk/SKILL.md` 标记行以上的头。
 2. `python -m deskcore.cli sync-skill`，再 `python -m deskcore.cli sync-skill --check`：两边要是同一个新版本号。
 3. 这一版对写手来说有值得说的变化：在 `deskcore/skillcheck.py` 的 `WHATS_NEW` 里加一行 `"新版本号": "一句大白话"`（它在升级提醒的第一行里）。不加也行，提醒就只说有新版。
-4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 是 Python 3.11：本机是更新的 Python 时，另用 3.11 跑一次 `python -m compileall -q *.py deskcore/`（3.12 才认的写法本机测不出来）。
+4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 和线上一样跑两版：写作台 3.12、每晚同步 3.13（2026-12-30 起，以前是 3.11）。本机是更新的 Python 时，另用 3.12 跑一次 `python -m compileall -q *.py deskcore/`（更新的版本才认的写法本机测不出来）。
 
 **合并后（owner 做，按这个顺序）**
 
