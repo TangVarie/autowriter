@@ -3787,6 +3787,16 @@ PT409 别的 HINT 或没有 HINT 照旧是 `busy`；0A000 只有撤销时是 `un
 - `context.latest_failed` / `no_facts` 不算标了「暂时不用」的项目（`default_params.archived`，同 `core.project_archived`）：没人会去重做，算进去那一格就一直红。
 - `label.notes_today`：北京今天新进库几篇帖。
 
+**12-30 改的五处数法**（`migrations/033_flow_signals_counting.sql`，TV D-304）。12-30 首页报了 6 个问题，有几个是这里把正常情况数成了坏。键没变，写作台和面板都不用改；没跑 `033` 时照旧按原来的数。
+
+| 数 | 原来 | 现在 |
+|---|---|---|
+| `embed.missing` | 最近 5 篇存稿里没有标题向量的 | 只看有标题的。补录进来的老帖有的没写标题，本来就没有标题可比 |
+| `links.last_diff` | 最近一条改稿对比是几点算的 | 改稿对比做齐到几点。比它更晚写回的里有该比没比的，停在最近一条对比；没有，就是最近一次写回。哪些该比照 `_tv_edit_diffs`：写手手改版、发了以后才存的、有一边没正文的都不比 |
+| `knowledge.last_done` | 没有出错类别的单子 | 再加上花到上限、重试满了才停、但写出过草稿的（`status=done` 而且 `result.added > 0`） |
+| `knowledge.oldest_wait` | 最早那张没人接的单子几点下的 | 前一单还在做（10 分钟内有动静）时是空的，它做完了从那一刻起算。后台一次做一单，一单能做一两个小时，后面那单等着是正常的 |
+| `intake.boost_unread` | 投流写法认不出的格数 | 不数整格正好是「建议投流」的（负责人 12-25 定了不算投过流，TV D-292）。投流怎么认、发给写作台的卡没动 |
+
 **`proc.last_plugin_at`。** 写手插件最近一次来取协议（`get_protocol`）的时刻，只记在内存里，重启就忘，所以同时回 `started_at`。REST 和 MCP 两条路都记：MCP 上除了 Claude Code 都算；REST 上只认 Node 自带的请求（UA 整个是 `node`、不带 `Origin`，§3.37），curl 和脚本不算。取协议照旧不进库。
 
 **多快。** 本地 PostgreSQL 16，按生产的表结构造了几万行（近 30 天三万行留痕、两万篇笔记、八万条评论、五十万个特征答案）：`desk` 约 0.3 秒，`tv` 约 0.7 秒；留痕翻一倍，`desk` 约 0.6 秒。改之前同一份数据是 2.7 秒和 4.1 秒：借卡、判稿那两段对每一行都重算一遍，用时按次数的平方涨。生产库有多少行、真要多久没量过；写作台连库 6 秒就断，断了是 `timeout`。
@@ -4050,8 +4060,9 @@ env：
 `018_draft_snapshots.sql` / `019_dedup_gin_first.sql` / `020_tv_link_gate.sql` /
 `021_style_distillation_cas.sql` / `022_lesson_exposure.sql` /
 `023_dedup_no_seqscan.sql` / `024_project_context.sql` / `025_rule_edits.sql` / `026_strategy_current.sql` / `027_writer_layers.sql` / `028_batch_commit_helpers.sql` / `029_knowledge.sql` /
-`030_knowledge_drafts.sql` / `031_dedup_exclude_versions.sql` / `032_flow_signals.sql`
-**三十二个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
+`030_knowledge_drafts.sql` / `031_dedup_exclude_versions.sql` / `032_flow_signals.sql` /
+`033_flow_signals_counting.sql`
+**三十三个，按编号顺序跑，别跳号**（`026` 之前先跑 TV 的 `schemas/strategy_v1.sql`。建议先在
 Supabase branch 库跑 + `get_advisors` 核验再进 prod）。每个各自不跑会怎样，看
 `migrations/README.md` 的清单表，那份是唯一真源。
 
@@ -4087,6 +4098,7 @@ runbook §0 当时写的是"schema 也上了生产"——这条命令就是为�
 - `016_tv_notes_skip_vanished.sql`（2026-10-26，I-22）：`deskcore_tv_notes` 不再返回飞书里已删的篇（TV 的 `truth_vault.v_notes_vanished`，D-103），§3.7 表里「飞书已删」那一行。只换函数体，签名不变；视图不在就照旧全给。**静默错答**，和 `008` 同类：不跑不报错，已删的篇每晚照样被读回来重对，项目有补录目标时对不上的会被补录成副本。所以**先跑 016，再打开有已删篇的 TV 项目的补录目标**（10-26：BJS_phase1 挪走了 79 篇成人藻油，其中 14 篇是 unmatched）。`doctor` 报 `unprobeable` 并给出查函数体和视图的 SQL。
 - `028_batch_commit_helpers.sql`（2026-12-14，Card I）：存稿小批写入辅助 RPC `deskcore_consume_angles` 与 `deskcore_supersede_snapshots`（只授 `service_role`）。配合应用层批量插入 `items` / `versions`，把 10 篇三段 DB 请求从 `61` 趟降至 `5` 趟，保留本人角度优先、并发锁与超时重试幂等。**完全可降级，先后都行；生产库需负责人单独确认后再执行**（未执行时应用层自动回退纯 PostgREST / 逐篇路径，不重放已成功条目）。`doctor` 用空数组只读探测两个 RPC。
 - `029_knowledge.sql`（2026-12-18，D-238，§3.60）：行业知识库三张新表 `knowledge_packs`（包代号、名字、标签维度、谁建 / 谁改）、`knowledge_entries`（一条一个知识点：状态、类型、标题、`body` jsonb、内容指纹、版本号、谁建 / 谁改、核过 / 退役的时刻；`(pack, entry_key)` 唯一，随包级联删；核过的条目一条部分索引）和 `knowledge_revisions`（每改一次一行：版本号、动作 save / status / import、改成了什么、谁改的；只追加，随包级联删）。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等。**完全可降级，先后都行**：没跑时开关开着也只是三个出口都没有（工具回 `unavailable`），运营面板「行业知识」页说表还没建（503），CLI 说「先跑 029」。**生产库 12-18 已执行**（负责人「合并后跑 029」，工程跑、当天只读核过，读数在 runbook §1.25）。
+- `033_flow_signals_counting.sql`（2026-12-30，TV D-304，§3.65「12-30 改的五处数法」）：重建 `flow_signals(_part)`，换五个数的数法，签名、键、授权不变。只读，幂等，要先有 `032`。**完全可降级，先后都行**：没跑时首页那几格会误报。`doctor` 报 `unprobeable` 并交出 SQL（函数体从调用侧看不出）。**生产库还没跑**，等负责人确认（runbook §1.29）
 - `032_flow_signals.sql`（2026-12-22，TV D-274，§3.65）：两个只读函数 `flow_signals(_part)`、`flow_snapshot()`，给 `GET /ops/flow` 用。不建表、不碰数据，只授 `service_role`，幂等。**完全可降级**：没跑时那个路由回 503 `not_ready`，首页的工作流图写「看不到」，写手用的功能一样不少。要用 `postgres` 跑（`flow_snapshot` 以属主身份读 `workbench`）。**生产库还没跑**，等负责人确认（runbook §1.28）
 - `031_dedup_exclude_versions.sql`（2026-12-22，§3.63）：新函数 `deskcore_check_drafts_excluding`，改稿查重时点名排除旧版那几行、在库里比，不再把整个项目的历史指纹拉回来。算法照 `019`，原来的两个查重函数一个字没动；只读，只授 `service_role`，幂等。**完全可降级，先后都行**：没跑时自动走原来那条路，结果一样、只是慢。**生产库还没跑**，等负责人确认。`doctor` 用空数组只读探测。
 - `030_knowledge_drafts.sql`（2026-12-18，D-238 续，§3.61）：自动起草知识包的单子 `knowledge_draft_jobs`（包代号、状态 pending / running / done / failed、要覆盖什么 ≤ 200 字、小红书搜索词数组、想要几条 1～40、面板采的小红书摘要 jsonb 和里面几条笔记、下单人、认领 / 心跳 / 做完的时刻、认领次数、worker 写回的计数 jsonb、失败类别 ≤ 40 字）；一个包同时最多一单在排队或起草（部分唯一索引），随包级联删。只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；幂等；要先有 `029`。**完全可降级，先后都行**：没跑时面板「自动起草」说表还没建（503），看条目、手动改条目照常。**生产库 12-18 已执行**（负责人「合并并跑 030」，迁移记录名 `aw_030_knowledge_drafts`，读数在 TV D-239「执行」）。

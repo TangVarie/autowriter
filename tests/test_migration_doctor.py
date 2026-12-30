@@ -146,6 +146,7 @@ def test_fully_migrated_db_reports_ok():
     # 016 同 008: 换的是 deskcore_tv_notes 的函数体, 签名没动。019 也是(查重两条函数取候选的那一步)。
     # 023 只给那两条函数加了计划器开关(proconfig), PostgREST 同样读不到。
     # 021 / 025 是触发器那一行(表和函数探得到, 触发器看不见)。
+    # 033 换的是 flow_signals 里五个数的数法, 签名和键没动。
     assert report["unprobeable"] == ["003_versions_unique_num.sql",
                                      "008_embedding_model_isolation.sql",
                                      "010_tv_links_rls.sql",
@@ -153,7 +154,8 @@ def test_fully_migrated_db_reports_ok():
                                      "019_dedup_gin_first.sql",
                                      "021_style_distillation_cas.sql",
                                      "023_dedup_no_seqscan.sql",
-                                     "025_rule_edits.sql"]
+                                     "025_rule_edits.sql",
+                                     "033_flow_signals_counting.sql"]
     assert all(s in ("applied", "unprobeable") for s in _states(report).values())
 
 
@@ -406,6 +408,14 @@ def test_doctor_probes_every_incremental_migration():
     assert not missing, (
         f"这些迁移 doctor 探不到: {missing} —— 加迁移时要同时在 "
         "core.migration_state 里加一条探测(或显式标 unprobeable 并写明怎么查)")
+
+
+def test_the_033_probe_tells_033_from_032():
+    """交给人跑的那句 SQL 认的是 033 才有的写法: 032 里没有, 033 里有。"""
+    mark = re.search(r"like '%(.+?)%'", core.MIGRATION_033_PROBE_SQL).group(1)
+    old, new = ((REPO_ROOT / "migrations" / f).read_text(encoding="utf-8")
+                for f in ("032_flow_signals.sql", core.MIGRATION_FLOW_COUNTING))
+    assert mark in new and mark not in old
 
 
 def test_the_001_probe_column_actually_exists_on_every_table():

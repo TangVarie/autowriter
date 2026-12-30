@@ -9501,6 +9501,13 @@ MIGRATION_DEDUP_EXCLUDE = "031_dedup_exclude_versions.sql"
 # 032 建 flow_signals / flow_snapshot(首页工作流图要的数, GET /ops/flow 用)。前一个探得到: 不认得的词直接回 {}, 一张表都不读;
 # 后一个和它在同一个文件、同一个事务里建, 不另探。
 MIGRATION_FLOW_SIGNALS = "032_flow_signals.sql"
+# 033 只换 flow_signals 里五个数的数法, 签名和键没动, 从调用侧看不出跑没跑过(同 016 / 019)。认它新加的那个条件。
+MIGRATION_FLOW_COUNTING = "033_flow_signals_counting.sql"
+MIGRATION_033_PROBE_SQL = (
+    "select p.prosrc like '%b.raw_elem IS DISTINCT FROM%' as counts_by_033 "
+    "from pg_proc p join pg_namespace n on n.oid=p.pronamespace "
+    "where n.nspname='autowriter' and p.proname='flow_signals';"
+)
 MIGRATION_016_PROBE_SQL = (
     "select p.prosrc like '%v_notes_vanished%' as skips_vanished, "
     "to_regclass('truth_vault.v_notes_vanished') is not null as view_present "
@@ -10093,6 +10100,10 @@ def migration_state(client) -> dict:
     _add(MIGRATION_FLOW_SIGNALS, "flow_signals", state, note,
          "可降级(先后都行): 函数不在时 GET /ops/flow 回 503 not_ready, 面板首页的工作流图写「看不到」; 写手用的功能一样不少。"
          "跑了之后不用重新部署; 生产库执行前需负责人单独确认")
+    # ── 033: 同一个函数换了五个数的数法。同 016 / 019, 报 unprobeable 并交出 SQL ──
+    _add(MIGRATION_FLOW_COUNTING, "flow_signals 五个数的数法(函数体)", "unprobeable",
+         "PostgREST 读不到函数体; 用 SQL Editor 跑(该是 true): " + MIGRATION_033_PROBE_SQL,
+         "缺席→首页工作流图有几格会误报(查重、帖子对回原稿、知识自动起草、读不懂的格子), 写手用的功能一样不少")
 
     # ⚠️ ``error`` 不进 ``missing``(codex review · #63)。原来它进 —— 于是一次
     # 权限/连通性故障会让 doctor 打印"还缺这些迁移, 按编号顺序跑", 把人指去跑
