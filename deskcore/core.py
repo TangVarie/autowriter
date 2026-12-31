@@ -54,7 +54,7 @@ from logger_utils import mask_secrets
 from . import calllog, clientmark, commentstyle, covernote, delivery, ownernotice, postgate, poststyle, ruleaudit, rulecheck, rulecompile
 from . import drawpolicy as dp
 from . import fingerprint as fp
-from . import cardprefs, context, identity, knowledge, mywriting, priors, project_now, readernums, sharing, store, structure, styleprefs
+from . import cardprefs, context, identity, knowledge, mywriting, opsgoals, priors, project_now, readernums, sharing, store, structure, styleprefs
 from . import tidy, tvlink, viewpage, vocab
 
 logger = logging.getLogger("deskcore.core")
@@ -1546,7 +1546,8 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     cached = None
     try:
         cached = priors.cached_profile(pid_now)
-        block = project_now.build(cached, project_now.cached_desk(pid_now), name=project.get("name") or "")
+        block = project_now.build(cached, project_now.cached_desk(pid_now), name=project.get("name") or "",
+                                  goal=opsgoals.cached(pid_now))
         if block:
             out["project_now"] = block
             out["counts"]["project_now"] = "ok"
@@ -1808,6 +1809,9 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
     贴型(2026-11-03): ``layer`` 是写手说的「写 N 篇 X 贴」—— 一个贴型(每篇都是它)或 {贴型: 篇数}(其余不标), pin 里写的
     「方向」也归进这里(drawpolicy.split_pin_layer)。写错了报 layer_invalid、什么都不写。标了的牌台账 _draw.ly 记代号, 卡上
     多一行说这是哪种贴, 参考帖按贴型先挑一档; 不进 angle_key、不进去重。没点名就一个字不变(rng 的消耗也一样)。
+
+    运营指标(2026-12-31, opsgoals.py): 运营给这个项目定了要几篇精品贴、还没写够、写手又没说写哪种贴时, 自动排几张精品贴(每批
+    最多三分之一), 其余不标; batch_note 末尾说还差几篇。写手说了就照写手的({"精品贴": 0} = 这批不要)。没定指标的一个字不变。
     """
     # 归属校验放在 n<=0 的早返回【之前】: 每个项目级入口都以这一行开头, 才能在
     # CI 里用一条断言把"有没有漏掉某个工具"验死。代价是 n=0 时多一次查询,
@@ -1837,6 +1841,7 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
     # ── 写手点名(§2.9): 全部校验完再动手 —— 有一样不对就报错, 台账一行不写 ──────────────────────────────
     # 贴型先校: pin 里的「方向」归进 layer(不当维度), 两处都写了而说的不一样就报错
     pin, pin_layer = dp.split_pin_layer(pin)
+    writer_said = layer not in (None, "", {}) or pin_layer is not None
     layer_spec, err = dp.normalize_layer(layer, n)
     if err is None and pin_layer is not None:
         pin_spec, err = dp.normalize_layer(pin_layer, n)
@@ -1878,6 +1883,12 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
         store.record_draw(client, project_id, rep_cards, user_id)
     n_rest = max(n - len(rep_cards), 0)
     rep_layers = [dp.layer_of(c["dims"]) for c in rep_cards]
+
+    # ── 运营定了要几篇精品贴、还没写够: 写手没说写哪种贴, 就替他排几张(opsgoals.py; 没定的项目这里是 None, 不读库) ──────
+    goal = opsgoals.current(client, pid)
+    if goal and not writer_said:
+        auto = opsgoals.auto_count(goal, n_rest)
+        layer_spec = {opsgoals.LAYER: auto} if auto else None
 
     # ── 候选表 ────────────────────────────────────────────────────────────────────────────────────
     plan = meta = None
@@ -2038,7 +2049,9 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
         "warning": ("" if atomic else
                     "这次发牌没能锁住角度: 队友同时发牌时可能抽到同一组。已记下, 不用你做什么。"),
         "project_status": status,
-        "batch_note": project_now.batch_note(picked, pin=pin_n),
+        # 写手说了这批不要精品贴({"精品贴": 0})的, 不再提还差几篇
+        "batch_note": project_now.batch_note(picked, pin=pin_n,
+                                             goal=None if writer_said and layer_spec is None else goal),
         "policy": pol,
     }
 
