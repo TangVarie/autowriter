@@ -145,6 +145,18 @@ def test_left_takes_the_larger_of_published_and_written_here():
     assert _left(rows, done=8) == 2 and _left(rows, done=None) == 7 and _left(rows, done=30) == 0
 
 
+def test_two_codes_on_one_project_are_one_goal_whatever_the_order():
+    a, b = _goal(code="AONE", target=1, done=1), _goal(code="BTEN", target=10, done=None, since=_day(-5), due=_day(40))
+    third = "p-demo-goal-third"
+    for goals in ([a, b], [b, a]):
+        assert og.save(FakeClient({"angle_ledger": [_card(1, ago=9), _card(2, pid=SIB)]}), og.parse({"goals": goals}),
+                       {"AONE": {PID}, "BTEN": {PID, SIB}}) == {"goals": 2, "matched": 2}
+        assert og.cached(PID) == og.cached(SIB) == {"target": 11, "left": 9}, "只留先来的那条, 10 篇就没人写了"
+    og.save(FakeClient({"angle_ledger": []}), og.parse({"goals": [a, b, _goal(code="CTWO", target=2, since=None, due=None)]}),
+            {"AONE": {PID}, "BTEN": {SIB}, "CTWO": {PID, SIB, third}})
+    assert og.cached(third) == og.cached(PID) == {"target": 13, "left": 12}, "第三条把前两条连到一起"
+
+
 def test_what_counts_as_written_here():
     assert _left([_card(1, ly="P"), _card(2, ly=None), _card(3, pid="p-demo-other")]) == 10
     assert _left([_card(1, ago=25)]) == 10, "这一期开始之前写的不算"

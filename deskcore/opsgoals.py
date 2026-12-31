@@ -106,27 +106,43 @@ def parse(payload) -> list[dict]:
     return out
 
 
+def _joined(goals: list[dict], ids_by_code: dict[str, set[str]]) -> list[dict]:
+    """对上写作台项目的几条, 各带 ``ids``。两条指标落在同一个写作台项目上(一个项目对着两个代号)就合成一条: 要的篇数、发出去的
+    篇数各自相加, 起算日取早的, 截止日取晚的 —— 只留先来的那条, 后一条就没人写了(Codex review on aw#250)。发出去的有一边数不出来
+    就用另一边的(至少这么多)。"""
+    out: list[dict] = []
+    for g in goals:
+        ids = set(ids_by_code.get(g["code"]) or ())
+        if not ids:
+            continue
+        rec = {**g, "ids": ids}
+        for old in [r for r in out if r["ids"] & ids]:
+            out.remove(old)
+            known = [r["done"] for r in (old, rec) if r["done"] is not None]
+            rec = {"code": min(old["code"], rec["code"]), "ids": old["ids"] | rec["ids"], "target": old["target"] + rec["target"],
+                   "done": sum(known) if known else None,
+                   "since": min(old["since"], rec["since"]) if old["since"] and rec["since"] else None,
+                   "due": max(old["due"], rec["due"]) if old["due"] and rec["due"] else None}
+        out.append(rec)
+    return [{**r, "ids": sorted(r["ids"])} for r in out]
+
+
 def save(sb, goals: list[dict], ids_by_code: dict[str, set[str]]) -> dict:
     """整份换掉手上的。``ids_by_code`` 是 ``{写作台代号: 写作台项目 id}``(opsdoc.code_project_ids); 一个代号对着几个写作台
-    项目(同一个客户分几个产品写)时, 几个项目合着算一条指标。回 ``{"goals", "matched"}`` 两个数。
+    项目(同一个客户分几个产品写)时, 几个项目合着算一条指标; 反过来的见 _joined。回 ``{"goals", "matched"}`` 两个数。
 
     顺手把每条写成了几篇数一遍存下: 打开项目时那句话用它, 不在写手等着的时候读库。"""
     global _saved_at
     fresh: dict[str, dict] = {}
-    matched = 0
-    for g in goals:
-        ids = sorted(ids_by_code.get(g["code"]) or ())
-        if not ids:
-            continue
-        matched += 1
-        rec = {**g, "ids": ids, "own": None}
+    matched = sum(1 for g in goals if ids_by_code.get(g["code"]))
+    for rec in _joined(goals, ids_by_code):
         rec["own"] = _count(sb, rec)
         if rec["own"] is None:                          # 这一下没数成: 起算日和项目没变就接着用上次数的(Codex review on aw#250)
-            old = _rec(ids[0])
-            if old is not None and (old["since"], old["ids"]) == (rec["since"], ids):
+            old = _rec(rec["ids"][0])
+            if old is not None and (old["since"], old["ids"]) == (rec["since"], rec["ids"]):
                 rec["own"] = old["own"]
-        for pid in ids:
-            fresh.setdefault(pid, rec)
+        for pid in rec["ids"]:
+            fresh[pid] = rec
     with _lock:
         _by_project.clear()
         _by_project.update(fresh)
