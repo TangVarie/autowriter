@@ -133,6 +133,16 @@ def test_brief_shows_the_other_direction_and_the_premium_block_side_by_side():
     assert "结尾不收口" in premium and "示例规则" not in premium
 
 
+def test_premium_rules_do_not_take_the_other_directions_places():
+    """软规则每类有条数上限: 只管精品贴的另数一份, 不挤掉流量贴那一截该带的(check_rules 照查挤掉的, 写手却没看到过)。"""
+    traffic = [_rule(i, severity="soft", applicability="流量向") for i in range(1, 4)]
+    premium = [_rule(i, severity="soft", applicability="精品向", frequency=9) for i in range(4, 8)]
+    alone = core.select_soft_rules(traffic, direction="产品向", cap=3)
+    both = core.select_soft_rules(traffic + premium, direction="产品向", cap=3)
+    assert len(alone[1]) == 3 and both[1][:3] == alone[1] and both[0] == alone[0] == []
+    assert len(both[1]) == 6 and all(r["applicability"] == "精品向" for r in both[1][3:]), "精品向的自己也封顶"
+
+
 def test_brief_without_direction_rules_is_unchanged(monkeypatch):
     import memory
     seen = {}
@@ -950,3 +960,30 @@ def test_a_failing_revision_lineage_does_not_move_the_consumed_new_drafts_in_the
                               1: ["m-1", "m-3", "m-4"]}        # 新稿: 销的那一行 P(不是按 key 找到的 T 的 m-2 / m-4)
     monkeypatch.undo()
     assert store.version_layers(c, PROJ, [v_new]) == {v_new: "P"}
+
+
+# ── 记规则: 原文一样的认成同一条, 有一头是精品向时不悄悄改方向 ──────────────────
+
+@pytest.mark.parametrize("old,new", [("产品向", "精品向"), (None, "精品向"), ("精品向", "产品向"), ("精品向", "")])
+def test_recording_the_same_words_does_not_move_a_rule_in_or_out_of_premium(old, new):
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability=old, layer="personal")])
+    before = [dict(r) for r in c.rows["memories"]]
+    with pytest.raises(core.RuleInputError) as e:
+        core.record_rule(c, PROJ, "结尾不收口", user_id=ME, applicability=new)
+    assert "m-1" in str(e.value) and f"「{old or '通用'}」" in str(e.value) and "set_direction" in str(e.value)
+    assert c.rows["memories"] == before, "一个字没写"
+
+
+def test_a_premium_copy_with_its_own_words_leaves_the_product_rule_alone():
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability="产品向", layer="personal")])
+    core.record_rule(c, PROJ, "精品贴：结尾不收口", user_id=ME, applicability="精品向")
+    core.record_rule(c, PROJ, "精品贴：结尾不收口", user_id=ME, applicability="精品向")      # 同一条再记一次照旧合并
+    assert [(r["content"], r["applicability"]) for r in c.rows["memories"]] == [
+        ("结尾不收口", "产品向"), ("精品贴：结尾不收口", "精品向")]
+
+
+def test_the_same_words_still_move_between_product_and_traffic():
+    """另外两个方向之间照旧: 这次只加精品向那一道。"""
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability="产品向", layer="personal")])
+    core.record_rule(c, PROJ, "结尾不收口", user_id=ME, applicability="流量向")
+    assert [r["applicability"] for r in c.rows["memories"]] == ["流量向"]

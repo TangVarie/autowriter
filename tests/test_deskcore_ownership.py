@@ -337,6 +337,8 @@ UNGATED_WITH_REASON = {
                               "读 tv_project_map + TV 品类, 只读; 10 分钟进程缓存包在 _judge_project_context",
     "_has_compiled_rules_for": "只被已过 assert_project_access 的 commit_drafts 调: 用 rule_compiles inner join memories 按项目 "
                               "exists 一行, 只读、只回布尔",
+    "_refuse_premium_clash": "只被 record_rule 调, 在它的 assert_project_access 之后: 按记规则的人自己的 user_id 读原文一样的那一条, "
+                             "只读, 方向撞了就报错",
 }
 
 

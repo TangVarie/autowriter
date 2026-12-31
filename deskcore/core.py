@@ -536,7 +536,9 @@ def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", c
     方向闸挡掉的全部)``。
 
     方向闸挡掉的那些(另一个方向的; 贴型, 复审 2026-11-03)卡上标了那一族贴型的稿照查, 简报里另起一截给模型看
-    (OTHER_DIRECTION_BLOCK): 它们过同一道相关性、同样封顶, 但和上面那一份分开数 —— 上面那一份带哪几条一条不变。"""
+    (OTHER_DIRECTION_BLOCK): 它们过同一道相关性、同样封顶, 但和上面那一份分开数 —— 上面那一份带哪几条一条不变。
+    只管精品贴的又另数一份(2026-12-31, codex review on aw#249): 和另一个方向的合着封顶, 记了精品向的规则就会挤掉流量贴那边
+    该带的, 而 check_rules 照查挤掉的那条。"""
     kept_soft, dropped = filter_by_applicability(soft, direction)
     other = list(dropped)
     if soft_ctx:
@@ -548,7 +550,11 @@ def select_soft_rules(soft: list[dict], *, direction: str, soft_ctx: str = "", c
         else:
             kept_soft = memory.filter_soft_by_relevance(kept_soft, soft_ctx, report_sink=report_sink)
     cap = soft_rule_cap() if cap is None else cap
-    return _cap_soft_rules(kept_soft, cap, own), (_cap_soft_rules(other, cap, own) if other else []), dropped
+    premium = [m for m in other if _premium_only(m)]
+    rest = [m for m in other if not _premium_only(m)]
+    return (_cap_soft_rules(kept_soft, cap, own),
+            (_cap_soft_rules(rest, cap, own) if rest else []) + (_cap_soft_rules(premium, cap, own) if premium else []),
+            dropped)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -10885,6 +10891,23 @@ RECORD_TEAM_REFUSED = ("这条没记: 直接记进团队层(layer='team')要团�
                        "再用 set_rule_state 的 share 分享给他们: 马上生效, 只作建议, 不用找负责人。")
 RECORD_SHARED_HARD = ("这条没改: 用户已经把它分享给同事了, 分享的只作建议, 不能必须守。用户要它必须守, 先用 set_rule_state 的 "
                       "unshare 收回来(memory_id={mid}), 再记一次。")
+# 2026-12-31(codex review on aw#249): 原文一样的规则再记一次命中的是同一行, 方向会被改掉。照着产品贴的规则再给精品贴记一条,
+# 原来那条就不管产品贴了, 回包还说记成了 —— 有一头是精品向时先不写, 说清两条路
+RECORD_PREMIUM_CLASH = ("这条没记: 原文一样的规则已经有一条(memory_id={mid}), 现在标的方向是「{old}」。照这样记只会动那一条, 不会多出"
+                        "一条。两种贴都要守, 就在开头写上是哪种贴再记, 比如「精品贴：……」; 只是要改它管哪种贴, 用 set_rule_state 的 "
+                        "set_direction。")
+
+
+def _refuse_premium_clash(client, *, owner, scope: str, project_id, layer: str, content: str, applicability: str) -> None:
+    """原文一样的规则已经在库里、方向不一样、而且有一头是精品向: 报 RuleInputError。找法同 db.upsert_memory 认同一条的那几样。"""
+    q = client.table("memories").select("*").eq("user_id", owner).eq("scope", scope).eq("content", content)
+    q = q.eq("project_id", project_id) if scope == "project" else q.is_("project_id", "null")
+    row = next((r for r in (q.execute().data or []) if store.row_layer(r) == layer), None)
+    if row is None:
+        return
+    old = (row.get("applicability") or "").strip()
+    if old != applicability and (_premium_only(row) or applicability == PREMIUM_TAG):
+        raise RuleInputError(RECORD_PREMIUM_CLASH.format(mid=row.get("id"), old=old or "通用"))
 
 
 def record_rule(client, project_id: str, content: str, *, severity: str = "soft",
@@ -10991,6 +11014,8 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
             raise RuleInputError(RECORD_SHARED_HARD.format(mid=shared))
         if shared:
             layer, strict_layer = "team", False
+    _refuse_premium_clash(client, owner=rule_owner, scope=scope, project_id=project_id, layer=layer, content=content,
+                          applicability=applicability)
     row = db.upsert_memory(
         client, user_id=rule_owner, scope=scope, content=content,
         source_feedback=RULE_SAID_PREFIX + said if said else "deskcore",
