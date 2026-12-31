@@ -1873,6 +1873,10 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
     batch = (dp.new_batch_id(rng) if policy == "v2" and not fallback
              else hashlib.sha256(repr(rng.getstate()).encode()).hexdigest()[:12])
 
+    # 运营定的精品贴还差几篇(没定的项目是 None, 不读库)。要在下面插点名重写那几行【之前】数: 那几张后面排贴型、写末尾那句时
+    # 还要抵一次, 插完再数就抵了两遍(Codex review on aw#250)
+    goal = opsgoals.current(client, pid)
+
     # ── 点名重写的几张: 原样四个维度再发一行, 故意绕过 L0 / L1(§2.9), 走非原子的 record_draw ──────────────────
     rep_cards = dp.repeat_candidates(reps, batch_id=batch, profile=profile, extra={"fa": arm},
                                      layer=layer_spec if isinstance(layer_spec, str) else None)
@@ -1884,8 +1888,7 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
     n_rest = max(n - len(rep_cards), 0)
     rep_layers = [dp.layer_of(c["dims"]) for c in rep_cards]
 
-    # ── 运营定了要几篇精品贴、还没写够: 写手没说写哪种贴, 就替他排几张(opsgoals.py; 没定的项目这里是 None, 不读库) ──────
-    goal = opsgoals.current(client, pid)
+    # ── 运营定了要几篇精品贴、还没写够: 写手没说写哪种贴, 就替他排几张(opsgoals.py) ─────────────────────────────
     if goal and not writer_said:
         auto = opsgoals.auto_count(goal, n_rest)
         layer_spec = {opsgoals.LAYER: auto} if auto else None

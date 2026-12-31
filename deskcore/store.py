@@ -2050,7 +2050,7 @@ def layer_cards_since(sb, project_ids: list[str], layer: str, since: str, held_s
             sb.table("angle_ledger").select("id, drawn_at, consumed_version_id")
               .in_("project_id", list(project_ids)).eq("dims->_draw->>ly", layer).gte("drawn_at", since)
               .order("drawn_at", desc=True).order("id", desc=True)
-              .range(off, off + lim - 1)), hard_cap=LEDGER_WINDOW_CAP)
+              .range(off, off + lim - 1)))              # 翻到底: 这是总数, 截了就永远「还差几篇」(Codex review on aw#250)
     except Exception as exc:                            # noqa: BLE001 — 数不成就不自动排, 发牌照发
         logger.warning("layer cards count failed (projects=%d): %s %s", len(project_ids), type(exc).__name__,
                        getattr(exc, "code", "") or "")

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from deskcore import opsgoals as og, project_now, store
+from tests import draw_v2_golden as G
 from tests.fakes import FakeClient
 from tests.test_draw_layers import ME, PID, _ledger_ly, _run
 
@@ -143,6 +144,23 @@ def test_a_batch_drawn_right_after_another_sees_it(monkeypatch):
     held = [_card(i, ago=0.01, used=False) for i in range(2)]
     second, w = _run(monkeypatch, n=6, ledger=held)
     assert _premium(second) == 0 and "精品贴" not in second["batch_note"]
+
+
+def test_a_repeated_premium_card_is_counted_once(monkeypatch):
+    """点名重写的那张本来就是精品贴: 差几篇要在插它那一行之前数, 不然它先算进「写成的」, 排贴型和写末尾那句时又抵一次。"""
+    rows = G.ledger_rows()
+    old = rows[1]
+    old["dims"]["_draw"]["ly"], old["drawn_at"] = "J", _iso(5)
+    _set(FakeClient({"angle_ledger": [dict(old)]}), target=4)
+    out, w = _run(monkeypatch, n=7, ledger=rows, repeat_of=[old["angle_key"]])
+    assert _premium(out) == 2 and out["batch_note"].endswith("运营定了4篇精品贴，算上这批还差1篇。")
+    for r in w.client.rows["angle_ledger"]:
+        r["drawn_at"] = r.get("drawn_at") or _iso(0)
+    assert og.current(w.client, PID) == {"target": 4, "left": 1}, "发完再数一次, 和刚才那句说的一样"
+
+
+def test_the_count_does_not_stop_at_two_thousand():
+    assert _left([_card(i) for i in range(2100)], target=2100) == 0
 
 
 def test_when_the_count_fails_the_last_count_is_used_and_without_one_nothing_is_marked(monkeypatch):
