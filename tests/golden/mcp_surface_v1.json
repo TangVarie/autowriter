@@ -1,5 +1,5 @@
 {
- "protocol_version": "ba62272d1daa",
+ "protocol_version": "fb71e6f2580e",
  "tools": {
   "ack_edit_digest": {
    "description_sha256": "ad416e350addcec91e0ec24beec2567e4ccbce2c2b8a95eaa597370dcf6f5556",
@@ -118,7 +118,7 @@
    ]
   },
   "check_rules": {
-   "description_sha256": "364a1ac765b0ad44647b58fc12be5de0524cb05710d7f7d9cc516b6e34207090",
+   "description_sha256": "a0c154493690e15fad65571ca0e11be8a806e0d80246c289a2c73d8945eab6d4",
    "needs_user": true,
    "params": [
     {
@@ -267,7 +267,7 @@
    ]
   },
   "draw_angles": {
-   "description_sha256": "d329b619e88685648698f366939136528d4a8c4a9851f502196e773ee81d011c",
+   "description_sha256": "2491745a46f5a88d786368fe349d22b9d3767072cd6fc2e09f046e32ce9d588e",
    "needs_user": true,
    "params": [
     {
@@ -687,7 +687,7 @@
    ]
   },
   "record_rule": {
-   "description_sha256": "12878028db67b060a4d5df27c79a6654ecfde7aefbaa145c8fe933ffe56f7095",
+   "description_sha256": "f67c2b55918a06b9eae4f1f7254513c92f062eeb69721c05101c65ec296c8492",
    "needs_user": true,
    "params": [
     {
@@ -920,7 +920,7 @@
    ]
   },
   "score_drafts": {
-   "description_sha256": "8e78e3f1487d8df66818be478dd2e1aaf346d7ba37ea20ef60762066f2cae179",
+   "description_sha256": "15963c7c36833bbf7684c47ecf6ce6648fe65f2c9cc8fcffd71537c4fbca3979",
    "needs_user": true,
    "params": [
     {
@@ -1001,7 +1001,7 @@
    ]
   },
   "set_rule_state": {
-   "description_sha256": "182ca303216fbf87310fb282633c9cb92b224cd32065d21120f1037920dff606",
+   "description_sha256": "8221dfc0f38141ab86de94ccc869d5b7587717047b31f897ee24fd88316535d9",
    "needs_user": true,
    "params": [
     {

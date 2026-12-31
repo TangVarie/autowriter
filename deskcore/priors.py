@@ -853,7 +853,8 @@ def external_pool(rows, answers, *, category: str | None = None, now: datetime |
     每条: ref("ext:<id>") / w(√日均评论, 抽签权重) / velocity / posted_days_ago / title_structure(Jev 的问句答案优先)
     / desc(开头类型、转折、结尾问读者、求助、亲历)/ prod(2026-11-03: Jev 的 product_role 答了才有 —— 1 产品出场了
     (主角 / 解决方案), 0 没出场(未出现 / 只暗示 / 顺带一提); 发牌按卡的贴型优先挑哪一档, 只是优先、不筛, 权重不打折,
-    ext_ok 的篇数照样数这个池子)。标题本身不出这个函数。"""
+    ext_ok 的篇数照样数这个池子)/ blend(2026-12-31: 1 = 产品在正文里、但不是主角(解决方案 / 顺带一提), 别的没有这个键;
+    精品贴的卡优先挑它)。标题本身不出这个函数。"""
     now = now or _utcnow()
     reg = tuple(registered if registered is not None else registered_brands())
     ans = answers or {}
@@ -912,6 +913,8 @@ def external_pool(rows, answers, *, category: str | None = None, now: datetime |
         role = str(a.get("product_role") or "").strip()
         if role in vocab.PRODUCT_PRESENT or role in vocab.PRODUCT_ABSENT:
             entry["prod"] = 1 if role in vocab.PRODUCT_PRESENT else 0
+            if role in vocab.PRODUCT_BLENDED:
+                entry["blend"] = 1                      # 产品在正文里但不是主角: 精品贴的卡优先挑(2026-12-31)
         if in_pool:
             pool.append(entry)
         if in_summary:

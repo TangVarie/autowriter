@@ -1480,14 +1480,15 @@ _V3_PAGE = {"project": "示例项目-产品向", "expires_at": 1_800_000_000, "r
 ], "tags": {"content": 3, "fixed": ["话题一"], "locked": [], "conditional": [], "log": []},
     "comments": ["每篇 5 条评论"], "baseline": {"chars": 12, "head": "示例总要求", "more": False},
     "use": {"cap": 8, "days": 30}}
-_V3_SHA256 = "8499043f900e354ab8880cb5ed029cc9c52fb1a08070573b3c381c16e8cfe95e"
+_V3_SHA256 = "43e04301e855dc6f5a68ce5454ddcacab878835e0bdfff00c14041b2e5a7820a"
 
 
 def test_a_read_only_page_renders_byte_for_byte_as_before():
     # 2026-12-28(§3.69)重钉过一次: 只差锁着的团队规则下面那一句(TEAM_RULE_READONLY_NOTE), 原来写的「仅管理员可修改」不对了
+    # 2026-12-31(§3.71)又重钉过一次: 只差页尾口径里多说了「只管精品向」
     import hashlib
     out = viewpage.render_rules(_V3_PAGE, "fixed-nonce-0001", now=0)      # 不看钟: 链接快到期那天才多一格
-    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22850
+    assert hashlib.sha256(out.encode("utf-8")).hexdigest() == _V3_SHA256 and len(out) == 22875
     # 没有 edit 时就算带着 recent 也不出那一块(只有 v4 出)
     with_recent = dict(_V3_PAGE, recent={"unread": False, "rows": [_row(can_undo=True)]})
     assert viewpage.render_rules(with_recent, "fixed-nonce-0001", now=0) == out

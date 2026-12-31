@@ -233,7 +233,10 @@ def test_batch_note_counts_the_cards_and_never_mentions_explore():
                                               "1篇参照了本项目近期评论多的帖的结构。")
     picked.append(card("提问求助", "疑问句", {"kind": "external"}))
     note = project_now.batch_note(picked)
-    assert "同品类别家" in note and "试新" not in note and "explore" not in note
+    assert "同品类别家" in note and "试新" not in note and "explore" not in note and "精品贴" not in note
+    premium = dict(card("提问求助", "疑问句"), layer="精品贴")
+    assert "1篇是精品贴，去掉产品那句帖子还成立才算" in project_now.batch_note([premium, card("提问求助", "疑问句")])
+    assert "；都是精品贴，" in project_now.batch_note([premium, premium])
     assert project_now.batch_note([]) == ""
 
 

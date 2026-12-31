@@ -35,7 +35,7 @@ def mark(rule: dict) -> str:
 
 
 def _alike_pairs(rows: list[dict]) -> list[tuple[float, int, int]]:
-    """两两像不像(向量的余弦), 从最像的排起。没有向量的不比; 方向(产品向 / 流量向)不一样的不算: 各管一边, 收掉一条那边就没有了。"""
+    """两两像不像(向量的余弦), 从最像的排起。没有向量的不比; 方向(产品向 / 流量向 / 精品向)不一样的不算: 各管一边, 收掉一条那边就没有了。"""
     vectors = [(i, v) for i, r in enumerate(rows) if (v := ruleaudit._vec(r)) is not None]
     size = max((len(v) for _i, v in vectors), default=0)
     vectors = [(i, v) for i, v in vectors if len(v) == size and any(v)]

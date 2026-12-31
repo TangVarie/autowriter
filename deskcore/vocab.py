@@ -233,6 +233,10 @@ PLAIN_FORMAT_TRAFFIC: dict[str, str] = {
     "直给推荐": "直接说该怎么选、为什么，产品不硬插",
     "场景植入": "在一个具体生活场景里自然带出产品，不硬插",
 }
+# 精品贴的卡(2026-12-31, 精品贴单开一条通道): 「直接说推荐什么」和卡上「不写『分享好物、推荐』」打架, 换一句; 别的形式照用 PLAIN_FORMAT
+PLAIN_FORMAT_PREMIUM: dict[str, str] = {
+    "直给推荐": "直接说自己用下来的感受和判断，不喊人买",
+}
 
 # 情绪浓度在卡上写成 弱/中/强(§3.2)。
 INTENSITY_PLAIN: dict[str, str] = {"low": "弱", "medium": "中", "high": "强"}
@@ -264,7 +268,8 @@ OPENING_PLAIN: dict[str, str] = {
 # ── 贴型(content layers, 2026-11-03) ──────────────────────────────────
 # 老板方法论里的四种内容层: 产品贴 P(产品在正文里出场)、流量贴 T(冲着切口写, 产品多半靠评论区种)、提问贴 Q(提问开头,
 # 和 T 同一族)、精品贴 J(产品融进切口)。只在写手 / 模型点名时给卡标(draw_angles 的 layer, 台账 _draw.ly 记代号);
-# 不进 angle_key、不进去重。带方向的规则跟着每篇卡的贴型走: 流量向的只管 T / Q, 产品向的只管 P / J。
+# 不进 angle_key、不进去重。带方向的规则跟着每篇卡的贴型走: 流量向的只管 T / Q, 产品向的只管 P, 精品向的只管 J。
+# 精品贴原来并在产品贴那一族里(规则、参考帖、提示都跟着产品贴走); 2026-12-31 老板定: 单开一条通道, 和流量贴、产品贴一样分开。
 LAYERS: tuple[str, ...] = ("P", "T", "Q", "J")
 LAYER_NAME: dict[str, str] = {"P": "产品贴", "T": "流量贴", "Q": "提问贴", "J": "精品贴"}
 # 写手 / 飞书「方向」列里的说法 → 代号。代号本身(大小写都认)和四个名字也认。
@@ -274,21 +279,25 @@ LAYER_ALIASES: dict[str, str] = {
     "提问贴": "Q", "提问": "Q",
     "精品贴": "J", "精品": "J",
 }
-LAYER_FAMILY: dict[str, str] = {"P": "product", "J": "product", "T": "traffic", "Q": "traffic"}
-# 规则的 applicability(方向档)→ 它管哪一族的稿; 两个词同 core.DIRECTION_TAGS
-LAYER_DIRECTION: dict[str, str] = {"P": "产品向", "J": "产品向", "T": "流量向", "Q": "流量向"}
+LAYER_FAMILY: dict[str, str] = {"P": "product", "T": "traffic", "Q": "traffic", "J": "premium"}
+# 规则的 applicability(方向档)→ 它管哪一族的稿; 三个词同 core.RULE_DIRECTIONS
+LAYER_DIRECTION: dict[str, str] = {"P": "产品向", "T": "流量向", "Q": "流量向", "J": "精品向"}
 # 简报里带方向的规则后面加的那一截(core.build_writing_brief)
-DIRECTION_RULE_NOTE: dict[str, str] = {"产品向": "【只管产品贴/精品贴的稿】", "流量向": "【只管流量贴/提问贴的稿】"}
+DIRECTION_RULE_NOTE: dict[str, str] = {"产品向": "【只管产品贴的稿】", "流量向": "【只管流量贴/提问贴的稿】",
+                                       "精品向": "【只管精品贴的稿】"}
 # 卡面上那一行(core.render_angles_block), 没标贴型的卡不加
 LAYER_LINE: dict[str, str] = {
     "P": "这篇是产品贴：先打一个痛点，再让本项目的产品在正文里出场、当成解决办法；一篇只讲一个点。",
     "T": "这篇是流量贴：冲着切口写，产品别硬插，可以融进场景；品牌名按本项目规则（多放评论区）。",
     "Q": "这篇是提问贴：用读者做决定时真会问的问题开头；品牌名按本项目规则（多放评论区的回答里）。",
-    "J": "这篇是精品贴：产品融进切口，讲自己的感受，不写『分享好物、推荐』，文字像普通人写的。",
+    "J": ("这篇是精品贴：产品融进切口，讲自己的感受，不写『分享好物、推荐』，文字像普通人写的。写完对一遍：去掉产品那句，帖子还成立；"
+          "有一件具体的事；没有成串的卖点。对不上的就是产品贴，改一改。"),
 }
 # Jev 的 product_role(外部帖的特征题, 写作台存档时的判定也答): 产品出场了 / 没出场
 PRODUCT_PRESENT = frozenset({"主角", "解决方案"})
 PRODUCT_ABSENT = frozenset({"未出现", "只暗示", "顺带一提"})
+# 产品在正文里、但帖子不是围着它写的: 精品贴的卡挑外部参考帖时优先这两种(「主角」的是产品贴的写法)
+PRODUCT_BLENDED = frozenset({"解决方案", "顺带一提"})
 
 
 def layer_code(value) -> str | None:

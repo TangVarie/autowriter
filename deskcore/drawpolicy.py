@@ -540,19 +540,22 @@ def pick_reference(pool, rng, *, ref_age=None, cooldown_days: float, in_batch=()
 
 
 def _ext_prefer(ly):
-    """外部参考帖按贴型优先(贴型, 2026-11-03): 产品贴 / 精品贴优先产品出场了的(Jev product_role 主角 / 解决方案,
-    池子里 prod=1), 流量贴 / 提问贴优先没出场的(未出现 / 只暗示 / 顺带一提, prod=0)。没答过的哪一档都不算。卡没标贴型
-    回 None —— 和原来一样不分档, rng 一个都不多用。"""
+    """外部参考帖按贴型优先(贴型, 2026-11-03): 产品贴优先产品出场了的(Jev product_role 主角 / 解决方案, 池子里 prod=1),
+    流量贴 / 提问贴优先没出场的(未出现 / 只暗示 / 顺带一提, prod=0), 精品贴优先产品在正文里、但不是主角的(解决方案 /
+    顺带一提, blend=1; 2026-12-31 起和产品贴分开)。没答过的哪一档都不算。卡没标贴型回 None —— 和原来一样不分档, rng 一个都
+    不多用。"""
     fam = vocab.LAYER_FAMILY.get(ly or "")
     if fam is None:
         return None
+    if fam == "premium":
+        return lambda e: e.get("blend") == 1
     want = 1 if fam == "product" else 0
     return lambda e: e.get("prod") == want
 
 
 def _hit_prefer(f: str, ly):
     """起量帖的优先: 原来是「形式和槽位一样的」; 卡标了贴型、起量帖带着 TV 的 content_layer(ly)时分三档 ——
-    形式一样且同一族 → 形式一样 → 同一族。没标贴型就是原来那一个判据。"""
+    形式一样且同一族 → 形式一样 → 同一族。精品贴自己一族(2026-12-31), 不拿产品贴当同一族。没标贴型就是原来那一个判据。"""
     same_f = lambda e: e.get(F) == f                    # noqa: E731
     fam = vocab.LAYER_FAMILY.get(ly or "")
     if fam is None:

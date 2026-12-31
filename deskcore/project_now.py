@@ -234,6 +234,9 @@ def batch_note(picked: list[dict], *, pin: dict | None = None) -> str:
         extra.append(f"{refs['ext']}篇参照了同品类别家最近涨得快的帖的结构")
     if refs["rep"]:
         extra.append(f"{refs['rep']}篇是点名要再写一次的角度")
+    premium = sum(1 for a in cards if vocab.layer_code(a.get("layer")) == "J")
+    if premium:                                         # 精品贴单开一条通道(2026-12-31): 说一声, 免得写手当成产品贴
+        extra.append(f"{'都' if premium == len(cards) else f'{premium}篇'}是精品贴，去掉产品那句帖子还成立才算")
     for dim, v in (pin or {}).items():
         if dim in _PIN_LABEL:
             extra.append(f"{_PIN_LABEL[dim]}都按点名的「{v}」")
