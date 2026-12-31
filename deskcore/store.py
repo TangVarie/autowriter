@@ -2042,9 +2042,9 @@ def ledger_layers(sb, project_id: str, keys) -> dict[str, str] | None:
     return {k: ly for k, (_at, ly) in best.items() if ly}
 
 
-def layer_cards_since(sb, project_ids: list[str], layer: str, since: str, held_since: str) -> int | None:
-    """这几个写作台项目从 ``since`` 起抽的、标了 ``layer`` 这种贴的牌里: 写成了的(销了账), 加上 ``held_since`` 以后抽、还没写的
-    (先占着), 一共几张(2026-12-31, opsgoals.py)。读失败回 None, 不抛; 日志只有错误类型和错误码。"""
+def layer_cards_since(sb, project_ids: list[str], layer: str, since: str, held_since: str) -> tuple[int, int] | None:
+    """这几个写作台项目从 ``since`` 起抽的、标了 ``layer`` 这种贴的牌: ``(写成了几张(销了账), 还占着几张(held_since 以后抽、还没
+    写))``(2026-12-31, opsgoals.py)。两个数分开回: 和运营表比的只有写成了的。读失败回 None, 不抛; 日志只有错误类型和错误码。"""
     try:
         rows = _paged(lambda off, lim: (
             sb.table("angle_ledger").select("id, drawn_at, consumed_version_id")
@@ -2056,8 +2056,8 @@ def layer_cards_since(sb, project_ids: list[str], layer: str, since: str, held_s
                        getattr(exc, "code", "") or "")
         return None
     held = _ts(held_since)
-    return len({r.get("id") for r in rows
-                if r.get("consumed_version_id") or ((_ts(r.get("drawn_at")) or held) > held)})
+    written = {r.get("id") for r in rows if r.get("consumed_version_id")}
+    return len(written), len({r.get("id") for r in rows if (_ts(r.get("drawn_at")) or held) > held} - written)
 
 
 def _consumed_layers(sb, project_id: str, vids: list[str]) -> tuple[dict[str, str], set[str]]:

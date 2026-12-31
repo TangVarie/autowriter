@@ -137,6 +137,12 @@ def test_what_counts_as_written_here():
     assert _left([_card(1, ago=3, used=False)]) == 10, "两天没写就不占了"
 
 
+def test_cards_just_drawn_are_taken_off_even_when_more_is_published():
+    held = [_card(i, ago=0.01, used=False) for i in range(1)]
+    assert _left(held, done=9) == 0, "差的最后一篇已经发出去写了, 不再排"
+    assert _left([_card(5), *held], done=4) == 5 and _left([_card(5), _card(6), *held], done=1) == 7
+
+
 def test_a_batch_drawn_right_after_another_sees_it(monkeypatch):
     _set(target=2)
     first, _ = _run(monkeypatch, n=6)

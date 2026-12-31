@@ -10,9 +10,9 @@
   · **写手说了算。** 写手说了写哪种贴(或者说这批不要精品贴)就照他的, 这里只在末尾提一句还差几篇。
   · **每批最多三分之一**(SHARE), 不到 3 张的一批不自动排; 够了就停。
 
-写够没有: ``target`` − max(运营表里发出去的, 写作台写成的)。前一个是面板照「方向」那一列数的, 后一个是台账里标了精品贴、写成了的
-牌(刚发出去还没写的也先占着, HOLD_DAYS 天)。两个取大的, 不相加: 发出去的多半就是写作台写的, 相加会数两遍。别处写的帖多时会
-多排几张, 等它们发出去、填了方向就对上了。
+写够没有: ``target`` − max(运营表里发出去的, 写作台写成的) − 刚发牌还没写的。第一个是面板照「方向」那一列数的, 第二个是台账里
+标了精品贴、写成了的牌: 两个取大的, 不相加, 发出去的多半就是写作台写的, 相加会数两遍。刚发牌还没写的先占着(HOLD_DAYS 天),
+单独减: 还没写就不会在发出去的里面(Codex review on aw#250)。别处写的帖多时会多排几张, 等它们发出去、填了方向就对上了。
 
 存在进程内存里, 不建表: 面板几分钟交一次, 写作台重启后下一次交来就有, 中间照没有指标发牌。代号对哪几个写作台项目, 交来的
 那一刻查一次对照表。日志只有个数, 不带代号、项目名、项目号。
@@ -127,7 +127,8 @@ def save(sb, goals: list[dict], ids_by_code: dict[str, set[str]]) -> dict:
     return {"goals": len(goals), "matched": matched}
 
 
-def _count(sb, rec: dict) -> int | None:
+def _count(sb, rec: dict) -> tuple[int, int] | None:
+    """(写成了几张, 刚发牌还没写的几张); 没数成是 None。"""
     since = rec["since"] or (_today() - timedelta(days=LOOKBACK_DAYS))
     start = datetime(since.year, since.month, since.day, tzinfo=_CN_TZ)
     held = datetime.now(timezone.utc) - timedelta(days=HOLD_DAYS)
@@ -144,14 +145,15 @@ def _rec(project_id) -> dict | None:
     return rec
 
 
-def _progress(rec: dict, own: int | None) -> dict:
-    return {"target": rec["target"], "left": max(rec["target"] - max(rec["done"] or 0, own or 0), 0)}
+def _progress(rec: dict) -> dict:
+    written, held = rec["own"]
+    return {"target": rec["target"], "left": max(rec["target"] - max(rec["done"] or 0, written) - held, 0)}
 
 
 def cached(project_id) -> dict | None:
     """``{"target": 要几篇, "left": 还差几篇}``, 照面板上次交来时数的; 没有指标、这一趟没数成是 None。不读库。"""
     rec = _rec(project_id)
-    return None if rec is None or rec["own"] is None else _progress(rec, rec["own"])
+    return None if rec is None or rec["own"] is None else _progress(rec)
 
 
 def current(sb, project_id) -> dict | None:
