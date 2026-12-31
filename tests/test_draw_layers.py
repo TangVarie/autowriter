@@ -6,7 +6,8 @@
     layer、不当维度; layer 不进 angle_key / 去重;
   · 台账 _draw.ly(P/T/Q/J), 重发带原来那张的 ly, ledger_dims_for 带出来; _draw ≤ 300 字;
   · 卡面那一行(四种贴型各一句, 没贴型不加行);
-  · 参考帖: 产品贴 / 精品贴优先产品出场的外部帖、流量贴 / 提问贴优先没出场的, 起量帖优先同一族(TV 有 content_layer 时);
+  · 参考帖: 产品贴优先产品出场的外部帖、流量贴 / 提问贴优先没出场的, 精品贴优先产品在正文里但不是主角的(2026-12-31 单开
+    一条通道), 起量帖优先同一族(TV 有 content_layer 时), 精品贴不拿产品贴当同一族;
     只是优先、不筛, 记的 p 和真实概率一致。
 """
 from __future__ import annotations
@@ -289,7 +290,8 @@ def test_exact_layer_texts():
         "P": "这篇是产品贴：先打一个痛点，再让本项目的产品在正文里出场、当成解决办法；一篇只讲一个点。",
         "T": "这篇是流量贴：冲着切口写，产品别硬插，可以融进场景；品牌名按本项目规则（多放评论区）。",
         "Q": "这篇是提问贴：用读者做决定时真会问的问题开头；品牌名按本项目规则（多放评论区的回答里）。",
-        "J": "这篇是精品贴：产品融进切口，讲自己的感受，不写『分享好物、推荐』，文字像普通人写的。",
+        "J": "这篇是精品贴：产品融进切口，讲自己的感受，不写『分享好物、推荐』，文字像普通人写的。写完对一遍：去掉产品那句，帖子还成立；"
+             "有一件具体的事；没有成串的卖点。对不上的就是产品贴，改一改。",
     }
 
 
@@ -297,11 +299,14 @@ def test_exact_layer_texts():
 def test_traffic_cards_get_a_format_gloss_that_does_not_push_the_product(fmt):
     dims = {**_card()["dims"], "content_format": fmt}
     for name, want in (("流量贴", vocab.PLAIN_FORMAT_TRAFFIC[fmt]), ("提问贴", vocab.PLAIN_FORMAT_TRAFFIC[fmt]),
-                       ("产品贴", vocab.PLAIN_FORMAT[fmt]), ("精品贴", vocab.PLAIN_FORMAT[fmt]), (None, vocab.PLAIN_FORMAT[fmt])):
+                       ("产品贴", vocab.PLAIN_FORMAT[fmt]), (None, vocab.PLAIN_FORMAT[fmt]),
+                       ("精品贴", vocab.PLAIN_FORMAT_PREMIUM.get(fmt, vocab.PLAIN_FORMAT[fmt]))):
         card = _card(dims=dims, **({"layer": name} if name else {}))
         assert f"  · 内容形式：{fmt}——{want}" in core.render_angles_block([card]), name
     assert "硬插" in vocab.PLAIN_FORMAT_TRAFFIC[fmt] and fmt not in vocab.PLAIN_FORMAT_TRAFFIC[fmt]
     assert set(vocab.PLAIN_FORMAT_TRAFFIC) <= set(vocab.CONTENT_FORMATS)
+    assert set(vocab.PLAIN_FORMAT_PREMIUM) == {"直给推荐"}, "精品贴的卡写着「不写推荐」, 这一句不能再叫人「直接说推荐什么」"
+    assert "推荐什么" not in vocab.PLAIN_FORMAT_PREMIUM["直给推荐"]
 
 
 def test_no_layer_no_line_and_the_render_still_has_no_source_parameter():
@@ -334,7 +339,7 @@ def _one_slot(src, f, ly=None):
     return {"n": 1, "stage": "run", "shares": {src: 0.2}, "counts": {src: 1}, "formats": {f: 1}, "pin": None, "slots": [s_]}
 
 
-@pytest.mark.parametrize("ly,want_prod", [("P", 1), ("J", 1), ("T", 0), ("Q", 0)])
+@pytest.mark.parametrize("ly,want_prod", [("P", 1), ("T", 0), ("Q", 0)])
 def test_external_slot_prefers_the_matching_product_role_and_logs_the_right_p(ly, want_prod):
     pool = _ext_pool_with_roles()
     prof = concentrated(ext={"category": "运动补给", "state": "ok", "ok": True, "eligible": len(pool), "pool": pool})
@@ -350,6 +355,20 @@ def test_external_slot_prefers_the_matching_product_role_and_logs_the_right_p(ly
         c = dp.cell_of(cands[0]["dims"])
         want = sum(e["w"] / tot * cond[e[T]].get(c, (0.0, 0.0))[0] for e in pref)
         assert d["p"] == pytest.approx(float(f"{want:.3g}"), rel=1e-6)
+
+
+def test_a_premium_card_prefers_posts_where_the_product_is_in_but_not_the_lead():
+    """精品贴(2026-12-31): 优先 blend=1 的(解决方案 / 顺带一提), 不再跟着产品贴挑「主角」的; 一篇都没有时照样发, 不分档。"""
+    pool = [{**e, **({"blend": 1} if i % 5 == 0 else {})} for i, e in enumerate(_ext_pool_with_roles())]
+    ext = {"category": "运动补给", "state": "ok", "ok": True, "eligible": len(pool), "pool": pool}
+    by_ref = {e["ref"]: e for e in pool}
+    for seed in range(10):
+        cands, _m = dp.build_candidates(concentrated(ext=ext), empty_state(), _one_slot("e", "提问求助", "J"),
+                                        random.Random(seed), params=NO_TAIL)
+        assert by_ref[cands[0]["dims"]["_draw"]["ref"]].get("blend") == 1
+    plain = concentrated(ext=dict(ext, pool=_ext_pool_with_roles()))
+    cands, _m = dp.build_candidates(plain, empty_state(), _one_slot("e", "提问求助", "J"), random.Random(2), params=NO_TAIL)
+    assert cands[0]["dims"]["_draw"]["src"] == "e"
 
 
 def test_external_preference_falls_back_when_no_reference_matches():
@@ -372,7 +391,8 @@ def test_hit_slot_prefers_the_same_family_and_logs_the_right_p():
     hits = [dict(hit_entry(i), ly="T") for i in range(3)] + [other]
     prof = concentrated(hits=hits)
     oc = ("好奇驱动", "经济焦虑", "提问求助", "场景直述")
-    for ly, want in (("P", {oc: 1.0}), ("J", {oc: 1.0}), ("T", {cell(): 1.0}), ("Q", {cell(): 1.0}),
+    for ly, want in (("P", {oc: 1.0}), ("T", {cell(): 1.0}), ("Q", {cell(): 1.0}),
+                     ("J", {cell(): 0.75, oc: 0.25}),       # 没有精品贴的起量帖: 不拿产品贴当同一族, 只按形式
                      (None, {cell(): 0.75, oc: 0.25})):
         got = {}
         for seed in range(30):
@@ -380,6 +400,17 @@ def test_hit_slot_prefers_the_same_family_and_logs_the_right_p():
                                             params=NO_TAIL)
             got[dp.cell_of(cands[0]["dims"])] = cands[0]["dims"]["_draw"]["p"]
         assert got == want, ly
+
+
+def test_premium_and_product_hits_do_not_stand_in_for_each_other():
+    """起量帖里有一篇精品贴、一篇产品贴, 形式一样: 精品贴的卡只用精品贴那篇, 产品贴的卡只用产品贴那篇。"""
+    premium = dict(hit_entry(1), ly="J")
+    product = dict(hit_entry(2, lev="好奇驱动", arc="经济焦虑", ttl="场景直述"), ly="P")
+    for ly, want in (("J", premium), ("P", product)):
+        for seed in range(10):
+            cands, _m = dp.build_candidates(concentrated(hits=[premium, product]), empty_state(), _one_slot("h", "提问求助", ly),
+                                            random.Random(seed), params=NO_TAIL)
+            assert cands[0]["dims"]["_draw"]["ref"] == want["ref"], ly
 
 
 def test_hit_preference_keeps_the_format_tier_first():
@@ -422,7 +453,8 @@ def test_external_pool_carries_prod_only_when_jev_answered():
         role = answers[e["ref"][4:]].get("product_role")
         want = 1 if role in ("主角", "解决方案") else 0 if role in ("未出现", "只暗示", "顺带一提") else None
         assert e.get("prod") == want and (want is not None or "prod" not in e)
-    assert all("prod" not in e for e in base["pool"])
+        assert ("blend" in e) == (role in ("解决方案", "顺带一提")) and e.get("blend", 1) == 1
+    assert all("prod" not in e and "blend" not in e for e in base["pool"])
     assert "product_role" in priors.EXT_QIDS
 
 

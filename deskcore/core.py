@@ -298,6 +298,17 @@ def assert_project_access(client, project_id: str, *,
 # 放行。把闸门做成"有 applicability 就按它过滤"会把这些老行全部静默挡掉,
 # 而调用方看到的一切都正常。这正是本仓库反复出现的那类事故。
 DIRECTION_TAGS = ("产品向", "流量向")
+# 规则能标的方向档(2026-12-31, 老板定的精品贴单开一条通道): 多一个「精品向」, 只管发牌卡上写着精品贴的稿 —— 不管 hard 还是
+# soft, 别的稿(卡上没写是哪种贴的也算)都不守。它不当一场的方向(detect_direction 照旧只认上面两个: 项目名里带「精品」两个字
+# 的不少是在说产品), 所以也不参加这场的方向闸。
+PREMIUM_TAG = "精品向"
+RULE_DIRECTIONS = DIRECTION_TAGS + (PREMIUM_TAG,)
+
+
+def _premium_only(rule: dict) -> bool:
+    """这条规则只管精品贴(标了「精品向」, 没有同时标另外两个方向)。"""
+    tag = (rule.get("applicability") or "").strip()
+    return PREMIUM_TAG in tag and not any(t in tag for t in DIRECTION_TAGS)
 
 
 def detect_direction(project_name: str, tactic: str = "") -> str:
@@ -316,12 +327,16 @@ def filter_by_applicability(rules: list[dict], direction: str) -> tuple[list[dic
     """按方向档筛 soft 规则。返回 ``(留下的, 挡掉的)``。
 
     规则的 ``applicability`` 里带方向词的才受这道闸管; 空的、或者写的是别的
-    东西(部位标注之类)一律放行。``direction`` 为空时全部放行。
+    东西(部位标注之类)一律放行。``direction`` 为空时全部放行。只管精品贴的(「精品向」)总是挡掉: 它只管卡上写着
+    精品贴的稿, 简报里单独一截给(_other_direction_block)。
     """
     if not direction:
-        return list(rules), []
+        return [r for r in rules if not _premium_only(r)], [r for r in rules if _premium_only(r)]
     keep, dropped = [], []
     for r in rules:
+        if _premium_only(r):
+            dropped.append(r)
+            continue
         tag = (r.get("applicability") or "").strip()
         tagged = [t for t in DIRECTION_TAGS if t in tag]
         if tagged and direction not in tagged:
@@ -336,23 +351,28 @@ def rule_applies_to_layer(rule: dict, layer: str | None, direction: str) -> bool
     ``direction`` 是这场的方向闸(detect_direction, 项目名 + tactic)。
 
       · applicability 里不带方向词的(通用 / 空 / 部位标注): 每篇都管, 同原来;
-      · 卡标了贴型: 流量向的只管流量贴 / 提问贴, 产品向的只管产品贴 / 精品贴 —— hard、soft 一样, 不再看这场的方向闸;
-      · 卡没标贴型: 原来的口径 —— hard 都管, soft 过方向闸(filter_by_applicability)。"""
+      · 卡标了贴型: 流量向的只管流量贴 / 提问贴, 产品向的只管产品贴, 精品向的只管精品贴 —— hard、soft 一样, 不再看这场的
+        方向闸;
+      · 卡没标贴型: 原来的口径 —— hard 都管, soft 过方向闸(filter_by_applicability)。精品向的不管(hard 也不管)。"""
     tag = (rule.get("applicability") or "").strip()
-    tagged = [t for t in DIRECTION_TAGS if t in tag]
+    tagged = [t for t in RULE_DIRECTIONS if t in tag]
     if not tagged:
         return True
     want = vocab.LAYER_DIRECTION.get(layer or "")
     if want:
         return want in tagged
+    if _premium_only(rule):
+        return False
     if (rule.get("severity") or "soft").lower() == "hard":
         return True
     return not direction or direction in tagged
 
 
 # 简报里带方向的规则那一截之后的说明(只在这一层真有带方向的规则时加): 没标贴型的稿照原来的口径守, 一个字的行为都不变
-DIRECTION_RULE_TAIL = ("（标了【只管产品贴/精品贴的稿】【只管流量贴/提问贴的稿】的规则, 只管发牌卡上写着那种贴的稿; "
+DIRECTION_RULE_TAIL = ("（标了【只管产品贴的稿】【只管流量贴/提问贴的稿】的规则, 只管发牌卡上写着那种贴的稿; "
                        "卡上没写是哪种贴的稿, 照常守。）")
+# 硬约束里有只管精品贴的时, P0 末尾另加这一句(软的不在 P1 那一截里, 单独一截, 见 PREMIUM_BLOCK)
+PREMIUM_RULE_TAIL = "（标了【只管精品贴的稿】的规则, 只管发牌卡上写着精品贴的稿, 别的稿都不用守。）"
 
 # 规则里的字数(2026-11-11, owner:「不要为了凑字数凑废话, 可以支持字数不够」): 简报里有规则说到字数时, 那一层末尾补一句
 # 字数不是要凑够的数(有硬约束说到字数就接在 P0, 只有软规则说到就接在 P1, 只接一次; 接在 DIRECTION_RULE_TAIL 前面)。上限照守:
@@ -386,36 +406,50 @@ def _mentions_length(rules: list[dict]) -> bool:
 # 这场方向闸挡掉的那些 soft 规则(另一个方向的; 复审 2026-11-03): 卡上标了那一族贴型的稿, score_drafts / check_rules 照它们查
 # (rule_applies_to_layer), 简报里就得让模型看得见 —— 不然模型被报「建议改」的是一条它从没见过的规则。单独一截接在 P1 最后,
 # 说清没标贴型的稿不用管(同方向闸); P1 原来那一截一个字不变, counts.soft_dropped_by_direction 照旧数它们。
-DIRECTION_LAYER_NAMES = {"产品向": "产品贴/精品贴", "流量向": "流量贴/提问贴"}
+DIRECTION_LAYER_NAMES = {"产品向": "产品贴", "流量向": "流量贴/提问贴"}
 OTHER_DIRECTION_BLOCK = ("[只管卡上写着{names}的稿]\n这场按{direction}写, 下面几条是{other}的规则: 发牌卡上写着{names}的那几篇"
                          "照它们写, 卡上没写是哪种贴的稿不用管。\n{bullets}")
+PREMIUM_BLOCK = ("[只管卡上写着精品贴的稿]\n发牌卡上写着精品贴的那几篇照下面几条写; 别的稿(卡上没写是哪种贴的也算)不用管。\n"
+                 "{bullets}")
 
 
 def _other_direction_block(rules: list[dict], direction: str) -> str:
-    """方向闸挡掉的 soft 规则 → 简报 P1 末尾那一截(OTHER_DIRECTION_BLOCK)。没有就回 ""。挡掉的只会是另一个方向的
-    (filter_by_applicability: 带方向词、又不带这场方向的), 所以一截只有一个方向。"""
+    """方向闸挡掉的 soft 规则 → 简报 P1 末尾那一截(OTHER_DIRECTION_BLOCK; 只管精品贴的另起一截 PREMIUM_BLOCK, 哪个方向的场
+    都给)。没有就回 ""。除了只管精品贴的, 挡掉的只会是另一个方向的(filter_by_applicability: 带方向词、又不带这场方向的),
+    所以前一截只有一个方向。"""
     rules = [r for r in rules if r.get("content")]
-    if not rules or direction not in DIRECTION_LAYER_NAMES:
-        return ""
-    other = next(t for t in DIRECTION_TAGS if t != direction)
-    return OTHER_DIRECTION_BLOCK.format(names=DIRECTION_LAYER_NAMES[other], direction=direction, other=other,
-                                        bullets="\n".join(f"• {r['content']}" for r in rules))
+    premium = [r for r in rules if _premium_only(r)]
+    rest = [r for r in rules if not _premium_only(r)]
+    blocks = []
+    if rest and direction in DIRECTION_LAYER_NAMES:
+        other = next(t for t in DIRECTION_TAGS if t != direction)
+        blocks.append(OTHER_DIRECTION_BLOCK.format(names=DIRECTION_LAYER_NAMES[other], direction=direction, other=other,
+                                                   bullets="\n".join(f"• {r['content']}" for r in rest)))
+    if premium:
+        blocks.append(PREMIUM_BLOCK.format(bullets="\n".join(f"• {r['content']}" for r in premium)))
+    return "\n\n".join(blocks)
 
 
-def _annotate_direction_rules(rules: list[dict]) -> tuple[list[dict], int]:
-    """带方向的规则在简报里注一句管哪种贴的稿(vocab.DIRECTION_RULE_NOTE), 回 (新的列表, 注了几条)。不改原来那一行
+def _direction_rule_tail(noted: list[dict]) -> str:
+    """注了【只管…】的那几条后面要接的说明: 产品向 / 流量向的一句, 只管精品贴的一句, 有哪样接哪样。"""
+    premium = sum(1 for r in noted if _premium_only(r))
+    return "\n".join(t for t, on in ((DIRECTION_RULE_TAIL, len(noted) > premium), (PREMIUM_RULE_TAIL, premium)) if on)
+
+
+def _annotate_direction_rules(rules: list[dict]) -> tuple[list[dict], list[dict]]:
+    """带方向的规则在简报里注一句管哪种贴的稿(vocab.DIRECTION_RULE_NOTE), 回 (新的列表, 注了的那几条)。不改原来那一行
     (复制一份改 content), root 的 memory.build_layered_system_prompt 一个字不动 —— 老的生成链路照旧。两个方向都写了的、
     不带方向的原样。"""
-    out, n = [], 0
+    out, noted = [], []
     for r in rules:
         tag = (r.get("applicability") or "").strip()
-        tagged = [t for t in DIRECTION_TAGS if t in tag]
+        tagged = [t for t in RULE_DIRECTIONS if t in tag]
         if len(tagged) == 1 and r.get("content"):
             out.append({**r, "content": f"{r['content']}{vocab.DIRECTION_RULE_NOTE[tagged[0]]}"})
-            n += 1
+            noted.append(r)
         else:
             out.append(r)
-    return out, n
+    return out, noted
 
 
 # ── 一批带哪几条软规则(简报和「本项目的规定」那一页共用这一处, 2026-12-09) ───────────────────────────────────
@@ -1351,9 +1385,9 @@ def build_writing_brief(client, project_id: str, *, user_id: str | None = None,
     elif _mentions_length(soft_shown) and layers.get("p1"):
         layers["p1"] = layers["p1"] + "\n\n" + LENGTH_RULE_TAIL
     if hard_noted and layers.get("p0"):
-        layers["p0"] = layers["p0"] + "\n" + DIRECTION_RULE_TAIL
+        layers["p0"] = layers["p0"] + "\n" + _direction_rule_tail(hard_noted)
     if soft_noted and layers.get("p1"):
-        layers["p1"] = layers["p1"] + "\n\n" + DIRECTION_RULE_TAIL
+        layers["p1"] = layers["p1"] + "\n\n" + _direction_rule_tail(soft_noted)
     # 方向闸挡掉的那些(复审): 接在 P1 最后, 放在上面那句说明之后 —— 那句「照常守」说的是上面注了【只管…】的, 这一截自己写清
     # 没标贴型的稿不用管
     other_block = _other_direction_block(other_dir, direction)
@@ -2111,10 +2145,11 @@ def render_angles_block(angles: list[dict], status: str | None = None) -> str:
         ly = vocab.layer_code(a.get("layer"))
         lines.append(f"第{a['slot']}篇 [angle_key={a['angle_key']}]：")
         if ly:
-            # 贴型(2026-11-03): 写手点名了才有这一行; 流量贴 / 提问贴的卡上「直给推荐」「场景植入」换一句不叫人硬插产品的话
+            # 贴型(2026-11-03): 写手点名了才有这一行; 流量贴 / 提问贴的卡上「直给推荐」「场景植入」换一句不叫人硬插产品的话,
+            # 精品贴的卡上「直给推荐」换一句不叫人喊推荐的话(2026-12-31)
             lines.append(f"  · {vocab.LAYER_LINE[ly]}")
-        plain_f = ({**vocab.PLAIN_FORMAT, **vocab.PLAIN_FORMAT_TRAFFIC}
-                   if vocab.LAYER_FAMILY.get(ly or "") == "traffic" else vocab.PLAIN_FORMAT)
+        plain_f = {**vocab.PLAIN_FORMAT, **{"traffic": vocab.PLAIN_FORMAT_TRAFFIC, "premium": vocab.PLAIN_FORMAT_PREMIUM}
+                   .get(vocab.LAYER_FAMILY.get(ly or ""), {})}
         lines.append(f"  · 内容形式：{_glossed(d.get('content_format', ''), plain_f)}"
                      f"{_bracket(ev.get('content_format'))}")
         lines.append(f"  · 标题句式：{_glossed(d.get('title_structure', ''), vocab.PLAIN_TITLE)}"
@@ -2880,7 +2915,7 @@ def saved_by_id(out: dict, given, saved) -> dict:
 # 稿子已经存了、分也打了, 才知道要改, 又得查重、存档、打分各来一遍。12-22 只读量过: 近 30 天 265 次存档里 30 次报了重复说法、
 # 5 次报了禁词 / 字数。这里用同一套检查在查重时先算一遍, 只读、不碰判定(status 一个不改)、不拦; 存档那一步照旧再报。
 #
-# 有三种这一步拿不准, 不提前报, 留给存档: ① 只管产品向 / 流量向的规则(查重不知道这场的 tactic 和卡上的贴型); ② 要看话题 /
+# 有三种这一步拿不准, 不提前报, 留给存档: ① 只管产品向 / 流量向 / 精品向的规则(查重不知道这场的 tactic 和卡上的贴型); ② 要看话题 /
 # 评论的「必须带」(那两样多半存档时才传); ③ 规则编出来的代码检查(归 check_rules —— 提前报会让它的「必须改」条数变少, 那是
 # 对照实验在看的数)。
 # 挡不干净的一小块: 人手设过 check 的规则, 编出来也可能有交给 Jev 的题(12-22 数过 7 条硬规则)。这里先报、写手存之前改掉了, check_rules
@@ -2901,7 +2936,7 @@ def early_checks_on() -> bool:
 def _early_rule(rule: dict) -> bool:
     """这条带 check 的规则查重这一步能不能先查(哪几种不能, 见上面那段)。"""
     spec = rulecheck.spec_of(rule)
-    if spec is None or any(t in (rule.get("applicability") or "") for t in DIRECTION_TAGS):
+    if spec is None or any(t in (rule.get("applicability") or "") for t in RULE_DIRECTIONS):
         return False
     return spec["kind"] != "required_phrase" or set(spec["where"]) <= {"title", "body"}
 
@@ -7433,11 +7468,12 @@ def _draft_layers(client, project_id: str, drafts: list[dict], indices: list[int
 LAYER_HINT = {
     "product": "这篇卡上是{name}, 判下来正文里产品没出场(product_role={role}); 看一眼要不要让产品在正文里出场。",
     "traffic": "这篇卡上是{name}, 判下来产品是正文的主角(product_role={role}); 看一眼是不是写成了产品贴。",
+    "premium": "这篇卡上是{name}, 判下来产品是正文的主角(product_role={role}); 看一眼去掉产品那句, 帖子还成不成立, 不成立就是写成了产品贴。",
 }
 
 
 def _add_layer_hints(judge: dict | None, layers: dict[int, str] | None) -> int:
-    """产品贴 / 精品贴判出 product_role「未出现」, 流量贴 / 提问贴判出「主角」: 那一篇的判定行加 ``layer_hint``(一句, 只作
+    """产品贴 / 精品贴判出 product_role「未出现」, 流量贴 / 提问贴 / 精品贴判出「主角」: 那一篇的判定行加 ``layer_hint``(一句, 只作
     参考)。回加了几条。每一行带回来的 product_role(_judge_row 放的私有键)一律摘掉; 卡没标贴型、判定没回 product_role 的
     不加 —— 回包和原来一样。"""
     if not isinstance(judge, dict):
@@ -7451,8 +7487,10 @@ def _add_layer_hints(judge: dict | None, layers: dict[int, str] | None) -> int:
             continue
         ly = layers.get(row.get("index"))
         fam = vocab.LAYER_FAMILY.get(ly or "")
-        if (fam == "product" and role == "未出现") or (fam == "traffic" and role == "主角"):
-            row["layer_hint"] = LAYER_HINT[fam].format(name=vocab.LAYER_NAME[ly], role=role)
+        hint = ("product" if fam in ("product", "premium") and role == "未出现"
+                else fam if fam in ("traffic", "premium") and role == "主角" else None)
+        if hint:
+            row["layer_hint"] = LAYER_HINT[hint].format(name=vocab.LAYER_NAME[ly], role=role)
             n += 1
     return n
 
@@ -7569,7 +7607,7 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
        (rulecheck.check), 没在时限内查完的、存的 check 用不了的都列进 ``out["rule_checks_unchecked"]``, 理由同上: 不列就成了
        "守住了"。
        ``layers``(2026-11-03 贴型): {第几篇: 卡上标的贴型代号}(_draft_layers 从台账查的)。有一篇标了, 带方向的规则就逐篇
-       跟着贴型走(rule_applies_to_layer: 流量向只管流量贴 / 提问贴, 产品向只管产品贴 / 精品贴; 没标的那几篇照原来的方向闸),
+       跟着贴型走(rule_applies_to_layer: 流量向只管流量贴 / 提问贴, 产品向只管产品贴, 精品向只管精品贴; 没标的那几篇照原来的方向闸),
        这一批哪一篇都不管的规则不查、不报、不数; 一篇都没标就和原来一字不差。
     3. 写法检查(2026-11-10, _draft_checks): 同一批里的重复说法和正文里混进来的版式残留(``out["draft_checks"]``)、开头一样的
        提示(``out["batch_hints"]``), 都是有才带。和合规检查、参考分分开算。
@@ -7648,6 +7686,7 @@ def _delivery_and_rule_checks(client, project: dict, project_id: str, user_id, d
                 hard = [r for r in hard if any(rule_applies_to_layer(r, ly, direction) for ly in pick_layers)]
                 soft = [r for r in soft if any(rule_applies_to_layer(r, ly, direction) for ly in pick_layers)]
             else:
+                hard = [r for r in hard if not _premium_only(r)]        # 只管精品贴的, 这一批没有一篇卡上写着精品贴
                 soft, _dropped = filter_by_applicability(soft, direction)
             # 有交付模板时, 查的是交付出去的那一份, 免得和 delivery.text 对不上(delivery.delivered_draft): 模板管话题的, 话题含
             # 固定 / 条件话题、正文是摘掉末尾那行话题之后的; 不管话题的, tags 字段不算、只认正文里的 #话题; comments 是 null 的,
@@ -10909,10 +10948,10 @@ def record_rule(client, project_id: str, content: str, *, severity: str = "soft"
     if len_dropped:
         rule_check = None
     applicability = (applicability or "").strip()
-    if applicability not in DIRECTION_TAGS and [t for t in DIRECTION_TAGS if t in applicability]:
+    if applicability not in RULE_DIRECTIONS and [t for t in RULE_DIRECTIONS if t in applicability]:
         raise RuleInputError(
             f"applicability={applicability!r} 里带了方向词但不等于 "
-            f"{list(DIRECTION_TAGS)} 之一。方向档是精确匹配的, "
+            f"{list(RULE_DIRECTIONS)} 之一。方向档是精确匹配的, "
             "半个词会让这条规则在两个方向上都被挡掉。")
 
     from .isolation import foreign_markers
@@ -11240,7 +11279,7 @@ def my_rules(client, project_id: str, *, user_id: str,
         "counts": counts,
         "actions": ("改这些用 set_rule_state: mute(停用一段时间) / unmute(恢复) / "
                     "retire(降回试用档, 不再进简报、写评论也不再给) / promote(试用→生效) / "
-                    "set_direction(设成 产品向 / 流量向 / 通用)"),
+                    "set_direction(设成 产品向 / 流量向 / 精品向 / 通用)"),
         "state_note": MY_RULES_STATE_NOTE,
     }
     if sharing.multi_writer(user_id, effective_team):
@@ -11438,7 +11477,7 @@ def _rules_page_next(client, project: dict, owner: str, *, viewer_user_id: str |
                                                own=_own_id(viewer_user_id, owner))
     out: dict[str, str] = {}
     # 后面的盖前面的: 池子里的软规则先都算挤不进去, 再按挑出来的改。硬约束每批都带(标了另一个方向的也带, 简报 P0 里注明只管
-    # 哪种贴的稿, 卡上没标贴型的照常守 —— 所以不标「只管另一种贴」)
+    # 哪种贴的稿, 卡上没标贴型的照常守 —— 所以不标「只管另一种贴」; 只管精品贴的硬约束也带着, 小标签「只管精品向」写明了)
     for rows, code in ((soft, "squeezed"), (dropped, "other_squeezed"), (other, "other"), (picked, "carried"),
                        (hard, "carried"), (apart, "comments")):
         for r in rows:
@@ -12730,10 +12769,10 @@ def set_rule_state(client, memory_id: str, action: str, *,
         direction = (direction or "").strip()
         if direction in ("", "通用"):
             fields = {"applicability": None}
-        elif direction in DIRECTION_TAGS:
+        elif direction in RULE_DIRECTIONS:
             fields = {"applicability": direction}
         else:
-            raise ValueError(f"direction 只能是 {list(DIRECTION_TAGS)} 或 '通用', "
+            raise ValueError(f"direction 只能是 {list(RULE_DIRECTIONS)} 或 '通用', "
                              f"收到 {direction!r}")
 
     saved = _chat_rule_set_state(client, memory_id, row, fields, user_id=user_id, effective_team=effective_team,
@@ -13702,12 +13741,12 @@ def _delivered_text(template: dict | None, version: dict) -> dict:
     return {"title": title, "body": post["body"], "tags": tags[0] if tags is not None else None}
 
 
-# 贴型分组(2026-11-03): 带方向的规则只认「产品向那一族 / 流量向那一族」, 同一族的贴型(产品贴 / 精品贴)问的是同一组规则
-_GROUP_LAYER = {"产品向": "P", "流量向": "T"}
+# 贴型分组(2026-11-03): 带方向的规则只认「产品向 / 流量向 / 精品向那一族」, 同一族的贴型(流量贴 / 提问贴)问的是同一组规则
+_GROUP_LAYER = {"产品向": "P", "流量向": "T", "精品向": "J"}
 
 
 def _layer_group(layer: str | None) -> str | None:
-    """贴型代号 → 它那一组(产品向 / 流量向); 没标回 None(按这场的方向闸, 同原来)。"""
+    """贴型代号 → 它那一组(产品向 / 流量向 / 精品向); 没标回 None(按这场的方向闸, 同原来)。"""
     return vocab.LAYER_DIRECTION.get(layer or "")
 
 
@@ -13844,7 +13883,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
     t_groups = [_layer_group(vlayers.get(vid)) for vid, _ in targets]
     if not any(t_groups):
         soft, _dropped = filter_by_applicability(soft, direction)
-        pool = hard + soft
+        pool = [r for r in hard if not _premium_only(r)] + soft
     else:
         # 这次哪一篇都不管的规则(比如几篇全是产品贴时流量向的那几条)不进池子(复审): 不然 pool / partial / uncompiled(连带
         # 补编)/ code_unavailable 都把它数进去, next_step 还会说它「没查」, 而它本来就不管这次的任何一篇
@@ -13910,7 +13949,7 @@ def check_rules(client, project_id: str, version_ids: list[str], *, user_id: str
                     project_id, len(unseen_qids), unseen_qids)
 
     skipped_questions: set[str] = set()
-    # 每组(没标贴型 / 产品向那一族 / 流量向那一族)一份题库: 这一组的稿子只问管它的规则。没标贴型时只有一组, 就是原来那一份
+    # 每组(没标贴型 / 产品向 / 流量向 / 精品向那一族)一份题库: 这一组的稿子只问管它的规则。没标贴型时只有一组, 就是原来那一份
     banks: dict = {}
     q_by_group: dict = {}
     for g in (dict.fromkeys(t_groups) if targets else (None,)):
