@@ -2042,6 +2042,28 @@ def ledger_layers(sb, project_id: str, keys) -> dict[str, str] | None:
     return {k: ly for k, (_at, ly) in best.items() if ly}
 
 
+def layer_cards_since(sb, project_ids: list[str], layer: str, since: str, held_since: str) -> tuple[int, int] | None:
+    """这几个写作台项目里标了 ``layer`` 这种贴的牌: ``(since 以后写成了几张, 还占着几张)``(2026-12-31, opsgoals.py)。
+
+    写成了按 ``consumed_at`` 算, 不看哪天抽的: 上一期抽、这一期才写的也是这一期写成的(Codex review on aw#250)。还占着 =
+    ``held_since`` 以后抽、还没写。都翻到底: 这是总数, 截了就永远「还差几篇」。两次简单查询, 不用 or(理由见 ledger_window)。
+    读失败回 None, 不抛; 日志只有错误类型和错误码。"""
+    def rows(narrow):
+        return _paged(lambda off, lim: (
+            narrow(sb.table("angle_ledger").select("id, consumed_version_id")
+                     .in_("project_id", list(project_ids)).eq("dims->_draw->>ly", layer))
+            .order("id").range(off, off + lim - 1)))
+    try:
+        written = rows(lambda q: q.gte("consumed_at", since))
+        held = rows(lambda q: q.is_("consumed_version_id", "null").gte("drawn_at", held_since))
+    except Exception as exc:                            # noqa: BLE001 — 数不成就不自动排, 发牌照发
+        logger.warning("layer cards count failed (projects=%d): %s %s", len(project_ids), type(exc).__name__,
+                       getattr(exc, "code", "") or "")
+        return None
+    done = {r.get("id") for r in written if r.get("consumed_version_id")}
+    return len(done), len({r.get("id") for r in held} - done)
+
+
 def _consumed_layers(sb, project_id: str, vids: list[str]) -> tuple[dict[str, str], set[str]]:
     """台账里销给这几版的行: (``{version_id: 贴型代号}``(那一行标了贴型的), 销过牌的 version_id(标没标都算))。读失败上抛。"""
     out: dict[str, str] = {}
