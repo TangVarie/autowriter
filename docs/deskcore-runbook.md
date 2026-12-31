@@ -6,6 +6,8 @@
 
 > **2026-11-14 审查修复**：调校笔记的写回改成按任务版本比较，完整笔记和精修销账在同一个事务里；旧笔记读不到时不发空历史的学习任务。负责人在 SQL Editor 跑一次 `migrations/021_style_distillation_cas.sql`，先于或后于部署都行（没跑时照 021 之前的写法保存，服务日志里响一次警告），写手不用做什么。同一分支里的「硬约束拿不准」改动已撤回。细节见 [审查修复说明](audit-fixes-2026-11-14.md)。11-14 写这段时 021 还没进生产库；**2026-11-23 只读核过已经在了**（函数 `deskcore_save_style_cas` 和触发器 `deskcore_user_calib_updated_at` 都在，哪天跑的没记下），见 §1.17。
 
+> **现在线上是什么样，看 [HANDOFF.md](../HANDOFF.md)；整个系统怎么转，看 truth-vault 的 [系统总览](https://github.com/TangVarie/truth-vault/blob/main/docs/system-overview.md)；待办只看 truth-vault 的 `OPEN-ITEMS.md`。** 这份手册从 2026-08 一路记下来，§0、§1 的快照和 §4 的待办是历史；日常用得上的是 §1.x 每个迁移怎么跑怎么核、§2 上线步骤、§5 踩过的坑、§6 在本仓迭代要知道的。
+>
 > **2026-10-15当前交接见 [HANDOFF.md](../HANDOFF.md)**：PR96已部署、现场隔离词已配置，评论仍关闭；借卡真实客户端截止与角度漏账仍待验。下面08-26快照及更早“未配/未迁移”字样是历史，不可替代当前核验。
 
 > **这份文档的定位**：`docs/deskcore.md` 讲的是**为什么这么设计**，这份讲的是
@@ -349,7 +351,7 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
   跑完函数体、属主、授权都核过，没有一段是 `err`，四个数和上面试算的一样。
 - **回滚**：把 `migrations/032_flow_signals.sql` 整份再跑一遍。
 
-### 1.28 `032_flow_signals` —— 首页工作流图要的数（2026-12-22，TV D-274，`docs/deskcore.md` §3.65，**生产库还没跑，等负责人确认**）
+### 1.28 `032_flow_signals` —— 首页工作流图要的数（2026-12-22，TV D-274，`docs/deskcore.md` §3.65，**生产库 2026-12-23 跑过了，见 TV D-274**）
 
 加两个只读函数 `autowriter.flow_signals(text)`、`autowriter.flow_snapshot()`，只授 `service_role`；不建表、不建索引、不碰数据。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
 
@@ -377,7 +379,7 @@ curl -s -H "Authorization: Bearer $OPS" https://<写作台域名>/ops/flow | pyt
 
 `desk` 170 秒、`tv` 15 分钟换一次数，面板来问才换，看 `at` 是几点读的。写作台重启后 `proc.last_plugin_at` 是空的，写手插件每 30 分钟来一次，等它来。
 
-### 1.27 `031_dedup_exclude_versions` —— 改稿查重排除旧版在库里比（2026-12-22，`docs/deskcore.md` §3.63，**生产库还没跑，等负责人确认**）
+### 1.27 `031_dedup_exclude_versions` —— 改稿查重排除旧版在库里比（2026-12-22，`docs/deskcore.md` §3.63，**生产库 2026-12-23 跑过了，见 TV D-280**）
 
 加一个只读函数 `autowriter.deskcore_check_drafts_excluding`（改稿查重时点名排除旧版那几行，四字串和标题语义在库里比），只授 `service_role`；不建表、不建索引、不碰数据，原来的两个查重函数一个字没动。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
 
@@ -386,7 +388,7 @@ curl -s -H "Authorization: Bearer $OPS" https://<写作台域名>/ops/flow | pyt
 - **只读核**：跑文件头那句（一行：`proconfig` 里有 `enable_seqscan=off`，`service_role` 是 `t`，`anon` 是 `f`）；`doctor` 里「deskcore_check_drafts_excluding」是 applied。之后有人改稿查重时，写作台日志那一行「排除了这一次被替换的旧版重比」结尾是「库里比」（没跑时是「拉回来比」）。
 - **回滚**：`drop function if exists autowriter.deskcore_check_drafts_excluding(uuid, jsonb, integer);`，写作台下一次调用就退回原来那条路，不用重新部署。
 
-### 1.26 `030_knowledge_drafts` —— 自动起草知识包的单子（2026-12-18，D-238 续，`docs/deskcore.md` §3.61，**生产库还没跑，等负责人确认**）
+### 1.26 `030_knowledge_drafts` —— 自动起草知识包的单子（2026-12-18，D-238 续，`docs/deskcore.md` §3.61，**生产库 2026-12-18 跑过了，见 TV D-239**）
 
 建 `autowriter.knowledge_draft_jobs`（一单一行：包代号、状态、要覆盖什么、小红书搜索词、想要几条、面板采的小红书摘要、下单人、认领 / 心跳 / 做完的时刻、worker 写回的计数和失败类别；一个包同时最多一单在排队或起草，随包级联删），只授 `service_role`，`anon` / `authenticated` 全收回，开 RLS 不建 policy；`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一段；要先有 `029`。
 
