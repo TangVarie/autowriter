@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -21,7 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from deskcore import core, opsgoals as og, project_now, store
+from deskcore import core, drawpolicy as dp, opsgoals as og, project_now, store
 from tests import draw_v2_golden as G
 from tests.fakes import FakeClient
 from tests.test_draw_layers import ME, PID, _ledger_ly, _run
@@ -100,6 +101,20 @@ def test_the_writer_can_say_no_premium_posts(monkeypatch):
     _set()
     out, _ = _run(monkeypatch, n=6, layer={"精品贴": 0})
     assert out == plain
+    out, _ = _run(monkeypatch, n=6, layer={"精品贴": 0, "流量贴": 2})
+    assert "运营定了" not in out["batch_note"], "说了不要就不催, 别的贴型说没说都一样"
+
+
+def test_saying_no_premium_posts_covers_a_repeated_premium_card_too(monkeypatch):
+    rows = G.ledger_rows()
+    rows[1]["dims"]["_draw"]["ly"] = "J"
+    _set()
+    for kw in ({"layer": {"精品贴": 0}}, {"layer": {"精品": 0, "产品贴": 1}}):
+        out, w = _run(monkeypatch, n=6, ledger=copy.deepcopy(rows), repeat_of=[rows[1]["angle_key"]], **kw)
+        assert out["delivered"] == 6 and _premium(out) == 0 and "J" not in _ledger_ly(w)[len(rows):]
+    out, _ = _run(monkeypatch, n=6, ledger=copy.deepcopy(rows), repeat_of=[rows[1]["angle_key"]], layer={"产品贴": 1})
+    assert _premium(out) == 1, "没说不要的, 照旧跟着原来那张卡"
+    assert dp.refused_layers({"精品贴": 0, "精品": 2}) == set() == dp.refused_layers("精品贴")
 
 
 def test_the_writer_asking_for_premium_posts_counts_toward_the_goal(monkeypatch):

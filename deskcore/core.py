@@ -1842,6 +1842,7 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
     # 贴型先校: pin 里的「方向」归进 layer(不当维度), 两处都写了而说的不一样就报错
     pin, pin_layer = dp.split_pin_layer(pin)
     writer_said = layer not in (None, "", {}) or pin_layer is not None
+    refused = dp.refused_layers(layer) | dp.refused_layers(pin_layer)       # 「这批不要 X 贴」
     layer_spec, err = dp.normalize_layer(layer, n)
     if err is None and pin_layer is not None:
         pin_spec, err = dp.normalize_layer(pin_layer, n)
@@ -1880,7 +1881,8 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
 
         # ── 点名重写的几张: 原样四个维度再发一行, 故意绕过 L0 / L1(§2.9), 走非原子的 record_draw ──────────────────
         rep_cards = dp.repeat_candidates(reps, batch_id=batch, profile=profile, extra={"fa": arm},
-                                         layer=layer_spec if isinstance(layer_spec, str) else None)
+                                         layer=layer_spec if isinstance(layer_spec, str) else None,
+                                         refused=refused)
         if policy == "v1":
             for c in rep_cards:
                 c["dims"]["_draw"]["pol"] = "v1"
@@ -2055,7 +2057,7 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
         "project_status": status,
         # 写手说了这批不要精品贴({"精品贴": 0})的, 不再提还差几篇
         "batch_note": project_now.batch_note(picked, pin=pin_n,
-                                             goal=None if writer_said and layer_spec is None else goal),
+                                             goal=None if opsgoals.LAYER in refused else goal),
         "policy": pol,
     }
 
