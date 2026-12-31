@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from deskcore import opsgoals as og, project_now, store
+from deskcore import core, opsgoals as og, project_now, store
 from tests import draw_v2_golden as G
 from tests.fakes import FakeClient
 from tests.test_draw_layers import ME, PID, _ledger_ly, _run
@@ -42,9 +44,9 @@ def _day(days: int) -> str:
     return (og._today() + timedelta(days=days)).isoformat()
 
 
-def _card(i, *, pid=PID, ly="J", ago=5.0, used=True):
+def _card(i, *, pid=PID, ly="J", ago=5.0, used=True, wrote=None):
     return {"id": f"row-{pid}-{i}", "project_id": pid, "angle_key": f"k-{pid}-{i}", "drawn_by": ME, "drawn_at": _iso(ago),
-            "consumed_at": _iso(ago) if used else None, "consumed_version_id": f"v-{pid}-{i}" if used else None,
+            "consumed_at": _iso(ago if wrote is None else wrote) if used else None, "consumed_version_id": f"v-{pid}-{i}" if used else None,
             "dims": {"_draw": {"v": 2, **({"ly": ly} if ly else {})}}}
 
 
@@ -107,7 +109,6 @@ def test_the_writer_asking_for_premium_posts_counts_toward_the_goal(monkeypatch)
 
 
 def test_the_v1_switch_marks_them_too(monkeypatch):
-    from deskcore import core
     _set()
     monkeypatch.setattr(core, "draw_policy", lambda: "v1")
     out, w = _run(monkeypatch, n=6)
@@ -131,7 +132,8 @@ def test_left_takes_the_larger_of_published_and_written_here():
 
 def test_what_counts_as_written_here():
     assert _left([_card(1, ly="P"), _card(2, ly=None), _card(3, pid="p-demo-other")]) == 10
-    assert _left([_card(1, ago=25)]) == 10, "这一期开始之前的不算"
+    assert _left([_card(1, ago=25)]) == 10, "这一期开始之前写的不算"
+    assert _left([_card(1, ago=25, wrote=1)]) == 9, "上一期抽的、这一期才写: 按哪天写成的算"
     assert _left([_card(1, ago=25)], since=None) == 9, "没设执行期: 数近 60 天"
     assert _left([_card(1, ago=1, used=False)]) == 9, "刚发出去、还没写的先占着"
     assert _left([_card(1, ago=3, used=False)]) == 10, "两天没写就不占了"
@@ -169,6 +171,34 @@ def test_the_count_does_not_stop_at_two_thousand():
     assert _left([_card(i) for i in range(2100)], target=2100) == 0
 
 
+def test_two_writers_at_the_same_moment_do_not_both_take_the_last_one(monkeypatch):
+    _set(target=1)
+    _run(monkeypatch, n=1)                                                  # 只为把 _run 里那几样替身装上
+    w, real = G._World([]), store.reserve_angles
+
+    def slow(*a, **k):
+        time.sleep(0.1)                                                     # 不排队的话, 这时另一批已经数过「还差 1 篇」了
+        got = real(*a, **k)
+        for r in w.client.rows["angle_ledger"]:
+            r["drawn_at"] = _iso(0)
+        return got
+
+    monkeypatch.setattr(store, "reserve_angles", slow)
+    with ThreadPoolExecutor(2) as pool:
+        outs = [f.result() for f in [pool.submit(core.draw_angles, w.client, PID, 3, user_id=ME, seed=s) for s in (1, 2)]]
+    assert sorted(_premium(o) for o in outs) == [0, 1] and [o["delivered"] for o in outs] == [3, 3]
+
+
+def test_a_stuck_batch_does_not_hold_the_next_one_for_long(monkeypatch):
+    _set()
+    monkeypatch.setattr(og, "TURN_SEC", 0.01)
+    with og.turn(PID):
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(lambda: _premium(_run(monkeypatch, n=6)[0])).result(timeout=20) == 2
+    assert og._turns[CODE].acquire(blocking=False), "用完放开"
+    og._turns[CODE].release()
+
+
 def test_when_the_count_fails_the_last_count_is_used_and_without_one_nothing_is_marked(monkeypatch):
     class Down(FakeClient):
         def _execute(self, q):
@@ -176,8 +206,10 @@ def test_when_the_count_fails_the_last_count_is_used_and_without_one_nothing_is_
 
     _set(FakeClient({"angle_ledger": [_card(1)]}))
     assert og.current(Down({}), PID) == {"target": 10, "left": 9}
-    _set(Down({}))
-    assert og.cached(PID) is None and og.current(Down({}), PID) is None
+    _set(Down({}), target=12)
+    assert og.cached(PID) == og.current(Down({}), PID) == {"target": 12, "left": 11}, "面板又交了一次、台账正好读不了"
+    _set(Down({}), since=_day(-3))
+    assert og.cached(PID) is None and og.current(Down({}), PID) is None, "换了起算日, 上次数的不能用"
     monkeypatch.setattr(store, "layer_cards_since", lambda *a, **k: None)
     out, _ = _run(monkeypatch, n=6)
     assert _premium(out) == 0 and "精品贴" not in out["batch_note"]

@@ -1875,84 +1875,85 @@ def draw_angles(client, project_id: str, n: int, *, avoid_days: int = 30,
 
     # 运营定的精品贴还差几篇(没定的项目是 None, 不读库)。要在下面插点名重写那几行【之前】数: 那几张后面排贴型、写末尾那句时
     # 还要抵一次, 插完再数就抵了两遍(Codex review on aw#250)
-    goal = opsgoals.current(client, pid)
+    with opsgoals.turn(pid):                             # 数、排、占上连着做; 没有指标的项目不排队
+        goal = opsgoals.current(client, pid)
 
-    # ── 点名重写的几张: 原样四个维度再发一行, 故意绕过 L0 / L1(§2.9), 走非原子的 record_draw ──────────────────
-    rep_cards = dp.repeat_candidates(reps, batch_id=batch, profile=profile, extra={"fa": arm},
-                                     layer=layer_spec if isinstance(layer_spec, str) else None)
-    if policy == "v1":
-        for c in rep_cards:
-            c["dims"]["_draw"]["pol"] = "v1"
-    if rep_cards:
-        store.record_draw(client, project_id, rep_cards, user_id)
-    n_rest = max(n - len(rep_cards), 0)
-    rep_layers = [dp.layer_of(c["dims"]) for c in rep_cards]
+        # ── 点名重写的几张: 原样四个维度再发一行, 故意绕过 L0 / L1(§2.9), 走非原子的 record_draw ──────────────────
+        rep_cards = dp.repeat_candidates(reps, batch_id=batch, profile=profile, extra={"fa": arm},
+                                         layer=layer_spec if isinstance(layer_spec, str) else None)
+        if policy == "v1":
+            for c in rep_cards:
+                c["dims"]["_draw"]["pol"] = "v1"
+        if rep_cards:
+            store.record_draw(client, project_id, rep_cards, user_id)
+        n_rest = max(n - len(rep_cards), 0)
+        rep_layers = [dp.layer_of(c["dims"]) for c in rep_cards]
 
-    # ── 运营定了要几篇精品贴、还没写够: 写手没说写哪种贴, 就替他排几张(opsgoals.py) ─────────────────────────────
-    if goal and not writer_said:
-        auto = opsgoals.auto_count(goal, n_rest)
-        layer_spec = {opsgoals.LAYER: auto} if auto else None
+        # ── 运营定了要几篇精品贴、还没写够: 写手没说写哪种贴, 就替他排几张(opsgoals.py) ─────────────────────────────
+        if goal and not writer_said:
+            auto = opsgoals.auto_count(goal, n_rest)
+            layer_spec = {opsgoals.LAYER: auto} if auto else None
 
-    # ── 候选表 ────────────────────────────────────────────────────────────────────────────────────
-    plan = meta = None
-    candidates: list[dict] = []
-    if n_rest and policy == "v2" and not fallback:
-        try:
-            rows = store.ledger_window(client, project_id, max(30, avoid_days))
-            if rows is None:
-                logger.warning("draw_angles: 台账读不到, 这一批只靠 RPC 挡 exact key(dd=rpc_only, project=%s)",
-                               project_id)
-            state = dp.ledger_state(rows, avoid_days=avoid_days)
-            plan = dp.slot_plan(n_rest, profile, rng, pin=pin_n)
-            if layer_spec is not None:                  # 贴型按槽位先后标, 不用 rng(没点名时这一步整个不走)
-                for s_, ly in zip(plan["slots"], dp.slot_layers(layer_spec, len(plan["slots"]), rep_layers)):
+        # ── 候选表 ────────────────────────────────────────────────────────────────────────────────────
+        plan = meta = None
+        candidates: list[dict] = []
+        if n_rest and policy == "v2" and not fallback:
+            try:
+                rows = store.ledger_window(client, project_id, max(30, avoid_days))
+                if rows is None:
+                    logger.warning("draw_angles: 台账读不到, 这一批只靠 RPC 挡 exact key(dd=rpc_only, project=%s)",
+                                   project_id)
+                state = dp.ledger_state(rows, avoid_days=avoid_days)
+                plan = dp.slot_plan(n_rest, profile, rng, pin=pin_n)
+                if layer_spec is not None:                  # 贴型按槽位先后标, 不用 rng(没点名时这一步整个不走)
+                    for s_, ly in zip(plan["slots"], dp.slot_layers(layer_spec, len(plan["slots"]), rep_layers)):
+                        if ly:
+                            s_["ly"] = ly
+                seed_cells = [dp.cell_of(c["dims"]) for c in rep_cards]
+                candidates, meta = dp.build_candidates(profile, state, plan, rng, pin=pin_n, seed_cells=seed_cells,
+                                                       batch_id=batch, extra={"fa": arm})
+            except Exception:                               # noqa: BLE001 — 策略出错不能拦发牌
+                logger.exception("draw_angles: v2 策略出错, 这一批按 v1 发(src=fb, project=%s)", project_id)
+                fallback, plan, meta, candidates = True, None, None, []
+        v1_path = policy == "v1" or fallback
+        if n_rest and v1_path:
+            keep = None
+            if pin_n:
+                want = {dp.DIMS4.index(d): v for d, v in pin_n.items()}
+                keep = lambda cell: all(cell[i] == v for i, v in want.items())     # noqa: E731
+            candidates = _v1_candidates(n_rest, rng, keep=keep)
+            tag = {"v": 2, "pol": policy, "src": "fb" if fallback else "v1", "b": batch, "fa": arm}
+            if pin_n:
+                tag["pin"] = [d for d in dp.DIMS4 if d in pin_n]
+            candidates = [{"angle_key": c["angle_key"], "dims": {**c["dims"], "_draw": dict(tag)}} for c in candidates]
+            if layer_spec is not None:
+                # 贴型: 前 n_rest 张按槽位先后标(RPC 按先后取), 后面的只在整批同一个贴型时带 —— 不动 rng、不动候选次序
+                lys = dp.slot_layers(layer_spec, n_rest, rep_layers)
+                tail_ly = dp.common_layer(lys)
+                for i, c in enumerate(candidates):
+                    ly = lys[i] if i < n_rest else tail_ly
                     if ly:
-                        s_["ly"] = ly
-            seed_cells = [dp.cell_of(c["dims"]) for c in rep_cards]
-            candidates, meta = dp.build_candidates(profile, state, plan, rng, pin=pin_n, seed_cells=seed_cells,
-                                                   batch_id=batch, extra={"fa": arm})
-        except Exception:                               # noqa: BLE001 — 策略出错不能拦发牌
-            logger.exception("draw_angles: v2 策略出错, 这一批按 v1 发(src=fb, project=%s)", project_id)
-            fallback, plan, meta, candidates = True, None, None, []
-    v1_path = policy == "v1" or fallback
-    if n_rest and v1_path:
-        keep = None
-        if pin_n:
-            want = {dp.DIMS4.index(d): v for d, v in pin_n.items()}
-            keep = lambda cell: all(cell[i] == v for i, v in want.items())     # noqa: E731
-        candidates = _v1_candidates(n_rest, rng, keep=keep)
-        tag = {"v": 2, "pol": policy, "src": "fb" if fallback else "v1", "b": batch, "fa": arm}
-        if pin_n:
-            tag["pin"] = [d for d in dp.DIMS4 if d in pin_n]
-        candidates = [{"angle_key": c["angle_key"], "dims": {**c["dims"], "_draw": dict(tag)}} for c in candidates]
-        if layer_spec is not None:
-            # 贴型: 前 n_rest 张按槽位先后标(RPC 按先后取), 后面的只在整批同一个贴型时带 —— 不动 rng、不动候选次序
-            lys = dp.slot_layers(layer_spec, n_rest, rep_layers)
-            tail_ly = dp.common_layer(lys)
-            for i, c in enumerate(candidates):
-                ly = lys[i] if i < n_rest else tail_ly
-                if ly:
-                    c["dims"]["_draw"]["ly"] = ly
+                        c["dims"]["_draw"]["ly"] = ly
 
-    # ── 预留: RPC 照旧 ─────────────────────────────────────────────────────────────────────────────
-    reserved = store.reserve_angles(client, project_id, candidates, n_rest, user_id, avoid_days) if n_rest else []
-    atomic = reserved is not None
-    if not atomic:
-        # RPC 不在(迁移没跑)。降级到旧的"读-挑-插"三步, 并明确告知不是原子的。
-        logger.warning("draw_angles: 本次发牌不是原子的(deskcore_reserve_angles RPC 不存在, migrations/001 "
-                       "可能没跑, project=%s)", project_id)
-        avoid = store.recent_angle_keys(client, project_id, avoid_days)
-        fresh = [c for c in candidates if c["angle_key"] not in avoid]
-        # v1: 先去掉避重的再重排一次(这条路上知道哪些被挡, 错开得比 RPC 那条路还准); v2 的候选次序本身就是槽位次序
-        reserved = (_spread_order(fresh, n_rest) if v1_path else fresh)[:n_rest]
-        # 贴型先对回写手要的篇数再插: 插进去的行就是对的(没点名「各几篇」时一步都不走)
-        reserved, _moved = _rebalance_layers(reserved, layer_spec, n_rest, rep_layers)
-        store.record_draw(client, project_id, reserved, user_id)
-    else:
-        # RPC 已经插了行: 贴型对过的那几张, 台账上那一行跟着改(改不成只记 warning, 卡面照样用对过的贴型)
-        reserved, moved = _rebalance_layers(reserved, layer_spec, n_rest, rep_layers)
-        for r in moved:
-            store.relabel_draw_layer(client, project_id, r["angle_key"], batch, r["dims"])
+        # ── 预留: RPC 照旧 ─────────────────────────────────────────────────────────────────────────────
+        reserved = store.reserve_angles(client, project_id, candidates, n_rest, user_id, avoid_days) if n_rest else []
+        atomic = reserved is not None
+        if not atomic:
+            # RPC 不在(迁移没跑)。降级到旧的"读-挑-插"三步, 并明确告知不是原子的。
+            logger.warning("draw_angles: 本次发牌不是原子的(deskcore_reserve_angles RPC 不存在, migrations/001 "
+                           "可能没跑, project=%s)", project_id)
+            avoid = store.recent_angle_keys(client, project_id, avoid_days)
+            fresh = [c for c in candidates if c["angle_key"] not in avoid]
+            # v1: 先去掉避重的再重排一次(这条路上知道哪些被挡, 错开得比 RPC 那条路还准); v2 的候选次序本身就是槽位次序
+            reserved = (_spread_order(fresh, n_rest) if v1_path else fresh)[:n_rest]
+            # 贴型先对回写手要的篇数再插: 插进去的行就是对的(没点名「各几篇」时一步都不走)
+            reserved, _moved = _rebalance_layers(reserved, layer_spec, n_rest, rep_layers)
+            store.record_draw(client, project_id, reserved, user_id)
+        else:
+            # RPC 已经插了行: 贴型对过的那几张, 台账上那一行跟着改(改不成只记 warning, 卡面照样用对过的贴型)
+            reserved, moved = _rebalance_layers(reserved, layer_spec, n_rest, rep_layers)
+            for r in moved:
+                store.relabel_draw_layer(client, project_id, r["angle_key"], batch, r["dims"])
 
     # ── 每张卡的附加项(§2.8: 每种来源同一条规矩) ──────────────────────────────────────────────────────
     # v1 / fb 照原来的随机抽(rng 的消耗次序不变); v2 的浓度、时效按项目自己的配比抽(向全局收缩), 抽到「通用」而没开

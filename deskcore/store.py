@@ -2043,21 +2043,25 @@ def ledger_layers(sb, project_id: str, keys) -> dict[str, str] | None:
 
 
 def layer_cards_since(sb, project_ids: list[str], layer: str, since: str, held_since: str) -> tuple[int, int] | None:
-    """这几个写作台项目从 ``since`` 起抽的、标了 ``layer`` 这种贴的牌: ``(写成了几张(销了账), 还占着几张(held_since 以后抽、还没
-    写))``(2026-12-31, opsgoals.py)。两个数分开回: 和运营表比的只有写成了的。读失败回 None, 不抛; 日志只有错误类型和错误码。"""
+    """这几个写作台项目里标了 ``layer`` 这种贴的牌: ``(since 以后写成了几张, 还占着几张)``(2026-12-31, opsgoals.py)。
+
+    写成了按 ``consumed_at`` 算, 不看哪天抽的: 上一期抽、这一期才写的也是这一期写成的(Codex review on aw#250)。还占着 =
+    ``held_since`` 以后抽、还没写。都翻到底: 这是总数, 截了就永远「还差几篇」。两次简单查询, 不用 or(理由见 ledger_window)。
+    读失败回 None, 不抛; 日志只有错误类型和错误码。"""
+    def rows(narrow):
+        return _paged(lambda off, lim: (
+            narrow(sb.table("angle_ledger").select("id, consumed_version_id")
+                     .in_("project_id", list(project_ids)).eq("dims->_draw->>ly", layer))
+            .order("id").range(off, off + lim - 1)))
     try:
-        rows = _paged(lambda off, lim: (
-            sb.table("angle_ledger").select("id, drawn_at, consumed_version_id")
-              .in_("project_id", list(project_ids)).eq("dims->_draw->>ly", layer).gte("drawn_at", since)
-              .order("drawn_at", desc=True).order("id", desc=True)
-              .range(off, off + lim - 1)))              # 翻到底: 这是总数, 截了就永远「还差几篇」(Codex review on aw#250)
+        written = rows(lambda q: q.gte("consumed_at", since))
+        held = rows(lambda q: q.is_("consumed_version_id", "null").gte("drawn_at", held_since))
     except Exception as exc:                            # noqa: BLE001 — 数不成就不自动排, 发牌照发
         logger.warning("layer cards count failed (projects=%d): %s %s", len(project_ids), type(exc).__name__,
                        getattr(exc, "code", "") or "")
         return None
-    held = _ts(held_since)
-    written = {r.get("id") for r in rows if r.get("consumed_version_id")}
-    return len(written), len({r.get("id") for r in rows if (_ts(r.get("drawn_at")) or held) > held} - written)
+    done = {r.get("id") for r in written if r.get("consumed_version_id")}
+    return len(done), len({r.get("id") for r in held} - done)
 
 
 def _consumed_layers(sb, project_id: str, vids: list[str]) -> tuple[dict[str, str], set[str]]:

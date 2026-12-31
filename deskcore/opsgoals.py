@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
@@ -43,7 +44,10 @@ _CN_TZ = timezone(timedelta(hours=8))
 _CODE = re.compile(r"[A-Z0-9]{1,32}")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
+TURN_SEC = 3.0                          # 同一条指标的两批同时发牌, 后一批最多等前一批这么久
+
 _lock = threading.Lock()
+_turns: dict[str, threading.Lock] = {}  # 代号 → 发牌排队用的锁(只有几条指标, 不清)
 _by_project: dict[str, dict] = {}
 _saved_at: float | None = None
 
@@ -117,6 +121,10 @@ def save(sb, goals: list[dict], ids_by_code: dict[str, set[str]]) -> dict:
         matched += 1
         rec = {**g, "ids": ids, "own": None}
         rec["own"] = _count(sb, rec)
+        if rec["own"] is None:                          # 这一下没数成: 起算日和项目没变就接着用上次数的(Codex review on aw#250)
+            old = _rec(ids[0])
+            if old is not None and (old["since"], old["ids"]) == (rec["since"], ids):
+                rec["own"] = old["own"]
         for pid in ids:
             fresh.setdefault(pid, rec)
     with _lock:
@@ -166,6 +174,24 @@ def current(sb, project_id) -> dict | None:
     if own is not None:
         rec["own"] = own
     return cached(project_id)
+
+
+@contextlib.contextmanager
+def turn(project_id):
+    """数还差几篇、排几张、把牌占上, 这三步同一条指标(同一个代号的几个项目合着算)一次只让一批走: 两个写手同时要牌时, 不会都看到
+    「还差 1 篇」各排一张(Codex review on aw#250)。最多等 TURN_SEC 秒, 等不到照走: 多排一两张好过写手干等。没有指标的项目不排队。"""
+    rec = _rec(project_id)
+    if rec is None:
+        yield
+        return
+    with _lock:
+        mine = _turns.setdefault(rec["code"], threading.Lock())
+    got = mine.acquire(timeout=TURN_SEC)
+    try:
+        yield
+    finally:
+        if got:
+            mine.release()
 
 
 def auto_count(goal: dict | None, n: int) -> int:
