@@ -26,7 +26,9 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          # 写作台线上(Railway, Nixpacks)跑的就是 3.12(2026-12-30 从构建日志核的)。每晚同步那个服务是 3.13,
+          # 见文件最后的 nightly-sync-python。线上换了版本, 这里跟着换。
+          python-version: "3.12"
       - name: install pinned deps (lockfile)
         run: pip install -r requirements.lock
       - name: py_compile 所有模块 (抓语法错误, 不需要运行)
@@ -2393,3 +2395,24 @@ jobs:
           print("  ✓ 空 batch_ids → {}")
           print("list_items_for_batches pagination OK")
           PY
+
+  # 每晚同步(victorious-delight, `python -m deskcore.cli tv-sync`)在 Railway 上由 Railpack 构建, 跑的是 Python 3.13,
+  # 和写作台(3.12)不是一版。这里照它的装法装一遍, 整个 tests/ 在 3.13 上再跑一次; 只和版本无关的那些步骤不重复。
+  nightly-sync-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 照线上装依赖
+        run: pip install -r requirements.lock -r deskcore/requirements.txt
+      - name: 编译、selftest、命令行起得来
+        run: |
+          python -m compileall -q *.py deskcore/
+          python -m deskcore.cli selftest
+          python -m deskcore.cli tv-sync --help > /dev/null
+      - name: pytest
+        run: |
+          pip install -r requirements-dev.txt httpx
+          python -m pytest tests/ -q -ra -n auto

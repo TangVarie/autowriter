@@ -540,19 +540,22 @@ def pick_reference(pool, rng, *, ref_age=None, cooldown_days: float, in_batch=()
 
 
 def _ext_prefer(ly):
-    """外部参考帖按贴型优先(贴型, 2026-11-03): 产品贴 / 精品贴优先产品出场了的(Jev product_role 主角 / 解决方案,
-    池子里 prod=1), 流量贴 / 提问贴优先没出场的(未出现 / 只暗示 / 顺带一提, prod=0)。没答过的哪一档都不算。卡没标贴型
-    回 None —— 和原来一样不分档, rng 一个都不多用。"""
+    """外部参考帖按贴型优先(贴型, 2026-11-03): 产品贴优先产品出场了的(Jev product_role 主角 / 解决方案, 池子里 prod=1),
+    流量贴 / 提问贴优先没出场的(未出现 / 只暗示 / 顺带一提, prod=0), 精品贴优先产品在正文里、但不是主角的(解决方案 /
+    顺带一提, blend=1; 2026-12-31 起和产品贴分开)。没答过的哪一档都不算。卡没标贴型回 None —— 和原来一样不分档, rng 一个都
+    不多用。"""
     fam = vocab.LAYER_FAMILY.get(ly or "")
     if fam is None:
         return None
+    if fam == "premium":
+        return lambda e: e.get("blend") == 1
     want = 1 if fam == "product" else 0
     return lambda e: e.get("prod") == want
 
 
 def _hit_prefer(f: str, ly):
     """起量帖的优先: 原来是「形式和槽位一样的」; 卡标了贴型、起量帖带着 TV 的 content_layer(ly)时分三档 ——
-    形式一样且同一族 → 形式一样 → 同一族。没标贴型就是原来那一个判据。"""
+    形式一样且同一族 → 形式一样 → 同一族。精品贴自己一族(2026-12-31), 不拿产品贴当同一族。没标贴型就是原来那一个判据。"""
     same_f = lambda e: e.get(F) == f                    # noqa: E731
     fam = vocab.LAYER_FAMILY.get(ly or "")
     if fam is None:
@@ -1138,14 +1141,14 @@ def normalize_pin(pin, profile=None) -> tuple[dict | None, dict | None]:
 
 
 def repeat_candidates(items, *, batch_id: str, profile=None, extra: dict | None = None,
-                      layer: str | None = None) -> list[dict]:
+                      layer: str | None = None, refused=()) -> list[dict]:
     """repeat_of 重发的那几张(§2.9): items = [(angle_key, 四个维度)](store.ledger_dims_for 查到的)。每张原样四个维度 +
     _draw={src:"rep", of:key}, 由调用方走非原子的 store.record_draw 写进台账 —— 故意绕过 L0 / L1。
     四个维度算出来的 key 和给的 key 对不上的不发(台账那一行坏了)。
 
     贴型(2026-11-03): 带原来那张卡的 ly(ledger_dims_for 带出来的 _draw.ly); ``layer`` 是写手这次说的「这批都是 X 贴」
     (normalize_layer 回的单个代号), 有就按它 —— 写手现在说的比原来那张卡上的新。各几篇的说法不在这里改(slot_layers 先拿
-    重发的这几张抵账)。"""
+    重发的这几张抵账); ``refused`` 是写手说了这批一篇都不要的贴型(refused_layers), 原来那张卡是它的就不标。"""
     stage = (profile or {}).get("stage") or "none"
     ps = (profile or {}).get("ps") or "uniform"
     out = []
@@ -1159,7 +1162,7 @@ def repeat_candidates(items, *, batch_id: str, profile=None, extra: dict | None 
         d = {"v": 2, "pol": "v2", "b": batch_id, "i": i, "src": "rep", "of": key, "st": stage, "ps": ps}
         d.update(extra or {})
         ly = layer if layer in vocab.LAYERS else layer_of(dims)
-        if ly:
+        if ly and ly not in refused:
             d["ly"] = ly
         d4["_draw"] = d
         out.append({"angle_key": key, "dims": d4})
@@ -1217,6 +1220,15 @@ def normalize_layer(layer, n: int) -> tuple[str | dict | None, dict | None]:
         return None, _layer_error(layer, why=f"layer 里的篇数加起来 {total} 篇, 比这次要的 {n} 篇多: 少标几篇, 或者把篇数加到 {total}。")
     out = {c: counts[c] for c in vocab.LAYERS if counts.get(c)}
     return (out or None), None
+
+
+def refused_layers(layer) -> set[str]:
+    """写手说了这批一篇都不要的贴型: {"精品贴": 0} → {"J"}(normalize_layer 把 0 去掉了, 校验过以后在这里单认)。同一种写了两个
+    名字、有一个不是 0 的不算。"""
+    if not isinstance(layer, dict):
+        return set()
+    wanted = {vocab.layer_code(k) for k, v in layer.items() if v}
+    return {vocab.layer_code(k) for k in layer} - wanted - {None}
 
 
 def split_pin_layer(pin) -> tuple:

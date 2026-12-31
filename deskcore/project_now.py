@@ -198,7 +198,25 @@ _PIN_LABEL = {"content_format": "内容形式", "title_structure": "标题句式
               "human_truth_archetype": "人性原型"}
 
 
-def batch_note(picked: list[dict], *, pin: dict | None = None) -> str:
+def goal_note(goal: dict | None) -> str:
+    """打开项目时那句「运营定了几篇精品贴、还差几篇」(opsgoals.cached 给的); 没定、写够了是空的。"""
+    if not goal or not goal["left"]:
+        return ""
+    return f"运营给这个项目定了{goal['target']}篇精品贴，还差{goal['left']}篇，不说写哪种贴的话，每批会自动带上几篇"
+
+
+def _goal_tail(goal: dict | None, premium: int) -> str:
+    """发牌那句话里的同一件事。``goal["left"]`` 是抽这一批之前还差几篇; ``premium`` 是这一批里有几篇精品贴。"""
+    if not goal or not goal["left"]:
+        return ""
+    if not premium:
+        return f"运营定了{goal['target']}篇精品贴，还差{goal['left']}篇，这批没排，要写就说写几篇精品贴"
+    left = max(goal["left"] - premium, 0)
+    return (f"运营定了{goal['target']}篇精品贴，算上这批还差{left}篇" if left
+            else f"运营定的{goal['target']}篇精品贴，算上这批就够了")
+
+
+def batch_note(picked: list[dict], *, pin: dict | None = None, goal: dict | None = None) -> str:
     """「新抽的这10篇：9篇提问求助、1篇场景植入，6篇问句标题；1篇参照了本项目近期评论多的帖的结构。」
     只数牌面上的值和参考行(外部 / 起量帖 / 点名重写), 不提试新, 也不提每张牌是怎么抽出来的。
 
@@ -234,6 +252,12 @@ def batch_note(picked: list[dict], *, pin: dict | None = None) -> str:
         extra.append(f"{refs['ext']}篇参照了同品类别家最近涨得快的帖的结构")
     if refs["rep"]:
         extra.append(f"{refs['rep']}篇是点名要再写一次的角度")
+    premium = sum(1 for a in cards if vocab.layer_code(a.get("layer")) == "J")
+    if premium:                                         # 精品贴单开一条通道(2026-12-31): 说一声, 免得写手当成产品贴
+        extra.append(f"{'都' if premium == len(cards) else f'{premium}篇'}是精品贴，去掉产品那句帖子还成立才算")
+    tail = _goal_tail(goal, premium)                    # 运营定了要几篇精品贴的项目才有(2026-12-31, opsgoals.py)
+    if tail:
+        extra.append(tail)
     for dim, v in (pin or {}).items():
         if dim in _PIN_LABEL:
             extra.append(f"{_PIN_LABEL[dim]}都按点名的「{v}」")
@@ -359,9 +383,10 @@ def _message(profile, desk, *, name: str = "") -> str:
     return first + ("；" + second if second else "") + "。"
 
 
-def build(profile, desk: dict | None = None, external: dict | None = None, *, name: str = "") -> dict | None:
+def build(profile, desk: dict | None = None, external: dict | None = None, *, name: str = "",
+          goal: dict | None = None) -> dict | None:
     """简报的 project_now(§3.4)。profile 是 priors.cached_profile 给的(只读缓存); desk 是 cached_desk 给的写作台计数
-    (没有就不带 desk 这一键)。external 默认取 profile["ext"]。profile 是 None 回 None。"""
+    (没有就不带 desk 这一键)。goal 是 opsgoals.cached 给的, 有就在 message 末尾多一句。external 默认取 profile["ext"]。profile 是 None 回 None。"""
     if not profile:
         return None
     out: dict = {"as_of": _as_of(profile), "stage": STAGE_NAME.get(profile.get("stage") or "none", "none"),
@@ -376,6 +401,9 @@ def build(profile, desk: dict | None = None, external: dict | None = None, *, na
         out["desk"] = {k: desk.get(k) for k in ("days", "cards_drawn", "written", "published", "title_changed")}
     out["external"] = _external_block(external if external is not None else profile.get("ext"))
     out["message"] = _message(profile, desk, name=name)
+    note = goal_note(goal)
+    if note:
+        out["message"] += note + "。"
     out["task"] = PROJECT_NOW_TASK
     return out
 

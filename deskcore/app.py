@@ -77,7 +77,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from logger_utils import SecretMaskingFormatter
 
 from . import (calllog, clientmark, core, dshindex, feishuexport, flowinfo, identity, knowledge, knowledge_ops, opsdoc,
-               skillcheck, skillpkg, tools, viewpage, vocab, writernotice)
+               opsgoals, skillcheck, skillpkg, store, tools, viewpage, vocab, writernotice)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deskcore")
@@ -520,7 +520,8 @@ def _is_view_request(request: Request) -> bool:
 # 那一把(不是写手钥匙), 所以不走写手钥匙这一层, 鉴权在路由里自己做(见 _ops_gate)。只放 _OPS_ROUTES 里写明的(动词, 路径),
 # 整个相等才算: ``GET`` / ``POST /ops/context``(交文件、看卡)、``GET /ops/codes``(写作台认得的代号, 面板给项目定「写作台
 # 代号」用)、``POST /ops/extract``(只抽字不存, 面板的 AI 读方向文件用)、``GET`` / ``POST /ops/knowledge``(面板上看、改
-# 行业知识库, 12-18, deskcore/knowledge_ops.py)、``GET /ops/flow``(首页工作流图要的个数和时刻, 12-22, deskcore/flowinfo.py)。
+# 行业知识库, 12-18, deskcore/knowledge_ops.py)、``GET /ops/flow``(首页工作流图要的个数和时刻, 12-22, deskcore/flowinfo.py)、
+# ``POST /ops/goals``(运营定的精品贴指标, 12-31, deskcore/opsgoals.py)。
 # 不按前缀放: 带斜杠的(``/ops/context/``)、``/ops``、这几个路径上别的动词照旧要写手钥匙。判的是路由匹配用的同一个
 # scope["path"]。
 _OPS_PATH = "/ops/context"
@@ -528,10 +529,11 @@ _OPS_CODES_PATH = "/ops/codes"
 _OPS_EXTRACT_PATH = "/ops/extract"
 _OPS_KNOWLEDGE_PATH = "/ops/knowledge"
 _OPS_FLOW_PATH = "/ops/flow"
+_OPS_GOALS_PATH = "/ops/goals"
 _OPS_ROUTES = frozenset({("GET", _OPS_PATH), ("POST", _OPS_PATH),
                          ("GET", _OPS_CODES_PATH), ("POST", _OPS_EXTRACT_PATH),
                          ("GET", _OPS_KNOWLEDGE_PATH), ("POST", _OPS_KNOWLEDGE_PATH),
-                         ("GET", _OPS_FLOW_PATH)})
+                         ("GET", _OPS_FLOW_PATH), ("POST", _OPS_GOALS_PATH)})
 
 
 def _is_ops_request(request: Request) -> bool:
@@ -1717,6 +1719,44 @@ async def ops_flow(request: Request):
             await anyio.to_thread.run_sync(flowinfo.wait, limiter=_FLOW_LIMITER, abandon_on_cancel=True)
     status, body = flowinfo.reply(BUILD_COMMIT)
     return JSONResponse(body, status_code=status)
+
+
+# 运营定的精品贴指标  POST /ops/goals  (2026-12-31, TV D-311, deskcore/opsgoals.py, docs/deskcore.md §3.72)
+# 监控服务几分钟交一次, 每次是全部项目的整份; 写作台存在内存里, 发牌时照着排。钥匙和 /ops/context 同一把。读对照表和数写成了
+# 几篇用 _FLOW_LIMITER(后台的事, 不占传文件、看卡那两个额度)。
+@app.post(_OPS_GOALS_PATH)
+async def ops_goals(request: Request):
+    """``{goals: [{code, layer, target, done, since, due}]}`` → ``{goals, matched}``(交来几条、对上写作台项目的几条)。整份替换;
+    有一条不对整份不收(400), 手上那一份不动。读不了库 503, 手上那一份也不动。"""
+    denied = _ops_gate(request)
+    if denied is not None:
+        return denied
+    try:
+        body = await _read_small_body(request, opsgoals.BODY_MAX_BYTES)
+    except _BodyTooLarge:
+        logger.info("ops goals: refused 413 body_too_large")
+        return JSONResponse({"error": "too_large", "message": "指标这一份太大了"}, status_code=413)
+    try:
+        goals = opsgoals.parse(json.loads(body))
+    except opsgoals.GoalError as exc:
+        logger.info("ops goals: refused 400 bad_request")
+        return JSONResponse({"error": "bad_request", "message": str(exc)}, status_code=400)
+    except (ValueError, RecursionError):
+        logger.info("ops goals: refused 400 not_json")
+        return JSONResponse({"error": "bad_request", "message": "请求体不是 JSON"}, status_code=400)
+
+    def _run() -> dict:
+        if not goals:                                   # 一条指标都没有: 不用读库
+            return opsgoals.save(None, [], {})
+        sb = _view_client()
+        return opsgoals.save(sb, goals, opsdoc.code_project_ids(store.tv_project_map(sb)))
+
+    try:
+        result = await anyio.to_thread.run_sync(_run, limiter=_FLOW_LIMITER)
+    except Exception as exc:  # noqa: BLE001 — 异常原文不进日志、不回给对方
+        logger.warning("ops goals: failed (%s)", _exc_label(exc))
+        return JSONResponse({"error": "unavailable", "message": opsdoc.UNAVAILABLE_MSG}, status_code=503)
+    return JSONResponse(result)
 
 
 @app.get("/skill-versions")

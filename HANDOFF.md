@@ -8,7 +8,40 @@
 - **写作台 deskcore**（FastAPI + MCP，Railway）：发牌、借卡、存稿查重、拼交付稿、查规则（`check_rules`，编译结果来自 Jev）、导出回飞书（12-07 起写「撰稿人」一格，缺列就建）。`/health` 看 `build.commit`（合并提交前 12 位）和 `build.protocol_version`。
 - **老网页工作台的代码 12-22 删了**（TV D-262）：根目录的 `app.py`、`auth.py`、`generation_service.py`、`worker.py`、`ui_feedback.py`、`Procfile`，还有 `memory.py`、`projects.py`、`image_handler.py` 里的网页部分和 `db.py` 那层 Streamlit 缓存。Railway 上两个服务用自己的启动命令（`uvicorn deskcore.app:app` 和每日 cron，抄本 `docs/railway-service-settings.json`），没人用它们。根目录其余模块（db、memory、generator、validator……）写作台还在 import，改了会影响线上。要看老代码：`git show 8cf59f2:app.py`。
 - **12-08～12-15 在跑的关键能力**：迁移 025（规则留痕表 + 原子改动 / 撤销函数）、026（读 TV 当前策略版本，只读摘要）、027（多写手团队层 / 个人层隔离，W-76 / D-208）均已在生产执行；可选迁移 `028_batch_commit_helpers.sql`（存稿小批写入 61→5 趟，TangVarie/autowriter#221）**已在生产库执行生效（D-224）**；项目背景卡支持运营面板上传 + 写手个人层覆写（`TangVarie/autowriter#211`、`#219`，TV D-193、D-213、D-221），**`DESKCORE_CONTEXT_CARD=1` 已拍板开启（D-224，`DESKCORE_CONTEXT_LIBRARIAN` 在 2027-02-08 W-62 结束前保持关闭）**；W-62 ②③（北京日单双号留出、读者评论数、曝光版本）在跑，**2027-02-08 前不动对照口径**。
-- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `4cb330f6f6d7`（2026-12-28 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），要同事也用就自己分享，规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+- **写手端与团队须知（D-221 / D-223）**：WorkBuddy 或 DSH 桌面插件，当前 `protocol_version` 为 `fb71e6f2580e`（2026-12-31 升版，见下一节；DSH 桌面插件自己会拉新的，写手不用做什么，还在用 WorkBuddy 的重导一次 skill）。写手钥匙一人一把（`user_id != team_id`）：新记规则默认落个人层（只管自己），要同事也用就自己分享，规定页 `v4` 个人链接含本人编辑权限**请勿转发他人**；2026-12-09 15:43 UTC 分层后的新稿仅本人可替换或单查，分层前的本团队存量老稿已放开同团队写手替换（`replaces_version_id`）与单查（`check_rules`）。`DESKCORE_WRITER_NOTICE` 全员通知播至 2026-12-23 23:59（北京时间）自动停播。
+
+## 12-31 精品贴由运营指标触发（TV D-311）
+
+改了什么、怎么撤在 `docs/deskcore.md` §3.72。没有迁移、没有新依赖、不加变量，协议没变。**合并会重启写作台一次**，挑写手不写稿的时候合。
+
+- 运营在运营面板上给项目加一条指标「精品贴」，面板三分钟交过来一次（新路由 `POST /ops/goals`，钥匙还是 `DESKCORE_OPS_TOKEN`），写作台没写够就在每批里自动排几篇（最多三分之一），并说还差几篇。没有这条指标的项目一个字不变。
+- 写手说了写哪种贴就照写手的，只在末尾提一句还差几篇。
+- 指标只放在进程内存里：重启后三分钟内面板会再交一次。和 linkcheck 先上哪边都行。
+- 上线后看：日志里有没有 `ops goals goals=N matched=M`；`matched` 比 `goals` 少，就是有项目在运营面板上没对上写作台代号。
+
+## 12-31 精品贴单开一条通道（TV D-310）
+
+改了什么、怎么撤在 `docs/deskcore.md` §3.71。没有迁移、没有新依赖、不加变量。**合并会重启写作台一次**，挑写手不写稿的时候合。
+
+- 精品贴原来和产品贴共用一条通道。现在规则（方向档多一个「精品向」）、参考帖、卡面提醒、存稿提示都分开。写手说「这批写精品贴」才走这条，没说不变。
+- 协议 `ba62272d1daa` → `fb71e6f2580e`。老 skill 照样能用。
+- 上线后记下部署日期（W-62 读数分段）；第一批精品贴写出来以后，看卡面那三条自查写手照没照着做。
+
+## 12-30 首页工作流图：五处数法（TV D-304）
+
+首页 12-30 报了 6 个问题，这一头有 3 个是误报，数法在 `docs/deskcore.md` §3.65「12-30 改的五处数法」，怎么跑、怎么退在 runbook §1.29。写手看不到变化，协议没改，没有新依赖。**合并会重启写作台一次**（只因为 `doctor` 多了一条说明）。
+
+- 新迁移 `033_flow_signals_counting.sql`：只重建 `flow_signals(_part)`，键没变。**生产库 12-30 05:18 UTC 跑过了**（负责人当天点头），读回来五个数都对；函数体和仓里这一份逐字一样（md5 核过）。首页最多半小时换成新数，不用等写作台重新部署。
+- 给卡规则、判稿口径、打分模型、借卡那三个数都没碰（W-62）。「建议投流」只是在首页那一格不再数，投流怎么认还是原来那样，等 2027-02-08 以后和 linkcheck 对齐。
+
+## 12-29 交稿后提醒写手可以直接导出到飞书（TV D-302）
+
+为什么、怎么撤在 `docs/deskcore.md` §3.70。没有迁移、没有新依赖、不加变量。**合并会重启写作台一次**，挑写手不写稿的时候合。
+
+- 导出 12-07 就上线了，一直没人用：协议叫模型「没说就不调，也不问」，写手不知道有这回事。
+- 现在交付稿后面提醒一次，说清为什么（带着稿件编号，才知道发出去的是哪篇稿）；写手说要发了还没导的，再提一次就停。写手说要导才导。没配导出目标的项目不提醒。
+- 协议 `4cb330f6f6d7` → `ba62272d1daa`。老 skill 照样能用，只是不会提醒。
+- 上线后看：第一次真导出成没成（12-14 加了对外视图的保护以后还没真导过），夜跑读没读到（TV 的 W-71、I-43）。
 
 ## 12-28 写作台插件 1.2.0：DSH 0.4 能装；「发现」里重新有芭梧主题
 
@@ -18,7 +51,7 @@
 - 修了换模式的提示：在模式菜单里选「写作台」，或者点了「写作台」没说话又点「新会话」，给模型的那一段话现在当场跟着换。
 - 1.1.1 的样子（12-24）没单独登记，并在这一版里。兼容版（Intel Mac）没动：它停在 DSH 0.2.1，碰不到 0.4；换模式那个毛病它也有，没修。
 - 只在 Linux 命令行版 DSH 上用假模型真起过，试到哪一步写在 `clients/dsh-plugin/README.md` 开头。**登记之后先在负责人的桌面端更新一次、开一个写作台对话，再让写手更新。**
-- 合并后：`node clients/dsh-plugin-index/release.mjs <合并提交号>`，再开一个 PR。
+- 代码 12-28 合了（TangVarie/autowriter#243，`636d3bf`），1.2.0 按这次提交登记进索引。
 - 芭梧主题的修复见 `docs/deskcore.md` §3.43。主题自己的版本范围是 `<0.3.0`，DSH 0.3 起装不上，要在 TangVarie/dsh-bywood 那边改。
 
 ## 12-28 评论规则不占写内容的名额；写手自己分享规则；整理问写手（TV D-299）
@@ -257,6 +290,7 @@
 
 - venv 里装 `pip install -r requirements.lock -r requirements-dev.txt -r deskcore/requirements.txt httpx`（系统 python 没有 supabase，测试起不来）；`python -m pytest -q`。
 - **CI 的 smoke**（`.github/workflows/ci.yml`）是十几段 `python - <<'PY'`，有几段**读源码字符串**（例如第 9 条「soft 规则过了相关性过滤」读 `build_writing_brief` 和 `select_soft_rules` 的源码）：把函数挪地方会红，要跟着改那段检查。本地跑法：把每个 step 的 `run` 抽出来逐段用 venv 的 python 跑。
+- **CI 跑两版 Python，和线上一样**（2026-12-30 起，以前只跑 3.11）：`smoke` 是 3.12（写作台），`nightly-sync-python` 是 3.13（每晚同步）。`requirements.txt` 里那句「CI 3.11」是旧的，单独改它要重启写作台，下次动依赖时顺手改。
 - `python -m deskcore.cli selftest`；`python -m deskcore.cli sync-skill --check`。
 - 合并流程见四库交接 §4；避开 00 / 08 / 16 UTC 整点前后。写作台的 Watch Paths（Railway 服务设置，抄本 `docs/railway-service-settings.json`）不看文档和本页。
 - 写生产库只能走「本地重放两遍 → 复核 + Codex → 生产只跑一次 → 只读核」，而且要 owner 点过头（四库交接 §3）。

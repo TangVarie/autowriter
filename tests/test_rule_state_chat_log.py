@@ -580,7 +580,7 @@ def test_the_server_injects_name_and_key_and_ignores_what_the_caller_sends(monke
 
 
 def _description_sha(fn) -> str:
-    # 先 cleandoc 再算: 3.13 编译时会去掉说明的缩进, 3.11 (CI) 不去, 直接算两边对不上
+    # 先 cleandoc 再算: 3.13 编译时会去掉说明的缩进, 3.12 不去, 直接算两边对不上
     return hashlib.sha256(inspect.cleandoc(fn.__doc__).encode("utf-8")).hexdigest()
 
 

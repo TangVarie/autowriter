@@ -337,6 +337,18 @@ JevforCoentent 仓的 judge 服务（`POST /judge_draft`），影子期只记不
 `select count(*), count(note_id), count(*) filter (where tier in ('爆','大爆')) from autowriter.v_angle_outcomes`
 三个数说得通（第二个 ≤ 第一个）。
 
+### 1.29 `033_flow_signals_counting` —— 首页工作流图：五处数法（2026-12-30，TV D-304，`docs/deskcore.md` §3.65，**生产库 12-30 05:18 UTC 跑过了，负责人当天点头**）
+
+只重建 `autowriter.flow_signals(text)`：五个数换数法，键、签名、授权不变，别的段和 `032` 逐字一样。不建表、不碰数据。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
+
+- **安全降级**：要先有 `032`；先于或后于部署都行，写作台和面板不用重新部署。没跑时首页那几格照旧误报，写手用的功能不受影响。
+- **执行**：负责人确认后用 `postgres`（SQL Editor 或 MCP `apply_migration`）整份跑合进默认分支的那一版，跑一次。不锁表，不影响正在写的人。
+- **只读核**：文件头那一句应当一行都没有。再跑 `select autowriter.flow_signals('desk')->'embed', autowriter.flow_signals('desk')->'links'->'last_diff', autowriter.flow_signals('desk')->'knowledge'->'last_done', autowriter.flow_signals('tv')->'intake'->'boost_unread';`，
+  12-30 用同样的写法在生产上只读试算过：没向量的 0 篇、`last_diff` 等于最近一次写回、`last_done` 是 12-29 那一单、`boost_unread` 是 0。最多半小时后首页换成新数。
+- **12-30 05:18 UTC 跑过了**（MCP `apply_migration`，名字 `aw_033_flow_signals_counting`）：在库里那份 032 的函数体上只换那五处，换前、换后各用 md5 和仓里的文件对，对不上就整段不做；
+  跑完函数体、属主、授权都核过，没有一段是 `err`，四个数和上面试算的一样。
+- **回滚**：把 `migrations/032_flow_signals.sql` 整份再跑一遍。
+
 ### 1.28 `032_flow_signals` —— 首页工作流图要的数（2026-12-22，TV D-274，`docs/deskcore.md` §3.65，**生产库还没跑，等负责人确认**）
 
 加两个只读函数 `autowriter.flow_signals(text)`、`autowriter.flow_snapshot()`，只授 `service_role`；不建表、不建索引、不碰数据。`BEGIN` / `COMMIT` 包着、幂等，`000_baseline.sql` 带同一块。
@@ -1342,7 +1354,7 @@ key 支持两种传法（`X-Deskcore-Key` 头、`Authorization: Bearer`），见
 | `DESKCORE_VIEW_PAGE` / `DESKCORE_VIEW_SECRET` / `DESKCORE_PUBLIC_URL` | 可选 | 管「排好版的页面」（`GET /v/{令牌}`，2026-11-12，`docs/deskcore.md` §3.29）。**都不配也能用**：签名的钥匙从 service_role 派生，地址用 Railway 给的公网域名（没有就用写手那次请求自己的 https 地址）。`DESKCORE_VIEW_PAGE=0` 整个关掉；`DESKCORE_VIEW_SECRET`（≥16 个字符）让链接不跟着 service_role 的轮换失效；`DESKCORE_PUBLIC_URL`（`https://主机`）只在换了自定义域名时需要。配了但用不了的不会退回默认，功能直接关着，`/health` 的 `view_page.reason` 说是哪一个。另有 `DESKCORE_PLAIN_LAYOUT=0`：不给没有交付模板的项目那句默认的排法（默认给） |
 | `DESKCORE_OWNER_WEBHOOK_URL` | 可选 | 写手新建项目时提醒负责人接判定服务（2026-11-16，`docs/deskcore.md` §3.35）。在要收提醒的飞书群里加一个「自定义机器人」，安全设置选「自定义关键词」填 `写作台`（不要选签名校验），把它给的 webhook 地址配到这里，重新部署。不配不发，写手会被请去转告负责人。收到提醒后照消息里的命令 `tv-map add`；想看还有哪些在写的项目没接，跑 `python -m deskcore.cli tv-map list`，对照表后面那一段就是 |
 | `DESKCORE_FEISHU_APP_ID` / `DESKCORE_FEISHU_APP_SECRET` | 可选 | 飞书企业自建应用的凭证，写手说「导出到飞书」时服务端往飞书表里建行用（2026-12-02，`docs/deskcore.md` §3.45）。两个都配才算接上，配完重新部署，`/health` 的 `config.feishu_export.configured` 变成 true；不配时那个工具回「找负责人配置」，别的不受影响。每个项目导到哪张表另用 `python -m deskcore.cli export-target` 设 |
-| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET` / `POST /ops/context`、`GET /ops/codes`、`POST /ops/extract`、`GET` / `POST /ops/knowledge`、`GET /ops/flow` 用（2026-12-11，`docs/deskcore.md` §3.55）。随机 ≥ 32 个字符，和监控服务的 `OPS_DESK_TOKEN` 是同一串；不设或太短 = 那几个路由 404，别的不受影响。怎么设、换、关和上线顺序见 §1.20 末尾「运营面板接写作台」 |
+| `DESKCORE_OPS_TOKEN` | 可选 | 运营面板（监控服务）服务对服务打 `GET` / `POST /ops/context`、`GET /ops/codes`、`POST /ops/extract`、`GET` / `POST /ops/knowledge`、`GET /ops/flow`、`POST /ops/goals` 用（2026-12-11，`docs/deskcore.md` §3.55）。随机 ≥ 32 个字符，和监控服务的 `OPS_DESK_TOKEN` 是同一串；不设或太短 = 那几个路由 404，别的不受影响。怎么设、换、关和上线顺序见 §1.20 末尾「运营面板接写作台」 |
 | `DESKCORE_ALLOWED_ORIGINS` | 可选 | 逗号分隔的完整 origin。**不设 = 允许全部，这是安全的**：身份靠显式传的 key、从不靠 cookie，浏览器不会自动附上，所以没有 CSRF 面。配错的表现是客户端 **`fetch failed`**，服务端零痕迹 |
 | `DESKCORE_ALLOW_ANONYMOUS` | ⛔ 仅本地 | 设 `1` 才允许免 key 访问。**生产绝不能设** —— service_role 绕 RLS，匿名 = 全租户数据开放 |
 
@@ -2213,7 +2225,7 @@ deskcore 落地后，`seeding-prompt-refiner/references/cross-batch-diversity.md
 1. 改 `deskcore/protocol.md` 和 / 或 `skills/bywood-writing-desk/SKILL.md` 标记行以上的头。
 2. `python -m deskcore.cli sync-skill`，再 `python -m deskcore.cli sync-skill --check`：两边要是同一个新版本号。
 3. 这一版对写手来说有值得说的变化：在 `deskcore/skillcheck.py` 的 `WHATS_NEW` 里加一行 `"新版本号": "一句大白话"`（它在升级提醒的第一行里）。不加也行，提醒就只说有新版。
-4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 是 Python 3.11：本机是更新的 Python 时，另用 3.11 跑一次 `python -m compileall -q *.py deskcore/`（3.12 才认的写法本机测不出来）。
+4. `docs/deskcore.md` 加一节写为什么改、新旧版本号。全量 pytest、`python -m deskcore.cli selftest`。CI 和线上一样跑两版：写作台 3.12、每晚同步 3.13（2026-12-30 起，以前是 3.11）。本机是更新的 Python 时，另用 3.12 跑一次 `python -m compileall -q *.py deskcore/`（更新的版本才认的写法本机测不出来）。
 
 **合并后（owner 做，按这个顺序）**
 

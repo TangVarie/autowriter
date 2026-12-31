@@ -387,7 +387,7 @@ def main() -> int:
                "deskcore_consume_angles",                            # 028
                "deskcore_supersede_snapshots",                       # 028
                "deskcore_check_drafts_excluding",                    # 031
-               "flow_signals", "flow_snapshot"):                     # 032
+               "flow_signals", "flow_snapshot"):                     # 032、033
         n = sql("SELECT count(*) FROM pg_proc p JOIN pg_namespace ns "
                 "ON ns.oid = p.pronamespace "
                 f"WHERE ns.nspname='autowriter' AND p.proname='{fn}';")
@@ -2452,7 +2452,7 @@ CREATE SCHEMA truth_vault;
 CREATE TABLE truth_vault.note_sync_runs (run_id TEXT, project_id TEXT, started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ, seen_count INT);
 CREATE TABLE truth_vault.notes (note_id TEXT PRIMARY KEY, project_id TEXT, platform TEXT, ingested_at TIMESTAMP, publish_time TIMESTAMP,
     essence_annotated_at TIMESTAMP, last_seen_at TIMESTAMPTZ, last_seen_run_id TEXT, impressions INT, reads INT, interactions INT,
-    raw_extra JSONB, data_quality_flags JSONB);
+    raw_extra JSONB, data_quality_flags JSONB, body TEXT);
 CREATE TABLE truth_vault.comments (project_id TEXT, created_at TIMESTAMP);
 CREATE TABLE truth_vault.content_scores (project_id TEXT, scored_at TIMESTAMPTZ);
 CREATE TABLE truth_vault.note_feature_answers (subject_type TEXT, subject_id TEXT, question_id TEXT, bank_version TEXT, extractor TEXT,
@@ -2466,7 +2466,7 @@ CREATE TABLE truth_vault.v_flywheel_lesson_cards (is_curated BOOLEAN, curated_at
 CREATE TABLE truth_vault.flywheel_librarian_cache (consumer TEXT, created_at TIMESTAMP, last_hit_at TIMESTAMP, select_ms INT);
 CREATE TABLE truth_vault.external_notes (note_id TEXT, run_id TEXT, category TEXT, fetched_at TIMESTAMPTZ);
 CREATE TABLE truth_vault.external_note_masks (note_id TEXT, masked_at TIMESTAMPTZ);
-CREATE TABLE truth_vault.v_paid_boost_quarantine (class TEXT, first_seen_cn_day DATE);
+CREATE TABLE truth_vault.v_paid_boost_quarantine (class TEXT, first_seen_cn_day DATE, raw_elem TEXT);
 CREATE TABLE truth_vault.audit_log (table_name TEXT, operation TEXT, row_id TEXT, changed_cols JSONB, occurred_at TIMESTAMP);
 CREATE SCHEMA workbench;
 CREATE TABLE workbench.snapshot_runs (day DATE, taken_at TIMESTAMPTZ, took_ms INT);
@@ -2547,8 +2547,10 @@ SELECT pg_temp.p(c), 'project', '示例规则', st, 'rule', pg_temp.p('9'), now(
 INSERT INTO autowriter.rule_compiles (memory_id, sha, result) VALUES (pg_temp.p('4'), 'x', '{}');
 INSERT INTO autowriter.angle_ledger (project_id, angle_key, dims, drawn_at) SELECT pg_temp.p('a'), 'k' || i, d::jsonb, now() - make_interval(hours => i)
     FROM (VALUES (1, '{"_draw": {"ps": "live"}}'), (2, '{"_draw": {"ps": "live"}}'), (3, '{"_draw": {"ps": "snap"}}'), (4, '{"_draw": {"ps": "uniform"}}'), (5, '{}'), (400, '{}')) v(i, d);
-INSERT INTO autowriter.draft_fingerprints (project_id, title_embedding, created_at) SELECT pg_temp.p('a'), CASE WHEN i IN (2, 4, 6) THEN NULL ELSE '[1]' END,
+INSERT INTO autowriter.draft_fingerprints (project_id, title, title_embedding, created_at) SELECT pg_temp.p('a'), '示例标题' || i, CASE WHEN i IN (2, 4, 6) THEN NULL ELSE '[1]' END,
     now() - make_interval(hours => i) FROM generate_series(1, 6) i;
+INSERT INTO autowriter.draft_fingerprints (project_id, title, title_embedding, created_at) VALUES     -- 没写标题的: 没有向量是应该的, 不占那 5 篇的名额
+    (pg_temp.p('a'), '', NULL, now() - interval '5 minutes'), (pg_temp.p('a'), '  ', NULL, now() - interval '10 minutes');
 INSERT INTO autowriter.batches (project_id, user_id, params, created_at) SELECT pg_temp.p(c), pg_temp.p('9'), p::jsonb, now() - make_interval(days => d)
     FROM (VALUES ('a', '{}', 1), ('b', '{}', 2), ('c', '{}', 10), ('d', '{"source": "ingest"}', 1), ('d', '{}', 20)) v(c, p, d);
 
@@ -2624,7 +2626,8 @@ INSERT INTO truth_vault.flywheel_librarian_cache SELECT CASE WHEN i = 70 THEN 'o
 INSERT INTO truth_vault.external_notes SELECT 'e' || i, 'x1', CASE WHEN i <= 200 THEN '品类甲' ELSE '品类乙' END, now() - interval '9 days' FROM generate_series(1, 210) i;
 INSERT INTO truth_vault.external_notes SELECT 'g' || i, 'x2', '品类甲', now() - interval '1 day' FROM generate_series(1, 5) i;
 INSERT INTO truth_vault.external_note_masks SELECT 'e' || i, now() - interval '8 days' FROM generate_series(1, 210) i;
-INSERT INTO truth_vault.v_paid_boost_quarantine VALUES ('marker_like_unrecognized', '2026-12-01'), ('marker_like_unrecognized', '2026-12-05'), ('note', '2026-01-01');
+INSERT INTO truth_vault.v_paid_boost_quarantine VALUES ('marker_like_unrecognized', '2026-12-01', '示例写法'), ('marker_like_unrecognized', '2026-12-05', NULL),
+    ('marker_like_unrecognized', '2026-11-20', '建议投流'), ('note', '2026-01-01', '示例写法');      -- 「建议投流」不算投过流, 不数它(TV D-292)
 -- 数据列: 一张表 11 篇老帖一个数都没有; 小红书两篇满 7 天, 一篇空着
 INSERT INTO truth_vault.notes (note_id, project_id, ingested_at, essence_annotated_at) SELECT 'm' || i, 'mt', pg_temp.u('10 days'), pg_temp.u('9 days') FROM generate_series(1, 11) i;
 INSERT INTO truth_vault.notes (note_id, project_id, platform, ingested_at, essence_annotated_at, publish_time, reads) VALUES
@@ -2661,7 +2664,7 @@ _FLOW_DESK_WANT = {
     "draw": {"last_at": "h:1", "n": 5, "live": 2, "snap": 1, "none": 2},
     "embed": {"last_at": "h:1", "n": 5, "missing": 2},
     "wiring": {"active_7d": 2, "active_14d": 3, "unwired_7d": 1, "unwired_14d": 2},
-    "links": {"last_gate": "h:0", "last_synced": "h:0", "unsynced_26h": 1, "last_diff": None, "unlinked_36h": 1, "new_14d": 2, "matched_14d": 1,
+    "links": {"last_gate": "h:0", "last_synced": "h:0", "unsynced_26h": 1, "last_diff": "h:0", "unlinked_36h": 1, "new_14d": 2, "matched_14d": 1,
               "nightly_run": {"at": "H:10", "state": "failed", "ended_at": "H:9.975"}},
     "context": {"waiting": 1, "oldest_wait": "h:0.3333", "building": 1, "oldest_beat": "h:0.05", "last_created": "h:1", "last_ready": "h:1", "latest_failed": 3,
                 "fresh_n": 2, "fresh_ok": 1, "fresh_backup": 1, "last_review_sent": "h:2", "last_review_ok": "h:24", "no_facts": 3},
@@ -2722,7 +2725,7 @@ def _flow_call(db: str, part: str, before: str = "") -> dict:
 
 
 def _check_flow_signals(baseline: Path) -> int:
-    """032: 首页工作流图要的数。在一个只跑过 000 的新库上再跑 032, 造几行假数据, 每一段的数逐个核。
+    """032、033: 首页工作流图要的数。在一个只跑过 000 的新库上再跑 032、033, 造几行假数据, 每一段的数逐个核。
 
       1. 库里没有 truth_vault / workbench: 照样建得起来, 只有用到它们的那几段回五位码;
       2. 每一段的键和数都对(键多一个、少一个都红); 借卡那段恰好三个键, 写手工具那段没有借卡的工具; 写作台出门那道
@@ -2730,7 +2733,8 @@ def _check_flow_signals(baseline: Path) -> int:
       3. 缺一张表、缺一列、少一条授权: 只有那一段坏, 回的是五位码, 没有原文;
       4. 按规定不给卡的那些次, 有多少、在哪天, 借卡那段的回包一个字节都不变;
       5. 只有 service_role 能调, 两个函数的 search_path 都是空的, 读 workbench 的那个是 SECURITY DEFINER;
-      6. 不认得的词回空 {}。
+      6. 不认得的词回空 {};
+      7. 033 改过数法的几个数, 两边都有场面: 不该算的不算, 真欠着、真没人接的照样看得出来。
     """
     bad, db = 0, "parity_flow"
     mig = (REPO / "migrations" / "032_flow_signals.sql").read_text(encoding="utf-8")
@@ -2755,6 +2759,7 @@ def _check_flow_signals(baseline: Path) -> int:
 
     rights("只跑基线")                                      # 逐字节比对只管到函数体, 基线里那几行 REVOKE 在这里核
     run_sql_text(mig, "032_flow_signals.sql", db=db)
+    run_sql_text((REPO / "migrations" / "033_flow_signals_counting.sql").read_text(encoding="utf-8"), "033_flow_signals_counting.sql", db=db)
 
     def errs(part: dict) -> dict:
         return {k: v["err"] for k, v in part.items() if isinstance(v, dict) and "err" in v}
@@ -2845,7 +2850,7 @@ def _check_flow_signals(baseline: Path) -> int:
         fail(f"多了几十次按规定不给卡的, 借卡那段就变了: {desk['borrow']} → {got}")
 
     # 5. 权限
-    rights("跑完 032")
+    rights("跑完 033")
     for name, definer in (("flow_signals", "false"), ("flow_snapshot", "true")):
         got = sql("SELECT p.prosecdef::text || '|' || array_to_string(p.proconfig, ',') || '|' || p.provolatile::text FROM pg_proc p JOIN pg_namespace n "
                   f"ON n.oid = p.pronamespace WHERE n.nspname = 'autowriter' AND p.proname = '{name}';", db)
@@ -2858,10 +2863,57 @@ def _check_flow_signals(baseline: Path) -> int:
     if sql("SELECT autowriter.flow_signals('x')::text || autowriter.flow_signals(NULL)::text || autowriter.flow_signals('DESK')::text;", db) != "{}{}{}":
         fail("不认得的 _part 该回空 {}")
 
+    # 7. 033 改过的数法。改稿对比: 一条对比算于 3 天前, 之后又写回了一篇 —— 该比的没比就停在 3 天前, 按规矩不用比的就算做齐了
+    def pair(kind: str = "fuzzy", lag: str = "1", params: str = "{}", draft: str = "示例正文", note: str = "示例正文改过", diff: str = "") -> str:
+        return ("DELETE FROM autowriter.tv_note_links; DELETE FROM autowriter.tv_edit_diffs; "
+                "INSERT INTO autowriter.batches (id, project_id, user_id, params) SELECT gen_random_uuid(), id, owner_id, '" + params + "' FROM autowriter.projects LIMIT 1; "
+                "INSERT INTO autowriter.items (batch_id, user_id) SELECT id, user_id FROM autowriter.batches ORDER BY created_at DESC LIMIT 1; "
+                f"INSERT INTO autowriter.versions (item_id, ai_engine, title, body) SELECT id, 'x', '示例', '{draft}' FROM autowriter.items ORDER BY created_at DESC LIMIT 1; "
+                f"INSERT INTO truth_vault.notes (note_id, project_id, ingested_at, body) VALUES ('w1', 'lk', now() AT TIME ZONE 'UTC', '{note}'); "
+                "INSERT INTO autowriter.tv_edit_diffs (note_id, tv_project_id, match_kind, changed, title_changed, draft_chars, published_chars, removed_count, added_count, computed_at) "
+                "VALUES ('w0', 'lk', 'fuzzy', false, false, 1, 1, 0, 0, now() - interval '3 days'); "
+                "INSERT INTO autowriter.tv_note_links (note_id, tv_project_id, version_id, match_kind, lag_days, synced_to_tv_at, gate_at, updated_at) "
+                f"SELECT 'w1', 'lk', id, '{kind}', {lag}, now(), now(), now() FROM autowriter.versions ORDER BY created_at DESC LIMIT 1; " + diff)
+    same = ("INSERT INTO autowriter.tv_edit_diffs (note_id, tv_project_id, version_id, match_kind, changed, title_changed, draft_chars, published_chars, removed_count, added_count, computed_at) "
+            "SELECT 'w1', 'lk', version_id, 'fuzzy', false, false, 1, 1, 0, 0, now() - interval '9 days' FROM autowriter.tv_note_links; ")
+    for what, before, want in (
+            ("该比的没比", pair(), "h:72"), ("没记隔了几天的也该比", pair(lag="NULL"), "h:72"),
+            ("写手自己改的那版", pair(params='{"via": "record_edit"}'), "h:0"), ("发了以后才存的那版", pair(lag="-1"), "h:0"),
+            ("补录的", pair(kind="ingested"), "h:0"), ("写作台那版只有话题", pair(draft="#示例 #话题\n"), "h:0"), ("帖子没有正文", pair(note=""), "h:0"),
+            ("早就比过、后来又写回一次", pair(diff=same), "h:0"),
+            ("一篇都没写回过", "DELETE FROM autowriter.tv_note_links; DELETE FROM autowriter.tv_edit_diffs; ", None)):
+        for line in _flow_diff(want, _flow_call(db, "desk", before)["links"]["last_diff"], now, f"改稿对比 {what}: links.last_diff"):
+            fail(line)
+
+    # 自动起草: (状态, 出错类别, 写出几条, 几分钟前做完, 几分钟前有动静, 几分钟前下的单) → 跑成过几点、等到几点了
+    def jobs(*rows: tuple) -> str:
+        out = "DELETE FROM autowriter.knowledge_draft_jobs; "
+        for n, (state, code, added, done, beat, made) in enumerate(rows):
+            at = [f"now() - interval '{m} minutes'" if m is not None else "NULL" for m in (done, beat, made)]
+            out += (f"INSERT INTO autowriter.knowledge_packs (pack, title) VALUES ('job{n}', '示例'); "
+                    "INSERT INTO autowriter.knowledge_draft_jobs (pack, scope, requested_by, status, error_class, result, claimed_at, finished_at, heartbeat_at, created_at) "
+                    f"VALUES ('job{n}', '示例', '示例', '{state}', '{code}', '{added}', {'NULL' if state == 'pending' else at[2]}, {at[0]}, {at[1]}, {at[2]}); ")
+        return out
+    wait40 = ("pending", "", "{}", None, None, 40)
+    for what, rows, want in (
+            ("花到上限、写出了 20 条", [("done", "budget", '{"added": 20}', 60, 60, 90)], {"last_done": "h:1", "oldest_wait": None}),
+            ("花到上限、一条都没写出来", [("done", "budget", '{"added": 0}', 60, 60, 90)], {"last_done": None, "oldest_wait": None}),
+            ("写了几条那一格是坏的", [("done", "budget", '{"added": "坏的"}', 60, 60, 90)], {"last_done": None, "oldest_wait": None}),
+            ("没做成的写出过几条也不算", [("failed", "auth", '{"added": 3}', 60, 60, 90)], {"last_done": None, "oldest_wait": None}),
+            ("没人接", [wait40], {"last_done": None, "oldest_wait": "h:0.6667"}),
+            ("前一单还在做", [("running", "", "{}", None, 1, 90), wait40], {"last_done": None, "oldest_wait": None}),
+            ("前一单没动静了", [("running", "", "{}", None, 11, 90), wait40], {"last_done": None, "oldest_wait": "h:0.6667"}),
+            ("前一单刚做完", [("done", "", "{}", 6, 6, 90), wait40], {"last_done": "h:0.1", "oldest_wait": "h:0.1"})):
+        got = _flow_call(db, "desk", jobs(*rows))["knowledge"]
+        for line in _flow_diff(want, {k: got.get(k) for k in want}, now, f"自动起草 {what}: knowledge"):
+            fail(line)
+        if got.get("waiting") != sum(r[0] == "pending" for r in rows):
+            fail(f"自动起草 {what}: 排着几单该照回, 得到 {got}")
+
     if not bad:
         sql(f"DROP DATABASE {db};", db="postgres")
-        print(f"  ✓ 032 flow_signals: {len(_FLOW_DESK_WANT) + len(_FLOW_TV_WANT)} 段的键和数逐个对得上; 缺表 / 缺列 / 少授权 8 种各坏各的、只回五位码; "
-              "借卡那段恰好三个键, 按规定不给卡的那些次加多少都不变; 只有 service_role 能调, search_path 是空的")
+        print(f"  ✓ 032、033 flow_signals: {len(_FLOW_DESK_WANT) + len(_FLOW_TV_WANT)} 段的键和数逐个对得上; 缺表 / 缺列 / 少授权 8 种各坏各的、只回五位码; "
+              "借卡那段恰好三个键, 按规定不给卡的那些次加多少都不变; 改稿对比、自动起草该报的照报、不该报的不报; 只有 service_role 能调, search_path 是空的")
     return bad
 
 

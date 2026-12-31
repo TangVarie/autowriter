@@ -2965,6 +2965,7 @@ GRANT EXECUTE ON FUNCTION autowriter.deskcore_supersede_snapshots(UUID, JSONB) T
 -- ── 032: 首页工作流图要的数(2026-12-22) ─────────────────────────────────────
 -- 为什么、回什么、不回什么见 migrations/032_flow_signals.sql 的文件头; 下面这一块与它逐字节相同
 -- (tests/test_baseline_parity.py 守着)。库里没有 truth_vault / workbench 时用到的那几段各自回 err。
+-- flow_signals 是 033 改过数法的那一版(2026-12-30), 改了哪五处见 migrations/033_flow_signals_counting.sql 的文件头。
 CREATE OR REPLACE FUNCTION autowriter.flow_snapshot()
 RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE v jsonb;
@@ -3112,10 +3113,10 @@ BEGIN
       r := r || jsonb_build_object('draw', v);
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('draw', jsonb_build_object('err', SQLSTATE)); END;
 
-    BEGIN  -- embed: 最近 5 篇存稿的标题向量
+    BEGIN  -- embed: 最近 5 篇有标题的存稿, 标题向量算出来没有。没写标题的不算: 本来就没有标题可比 (补录进来的老帖有这种), 一篇就能让这一格黄好几天
       SELECT jsonb_build_object('last_at', max(q.created_at), 'n', count(*), 'missing', count(*) FILTER (WHERE q.novec)) INTO v
         FROM (SELECT f.created_at, f.title_embedding IS NULL novec FROM autowriter.draft_fingerprints f
-               ORDER BY f.created_at DESC LIMIT 5) q;
+               WHERE coalesce(btrim(f.title), '') <> '' ORDER BY f.created_at DESC LIMIT 5) q;
       r := r || jsonb_build_object('embed', v);
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('embed', jsonb_build_object('err', SQLSTATE)); END;
 
@@ -3134,11 +3135,24 @@ BEGIN
     BEGIN  -- links: 每晚对稿、写回、改稿对比; 新帖漏没漏过对稿; 近 14 天对上几篇 (补录的不算); 最近一趟跑成没有 (nightly_run)
       WITH u AS (SELECT now() AT TIME ZONE 'UTC' t),
       nn AS (SELECT n.ingested_at i, l.match_kind mk FROM truth_vault.notes n LEFT JOIN autowriter.tv_note_links l ON l.note_id = n.note_id, u
-              WHERE n.ingested_at > u.t - interval '14 days')
+              WHERE n.ingested_at > u.t - interval '14 days'),
+      df AS MATERIALIZED (SELECT max(d.computed_at) at FROM autowriter.tv_edit_diffs d),
+      -- 比最近一条对比更晚写回、该比却还没比的。哪些该比照 deskcore/core.py 的 _tv_edit_diffs: 发了以后才存的、写手自己改的那版 (record_edit)、
+      -- 两边有一边没有正文的, 都不比
+      owed AS (SELECT 1 FROM df, autowriter.tv_note_links o
+                 JOIN autowriter.versions w ON w.id = o.version_id JOIN autowriter.items i ON i.id = w.item_id JOIN autowriter.batches b ON b.id = i.batch_id
+                 JOIN truth_vault.notes n ON n.note_id = o.note_id
+                WHERE o.synced_to_tv_at > coalesce(df.at, '-infinity') AND o.match_kind IN ('body_exact', 'title_exact', 'fuzzy', 'edited', 'tv_lineage')
+                  AND coalesce(o.lag_days, 0) >= 0 AND b.params->>'via' IS DISTINCT FROM 'record_edit'
+                  AND regexp_replace(coalesce(w.body, ''), '#[^[:space:]#]+|[[:space:]]', '', 'g') <> '' AND coalesce(n.body, '') <> ''
+                  AND NOT EXISTS (SELECT 1 FROM autowriter.tv_edit_diffs d WHERE d.note_id = o.note_id AND d.version_id = o.version_id) LIMIT 1)
       SELECT jsonb_build_object('last_gate', max(l.gate_at), 'last_synced', max(l.synced_to_tv_at),
                'unsynced_26h', count(*) FILTER (WHERE l.synced_to_tv_at IS NULL AND l.match_kind NOT IN ('unmatched', 'ingested')
                                                  AND l.updated_at < now() - interval '26 hours'),
-               'last_diff', (SELECT max(d.computed_at) FROM autowriter.tv_edit_diffs d),
+               -- 改稿对比做齐到几点。没有欠着的, 就是做齐到最近一次写回; 欠着, 就停在最近一条对比那一刻。只回最近一条对比的时刻的话, 新对上的恰好是
+               -- 不用比的那种, 面板就当对比停了
+               'last_diff', (SELECT CASE WHEN EXISTS (SELECT 1 FROM owed) THEN df.at
+                                         ELSE greatest(df.at, (SELECT max(s.synced_to_tv_at) FROM autowriter.tv_note_links s)) END FROM df),
                'unlinked_36h', (SELECT count(*) FROM nn, u WHERE nn.mk IS NULL AND nn.i < u.t - interval '36 hours'),
                'new_14d', (SELECT count(*) FROM nn WHERE nn.mk <> 'ingested'),
                'matched_14d', (SELECT count(*) FROM nn WHERE nn.mk NOT IN ('unmatched', 'ingested')),
@@ -3190,10 +3204,15 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('context', jsonb_build_object('err', SQLSTATE)); END;
 
     BEGIN  -- knowledge: 自动起草的单子、等人核的条数
+           -- 花到上限、重试满了才停的单子 (带着 error_class), 写出过草稿就算跑成过; 一条都没写出来的不算。比 '0' 用 jsonb 比, 写坏的那一格不会让整段报错
+           -- 后台一次做一单, 一单能做一两个小时: 前面那单还在做 (10 分钟内有动静) 时, 后面排着的不算没人接, oldest_wait 是空的 (排着几单照回);
+           -- 它做完了, 从轮到的那一刻起算
       SELECT jsonb_build_object('jobs', count(*),
                'waiting', count(*) FILTER (WHERE j.claimed_at IS NULL AND j.finished_at IS NULL),
-               'oldest_wait', min(j.created_at) FILTER (WHERE j.claimed_at IS NULL AND j.finished_at IS NULL),
-               'last_done', max(j.finished_at) FILTER (WHERE coalesce(j.error_class, '') = ''),
+               'oldest_wait', CASE WHEN count(*) FILTER (WHERE j.claimed_at IS NULL AND j.finished_at IS NULL) > 0
+                                    AND count(*) FILTER (WHERE j.status = 'running' AND j.heartbeat_at > now() - interval '10 minutes') = 0
+                                   THEN greatest(min(j.created_at) FILTER (WHERE j.claimed_at IS NULL AND j.finished_at IS NULL), max(j.finished_at)) END,
+               'last_done', max(j.finished_at) FILTER (WHERE coalesce(j.error_class, '') = '' OR (j.status = 'done' AND j.result->'added' > '0'::jsonb)),
                'last_failed', max(coalesce(j.finished_at, j.claimed_at, j.created_at)) FILTER (WHERE j.status = 'failed'),
                'drafts', (SELECT count(*) FROM autowriter.knowledge_entries e WHERE e.status = 'draft'),
                'reviewed', (SELECT count(*) FROM autowriter.knowledge_entries e WHERE e.reviewed_at IS NOT NULL),
@@ -3293,13 +3312,14 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('external', jsonb_build_object('err', SQLSTATE)); END;
 
     BEGIN  -- intake: 没登记过的列 (记在帖子自己那一行的 _undeclared 里; 那张隔离表 09-10 之后没人写, 不能用)、表现档认不出、投流写法认不出
+           -- 投流里整格正好是「建议投流」的不算认不出: owner 12-25 定了它不是投过流 (TV D-292)。只是这里不数它, 投流怎么认、发给写作台的卡都没动
       WITH k AS (SELECT DISTINCT n.project_id, j.key FROM truth_vault.notes n,
                         LATERAL jsonb_object_keys(CASE WHEN jsonb_typeof(n.raw_extra->'_undeclared') = 'object' THEN n.raw_extra->'_undeclared' ELSE '{}'::jsonb END) j(key)
                   WHERE n.last_seen_at > now() - interval '3 days')
       SELECT jsonb_build_object('undeclared_cols', (SELECT count(*) FROM k), 'undeclared_projects', (SELECT count(DISTINCT k.project_id) FROM k),
                'tier_unmapped', (SELECT count(*) FROM truth_vault.notes n WHERE n.data_quality_flags ? 'tier_unmapped' AND n.last_seen_at > now() - interval '3 days'),
                'boost_unread', count(*), 'boost_since', min(b.first_seen_cn_day)) INTO v
-        FROM truth_vault.v_paid_boost_quarantine b WHERE b.class = 'marker_like_unrecognized';
+        FROM truth_vault.v_paid_boost_quarantine b WHERE b.class = 'marker_like_unrecognized' AND b.raw_elem IS DISTINCT FROM '建议投流';
       r := r || jsonb_build_object('intake', v);
     EXCEPTION WHEN OTHERS THEN r := r || jsonb_build_object('intake', jsonb_build_object('err', SQLSTATE)); END;
 

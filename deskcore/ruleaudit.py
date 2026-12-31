@@ -232,7 +232,7 @@ def _ts_key(rule: dict) -> float:
 
 def _directions(rule: dict):
     tag = _text(rule.get("applicability"))
-    return {t for t in ("产品向", "流量向") if t in tag}
+    return {t for t in ("产品向", "流量向", "精品向") if t in tag}
 
 
 def _applicability_overlap(rule_a: dict, rule_b: dict) -> bool:

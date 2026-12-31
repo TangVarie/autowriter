@@ -3,10 +3,10 @@
 钉的是(规则、稿子、key 全是合成的):
   · 简报: 带方向的规则在 P0 / P1 里注明只管哪种贴的稿, 末尾一句说清没标贴型的照常守; 原来那一行不改, root 的
     memory.build_layered_system_prompt 不动; 不带方向的原样;
-  · score_drafts 的代码查规则(rulecheck): 卡标了流量贴 / 提问贴的稿只查流量向 + 通用的, 产品贴 / 精品贴只查产品向 + 通用的
-    (hard、soft 一样); 没标贴型的稿照原来的方向闸; 一篇都没标就和原来一字不差;
+  · score_drafts 的代码查规则(rulecheck): 卡标了流量贴 / 提问贴的稿只查流量向 + 通用的, 产品贴只查产品向 + 通用的, 精品贴只查
+    精品向 + 通用的(2026-12-31 单开一条通道; hard、soft 一样); 没标贴型的稿照原来的方向闸; 一篇都没标就和原来一字不差;
   · check_rules 的两条路: Jev 规则题按贴型分组发各自的题库, 编出来的 code 只查它管的那几篇;
-  · 判定回来的 product_role: 产品贴判出「未出现」、流量贴判出「主角」时那一篇带 layer_hint; 没标贴型不带, 回包不多键。
+  · 判定回来的 product_role: 产品贴判出「未出现」、流量贴 / 精品贴判出「主角」时那一篇带 layer_hint; 没标贴型不带, 回包不多键。
 """
 from __future__ import annotations
 
@@ -72,7 +72,11 @@ def _by_draft(out) -> dict[int, list[str]]:
     (None, "soft", "T", "产品向", True), ("正文", "hard", "P", "", True),          # 不带方向词的(部位标注也算): 都管
     ("流量向", "soft", "T", "产品向", True), ("流量向", "hard", "Q", "", True),
     ("流量向", "soft", "P", "流量向", False), ("流量向", "hard", "J", "", False),    # 标了贴型: 方向闸不看了, hard 也跟着走
-    ("产品向", "hard", "T", "产品向", False), ("产品向", "soft", "J", "流量向", True),
+    ("产品向", "hard", "T", "产品向", False), ("产品向", "soft", "P", "流量向", True),
+    ("产品向", "soft", "J", "产品向", False), ("产品向", "hard", "J", "", False),    # 精品贴单开一条通道: 产品向的不管它
+    ("精品向", "soft", "J", "流量向", True), ("精品向", "hard", "J", "", True),
+    ("精品向", "soft", "P", "产品向", False), ("精品向", "hard", "T", "", False),
+    ("精品向", "soft", None, "", False), ("精品向", "hard", None, "产品向", False),   # 卡上没写: 只管精品贴的不管, hard 也不管
     ("产品向", "soft", None, "流量向", False), ("产品向", "soft", None, "", True),   # 没标贴型: 原来的方向闸
     ("产品向", "hard", None, "流量向", True),
 ])
@@ -95,13 +99,48 @@ def test_brief_marks_direction_rules_and_keeps_the_rest_verbatim():
             _rule(4, content="写清用了多久", severity="soft", applicability="正文")]
     c = desk_client(memories=[dict(r) for r in rows])
     out = core.build_writing_brief(c, PROJ, user_id=ME)
-    assert "• 结尾要留白【只管产品贴/精品贴的稿】" in out["p1"]
+    assert "• 结尾要留白【只管产品贴的稿】" in out["p1"]
     assert "• 品牌名不进正文【只管流量贴/提问贴的稿】" in out["p0"]
     assert "• 标题不超过二十字\n" in out["p0"] + "\n" and "• 写清用了多久" in out["p1"]
     assert "写清用了多久【" not in out["p1"] and "标题不超过二十字【" not in out["p0"]
     assert out["p0"].endswith(core.DIRECTION_RULE_TAIL) and out["p1"].endswith(core.DIRECTION_RULE_TAIL)
     assert "卡上没写是哪种贴的稿, 照常守" in core.DIRECTION_RULE_TAIL
     assert [r["content"] for r in c.rows["memories"]] == [r["content"] for r in rows], "库里的规则一个字不改"
+
+
+@pytest.mark.parametrize("name", ["示例项目", "示例项目 产品向", "示例项目 流量向", "示例精品项目"])
+def test_premium_rules_get_their_own_block_in_the_brief(name):
+    """精品向: 软的单独一截、只说管精品贴, 哪个方向的场都给; 硬的留在 P0、注明只管精品贴, 末尾那句说清别的稿不用守。"""
+    rows = [_rule(1, content="结尾不收口", severity="soft", applicability="精品向"),
+            _rule(2, content="不写价格", severity="hard", applicability="精品向"),
+            _rule(3, content="写清用了多久", severity="soft")]
+    c = desk_client(memories=rows)
+    c.rows["projects"][0]["name"] = name
+    out = core.build_writing_brief(c, PROJ, user_id=ME)
+    main, block = _main_and_other(out["p1"])
+    assert "写清用了多久" in main and "结尾不收口" not in main
+    assert block == core.PREMIUM_BLOCK.format(bullets="• 结尾不收口")
+    assert "• 不写价格【只管精品贴的稿】" in out["p0"] and out["p0"].endswith(core.PREMIUM_RULE_TAIL)
+    assert core.DIRECTION_RULE_TAIL not in out["p0"] + out["p1"], "「卡上没写的照常守」不能管到精品向的规则"
+
+
+def test_brief_shows_the_other_direction_and_the_premium_block_side_by_side():
+    c = desk_client(memories=RULES + [_rule(5, content="结尾不收口", severity="soft", applicability="精品向")])
+    c.rows["projects"][0]["name"] = "示例项目 产品向"
+    p1 = core.build_writing_brief(c, PROJ, user_id=ME)["p1"]
+    other, premium = p1.split("[只管卡上写着流量贴/提问贴的稿]")[1].split("[只管卡上写着精品贴的稿]")
+    assert "示例规则 2" in other and "结尾不收口" not in other
+    assert "结尾不收口" in premium and "示例规则" not in premium
+
+
+def test_premium_rules_do_not_take_the_other_directions_places():
+    """软规则每类有条数上限: 只管精品贴的另数一份, 不挤掉流量贴那一截该带的(check_rules 照查挤掉的, 写手却没看到过)。"""
+    traffic = [_rule(i, severity="soft", applicability="流量向") for i in range(1, 4)]
+    premium = [_rule(i, severity="soft", applicability="精品向", frequency=9) for i in range(4, 8)]
+    alone = core.select_soft_rules(traffic, direction="产品向", cap=3)
+    both = core.select_soft_rules(traffic + premium, direction="产品向", cap=3)
+    assert len(alone[1]) == 3 and both[1][:3] == alone[1] and both[0] == alone[0] == []
+    assert len(both[1]) == 6 and all(r["applicability"] == "精品向" for r in both[1][3:]), "精品向的自己也封顶"
 
 
 def test_brief_without_direction_rules_is_unchanged(monkeypatch):
@@ -133,8 +172,8 @@ def test_the_session_direction_gate_moves_the_other_soft_rules_to_their_own_bloc
     out = core.build_writing_brief(c, PROJ, user_id=ME)
     main, other = _main_and_other(out["p1"])
     assert "示例规则 2" not in main and out["counts"]["soft_dropped_by_direction"] == 1
-    assert "示例规则 1【只管产品贴/精品贴的稿】" in main and main.rstrip().endswith(core.DIRECTION_RULE_TAIL)
-    assert "示例规则 3【只管产品贴/精品贴的稿】" in out["p0"]
+    assert "示例规则 1【只管产品贴的稿】" in main and main.rstrip().endswith(core.DIRECTION_RULE_TAIL)
+    assert "示例规则 3【只管产品贴的稿】" in out["p0"]
     assert other == core.OTHER_DIRECTION_BLOCK.format(names="流量贴/提问贴", direction="产品向", other="流量向",
                                                       bullets="• 示例规则 2")
     assert "卡上没写是哪种贴的稿不用管" in other and out["p1"].endswith(other)
@@ -166,7 +205,7 @@ def _soft_rules_shown(out: dict, layer: str | None) -> set[str]:
         note = next((t for t, n in vocab.DIRECTION_RULE_NOTE.items() if n in line), None)
         if note is None or fam is None or note == fam:
             got.add("m-" + line.split("示例规则 ")[1][:1])
-    if other and fam and core.DIRECTION_LAYER_NAMES[fam] in other.splitlines()[0]:
+    if other and fam and core.DIRECTION_LAYER_NAMES.get(fam, "精品贴") in other.splitlines()[0]:
         got |= {"m-" + line.split("示例规则 ")[1][:1] for line in other.splitlines() if line.startswith("• 示例规则 ")}
     return got
 
@@ -205,6 +244,27 @@ def test_score_drafts_checks_direction_rules_per_card_layer():
         3: ["m-2", "m-4"],                     # 提问贴: 同流量贴
     }
     assert c.rows["batch_metrics"][0]["meta"]["rule_checks"]["layered"] == 3
+
+
+def test_score_drafts_keeps_product_and_premium_rules_apart():
+    """精品贴只查精品向 + 通用的; 产品贴、流量贴、没标的都不查精品向的(hard 也不查)。"""
+    c, keys = _client("J", "P", "T", None)
+    c.rows["memories"] = c.rows["memories"] + [
+        _rule(5, "required_phrase", {"any": ["示例精品话术"]}, severity="soft", applicability="精品向"),
+        _rule(6, "required_phrase", {"any": ["示例精品合规"]}, severity="hard", applicability="精品向")]
+    drafts = distinct_drafts(4)
+    for d, k in zip(drafts, keys):
+        d["angle_key"] = k
+    out = core.commit_drafts(c, PROJ, drafts, user_id=ME)
+    assert _by_draft(out) == {0: ["m-4", "m-5", "m-6"], 1: ["m-1", "m-3", "m-4"], 2: ["m-2", "m-4"], 3: ["m-1", "m-3", "m-4"]}
+
+
+def test_an_unlabelled_batch_never_sees_premium_rules():
+    c, _keys = _client()
+    c.rows["memories"] = c.rows["memories"] + [
+        _rule(6, "required_phrase", {"any": ["示例精品合规"]}, severity="hard", applicability="精品向")]
+    out = core.commit_drafts(c, PROJ, distinct_drafts(2), user_id=ME)
+    assert _by_draft(out) == {i: ["m-1", "m-3", "m-4"] for i in range(2)}
 
 
 BROKEN = _rule(9, "required_phrase", {"bogus": 1}, severity="soft", applicability="流量向")   # 存的检查用不了
@@ -299,9 +359,9 @@ def _code(rule, word):
 Q_PROD, Q_TRAF, Q_ALL = _q(R_PROD, "正文有没有漏掉示例产品名？"), _q(R_TRAF, "正文有没有提品牌名？"), _q(R_ALL, "有没有写疗效？")
 
 
-def _rules_client(*, layers: dict[str, str]):
-    mems = [R_PROD, R_TRAF, R_ALL, R_PROD_CODE, R_TRAF_CODE]
-    comp = [stored(R_PROD, Q_PROD), stored(R_TRAF, Q_TRAF), stored(R_ALL, Q_ALL),
+def _rules_client(*, layers: dict[str, str], extra=(), extra_compiled=()):
+    mems = [R_PROD, R_TRAF, R_ALL, R_PROD_CODE, R_TRAF_CODE, *extra]
+    comp = [stored(R_PROD, Q_PROD), stored(R_TRAF, Q_TRAF), stored(R_ALL, Q_ALL), *extra_compiled,
             stored(R_PROD_CODE, _code(R_PROD_CODE, "示例价格")), stored(R_TRAF_CODE, _code(R_TRAF_CODE, "示例渠道"))]
     c = make_client(mems, comp, versions=[version(v, body=BODY) for v in (V_T, V_P, V_N)])
     # 销给 V_T / V_P 的那两张卡(台账); V_N 的卡在指纹行里记着 key, 台账那张没标贴型
@@ -334,20 +394,40 @@ def _rule_ids(row) -> list[str]:
 
 
 def test_check_rules_sends_each_layer_group_its_own_bank_and_runs_code_per_layer(wired):
-    c = _rules_client(layers={V_T: "T", V_P: "J"})
+    c = _rules_client(layers={V_T: "T", V_P: "P"})
     out = core.check_rules(c, CPROJ, [V_T, V_P, V_N], user_id=ME)
     qid = {r["id"]: q["questions"][0]["qid"] for r, q in ((R_PROD, Q_PROD), (R_TRAF, Q_TRAF), (R_ALL, Q_ALL))}
     assert _banks(wired) == {
         V_T: sorted([qid[R_TRAF["id"]], qid[R_ALL["id"]]]),          # 流量贴: 流量向 + 通用(项目名是产品向也一样)
-        V_P: sorted([qid[R_PROD["id"]], qid[R_ALL["id"]]]),          # 精品贴: 产品向 + 通用
+        V_P: sorted([qid[R_PROD["id"]], qid[R_ALL["id"]]]),          # 产品贴: 产品向 + 通用
         V_N: sorted([qid[R_PROD["id"]], qid[R_ALL["id"]]]),          # 没标: 原来的方向闸(产品向项目)
     }
     rows = {r["version_id"]: r for r in out["versions"]}
     assert _rule_ids(rows[V_T]) == sorted([R_TRAF["id"], R_ALL["id"], R_TRAF_CODE["id"]])
     assert _rule_ids(rows[V_P]) == sorted([R_PROD["id"], R_ALL["id"], R_PROD_CODE["id"]])
     assert _rule_ids(rows[V_N]) == sorted([R_PROD["id"], R_ALL["id"], R_PROD_CODE["id"]])
-    assert rows[V_T]["layer"] == "流量贴" and rows[V_P]["layer"] == "精品贴" and "layer" not in rows[V_N]
+    assert rows[V_T]["layer"] == "流量贴" and rows[V_P]["layer"] == "产品贴" and "layer" not in rows[V_N]
     assert out["rules"]["pool"] == 5, "有稿子标了贴型时池子里留着管得着某一篇的规则(这里五条都管得着), 逐篇分组"
+
+
+R_PREM = mem(17, "示例软规则: 结尾不收口", applicability="精品向")
+R_PREM_CODE = mem(18, "示例硬规则: 正文不写「示例价格」(精品贴)", severity="hard", applicability="精品向")
+
+
+@pytest.mark.parametrize("ly,n_pool", [("J", 6), (None, 3)])
+def test_check_rules_asks_premium_rules_only_of_premium_drafts(wired, ly, n_pool):
+    """精品贴那一篇只问精品向 + 通用的; 这次一篇都没标时, 精品向的规则(hard 也一样)不进池子。"""
+    q = _q(R_PREM, "结尾有没有收口？")
+    wired.judge = answers(**{x["questions"][0]["qid"]: {"answer": "是", "p": 0.9, "ambiguous": False}
+                             for x in (Q_PROD, Q_TRAF, Q_ALL, q)})
+    c = _rules_client(layers={V_P: ly} if ly else {}, extra=[R_PREM, R_PREM_CODE],
+                      extra_compiled=[stored(R_PREM, q), stored(R_PREM_CODE, _code(R_PREM_CODE, "示例价格"))])
+    out = core.check_rules(c, CPROJ, [V_P, V_N], user_id=ME)
+    rows = {r["version_id"]: r for r in out["versions"]}
+    normal = sorted([R_PROD["id"], R_ALL["id"], R_PROD_CODE["id"]])
+    assert _rule_ids(rows[V_N]) == normal
+    assert _rule_ids(rows[V_P]) == (sorted([R_PREM["id"], R_ALL["id"], R_PREM_CODE["id"]]) if ly else normal)
+    assert out["rules"]["pool"] == (5 if ly else n_pool)
 
 
 def test_check_rules_without_layers_is_the_old_single_bank(wired):
@@ -383,7 +463,7 @@ R_TRAF_NEW = mem(16, "示例软规则: 还没编译的流量向规则", applicab
 def test_check_rules_pool_only_holds_rules_that_apply_to_some_target(wired):
     """复审: 几篇全是产品向那一族时, 流量向的规则(编了的、还没编的)哪一篇都不管 —— 不进池子、不数进 uncompiled(不为它们
     补编)、next_step 不提; 有一篇流量贴时照旧算。"""
-    c = _rules_client(layers={V_T: "P", V_P: "J"})
+    c = _rules_client(layers={V_T: "P", V_P: "P"})
     c.rows["memories"].append(dict(R_TRAF_NEW))
     out = core.check_rules(c, CPROJ, [V_T, V_P], user_id=ME)
     assert out["rules"]["pool"] == 3 and out["uncompiled_rules"] == 0 and out["rules"]["uncompiled"] == 0
@@ -391,7 +471,7 @@ def test_check_rules_pool_only_holds_rules_that_apply_to_some_target(wired):
     assert all(R_TRAF["id"] not in _rule_ids(r) and R_TRAF_CODE["id"] not in _rule_ids(r) for r in out["versions"])
 
     wired.calls.clear()
-    c2 = _rules_client(layers={V_T: "T", V_P: "J"})
+    c2 = _rules_client(layers={V_T: "T", V_P: "P"})
     c2.rows["memories"].append(dict(R_TRAF_NEW))
     out2 = core.check_rules(c2, CPROJ, [V_T, V_P], user_id=ME)
     assert out2["rules"]["pool"] == 6 and out2["uncompiled_rules"] == 1
@@ -462,6 +542,20 @@ def test_layer_hints_for_a_product_card_without_the_product_and_a_traffic_card_l
     assert core.JUDGE_PRODUCT_ROLE_KEY not in json.dumps(c.rows["batch_metrics"][0], ensure_ascii=False, default=str)
 
 
+def test_layer_hints_for_a_premium_card(judged):
+    """精品贴: 产品成了主角提示一句「去掉产品那句还成不成立」, 产品没出场照产品贴那一句提示。"""
+    roles, _sent = judged
+    c, keys = _judged_client("J", "J", "J")
+    drafts = distinct_drafts(3)
+    for d, k, role in zip(drafts, keys, ("主角", "未出现", "顺带一提")):
+        d["angle_key"] = k
+        roles[d["title"]] = role
+    rows = {r["index"]: r for r in core.commit_drafts(c, PROJ, drafts, user_id=ME)["judge"]["results"]}
+    assert rows[0]["layer_hint"] == core.LAYER_HINT["premium"].format(name="精品贴", role="主角")
+    assert rows[1]["layer_hint"] == core.LAYER_HINT["product"].format(name="精品贴", role="未出现")
+    assert "layer_hint" not in rows[2]
+
+
 def test_no_layers_no_hints_and_the_judge_block_is_unchanged(judged):
     roles, _sent = judged
     c, _keys = _judged_client()
@@ -474,10 +568,13 @@ def test_no_layers_no_hints_and_the_judge_block_is_unchanged(judged):
     assert "layer_hint" not in out["next_step"]
 
 
-def test_layer_vocab_maps_both_directions():
-    assert {vocab.LAYER_DIRECTION[c] for c in ("P", "J")} == {"产品向"}
-    assert {vocab.LAYER_DIRECTION[c] for c in ("T", "Q")} == {"流量向"}
-    assert set(vocab.DIRECTION_RULE_NOTE) == set(core.DIRECTION_TAGS)
+def test_layer_vocab_maps_every_direction():
+    assert vocab.LAYER_DIRECTION == {"P": "产品向", "T": "流量向", "Q": "流量向", "J": "精品向"}
+    assert set(vocab.LAYER_FAMILY) == set(vocab.LAYER_DIRECTION) == set(vocab.LAYERS)
+    assert len({vocab.LAYER_FAMILY[c] for c in "PTJ"}) == 3 and vocab.LAYER_FAMILY["T"] == vocab.LAYER_FAMILY["Q"]
+    assert set(vocab.DIRECTION_RULE_NOTE) == set(core.RULE_DIRECTIONS) == set(core._GROUP_LAYER)
+    assert all(vocab.LAYER_DIRECTION[c] == d for d, c in core._GROUP_LAYER.items())
+    assert core.detect_direction("示例精品咖啡") == "", "项目名里带「精品」多半在说产品, 不当成方向"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -859,7 +956,43 @@ def test_a_failing_revision_lineage_does_not_move_the_consumed_new_drafts_in_the
     assert out["written"] == 2 and out["replaced"] and out["consumed_angles"] == 1
     v_new = out["version_ids"][1]
     assert {r["id"]: r for r in c.rows["angle_ledger"]}[p_row]["consumed_version_id"] == v_new
-    assert _by_draft(out) == {0: ["m-1", "m-3", "m-4"],        # 改稿: 按它带的 key 找(J, 产品贴那一族)
+    assert _by_draft(out) == {0: ["m-4"],                      # 改稿: 按它带的 key 找(J: 产品向的不管, 只剩通用的)
                               1: ["m-1", "m-3", "m-4"]}        # 新稿: 销的那一行 P(不是按 key 找到的 T 的 m-2 / m-4)
     monkeypatch.undo()
     assert store.version_layers(c, PROJ, [v_new]) == {v_new: "P"}
+
+
+# ── 记规则: 原文一样的认成同一条, 有一头是精品向时不悄悄改方向 ──────────────────
+
+@pytest.mark.parametrize("old,new", [("产品向", "精品向"), (None, "精品向"), ("精品向", "产品向")])
+def test_recording_the_same_words_does_not_move_a_rule_in_or_out_of_premium(old, new):
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability=old, layer="personal")])
+    before = [dict(r) for r in c.rows["memories"]]
+    with pytest.raises(core.RuleInputError) as e:
+        core.record_rule(c, PROJ, "结尾不收口", user_id=ME, applicability=new)
+    assert "m-1" in str(e.value) and f"「{old or '通用'}」" in str(e.value) and "set_direction" in str(e.value)
+    assert c.rows["memories"] == before, "一个字没写"
+
+
+def test_a_premium_copy_with_its_own_words_leaves_the_product_rule_alone():
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability="产品向", layer="personal")])
+    core.record_rule(c, PROJ, "精品贴：结尾不收口", user_id=ME, applicability="精品向")
+    core.record_rule(c, PROJ, "精品贴：结尾不收口", user_id=ME, applicability="精品向")      # 同一条再记一次照旧合并
+    assert [(r["content"], r["applicability"]) for r in c.rows["memories"]] == [
+        ("结尾不收口", "产品向"), ("精品贴：结尾不收口", "精品向")]
+
+
+def test_a_premium_rule_can_be_upgraded_without_naming_its_direction():
+    """没说方向的更新照记, 方向留着(升成硬约束、换 check 都是原文再记一次)。"""
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability="精品向", layer="personal")])
+    core.record_rule(c, PROJ, "结尾不收口", user_id=ME, severity="hard",
+                     check={"kind": "forbidden_word", "words": ["示例词"]})
+    (row,) = c.rows["memories"]
+    assert (row["severity"], row["applicability"], row["rule_kind"]) == ("hard", "精品向", "forbidden_word")
+
+
+def test_the_same_words_still_move_between_product_and_traffic():
+    """另外两个方向之间照旧: 这次只加精品向那一道。"""
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability="产品向", layer="personal")])
+    core.record_rule(c, PROJ, "结尾不收口", user_id=ME, applicability="流量向")
+    assert [r["applicability"] for r in c.rows["memories"]] == ["流量向"]

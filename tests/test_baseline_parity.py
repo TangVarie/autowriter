@@ -91,7 +91,8 @@ FINAL_SOURCE = {
         "032_flow_signals.sql", "032 建: 选题页那份快照哪天、几点、花了多久(service_role 读不到 workbench, 走这个小函数)",
     ),
     "flow_signals": (
-        "032_flow_signals.sql", "032 建: 首页工作流图要的个数和时刻, 一段一个 EXCEPTION, 坏了只回五位码",
+        "033_flow_signals_counting.sql",
+        "032 建: 首页工作流图要的个数和时刻, 一段一个 EXCEPTION, 坏了只回五位码; 033 改五个数的数法(签名、键不变)",
     ),
 }
 

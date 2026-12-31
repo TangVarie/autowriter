@@ -118,9 +118,28 @@ def test_export_hint_only_for_configured_project_with_credentials(monkeypatch):
     assert fx.credentials() is None
     out = core.commit_drafts(client(), PROJ, [{"title": "示例标题甲", "body": "这是一段完全合成的正文内容" * 4}], user_id=ME)
     assert "导出到飞书" not in (out.get("next_step") or "")
+    assert core.PASTE_TO_FEISHU_STEP in out["next_step"], "导不了的照旧叫用户自己贴"
     monkeypatch.setenv("DESKCORE_FEISHU_APP_ID", "cli_demo")
     monkeypatch.setenv("DESKCORE_FEISHU_APP_SECRET", "sec_demo")
     out_cfg = core.commit_drafts(client(True), PROJ, [{"title": "示例标题乙", "body": "另一段完全合成的正文内容" * 4}], user_id=ME)
     assert core.FEISHU_EXPORT_NEXT_STEP_HINT in (out_cfg.get("next_step") or "")
+    assert core.PASTE_TO_FEISHU_STEP not in out_cfg["next_step"], "同一条里不能又说自己贴、又说能导出"
     out_plain = core.commit_drafts(client(False), PROJ, [{"title": "示例标题丙", "body": "第三段完全合成的正文内容" * 4}], user_id=ME)
     assert "导出到飞书" not in (out_plain.get("next_step") or "")
+    assert core.PASTE_TO_FEISHU_STEP in out_plain["next_step"]
+
+
+def test_the_model_is_told_to_remind_once_and_why():
+    """2026-12-29(§3.70): 上线三周只有试导的那两次。原来协议写「他没说就不调，也不问」, 能导出只写在给模型看的 next_step 里,
+    写手从没见过这句。现在协议叫模型提醒一次, 那一句话由写作台给, 说得出为什么要导。"""
+    from deskcore import tools as T
+    said, hint = core.FEISHU_EXPORT_REMINDER, core.FEISHU_EXPORT_NEXT_STEP_HINT
+    assert "「导出到飞书」" in said and "稿件编号" in said and "哪条帖是哪篇稿写的" in said
+    assert not [w for w in ("next_step", "version", "export", "存档", "对回") if w in said], "工程的说法不念给写手"
+    assert said in hint and "提醒用户一次" in hint and "不用等他回答" in hint and "点了头才调 export_to_feishu" in hint
+    body = T.PROTOCOL_PATH.read_text(encoding="utf-8")
+    part = body[body.index("**导出到飞书。**"):body.index("返回值里 `unattributed` 非零")]
+    for must in ("说这个项目能导出时", "提醒用户一次", "哪条帖是哪篇稿写的", "到此为止", "没说能导出的项目也不提", "他没说就不调"):
+        assert must in part, must
+    for doc in (body, T.score_drafts.__doc__, T.export_to_feishu.__doc__):
+        assert "不调，也不问" not in doc and "也不主动问" not in doc, "老说法还在的话, 模型会照它不提醒"
