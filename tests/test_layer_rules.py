@@ -964,7 +964,7 @@ def test_a_failing_revision_lineage_does_not_move_the_consumed_new_drafts_in_the
 
 # ── 记规则: 原文一样的认成同一条, 有一头是精品向时不悄悄改方向 ──────────────────
 
-@pytest.mark.parametrize("old,new", [("产品向", "精品向"), (None, "精品向"), ("精品向", "产品向"), ("精品向", "")])
+@pytest.mark.parametrize("old,new", [("产品向", "精品向"), (None, "精品向"), ("精品向", "产品向")])
 def test_recording_the_same_words_does_not_move_a_rule_in_or_out_of_premium(old, new):
     c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability=old, layer="personal")])
     before = [dict(r) for r in c.rows["memories"]]
@@ -980,6 +980,15 @@ def test_a_premium_copy_with_its_own_words_leaves_the_product_rule_alone():
     core.record_rule(c, PROJ, "精品贴：结尾不收口", user_id=ME, applicability="精品向")      # 同一条再记一次照旧合并
     assert [(r["content"], r["applicability"]) for r in c.rows["memories"]] == [
         ("结尾不收口", "产品向"), ("精品贴：结尾不收口", "精品向")]
+
+
+def test_a_premium_rule_can_be_upgraded_without_naming_its_direction():
+    """没说方向的更新照记, 方向留着(升成硬约束、换 check 都是原文再记一次)。"""
+    c = desk_client(memories=[_rule(1, content="结尾不收口", severity="soft", applicability="精品向", layer="personal")])
+    core.record_rule(c, PROJ, "结尾不收口", user_id=ME, severity="hard",
+                     check={"kind": "forbidden_word", "words": ["示例词"]})
+    (row,) = c.rows["memories"]
+    assert (row["severity"], row["applicability"], row["rule_kind"]) == ("hard", "精品向", "forbidden_word")
 
 
 def test_the_same_words_still_move_between_product_and_traffic():

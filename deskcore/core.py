@@ -10899,7 +10899,10 @@ RECORD_PREMIUM_CLASH = ("这条没记: 原文一样的规则已经有一条(memo
 
 
 def _refuse_premium_clash(client, *, owner, scope: str, project_id, layer: str, content: str, applicability: str) -> None:
-    """原文一样的规则已经在库里、方向不一样、而且有一头是精品向: 报 RuleInputError。找法同 db.upsert_memory 认同一条的那几样。"""
+    """原文一样的规则已经在库里、这次说的方向和它不一样、而且有一头是精品向: 报 RuleInputError。找法同 db.upsert_memory 认
+    同一条的那几样。这次没说方向的不拦: 那样记不改方向(升成硬约束、换一份 check 都是这么记的)。"""
+    if not applicability:
+        return
     q = client.table("memories").select("*").eq("user_id", owner).eq("scope", scope).eq("content", content)
     q = q.eq("project_id", project_id) if scope == "project" else q.is_("project_id", "null")
     row = next((r for r in (q.execute().data or []) if store.row_layer(r) == layer), None)
