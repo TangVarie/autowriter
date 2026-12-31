@@ -21,8 +21,10 @@ TV 那边改了词表（`docs/05` → CI 保证同步到 JSON）之后，以下�
 （路径与 `python -m deskcore.cli` 都是相对仓库根的）：
 
 ```bash
-curl -sS -o deskcore/vendor/controlled_vocab_v0_2.json \
-  https://raw.githubusercontent.com/TangVarie/truth-vault/main/schemas/controlled_vocab_v0_2.json
+# 用登录过的 gh 取: TV 转私有以后 raw.githubusercontent.com 那个地址要登录才给
+gh api -H "Accept: application/vnd.github.raw" \
+  "repos/TangVarie/truth-vault/contents/schemas/controlled_vocab_v0_2.json?ref=main" \
+  > deskcore/vendor/controlled_vocab_v0_2.json
 python -c "import hashlib;raw=open('deskcore/vendor/controlled_vocab_v0_2.json','rb').read();\
 open('deskcore/vendor/controlled_vocab_v0_2.json.sha256','w').write(hashlib.sha256(raw).hexdigest()+'  controlled_vocab_v0_2.json\n')"
 ```

@@ -5,6 +5,8 @@
 ## 怎么装
 
 **首选从仓库装，别手工复制**：`TangVarie/autowriter → skills/bywood-writing-desk`（WorkBuddy 支持从 GitHub 装）。
+本仓转私有以后这条装不了，改成从写作台给的链接下载（7 天有效，见 §3.67），在 WorkBuddy 里
+「添加技能」→「上传技能」（[`docs/deskcore.md`](../docs/deskcore.md) §3.67）。
 **协议正文就在这份 SKILL.md 里**（由 `deskcore/protocol.md` 生成）。改了协议要让运营重新导入一次；忘了重新导入的话，模型开场核版本时会拿到新正文并提醒他。
 
 下面这张表只在平台不支持从仓库装时用。**那种情况下这份拷贝要自己记着同步**，理由见下一节。

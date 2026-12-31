@@ -580,10 +580,17 @@ def test_running_out_of_time_on_cjk_text_stops_near_the_limit(short_timeout, pat
     from deskcore import rulecheck
     rulecheck.normalize_check({"kind": "forbidden_regex", "pattern": pattern})
     V.search_user_regex(pattern, "x")              # 先编译好(第一次的编译也从这一份里扣, 这里只量搜的)
-    t0 = time.perf_counter()
-    with pytest.raises(V.RegexTimeout):
-        V.search_user_regex(pattern, "示例" * 10_000)
-    assert time.perf_counter() - t0 < 2 * short_timeout
+    # 量的是墙上时钟: 机器忙时被别的进程挤掉一会儿也算进去 (12-25 测试并行跑, 0.21~0.26 秒红过)。最多量三次、取最快的;
+    # 上限没放宽: 真拖成近 1 秒的写法三次都超。
+    fastest = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        with pytest.raises(V.RegexTimeout):
+            V.search_user_regex(pattern, "示例" * 10_000)
+        fastest = min(fastest, time.perf_counter() - t0)
+        if fastest < 2 * short_timeout:
+            break
+    assert fastest < 2 * short_timeout
 
 
 def test_compiling_a_long_boundary_pattern_costs_at_most_about_one_time_limit(short_timeout):

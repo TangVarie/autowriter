@@ -6,6 +6,8 @@ const COMMIT = /^[0-9a-f]{40}$/
 const DATA_ICON = /^data:(?:image\/svg\+xml|image\/png|image\/jpeg|image\/webp);base64,([A-Za-z0-9+/]*={0,2})$/
 const PACKAGE_PATH = /^[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*$/
 const MAX_ICON_BYTES = 32 * 1024
+/** 公开 npm。DSH 自己会在 npmjs 和国内镜像 npmmirror 之间换着取，写哪个都行。 */
+const REGISTRIES = new Set(['https://registry.npmjs.org/', 'https://registry.npmmirror.com/'])
 
 const fail = (path, reason) => { throw new Error(`${path}: ${reason}`) }
 
@@ -44,18 +46,22 @@ export function validateIndex(index) {
       seen.add(version.version)
       if (!Number.isInteger(version.publishTimestamp) || version.publishTimestamp < 0) fail(`${vat}.publishTimestamp`, '要是 Unix 秒')
       const source = version.source
-      if (!source || source.type !== 'git') fail(`${vat}.source.type`, '这份索引只发 git 来源')
-      let url
-      try {
-        url = new URL(source.url)
-      } catch {
-        fail(`${vat}.source.url`, '要是网址')
-      }
-      if (url.protocol !== 'https:') fail(`${vat}.source.url`, '要是 https')
-      if (!/^(?:\/[^/]+){2,}$/.test(url.pathname) || /\.git$/.test(url.pathname)) fail(`${vat}.source.url`, '写仓库页面的地址，不带 .git')
-      if (typeof source.commit !== 'string' || !COMMIT.test(source.commit)) fail(`${vat}.source.commit`, '要是小写的 40 位提交号')
-      if (source.path !== undefined && (typeof source.path !== 'string' || !PACKAGE_PATH.test(source.path) || /(^|\/)\.\.?(\/|$)/.test(source.path))) {
-        fail(`${vat}.source.path`, '要是仓库里的相对目录')
+      if (source?.type === 'npm') {
+        if (source.registry !== undefined && !REGISTRIES.has(source.registry)) fail(`${vat}.source.registry`, '只用公开 npm，或者不写')
+      } else {
+        if (!source || source.type !== 'git') fail(`${vat}.source.type`, '这份索引只发 git 或 npm 来源')
+        let url
+        try {
+          url = new URL(source.url)
+        } catch {
+          fail(`${vat}.source.url`, '要是网址')
+        }
+        if (url.protocol !== 'https:') fail(`${vat}.source.url`, '要是 https')
+        if (!/^(?:\/[^/]+){2,}$/.test(url.pathname) || /\.git$/.test(url.pathname)) fail(`${vat}.source.url`, '写仓库页面的地址，不带 .git')
+        if (typeof source.commit !== 'string' || !COMMIT.test(source.commit)) fail(`${vat}.source.commit`, '要是小写的 40 位提交号')
+        if (source.path !== undefined && (typeof source.path !== 'string' || !PACKAGE_PATH.test(source.path) || /(^|\/)\.\.?(\/|$)/.test(source.path))) {
+          fail(`${vat}.source.path`, '要是仓库里的相对目录')
+        }
       }
       if (version.engines !== undefined && typeof version.engines?.dsh !== 'string') fail(`${vat}.engines.dsh`, '要是版本范围')
     })
@@ -94,8 +100,9 @@ export function compareVersions(a, b) {
 /**
  * 给一个插件加一条版本记录，新的排在最前面。
  * 同一个版本号已经在了就报错：发过的版本不能改指向。
+ * 来源两种：npm（传 `npm: true`，DSH 安装时拼成 `包名@版本`）；git（传 `commit`、`path`、`repository`）。
  */
-export function addVersion(index, { name, version, commit, path, repository, engines, publishTimestamp }) {
+export function addVersion(index, { name, version, npm, commit, path, repository, engines, publishTimestamp }) {
   const plugin = index.plugins.find(entry => entry.name === name)
   if (!plugin) throw new Error(`索引里没有 ${name} 这个插件`)
   if (plugin.versions.some(entry => entry.version === version)) throw new Error(`${name} 的 ${version} 已经在索引里了；要发新版先改 package.json 的版本号`)
@@ -104,8 +111,24 @@ export function addVersion(index, { name, version, commit, path, repository, eng
   plugin.versions.unshift({
     version,
     publishTimestamp,
-    source: { type: 'git', url: repository, commit, path },
+    source: npm === true ? { type: 'npm' } : { type: 'git', url: repository, commit, path },
     ...(engines ? { engines: { dsh: engines } } : {}),
   })
   return validateIndex(index)
+}
+
+/**
+ * 从 npm 的包文档里取出工作区这一版：没发布、被撤下、或者发布的那份和工作区对不上，都抛错（登记了也装不上）。
+ * @returns {{ manifest: object, publishTimestamp: number }}
+ */
+export function npmRelease(local, doc) {
+  const manifest = doc?.versions?.[local.version]
+  if (!manifest) throw new Error(`npm 上还没有 ${local.name} ${local.version}。先在 clients/dsh-plugin 里 npm publish，过一两分钟再跑。`)
+  if (manifest.name !== local.name) throw new Error(`npm 上那一版的包名是 ${manifest.name}，工作区是 ${local.name}`)
+  if (manifest.deprecated) throw new Error(`npm 上的 ${local.version} 标了弃用，不登记`)
+  if (manifest.engines?.dsh !== local.engines?.dsh) throw new Error(`npm 上那一版要的 DSH 版本是 ${manifest.engines?.dsh}，工作区写的是 ${local.engines?.dsh}`)
+  if (!manifest.dsh?.bundle) throw new Error('npm 上那一版不是一个 DSH bundle')
+  const publishTimestamp = Math.floor(Date.parse(doc.time?.[local.version]) / 1000)
+  if (!Number.isInteger(publishTimestamp)) throw new Error('npm 没给这一版的发布时间')
+  return { manifest, publishTimestamp }
 }
